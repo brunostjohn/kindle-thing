@@ -261,10 +261,12 @@ where
         bail!("The source changed while converting. Try again once the files stop changing.");
     }
 
-    fs::rename(&pending, &final_output)?;
+    crate::platform::replace_file(&pending, &final_output)?;
     let elapsed_seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
     let result = ConversionResult {
-        output: final_output.to_string_lossy().into_owned(),
+        output: crate::platform::clean_path(final_output)
+            .to_string_lossy()
+            .into_owned(),
         sha256: result_sha,
         bytes: result_bytes,
         pages: result_pages,
@@ -281,7 +283,7 @@ where
 
     let tmp_manifest = manifest_path.with_extension("tmp");
     fs::write(&tmp_manifest, serde_json::to_vec_pretty(&result)?)?;
-    fs::rename(&tmp_manifest, &manifest_path)?;
+    crate::platform::replace_file(&tmp_manifest, &manifest_path)?;
     progress("ready", "Conversion checked and ready to copy", 0.78);
     Ok(result)
 }

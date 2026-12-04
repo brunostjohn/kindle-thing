@@ -3364,6 +3364,7 @@ dependencies = [
  "jpeg-encoder",
  "markup5ever_rcdom",
  "mtp-rs",
+ "nusb",
  "roxmltree 0.21.2",
  "serde",
  "serde_json",

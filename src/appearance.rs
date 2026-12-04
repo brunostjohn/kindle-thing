@@ -27,8 +27,24 @@ impl Appearance {
     pub fn save(self, root: &Path) -> anyhow::Result<()> {
         let temporary = root.join("appearance.tmp");
         std::fs::write(&temporary, serde_json::to_vec(&self)?)?;
-        std::fs::rename(temporary, root.join("appearance.json"))?;
+        crate::platform::replace_file(&temporary, &root.join("appearance.json"))?;
         Ok(())
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
     }
 
     pub fn resolve(self, system: WindowAppearance) -> ThemeMode {

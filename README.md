@@ -1,8 +1,23 @@
 # Kindle Thing
 
-A standalone native Rust / GPUI macOS app with a shadcn-style interface for getting comic folders and ordinary books onto a Kindle Scribe.
+A standalone native Rust / GPUI desktop app for **macOS, Windows, and Linux (`aarch64` & `amd64`)** with a shadcn-style interface for getting comic folders and ordinary books onto a Kindle Scribe.
 
-Open **`dist/Kindle Thing.app`**. The app runs locally; book contents are not uploaded anywhere.
+Everything runs locally; book contents are never uploaded anywhere.
+
+## Platforms & releases
+
+GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) builds and packages all six targets:
+
+| OS | Architecture | Artifact |
+| --- | --- | --- |
+| macOS | `aarch64` (Apple Silicon) | `Kindle-Thing-macos-aarch64.zip` (`Kindle Thing.app`) |
+| macOS | `amd64` (Intel) | `Kindle-Thing-macos-amd64.zip` (`Kindle Thing.app`) |
+| Windows | `amd64` (x64) | `Kindle-Thing-windows-amd64.zip` (`kindle-thing.exe`) |
+| Windows | `aarch64` (ARM64) | `Kindle-Thing-windows-aarch64.zip` (`kindle-thing.exe`) |
+| Linux | `amd64` (x86_64) | `Kindle-Thing-linux-amd64.AppImage` |
+| Linux | `aarch64` (ARM64) | `Kindle-Thing-linux-aarch64.AppImage` |
+
+Tag a release (e.g. `git tag v0.1.0 && git push --tags`) to publish all six artifacts and `SHA256SUMS.txt` automatically.
 
 ## Use it
 
@@ -19,27 +34,42 @@ Ordinary EPUB books are compiled locally to reflowable KFX in pure Rust (support
 
 Your source files are read-only. The Kindle connection stays open across the batch. **Stop after this book** finishes the current conversion/copy safely and leaves the rest queued. Closing during work also waits for the current book. Removing an item from the list does not delete its source, generated output, or Kindle copy.
 
-The app follows macOS appearance by default. Use **View → Appearance → Light / Dark / System** in the menu bar to choose a theme. The choice is remembered across launches, and the title bar matches the app.
+The app follows your OS appearance by default. Click the theme icon at the bottom of the sidebar (or use **View → Appearance → Light / Dark / System** in the macOS menu bar) to switch themes. The choice is remembered across launches, and the title bar matches the app.
 
 ## Requirements
 
 - **No external software required.** Comics, EPUB → reflowable KFX, MOBI/AZW3/KFX, and Kindle USB MTP transfers all run 100% standalone in pure Rust (no Python, no Calibre, no Kindle Previewer, no plugins).
+- **Windows:** Uses the built-in Windows Portable Devices (WPD) API via `mtp-rs` — no Zadig/WinUSB driver swap needed. Close File Explorer windows or Calibre accessing the Kindle before connecting.
+- **Linux:** Uses `nusb` USB MTP directly. Install the included udev rule so your user can access Kindle USB without root, and unmount any desktop auto-mount (`gvfs-mtp`) or close Calibre before connecting:
+  ```sh
+  sudo cp assets/linux/99-kindle-thing.rules /etc/udev/rules.d/
+  sudo udevadm control --reload-rules && sudo udevadm trigger
+  ```
+- **macOS:** Close Calibre or other MTP file managers before connecting. Local macOS bundles are ad-hoc signed rather than notarized.
 
-Close Calibre or other MTP file managers before connecting the Scribe so the USB MTP session isn't locked.
+## Build and package
 
-This is a local macOS build, ad-hoc signed rather than notarized. The included bundle targets the build Mac's architecture.
+Install a current stable Rust toolchain (`1.90+`):
 
-## Build and check
+- **macOS:** Xcode (`xcode-select`), for Metal shaders and icon compilation.
+  ```sh
+  cargo test --locked
+  ./scripts/bundle.sh                                # host arch -> dist/Kindle Thing.app
+  ./scripts/bundle.sh --target x86_64-apple-darwin --zip
+  ./scripts/bundle.sh --target aarch64-apple-darwin --zip
+  ```
+- **Linux (AppImage):** `pkg-config`, `libfontconfig1-dev`, `libfreetype-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxcb1-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`, `libxcb-render0-dev`, `libx11-dev`, `libwayland-dev`, `libvulkan-dev`, `desktop-file-utils`, `file`.
+  ```sh
+  cargo test --locked
+  ./scripts/package-linux.sh                         # -> dist/Kindle-Thing-linux-<arch>.AppImage
+  ```
+- **Windows:** Visual Studio Build Tools (MSVC + Windows 10/11 SDK with `fxc.exe`) and Python 3 (for embedding `assets/AppIcon.ico`).
+  ```powershell
+  cargo test --locked
+  pwsh -File scripts/package-windows.ps1             # -> dist/Kindle-Thing-windows-<arch>.zip
+  ```
 
-Install a current stable Rust toolchain (1.90+) and Xcode (selected with `xcode-select`; `gpui-kit` compiles Metal shaders via `xcrun metal`, and `./scripts/bundle.sh` uses Xcode 26+ `actool` for `assets/AppIcon.icon`, falling back to `assets/AppIcon.icns` on older Xcode).
-
-```sh
-cargo run
-cargo test
-./scripts/bundle.sh
-```
-
-The bundle is written to `dist/Kindle Thing.app`. Its layered icon is authored in `assets/AppIcon.icon` using Apple Icon Composer, with editable SVG artwork in `assets/icon-layers/`. Use `./scripts/bundle.sh --debug` for a faster development bundle. Optional command-line arguments import source paths, for example:
+Optional command-line arguments import source paths, for example:
 
 ```sh
 cargo run -- /path/to/comic-folder /path/to/book.epub
@@ -49,7 +79,12 @@ Environment overrides:
 
 - `KINDLE_THING_DATA`: application data directory, useful for isolated test queues.
 
-The default data directory is `~/Library/Application Support/com.kindlething.KindleThing`. It contains `queue.json`, `appearance.json`, `engine.log`, and a `books/<id>/` directory per import, including `book.kfx` (or native `.azw3`/`.mobi`), a source/conversion manifest, optional per-book conversion log, prepared pages, and the verified transfer receipt. Converted files remain available after restarting. The **Output folder** button reveals this location.
+The default data directory follows your OS convention via `directories::ProjectDirs`:
+- **macOS:** `~/Library/Application Support/com.kindlething.KindleThing`
+- **Linux:** `~/.local/share/kindlething` (or `$XDG_DATA_HOME/kindlething`)
+- **Windows:** `%LOCALAPPDATA%\kindlething\KindleThing\data`
+
+It contains `queue.json`, `appearance.json`, `engine.log`, and a `books/<id>/` directory per import, including `book.kfx` (or native `.azw3`/`.mobi`), a source/conversion manifest, prepared pages, and the verified transfer receipt. Converted files remain available after restarting. The **Output folder** button opens this location.
 
 ## Transfer and recovery
 
@@ -64,12 +99,13 @@ Interrupted queue items become **Needs attention** after restart. Unreadable que
 Everything runs in-process in pure Rust:
 
 - `src/app*` — GPUI window, metadata editing, queue, batch controls, and theme persistence
+- `src/platform.rs` — cross-platform file-manager reveal/open, Windows verbatim path cleanup, portable atomic file replacement, and OS keybindings/USB hints
 - `src/engine/images.rs` — natural ordering, symlink boundary checks, EXIF orientation, tint-aware B&W detection, true-black auto-leveling, adaptive grayscale/color JPEG compression, and PSNR quality guard
 - `src/engine/ion.rs` — Amazon Ion 1.0 binary encoder/decoder and KFX symbol tables
 - `src/engine/kfx.rs` — KFX (`CONT` v2) container codec and fixed-layout comic KFX writer/validator
 - `src/engine/epub_kfx.rs` — standalone pure-Rust EPUB 2/3 → reflowable KFX compiler (HTML5/CSS, inline style events, anchors/links, nested lists, native tables, TOC/headings, RTL/Japanese vertical layout, image normalization)
 - `src/engine/books.rs` — EPUB/MOBI/AZW3/KFX metadata & cover inspection, DRM rejection, and manifest caching
-- `src/engine/device.rs` — pure-Rust USB MTP transfer (`mtp-rs` on `nusb`) with streaming SHA-256 readback verification
+- `src/engine/device.rs` — pure-Rust USB MTP transfer (`mtp-rs` via WPD on Windows and `nusb` on macOS/Linux) with streaming SHA-256 readback verification
 
 The Rust test suite covers Ion binary encoding/decoding, natural order, hidden files, symlink boundaries, unchanged sources, smart B&W true-black leveling and color-accent/night-scene preservation, exact JPEG retention, both reading directions, page-order rejection, cache reuse/repair, source changes during conversion, failed images, EPUB inspection and standalone reflowable KFX compilation (including nested lists, native tables, mixed `<div>` blocks, emoji offsets, and Japanese RTL), MOBI inspection/DRM rejection, duplicate transfers, overwrite prevention, corrupt readback, and session cleanup.
 

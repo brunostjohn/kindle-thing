@@ -25,6 +25,7 @@ hex = "0.4"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 roxmltree = "0.21"
 mtp-rs = "0.41"
+nusb = "0.2"
 
 [profile.dev]
 debug = 0

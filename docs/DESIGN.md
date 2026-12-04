@@ -1,6 +1,6 @@
 # Kindle Thing
 
-A standalone native macOS Rust app for preparing and copying books to the Kindle Scribe Colorsoft.
+A standalone native Rust desktop app for macOS, Windows, and Linux (`aarch64` & `amd64`) for preparing and copying books to the Kindle Scribe.
 
 The primary action is **Convert & copy**. A compact left rail shows the connected
 Kindle and the available software. The main surface contains a file drop zone and

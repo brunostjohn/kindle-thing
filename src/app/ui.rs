@@ -102,7 +102,7 @@ impl Render for KindleThing {
                                     .icon(I::FolderOpen)
                                     .label("Output folder")
                                     .on_click(cx.listener(|this, _, _, _| {
-                                        this.reveal(&this.root.join("books"))
+                                        this.open_folder(&this.root.join("books"))
                                     })),
                             ),
                     )
@@ -217,9 +217,18 @@ impl Render for KindleThing {
 
 impl KindleThing {
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
         TitleBar::new()
             .bg(cx.theme().background)
             .border_color(cx.theme().border)
+            .on_close_window(move |_, window, cx| {
+                let allow = weak
+                    .update(cx, |this, cx| this.can_close(cx))
+                    .unwrap_or(true);
+                if allow {
+                    window.remove_window();
+                }
+            })
             .child(
                 div()
                     .text_sm()
@@ -424,18 +433,44 @@ impl KindleThing {
                     .flex()
                     .gap_2()
                     .items_center()
+                    .justify_between()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(icon(if self.engine_ready {
-                        I::CircleCheck
-                    } else {
-                        I::CircleAlert
-                    }))
-                    .child(if self.engine_ready {
-                        "Standalone engine ready"
-                    } else {
-                        "Starting engine"
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .child(icon(if self.engine_ready {
+                                I::CircleCheck
+                            } else {
+                                I::CircleAlert
+                            }))
+                            .child(if self.engine_ready {
+                                "Engine ready"
+                            } else {
+                                "Starting engine"
+                            }),
+                    )
+                    .child(
+                        Button::new("toggle-appearance")
+                            .ghost()
+                            .small()
+                            .icon(match self.appearance {
+                                Appearance::System => I::Monitor,
+                                Appearance::Light => I::Sun,
+                                Appearance::Dark => I::Moon,
+                            })
+                            .tooltip(format!(
+                                "Appearance: {} (click for {})",
+                                self.appearance.label(),
+                                self.appearance.next().label()
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let next = this.appearance.next();
+                                this.set_appearance(next, window, cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }

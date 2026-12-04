@@ -71,3 +71,15 @@ There is no configured CI for this standalone local project.
 - `cargo test --locked`: 20/20 Rust tests passed with 0 compiler warnings.
 - `./scripts/bundle.sh`: release build, `codesign --verify --deep --strict`, `otool -L` (macOS system frameworks only), and `strings` home-path check all passed.
 - Real-hardware USB MTP transfer and on-device Kindle Scribe rendering remain to be tested with a physical cable.
+
+## Cross-platform matrix (macOS / Windows / Linux × aarch64 / amd64) — 2026-12-04
+
+- Added `src/platform.rs` for cross-platform file-manager open/reveal (`open`, `explorer.exe /select`, `xdg-open`), Windows verbatim `\\?\` path cleanup, forward-slash relative path normalization, portable atomic file replacement, OS keybindings (`cmd-q`/`cmd-o` on macOS, `ctrl-q`/`ctrl-o` on Windows/Linux), and OS-specific USB troubleshooting hints.
+- Added `#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]` in `src/main.rs`, Linux `TitleBar::on_close_window` guard + in-app sidebar appearance switcher (`System` / `Light` / `Dark`) in `src/app/ui.rs`, and dynamic Amazon `0x1949` non-mass-storage VID/PID discovery in `src/engine/device.rs` so `mtp-rs` matches MTP Kindles through Windows WPD without WinUSB driver swaps.
+- Generated multi-resolution `assets/AppIcon.ico` (6 sizes, 16–256 px) + Win32 `UpdateResourceW` icon embedder (`scripts/embed-win-icon.py`), Linux `.desktop` / AppStream metainfo / `99-kindle-thing.rules` udev rules, platform packaging scripts (`scripts/bundle.sh`, `scripts/package-linux.sh` for AppImage, `scripts/package-windows.ps1`), and 6-target GitHub Actions workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`).
+- Verified locally on Apple Silicon macOS:
+  - `cargo test --locked`: 23/23 tests passed, 0 compiler warnings.
+  - `./scripts/bundle.sh --target x86_64-apple-darwin --zip`: built `Kindle-Thing-macos-amd64.zip` (`Mach-O 64-bit executable x86_64`, `codesign --verify --deep --strict` passed, 0 local path leaks).
+  - `./scripts/bundle.sh --target aarch64-apple-darwin --zip`: built `Kindle-Thing-macos-aarch64.zip` (`Mach-O 64-bit executable arm64`, `codesign --verify --deep --strict` passed, 0 local path leaks).
+  - Validated YAML syntax of `.github/workflows/{ci,release}.yml`, shell syntax of `scripts/{bundle,package-linux}.sh`, and ICO parsing in `scripts/embed-win-icon.py`.
+- Windows (`amd64` / `aarch64`) and Linux AppImage (`amd64` / `aarch64`) native builds and tests are wired into GitHub Actions runners (`windows-latest`, `windows-11-arm`, `ubuntu-24.04`, `ubuntu-24.04-arm`) and have not yet been executed on live Windows/Linux hosts from this macOS workstation.

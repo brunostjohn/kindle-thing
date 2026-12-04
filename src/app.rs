@@ -182,7 +182,7 @@ impl KindleThing {
             std::fs::create_dir_all(&self.root)?;
             let temporary = self.root.join("queue.tmp");
             std::fs::write(&temporary, serde_json::to_vec_pretty(&self.books)?)?;
-            std::fs::rename(temporary, self.root.join("queue.json"))?;
+            crate::platform::replace_file(&temporary, &self.root.join("queue.json"))?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -194,7 +194,7 @@ impl KindleThing {
         self.completed_view = false;
         for source in paths {
             let source = match source.canonicalize() {
-                Ok(source) => source,
+                Ok(source) => crate::platform::clean_path(source),
                 Err(error) => {
                     self.notice = Some(format!("Couldn't read {}: {error}", source.display()));
                     continue;
@@ -355,10 +355,11 @@ impl KindleThing {
         cx.notify();
     }
 
+    fn open_folder(&self, path: &std::path::Path) {
+        crate::platform::open_folder(path);
+    }
+
     fn reveal(&self, path: &std::path::Path) {
-        let _ = std::process::Command::new("/usr/bin/open")
-            .args(["-R"])
-            .arg(path)
-            .spawn();
+        crate::platform::reveal_path(path);
     }
 }

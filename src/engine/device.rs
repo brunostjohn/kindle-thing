@@ -2,16 +2,48 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures::stream;
 use mtp_rs::mtp::{ByteRange, MtpDevice, NewObjectInfo, ObjectHandle, Storage};
+use nusb::MaybeFuture as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    fs::File,
-    io::Read,
-    path::Path,
-};
+use std::{fs::File, io::Read, path::Path};
 
 const AMAZON_VENDOR_ID: u16 = 0x1949;
+const USB_CLASS_MASS_STORAGE: u8 = 0x08;
 const REMOTE_SUBFOLDER: &str = "Kindle Thing";
+
+/// Discover Amazon USB VID/PID pairs for non-mass-storage Kindles so `mtp-rs` matches
+/// vendor-class (0xFF) MTP Kindles on Windows WPD without needing raw WinUSB access.
+fn discover_amazon_mtp_vid_pids() -> Vec<(u16, u16)> {
+    let Ok(list) = nusb::list_devices().wait() else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for dev in list {
+        if dev.vendor_id() != AMAZON_VENDOR_ID {
+            continue;
+        }
+        if dev.class() == USB_CLASS_MASS_STORAGE {
+            continue;
+        }
+        let mut has_intf = false;
+        let mut all_mass_storage = true;
+        for intf in dev.interfaces() {
+            has_intf = true;
+            if intf.class() != USB_CLASS_MASS_STORAGE {
+                all_mass_storage = false;
+                break;
+            }
+        }
+        if has_intf && all_mass_storage {
+            continue;
+        }
+        let pair = (dev.vendor_id(), dev.product_id());
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    pairs
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeviceInfoState {
@@ -43,7 +75,8 @@ struct UsbMtpSession {
 
 impl UsbMtpSession {
     fn connect() -> Result<(Self, String)> {
-        let devices: Vec<_> = MtpDevice::list_devices()
+        let known_amazon = discover_amazon_mtp_vid_pids();
+        let devices: Vec<_> = MtpDevice::list_devices_with_known(&known_amazon)
             .context("Couldn't scan USB devices.")?
             .into_iter()
             .filter(|d| d.vendor_id == AMAZON_VENDOR_ID)
@@ -63,11 +96,16 @@ impl UsbMtpSession {
         let location = target.location_id;
 
         smol::block_on(async move {
-            let device = MtpDevice::open_by_location(location).await.map_err(|e| {
-                anyhow::anyhow!(
-                    "The Kindle is unavailable ({e}). Close Calibre or another app using it, then reconnect."
-                )
-            })?;
+            let device = MtpDevice::builder()
+                .known_devices(&known_amazon)
+                .open_by_location(location)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "The Kindle is unavailable ({e}). {}",
+                        crate::platform::usb_busy_hint()
+                    )
+                })?;
             let storages = match device.storages().await {
                 Ok(s) => s,
                 Err(e) => {

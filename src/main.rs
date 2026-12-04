@@ -1,7 +1,13 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod app;
 mod appearance;
 mod engine;
 mod model;
+mod platform;
 
 use gpui_kit::{component::TitleBar, *};
 use std::path::PathBuf;
@@ -21,8 +27,10 @@ fn main() {
     let root = engine::app_data().expect("Unable to locate application data");
     std::fs::create_dir_all(&root).expect("Unable to create application data");
     let instance_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
         .create(true)
-        .append(true)
+        .truncate(false)
         .open(root.join("app.lock"))
         .expect("Unable to open app lock");
     if instance_lock.try_lock().is_err() {
@@ -35,8 +43,8 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.bind_keys([
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-o", OpenBooks, None),
+                KeyBinding::new(platform::quit_keybinding(), Quit, None),
+                KeyBinding::new(platform::open_keybinding(), OpenBooks, None),
             ]);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

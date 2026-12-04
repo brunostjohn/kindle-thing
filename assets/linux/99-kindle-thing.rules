@@ -1,0 +1,5 @@
+# Allow non-root desktop users to access Amazon Kindle USB MTP devices
+# Install with:
+#   sudo cp 99-kindle-thing.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+SUBSYSTEM=="usb", ATTR{idVendor}=="1949", MODE="0660", TAG+="uaccess"

@@ -158,8 +158,8 @@ pub fn image_paths(folder: &Path) -> Result<Vec<PathBuf>> {
         bail!("This folder has no JPG, PNG, or WebP pages.");
     }
     paths.sort_by(|a, b| {
-        let ra = a.strip_prefix(&root).unwrap_or(a).to_string_lossy();
-        let rb = b.strip_prefix(&root).unwrap_or(b).to_string_lossy();
+        let ra = crate::platform::normalize_rel_path(a.strip_prefix(&root).unwrap_or(a));
+        let rb = crate::platform::normalize_rel_path(b.strip_prefix(&root).unwrap_or(b));
         natural_key(&ra).cmp(&natural_key(&rb))
     });
     for path in &paths {
@@ -190,11 +190,7 @@ pub fn source_digest(
     for path in paths {
         let data = fs::read(path)
             .with_context(|| format!("Couldn't read source file {}", path.display()))?;
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned();
+        let rel = crate::platform::normalize_rel_path(path.strip_prefix(root).unwrap_or(path));
         let record = OriginalRecord {
             path: rel,
             sha256: sha256_hex(&data),

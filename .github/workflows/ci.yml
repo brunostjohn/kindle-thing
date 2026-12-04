@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS aarch64
+            os: macos
+            arch: aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            run_tests: true
+            artifact: dist/Kindle-Thing-macos-aarch64.zip
+
+          - name: macOS amd64
+            os: macos
+            arch: amd64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            run_tests: false
+            artifact: dist/Kindle-Thing-macos-amd64.zip
+
+          - name: Windows amd64
+            os: windows
+            arch: amd64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            run_tests: true
+            artifact: dist/Kindle-Thing-windows-amd64.zip
+
+          - name: Windows aarch64
+            os: windows
+            arch: aarch64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            run_tests: true
+            artifact: dist/Kindle-Thing-windows-aarch64.zip
+
+          - name: Linux amd64 (AppImage)
+            os: linux
+            arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            run_tests: true
+            artifact: dist/Kindle-Thing-linux-amd64.AppImage
+
+          - name: Linux aarch64 (AppImage)
+            os: linux
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            run_tests: true
+            artifact: dist/Kindle-Thing-linux-aarch64.AppImage
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-render0-dev \
+            libx11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            desktop-file-utils \
+            file
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}-${{ matrix.arch }}
+
+      - name: Run test suite
+        if: matrix.run_tests
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Compile test suite (cross target)
+        if: ${{ !matrix.run_tests }}
+        run: cargo test --locked --target ${{ matrix.target }} --no-run
+
+      - name: Package macOS app bundle
+        if: matrix.os == 'macos'
+        run: ./scripts/bundle.sh --target ${{ matrix.target }} --zip
+
+      - name: Package Windows archive
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Target ${{ matrix.target }}
+
+      - name: Package Linux AppImage
+        if: matrix.os == 'linux'
+        run: ./scripts/package-linux.sh --target ${{ matrix.target }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kindle-thing-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
