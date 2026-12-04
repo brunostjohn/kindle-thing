@@ -337,6 +337,12 @@ impl KindleDevice {
     where
         F: FnMut(&str, &str, f32) + Send,
     {
+        if expected_size >= u32::MAX as u64 {
+            bail!(
+                "This file is {:.2} GB, which exceeds the 4 GB single-file limit for USB MTP Kindle transfers. Split it into smaller volumes before copying.",
+                expected_size as f64 / 1_073_741_824.0
+            );
+        }
         if self.session.is_none() {
             progress("copying", "Connecting to Kindle over USB…", 0.02);
         }

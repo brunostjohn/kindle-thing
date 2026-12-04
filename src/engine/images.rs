@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use image::{
     ColorType as ImgColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage,
+    imageops::FilterType,
     metadata::Orientation,
 };
 use jpeg_encoder::{ColorType as JpegColor, Encoder as JpegEncoder, SamplingFactor};
@@ -8,17 +9,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
-    fs,
-    io::Cursor,
+    fs::{self, File},
+    io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::{
-        Mutex,
+        Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
     },
     time::UNIX_EPOCH,
 };
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+const MAX_INFLIGHT_DECODE_BYTES: usize = 512 * 1024 * 1024;
+pub const DEFAULT_SPOOL_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OriginalRecord {
@@ -28,9 +31,129 @@ pub struct OriginalRecord {
     pub mtime_nanos: u128,
 }
 
+/// Holds encoded image bytes either in RAM (under the spool threshold) or as a slice in a
+/// temporary spool file so gigabyte-scale comics and EPUBs stay well within bounded RAM.
+#[derive(Clone, Debug)]
+pub enum MediaBlob {
+    Memory(Vec<u8>),
+    Spool {
+        path: PathBuf,
+        offset: u64,
+        len: u64,
+    },
+}
+
+impl Default for MediaBlob {
+    fn default() -> Self {
+        Self::Memory(Vec::new())
+    }
+}
+
+impl MediaBlob {
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Memory(b) => b.len() as u64,
+            Self::Spool { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn read_bytes(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Memory(b) => Ok(b.clone()),
+            Self::Spool { path, offset, len } => {
+                let mut f = File::open(path)
+                    .with_context(|| format!("Couldn't read spool file {}", path.display()))?;
+                f.seek(SeekFrom::Start(*offset))?;
+                let size =
+                    usize::try_from(*len).context("Media blob exceeds addressable memory")?;
+                let mut buf = vec![0u8; size];
+                f.read_exact(&mut buf)?;
+                Ok(buf)
+            }
+        }
+    }
+}
+
+/// Automatically spills encoded media blobs to a temporary file once buffered RAM exceeds
+/// `threshold`, and removes the spool file on drop.
+pub struct MediaSpool {
+    path: PathBuf,
+    threshold: u64,
+    in_memory_bytes: u64,
+    file: Option<BufWriter<File>>,
+    written_offset: u64,
+}
+
+impl MediaSpool {
+    pub fn new(path: PathBuf) -> Self {
+        Self::with_threshold(path, DEFAULT_SPOOL_THRESHOLD)
+    }
+
+    pub fn with_threshold(path: PathBuf, threshold: u64) -> Self {
+        Self {
+            path,
+            threshold,
+            in_memory_bytes: 0,
+            file: None,
+            written_offset: 0,
+        }
+    }
+
+    pub fn store(&mut self, data: Vec<u8>) -> Result<MediaBlob> {
+        let len = data.len() as u64;
+        if self.file.is_none() && self.in_memory_bytes.saturating_add(len) <= self.threshold {
+            self.in_memory_bytes += len;
+            return Ok(MediaBlob::Memory(data));
+        }
+        if self.file.is_none() {
+            if let Some(parent) = self.path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let f = File::create(&self.path).with_context(|| {
+                format!("Couldn't create temporary media spool {}", self.path.display())
+            })?;
+            self.file = Some(BufWriter::with_capacity(256 * 1024, f));
+        }
+        let writer = self.file.as_mut().unwrap();
+        let offset = self.written_offset;
+        writer.write_all(&data)?;
+        self.written_offset += len;
+        Ok(MediaBlob::Spool {
+            path: self.path.clone(),
+            offset,
+            len,
+        })
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        if let Some(writer) = self.file.as_mut() {
+            writer.flush()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn spooled_bytes(&self) -> u64 {
+        self.written_offset
+    }
+}
+
+impl Drop for MediaSpool {
+    fn drop(&mut self) {
+        self.file = None;
+        if self.path.exists() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedPage {
-    pub data: Vec<u8>,
+    pub blob: MediaBlob,
     pub width: u32,
     pub height: u32,
     pub source_bytes: u64,
@@ -220,8 +343,82 @@ pub fn source_fingerprint(
     Ok((hex::encode(hasher.finalize()), entries))
 }
 
-fn prepare_single_page(index: usize, path: &Path, compress: bool) -> Result<PreparedPage> {
+struct DecodeBudget {
+    state: Mutex<(usize, usize)>,
+    cond: Condvar,
+    limit: usize,
+}
+
+struct DecodePermit<'a> {
+    budget: &'a DecodeBudget,
+    bytes: usize,
+}
+
+impl Drop for DecodePermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.budget.state.lock() {
+            guard.0 = guard.0.saturating_sub(self.bytes);
+            guard.1 = guard.1.saturating_sub(1);
+            self.budget.cond.notify_all();
+        }
+    }
+}
+
+impl DecodeBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: Mutex::new((0, 0)),
+            cond: Condvar::new(),
+            limit,
+        }
+    }
+
+    fn acquire(&self, bytes: usize) -> DecodePermit<'_> {
+        let mut guard = self.state.lock().unwrap();
+        // Always allow at least 1 active decode so a single huge image never deadlocks.
+        while guard.1 > 0 && guard.0.saturating_add(bytes) > self.limit {
+            guard = self.cond.wait(guard).unwrap();
+        }
+        guard.0 = guard.0.saturating_add(bytes);
+        guard.1 += 1;
+        DecodePermit {
+            budget: self,
+            bytes,
+        }
+    }
+}
+
+fn prepare_single_page(
+    index: usize,
+    path: &Path,
+    compress: bool,
+    budget: &DecodeBudget,
+    spool: Option<&Mutex<MediaSpool>>,
+) -> Result<PreparedPage> {
+    // Peek dimensions from the header (~1 KB) so we can enforce JPEG dimension bounds
+    // and bound concurrent in-flight pixel memory before allocating full buffers.
+    let (peek_w, peek_h) = ImageReader::open(path)
+        .with_context(|| format!("Couldn't open {}", path.display()))?
+        .with_guessed_format()
+        .with_context(|| format!("Couldn't identify image format for {}", path.display()))?
+        .into_dimensions()
+        .with_context(|| format!("Couldn't read image dimensions for {}", path.display()))?;
+    if peek_w == 0 || peek_h == 0 {
+        bail!("Image has zero dimensions: {}", path.display());
+    }
+    if peek_w > u16::MAX as u32 || peek_h > u16::MAX as u32 {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        bail!(
+            "Page dimensions ({peek_w}×{peek_h}) exceed JPEG's 65,535 px limit: {name}"
+        );
+    }
+    let estimated_bytes = (peek_w as usize)
+        .saturating_mul(peek_h as usize)
+        .saturating_mul(8);
+    let _permit = budget.acquire(estimated_bytes);
+
     let original = fs::read(path).with_context(|| format!("Couldn't read {}", path.display()))?;
+    let source_bytes = original.len() as u64;
 
     let reader = ImageReader::new(Cursor::new(&original))
         .with_guessed_format()
@@ -239,17 +436,19 @@ fn prepare_single_page(index: usize, path: &Path, compress: bool) -> Result<Prep
     }
 
     let rgb = flatten_to_rgb(&decoded);
+    drop(decoded); // Free decoded DynamicImage immediately before encoding/PSNR
     let (width, height) = rgb.dimensions();
     let bw = is_bw_page(&rgb);
     let passthrough = src_format == Some(ImageFormat::Jpeg)
         && matches!(orig_color, ImgColorType::Rgb8 | ImgColorType::L8)
         && orientation == Orientation::NoTransforms
         && is_baseline_jpeg(&original);
+    let original_opt = if passthrough { Some(original) } else { None };
 
     let (final_bytes, psnr, is_color) = if !compress {
         // Keep original JPEGs byte-exact; normalize PNG/WebP/rotated images at high quality JPEG
-        if passthrough {
-            (original.clone(), 99.0, !bw)
+        if let Some(orig) = original_opt {
+            (orig, 99.0, !bw)
         } else {
             let gray_out = bw && index > 0;
             let (bytes, score) = encode_jpeg_with_guard(&rgb, gray_out, 95, path)?;
@@ -265,30 +464,42 @@ fn prepare_single_page(index: usize, path: &Path, compress: bool) -> Result<Prep
         let (mut candidate, mut score) = encode_adaptive_luma_jpeg(&luma, width, height, path)?;
 
         if !leveled
-            && passthrough
             && orig_color == ImgColorType::L8
-            && original.len() <= candidate.len()
+            && let Some(orig) = original_opt
+            && orig.len() <= candidate.len()
         {
-            candidate = original.clone();
+            candidate = orig;
             score = 99.0;
         }
         (candidate, score, false)
     } else {
         // Color page (or cover page): preserve full RGB color with high quality
         let (mut candidate, mut score) = encode_jpeg_with_guard(&rgb, false, 90, path)?;
-        if passthrough && (candidate.len() >= original.len() || score < 33.0) {
-            candidate = original.clone();
+        if let Some(orig) = original_opt
+            && (candidate.len() >= orig.len() || score < 33.0)
+        {
+            candidate = orig;
             score = 99.0;
         }
         (candidate, score, !bw)
     };
+    drop(rgb);
 
     let out_len = final_bytes.len() as u64;
+    let blob = if let Some(spool_lock) = spool {
+        spool_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Media spool lock poisoned."))?
+            .store(final_bytes)?
+    } else {
+        MediaBlob::Memory(final_bytes)
+    };
+
     Ok(PreparedPage {
-        data: final_bytes,
+        blob,
         width,
         height,
-        source_bytes: original.len() as u64,
+        source_bytes,
         bytes: out_len,
         color: is_color,
         format: "jpg".into(),
@@ -296,9 +507,10 @@ fn prepare_single_page(index: usize, path: &Path, compress: bool) -> Result<Prep
     })
 }
 
-pub fn prepare_pages_detailed<F>(
+pub fn prepare_pages_into_spool<F>(
     paths: &[PathBuf],
     compress: bool,
+    spool: Option<&Mutex<MediaSpool>>,
     progress: F,
 ) -> Result<Vec<PreparedPage>>
 where
@@ -309,6 +521,7 @@ where
         return Ok(Vec::new());
     }
 
+    let budget = DecodeBudget::new(MAX_INFLIGHT_DECODE_BYTES);
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -321,7 +534,7 @@ where
         let mut src_acc = 0u64;
         let mut out_acc = 0u64;
         for (index, path) in paths.iter().enumerate() {
-            let page = prepare_single_page(index, path, compress)?;
+            let page = prepare_single_page(index, path, compress, &budget, spool)?;
             src_acc += page.source_bytes;
             out_acc += page.bytes;
             pages.push(page);
@@ -331,6 +544,12 @@ where
                 source_bytes: src_acc,
                 output_bytes: out_acc,
             });
+        }
+        if let Some(spool_lock) = spool {
+            spool_lock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Media spool lock poisoned."))?
+                .flush()?;
         }
         return Ok(pages);
     }
@@ -351,7 +570,7 @@ where
                 if idx >= total {
                     break;
                 }
-                match prepare_single_page(idx, &paths[idx], compress) {
+                match prepare_single_page(idx, &paths[idx], compress, &budget, spool) {
                     Ok(page) => {
                         let src_b = page.source_bytes;
                         let out_b = page.bytes;
@@ -388,6 +607,12 @@ where
     if let Some(err) = first_error.into_inner().ok().flatten() {
         return Err(err);
     }
+    if let Some(spool_lock) = spool {
+        spool_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Media spool lock poisoned."))?
+            .flush()?;
+    }
     let slots = results
         .into_inner()
         .map_err(|_| anyhow::anyhow!("Image preparation worker panicked."))?;
@@ -396,6 +621,39 @@ where
         pages.push(slot.ok_or_else(|| anyhow::anyhow!("A page failed to prepare."))?);
     }
     Ok(pages)
+}
+
+/// Write a lightweight RGB JPEG thumbnail (max 280×400 px) for the desktop UI so queueing
+/// dozens of comics/books with multi-megapixel covers never bloats GPU texture memory.
+pub fn save_cover_thumbnail_from_bytes(raw: &[u8], dest: &Path) -> Result<()> {
+    let reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .context("Couldn't identify cover image format")?;
+    let mut decoder = reader.into_decoder().context("Couldn't decode cover image")?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut decoded = DynamicImage::from_decoder(decoder).context("Couldn't load cover pixels")?;
+    if orientation != Orientation::NoTransforms {
+        decoded.apply_orientation(orientation);
+    }
+    let thumb = if decoded.width() > 280 || decoded.height() > 400 {
+        decoded.resize(280, 400, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let rgb = flatten_to_rgb(&thumb);
+    let jpeg = encode_rgb_jpeg(&rgb, false, 82)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension("thumb.tmp");
+    fs::write(&tmp, &jpeg)?;
+    crate::platform::replace_file(&tmp, dest)?;
+    Ok(())
+}
+
+pub fn save_cover_thumbnail_from_file(src: &Path, dest: &Path) -> Result<()> {
+    let raw = fs::read(src).with_context(|| format!("Couldn't read cover {}", src.display()))?;
+    save_cover_thumbnail_from_bytes(&raw, dest)
 }
 
 #[cfg(test)]
@@ -407,7 +665,7 @@ pub fn prepare_pages<F>(
 where
     F: FnMut(usize, usize) + Send,
 {
-    prepare_pages_detailed(paths, compress, move |stats| {
+    prepare_pages_into_spool(paths, compress, None, move |stats| {
         progress(stats.done, stats.total);
     })
 }

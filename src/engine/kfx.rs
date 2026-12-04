@@ -1,12 +1,13 @@
 use crate::engine::{
-    images::{PreparedPage, sha256_hex},
+    images::{MediaBlob, PreparedPage, sha256_hex},
     ion::{IonValue, SID_VERSION, SymbolTable, decode_single, encode_doc},
 };
 use anyhow::{Context, Result, bail};
 use sha1::{Digest as _, Sha1};
 use std::{
-    fs,
-    path::Path,
+    fs::{self, File},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -28,10 +29,15 @@ const SID_FORMAT_CAPS: u32 = 593;
 const SID_FORMAT_CAPS_OFFSET: u32 = 594;
 const SID_FORMAT_CAPS_LEN: u32 = 595;
 
+const MAX_INSPECT_HEADER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INSPECT_ENTITY_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub enum EntityPayload {
     Ion(IonValue),
+    #[cfg_attr(not(test), allow(dead_code))]
     Raw(Vec<u8>),
+    RawBlob(MediaBlob),
 }
 
 #[derive(Clone, Debug)]
@@ -101,56 +107,37 @@ fn escape_ion_text(s: &str) -> String {
 // ============================================================================
 
 impl KfxContainer {
-    pub fn serialize_with_sha1(&self) -> (Vec<u8>, String) {
+    /// Stream this CONT v2 KFX container straight to a `Write + Seek` destination in a single
+    /// pass without buffering the full payload or container in RAM, computing `kfxgen_payload_sha1`
+    /// on the fly and backpatching the fixed-length header at offset 0.
+    pub fn write_to_writer<W: Write + Seek>(&mut self, writer: &mut W) -> Result<(u64, String)> {
         let entity_info = encode_doc(&IonValue::Struct(vec![
             (SID_COMPR_TYPE, IonValue::Int(0)),
             (SID_DRM_SCHEME, IonValue::Int(0)),
         ]));
-        let entity_header_len = (4 + 2 + 4 + entity_info.len()) as u32;
-
-        let mut index_table = Vec::with_capacity(self.entities.len() * 24);
-        let mut payload_bytes = Vec::new();
-
-        for entity in &self.entities {
-            let offset = payload_bytes.len() as u64;
-            let body: Vec<u8> = match &entity.payload {
-                EntityPayload::Raw(b) => b.clone(),
-                EntityPayload::Ion(v) => encode_doc(v),
-            };
-            let total_len = (entity_header_len as usize + body.len()) as u64;
-            let fid_sid = entity.fid.unwrap_or(SID_EMPTY_ID);
-
-            index_table.extend_from_slice(&fid_sid.to_le_bytes());
-            index_table.extend_from_slice(&entity.ftype.to_le_bytes());
-            index_table.extend_from_slice(&offset.to_le_bytes());
-            index_table.extend_from_slice(&total_len.to_le_bytes());
-
-            payload_bytes.extend_from_slice(b"ENTY");
-            payload_bytes.extend_from_slice(&1u16.to_le_bytes());
-            payload_bytes.extend_from_slice(&entity_header_len.to_le_bytes());
-            payload_bytes.extend_from_slice(&entity_info);
-            payload_bytes.extend_from_slice(&body);
-        }
-
-        let payload_sha1 = {
-            let mut hasher = Sha1::new();
-            hasher.update(&payload_bytes);
-            hex::encode(hasher.finalize())
-        };
+        let entity_header_len = u32::try_from(4 + 2 + 4 + entity_info.len())
+            .context("KFX entity header length overflow")?;
 
         let index_offset: u32 = 18;
-        let index_len = index_table.len() as u32;
+        let index_len = u32::try_from(self.entities.len().saturating_mul(24))
+            .context("KFX entity index exceeds 4 GiB header limit")?;
 
         let doc_symbols_bytes = encode_doc(&self.symtab.to_ion());
-        let doc_symbols_offset = index_offset + index_len;
-        let doc_symbols_len = doc_symbols_bytes.len() as u32;
+        let doc_symbols_offset = index_offset
+            .checked_add(index_len)
+            .context("KFX header offset overflow")?;
+        let doc_symbols_len = u32::try_from(doc_symbols_bytes.len())
+            .context("KFX symbol table exceeds 4 GiB header limit")?;
 
         let format_caps_bytes = encode_doc(&IonValue::Annotated(
             vec![SID_FORMAT_CAPS],
             Box::new(self.format_capabilities.clone()),
         ));
-        let format_caps_offset = doc_symbols_offset + doc_symbols_len;
-        let format_caps_len = format_caps_bytes.len() as u32;
+        let format_caps_offset = doc_symbols_offset
+            .checked_add(doc_symbols_len)
+            .context("KFX header offset overflow")?;
+        let format_caps_len = u32::try_from(format_caps_bytes.len())
+            .context("KFX format capabilities exceed 4 GiB header limit")?;
 
         let container_info_val = IonValue::Struct(vec![
             (SID_CONTAINER_ID, IonValue::String(self.container_id.clone())),
@@ -165,34 +152,295 @@ impl KfxContainer {
             (SID_FORMAT_CAPS_LEN, IonValue::Int(format_caps_len as i128)),
         ]);
         let container_info_bytes = encode_doc(&container_info_val);
-        let container_info_offset = format_caps_offset + format_caps_len;
-        let container_info_len = container_info_bytes.len() as u32;
+        let container_info_offset = format_caps_offset
+            .checked_add(format_caps_len)
+            .context("KFX header offset overflow")?;
+        let container_info_len = u32::try_from(container_info_bytes.len())
+            .context("KFX container info exceeds 4 GiB header limit")?;
 
-        let kfxgen_trailer = format!(
-            "[{{key:\"kfxgen_package_version\",value:\"{}\"}},{{key:\"kfxgen_application_version\",value:\"{}\"}},{{key:\"kfxgen_payload_sha1\",value:\"{}\"}},{{key:\"kfxgen_acr\",value:\"{}\"}}]",
-            escape_ion_text(&self.creator_version),
-            escape_ion_text(&self.creator_app),
-            payload_sha1,
-            escape_ion_text(&self.container_id),
-        );
-        let trailer_bytes = kfxgen_trailer.as_bytes();
-        let header_len = container_info_offset + container_info_len + trailer_bytes.len() as u32;
+        let format_trailer = |sha1_hex: &str| {
+            format!(
+                "[{{key:\"kfxgen_package_version\",value:\"{}\"}},{{key:\"kfxgen_application_version\",value:\"{}\"}},{{key:\"kfxgen_payload_sha1\",value:\"{}\"}},{{key:\"kfxgen_acr\",value:\"{}\"}}]",
+                escape_ion_text(&self.creator_version),
+                escape_ion_text(&self.creator_app),
+                sha1_hex,
+                escape_ion_text(&self.container_id),
+            )
+        };
+        let placeholder_trailer = format_trailer(&"0".repeat(40));
+        let trailer_len = u32::try_from(placeholder_trailer.len())
+            .context("KFX trailer exceeds 4 GiB header limit")?;
+        let header_len = container_info_offset
+            .checked_add(container_info_len)
+            .and_then(|v| v.checked_add(trailer_len))
+            .context("KFX header length overflow")?;
 
-        let mut out = Vec::with_capacity(header_len as usize + payload_bytes.len());
-        out.extend_from_slice(b"CONT");
-        out.extend_from_slice(&2u16.to_le_bytes());
-        out.extend_from_slice(&header_len.to_le_bytes());
-        out.extend_from_slice(&container_info_offset.to_le_bytes());
-        out.extend_from_slice(&container_info_len.to_le_bytes());
-        out.extend_from_slice(&index_table);
-        out.extend_from_slice(&doc_symbols_bytes);
-        out.extend_from_slice(&format_caps_bytes);
-        out.extend_from_slice(&container_info_bytes);
-        out.extend_from_slice(trailer_bytes);
-        out.extend_from_slice(&payload_bytes);
-        (out, payload_sha1)
+        // Reserve space for the fixed-length header and stream ENTY payloads starting at header_len
+        writer.seek(SeekFrom::Start(header_len as u64))?;
+
+        let mut index_table = Vec::with_capacity(self.entities.len() * 24);
+        let mut hasher = Sha1::new();
+        let mut payload_offset: u64 = 0;
+        let mut enty_prefix = Vec::with_capacity(entity_header_len as usize);
+        enty_prefix.extend_from_slice(b"ENTY");
+        enty_prefix.extend_from_slice(&1u16.to_le_bytes());
+        enty_prefix.extend_from_slice(&entity_header_len.to_le_bytes());
+        enty_prefix.extend_from_slice(&entity_info);
+
+        let mut spool_handle: Option<(PathBuf, File)> = None;
+        let mut copy_buf: Vec<u8> = Vec::new();
+
+        for entity in &mut self.entities {
+            let offset = payload_offset;
+            writer.write_all(&enty_prefix)?;
+            hasher.update(&enty_prefix);
+
+            let body_len: u64 = match &mut entity.payload {
+                EntityPayload::Ion(v) => {
+                    let encoded = encode_doc(v);
+                    writer.write_all(&encoded)?;
+                    hasher.update(&encoded);
+                    encoded.len() as u64
+                }
+                EntityPayload::Raw(b) => {
+                    let bytes = std::mem::take(b);
+                    writer.write_all(&bytes)?;
+                    hasher.update(&bytes);
+                    bytes.len() as u64
+                }
+                EntityPayload::RawBlob(blob) => match blob {
+                    MediaBlob::Memory(b) => {
+                        let bytes = std::mem::take(b);
+                        writer.write_all(&bytes)?;
+                        hasher.update(&bytes);
+                        bytes.len() as u64
+                    }
+                    MediaBlob::Spool {
+                        path,
+                        offset: file_off,
+                        len,
+                    } => {
+                        if copy_buf.is_empty() {
+                            copy_buf = vec![0u8; 256 * 1024];
+                        }
+                        let need_open = spool_handle
+                            .as_ref()
+                            .is_none_or(|(p, _)| p.as_path() != path.as_path());
+                        if need_open {
+                            let f = File::open(&*path).with_context(|| {
+                                format!("Couldn't read media spool {}", path.display())
+                            })?;
+                            spool_handle = Some((path.clone(), f));
+                        }
+                        let (_, file) = spool_handle.as_mut().unwrap();
+                        file.seek(SeekFrom::Start(*file_off))?;
+                        let mut remaining = *len;
+                        while remaining > 0 {
+                            let to_read = (remaining as usize).min(copy_buf.len());
+                            file.read_exact(&mut copy_buf[..to_read])?;
+                            writer.write_all(&copy_buf[..to_read])?;
+                            hasher.update(&copy_buf[..to_read]);
+                            remaining -= to_read as u64;
+                        }
+                        *len
+                    }
+                },
+            };
+
+            let total_len = entity_header_len as u64 + body_len;
+            let fid_sid = entity.fid.unwrap_or(SID_EMPTY_ID);
+            index_table.extend_from_slice(&fid_sid.to_le_bytes());
+            index_table.extend_from_slice(&entity.ftype.to_le_bytes());
+            index_table.extend_from_slice(&offset.to_le_bytes());
+            index_table.extend_from_slice(&total_len.to_le_bytes());
+            payload_offset += total_len;
+        }
+        drop(spool_handle);
+
+        let payload_sha1 = hex::encode(hasher.finalize());
+        let real_trailer = format_trailer(&payload_sha1);
+        debug_assert_eq!(real_trailer.len(), placeholder_trailer.len());
+
+        // Seek back to offset 0 and write the finalized CONT v2 header
+        writer.seek(SeekFrom::Start(0))?;
+        writer.write_all(b"CONT")?;
+        writer.write_all(&2u16.to_le_bytes())?;
+        writer.write_all(&header_len.to_le_bytes())?;
+        writer.write_all(&container_info_offset.to_le_bytes())?;
+        writer.write_all(&container_info_len.to_le_bytes())?;
+        writer.write_all(&index_table)?;
+        writer.write_all(&doc_symbols_bytes)?;
+        writer.write_all(&format_caps_bytes)?;
+        writer.write_all(&container_info_bytes)?;
+        writer.write_all(real_trailer.as_bytes())?;
+        writer.flush()?;
+
+        Ok((header_len as u64 + payload_offset, payload_sha1))
     }
 
+    pub fn write_to_file(&mut self, output: &Path) -> Result<(u64, String)> {
+        let file = File::create(output)
+            .with_context(|| format!("Couldn't create KFX output {}", output.display()))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let (expected_len, payload_sha1) = self.write_to_writer(&mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        if fs::metadata(output)?.len() != expected_len {
+            bail!("The KFX file size on disk did not match what was written.");
+        }
+        Ok((expected_len, payload_sha1))
+    }
+
+    /// Lightweight O(1)-RAM KFX inspector: reads only the CONT header, symbol table, index bounds,
+    /// `$490` metadata entity, and optional cover image entity without loading the full book into RAM.
+    pub fn inspect_file(path: &Path) -> Result<(KfxBookMetadata, Option<(&'static str, Vec<u8>)>)> {
+        let mut file = File::open(path)
+            .with_context(|| format!("Couldn't open KFX file {}", path.display()))?;
+        let file_len = file.metadata()?.len();
+        if file_len < 18 {
+            bail!("KFX file is too short ({file_len} bytes)");
+        }
+        let mut fixed = [0u8; 18];
+        file.read_exact(&mut fixed)?;
+        if &fixed[0..4] != b"CONT" {
+            bail!("Not a KFX container (missing CONT signature)");
+        }
+        let version = u16::from_le_bytes([fixed[4], fixed[5]]);
+        if version != 1 && version != 2 {
+            bail!("Unsupported KFX container version {version}");
+        }
+        let header_len = u32::from_le_bytes(fixed[6..10].try_into().unwrap()) as usize;
+        let ci_offset = u32::from_le_bytes(fixed[10..14].try_into().unwrap()) as usize;
+        let ci_len = u32::from_le_bytes(fixed[14..18].try_into().unwrap()) as usize;
+        if header_len > MAX_INSPECT_HEADER_BYTES {
+            bail!("KFX container header is unexpectedly large ({header_len} bytes)");
+        }
+        if (header_len as u64) > file_len || ci_offset.saturating_add(ci_len) > header_len {
+            bail!("KFX container header bounds are invalid");
+        }
+
+        let mut header = vec![0u8; header_len];
+        header[..18].copy_from_slice(&fixed);
+        if header_len > 18 {
+            file.read_exact(&mut header[18..])?;
+        }
+
+        let ci = decode_single(&header[ci_offset..ci_offset + ci_len])
+            .context("Failed to decode KFX container info")?;
+        if ci.field(SID_COMPR_TYPE).and_then(IonValue::as_i64).unwrap_or(0) != 0 {
+            bail!("Unsupported compressed KFX container");
+        }
+        if ci.field(SID_DRM_SCHEME).and_then(IonValue::as_i64).unwrap_or(0) != 0 {
+            bail!("DRM-protected KFX books are not supported");
+        }
+
+        let index_offset = ci.field(SID_INDEX_OFFSET).and_then(IonValue::as_i64).unwrap_or(18) as usize;
+        let index_len = ci.field(SID_INDEX_LEN).and_then(IonValue::as_i64).unwrap_or(0) as usize;
+        if index_offset.saturating_add(index_len) > header_len || index_len % 24 != 0 {
+            bail!("Invalid KFX entity index table");
+        }
+
+        let doc_sym_offset = ci.field(SID_DOC_SYM_OFFSET).and_then(IonValue::as_i64).unwrap_or(0) as usize;
+        let doc_sym_len = ci.field(SID_DOC_SYM_LEN).and_then(IonValue::as_i64).unwrap_or(0) as usize;
+        let symtab = if doc_sym_len > 0 {
+            if doc_sym_offset.saturating_add(doc_sym_len) > header_len {
+                bail!("Invalid KFX document symbol table bounds");
+            }
+            let st_val = decode_single(&header[doc_sym_offset..doc_sym_offset + doc_sym_len])
+                .context("Failed to decode KFX document symbol table")?;
+            SymbolTable::from_ion(&st_val)?
+        } else {
+            SymbolTable::new()
+        };
+
+        let mut entries: Vec<(u32, u32, u64, u64)> = Vec::with_capacity(index_len / 24);
+        for chunk in header[index_offset..index_offset + index_len].chunks_exact(24) {
+            let fid_sid = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let ftype = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let rel_off = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            let len = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+            let start = (header_len as u64)
+                .checked_add(rel_off)
+                .ok_or_else(|| anyhow::anyhow!("Entity offset overflow"))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| anyhow::anyhow!("Entity length overflow"))?;
+            if end > file_len || len < 10 {
+                bail!("KFX entity out of bounds");
+            }
+            entries.push((fid_sid, ftype, start, len));
+        }
+
+        let read_entity_body = |file: &mut File, start: u64, len: u64| -> Result<Vec<u8>> {
+            let len_usize = usize::try_from(len).context("KFX entity length overflow")?;
+            if len_usize > MAX_INSPECT_ENTITY_BYTES {
+                bail!("KFX metadata/cover entity is too large ({len_usize} bytes)");
+            }
+            file.seek(SeekFrom::Start(start))?;
+            let mut raw = vec![0u8; len_usize];
+            file.read_exact(&mut raw)?;
+            if &raw[0..4] != b"ENTY" {
+                bail!("Invalid KFX entity header signature");
+            }
+            let e_hlen = u32::from_le_bytes(raw[6..10].try_into().unwrap()) as usize;
+            if e_hlen > raw.len() {
+                bail!("Invalid KFX entity header length");
+            }
+            if e_hlen > 10 {
+                let einfo = decode_single(&raw[10..e_hlen])?;
+                if einfo.field(SID_COMPR_TYPE).and_then(IonValue::as_i64).unwrap_or(0) != 0
+                    || einfo.field(SID_DRM_SCHEME).and_then(IonValue::as_i64).unwrap_or(0) != 0
+                {
+                    bail!("Compressed or DRM-protected KFX entities are not supported");
+                }
+            }
+            Ok(raw[e_hlen..].to_vec())
+        };
+
+        // Read only $490 book_metadata (root entity)
+        let meta = if let Some(&(_, _, start, len)) = entries
+            .iter()
+            .find(|&&(fid, ftype, _, _)| ftype == 490 && fid == SID_EMPTY_ID)
+        {
+            let body = read_entity_body(&mut file, start, len)?;
+            let md = decode_single(&body).context("Failed to decode KFX $490 metadata")?;
+            parse_metadata_ion(&md)
+        } else {
+            KfxBookMetadata {
+                title: String::new(),
+                authors: Vec::new(),
+                cde_content_type: String::new(),
+                cover_resource: None,
+            }
+        };
+
+        // Read only the single cover $164 + $417 entity if present
+        let cover = (|| -> Option<(&'static str, Vec<u8>)> {
+            let res_name = meta.cover_resource.as_deref()?;
+            let res_sid = symtab.lookup(res_name)?;
+            let &(_, _, res_start, res_len) = entries
+                .iter()
+                .find(|&&(fid, ftype, _, _)| ftype == 164 && fid == res_sid)?;
+            let res_body = read_entity_body(&mut file, res_start, res_len).ok()?;
+            let res = decode_single(&res_body).ok()?;
+            let loc = res.field(165).and_then(IonValue::as_str)?;
+            let raw_sid = symtab.lookup(loc)?;
+            let &(_, _, raw_start, raw_len) = entries
+                .iter()
+                .find(|&&(fid, ftype, _, _)| ftype == SID_RAW_MEDIA && fid == raw_sid)?;
+            let raw = read_entity_body(&mut file, raw_start, raw_len).ok()?;
+            let ext = match res.field(161).and_then(IonValue::as_symbol) {
+                Some(284) => "png",
+                Some(286) => "gif",
+                _ => "jpg",
+            };
+            Some((ext, raw))
+        })();
+
+        Ok((meta, cover))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn deserialize(data: &[u8]) -> Result<Self> {
         if data.len() < 18 {
             bail!("KFX file is too short ({} bytes)", data.len());
@@ -346,12 +594,13 @@ impl KfxContainer {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn root_ion(&self, ftype: u32) -> Option<&IonValue> {
         self.entities.iter().find_map(|e| {
             if e.ftype == ftype && e.fid.is_none() {
                 match &e.payload {
                     EntityPayload::Ion(v) => Some(v),
-                    EntityPayload::Raw(_) => None,
+                    EntityPayload::Raw(_) | EntityPayload::RawBlob(_) => None,
                 }
             } else {
                 None
@@ -359,12 +608,13 @@ impl KfxContainer {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn entity_ion(&self, ftype: u32, fid: u32) -> Option<&IonValue> {
         self.entities.iter().find_map(|e| {
             if e.ftype == ftype && e.fid == Some(fid) {
                 match &e.payload {
                     EntityPayload::Ion(v) => Some(v),
-                    EntityPayload::Raw(_) => None,
+                    EntityPayload::Raw(_) | EntityPayload::RawBlob(_) => None,
                 }
             } else {
                 None
@@ -372,12 +622,14 @@ impl KfxContainer {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn entity_raw(&self, ftype: u32, fid: u32) -> Option<&[u8]> {
         self.entities.iter().find_map(|e| {
             if e.ftype == ftype && e.fid == Some(fid) {
                 match &e.payload {
                     EntityPayload::Raw(b) => Some(b.as_slice()),
-                    EntityPayload::Ion(_) => None,
+                    EntityPayload::RawBlob(MediaBlob::Memory(b)) => Some(b.as_slice()),
+                    EntityPayload::Ion(_) | EntityPayload::RawBlob(MediaBlob::Spool { .. }) => None,
                 }
             } else {
                 None
@@ -385,43 +637,21 @@ impl KfxContainer {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn extract_metadata(&self) -> KfxBookMetadata {
-        let mut title = String::new();
-        let mut authors = Vec::new();
-        let mut cde_content_type = String::new();
-        let mut cover_resource = None;
-
         if let Some(md) = self.root_ion(490) {
-            if let Some(cats) = md.field(491).and_then(IonValue::as_list) {
-                for cat in cats {
-                    if cat.field(495).and_then(IonValue::as_str) == Some("kindle_title_metadata") {
-                        if let Some(entries) = cat.field(258).and_then(IonValue::as_list) {
-                            for entry in entries {
-                                let key = entry.field(492).and_then(IonValue::as_str).unwrap_or("");
-                                let val = entry.field(307).and_then(IonValue::as_str).unwrap_or("");
-                                match key {
-                                    "title" => title = val.to_owned(),
-                                    "author" if !val.is_empty() => authors.push(val.to_owned()),
-                                    "cde_content_type" => cde_content_type = val.to_owned(),
-                                    "cover_image" if !val.is_empty() => {
-                                        cover_resource = Some(val.to_owned())
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
+            parse_metadata_ion(md)
+        } else {
+            KfxBookMetadata {
+                title: String::new(),
+                authors: Vec::new(),
+                cde_content_type: String::new(),
+                cover_resource: None,
             }
-        }
-        KfxBookMetadata {
-            title,
-            authors,
-            cde_content_type,
-            cover_resource,
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn extract_cover_bytes(&self) -> Option<(&'static str, Vec<u8>)> {
         let meta = self.extract_metadata();
         let res_name = meta.cover_resource?;
@@ -436,6 +666,41 @@ impl KfxContainer {
             _ => "jpg",
         };
         Some((ext, raw.to_vec()))
+    }
+}
+
+fn parse_metadata_ion(md: &IonValue) -> KfxBookMetadata {
+    let mut title = String::new();
+    let mut authors = Vec::new();
+    let mut cde_content_type = String::new();
+    let mut cover_resource = None;
+
+    if let Some(cats) = md.field(491).and_then(IonValue::as_list) {
+        for cat in cats {
+            if cat.field(495).and_then(IonValue::as_str) == Some("kindle_title_metadata") {
+                if let Some(entries) = cat.field(258).and_then(IonValue::as_list) {
+                    for entry in entries {
+                        let key = entry.field(492).and_then(IonValue::as_str).unwrap_or("");
+                        let val = entry.field(307).and_then(IonValue::as_str).unwrap_or("");
+                        match key {
+                            "title" => title = val.to_owned(),
+                            "author" if !val.is_empty() => authors.push(val.to_owned()),
+                            "cde_content_type" => cde_content_type = val.to_owned(),
+                            "cover_image" if !val.is_empty() => {
+                                cover_resource = Some(val.to_owned())
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    KfxBookMetadata {
+        title,
+        authors,
+        cde_content_type,
+        cover_resource,
     }
 }
 
@@ -714,15 +979,15 @@ where
             ])),
         });
 
-        // $417 bcRawMedia (moved straight from memory, zero temp-file re-reads)
-        let image_bytes = std::mem::take(&mut page.data);
-        if image_bytes.is_empty() {
+        // $417 bcRawMedia (moved directly from RAM or spooled file with zero copies)
+        let image_blob = std::mem::take(&mut page.blob);
+        if image_blob.is_empty() {
             bail!("A prepared page had no image data.");
         }
         entities.push(KfxEntity {
             ftype: SID_RAW_MEDIA,
             fid: Some(raw_id),
-            payload: EntityPayload::Raw(image_bytes),
+            payload: EntityPayload::RawBlob(image_blob),
         });
 
         positions.push(IonValue::Struct(vec![
@@ -814,8 +1079,8 @@ where
         ])),
     });
 
-    progress("Building the comic · encoding KFX container", 0.65);
-    let container = KfxContainer {
+    progress("Building the comic · streaming KFX to disk", 0.65);
+    let mut container = KfxContainer {
         container_id,
         creator_app: "Kindle Thing".into(),
         creator_version: env!("CARGO_PKG_VERSION").into(),
@@ -823,21 +1088,9 @@ where
         format_capabilities: IonValue::List(Vec::new()),
         entities,
     };
-    let (encoded, payload_sha1) = container.serialize_with_sha1();
-    if encoded.is_empty() {
+    let (expected_len, payload_sha1) = container.write_to_file(output)?;
+    if expected_len == 0 {
         bail!("The KFX encoder produced no output.");
-    }
-    let expected_len = encoded.len() as u64;
-    progress(
-        &format!(
-            "Building the comic · writing KFX ({:.1} MB)",
-            expected_len as f64 / 1_048_576.0
-        ),
-        0.82,
-    );
-    fs::write(output, &encoded)?;
-    if fs::metadata(output)?.len() != expected_len {
-        bail!("The KFX file size on disk did not match what was written.");
     }
     progress("Building the comic · complete", 1.0);
     Ok(ValidationSummary {
@@ -912,7 +1165,8 @@ pub fn validate_comic(
         let raw = container
             .entity_raw(SID_RAW_MEDIA, raw_sid)
             .ok_or_else(|| anyhow::anyhow!("Missing raw media entity"))?;
-        if raw != expected.data.as_slice() {
+        let expected_bytes = expected.blob.read_bytes()?;
+        if raw != expected_bytes.as_slice() {
             bail!("A converted page is missing or out of order.");
         }
         let expected_fmt = if expected.format == "png" { 284 } else { 285 };

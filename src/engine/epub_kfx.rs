@@ -1,6 +1,6 @@
 use crate::engine::{
     books::{percent_decode, resolve_zip_relative},
-    images::{encode_opaque_jpeg_rgb, flatten_to_rgb, is_baseline_jpeg},
+    images::{MediaBlob, MediaSpool, encode_opaque_jpeg_rgb, flatten_to_rgb, is_baseline_jpeg},
     ion::{IonValue, SID_NAME, SID_VERSION, SymbolTable},
     kfx::{
         EntityPayload, KfxContainer, KfxEntity, ValidationSummary, fragment_order,
@@ -13,7 +13,7 @@ use image::ImageDecoder as _;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use std::{
     collections::{BTreeSet, HashMap},
-    fs::{self, File},
+    fs::File,
     io::{Cursor, Read},
     path::Path,
     time::{Duration, Instant},
@@ -587,7 +587,7 @@ struct ImageAsset {
     format_sid: u32,
     width: u32,
     height: u32,
-    bytes: Vec<u8>,
+    blob: MediaBlob,
 }
 
 #[derive(Clone, Debug)]
@@ -799,7 +799,8 @@ where
     let toc_entries = parse_toc(&mut archive, nav_href.as_deref(), ncx_href.as_deref());
 
     // Build sections, images, targets, and headings
-    let mut builder = EpubBuilder::new(&mut archive);
+    let mut spool = MediaSpool::new(output.with_extension("media.spool"));
+    let mut builder = EpubBuilder::new(&mut archive, &mut spool);
 
     // Optional cover section (c0)
     let mut cover_res_name: Option<String> = None;
@@ -922,7 +923,8 @@ where
     );
 
     // Assemble final CONT v2 KFX container
-    let container = build_reflowable_container(
+    builder.spool.flush()?;
+    let mut container = build_reflowable_container(
         builder,
         &toc_entries,
         cover_res_name.as_deref(),
@@ -934,13 +936,10 @@ where
         identity,
     );
 
-    progress("Encoding & writing KFX file", 0.90);
-    let (encoded, payload_sha1) = container.serialize_with_sha1();
-    let expected_len = encoded.len() as u64;
-    fs::write(output, &encoded)?;
-    if fs::metadata(output)?.len() != expected_len {
-        bail!("The KFX file size on disk did not match what was written.");
-    }
+    progress("Streaming KFX file to disk", 0.90);
+    let (expected_len, payload_sha1) = container.write_to_file(output)?;
+    drop(container);
+    drop(spool);
     progress("Reflowable KFX ready", 1.0);
     Ok(ValidationSummary {
         content_hash: payload_sha1,
@@ -955,6 +954,7 @@ where
 
 struct EpubBuilder<'a> {
     archive: &'a mut zip::ZipArchive<File>,
+    spool: &'a mut MediaSpool,
     next_eid: i64,
     sections: Vec<ChapterSection>,
     images: Vec<ImageAsset>,
@@ -964,9 +964,10 @@ struct EpubBuilder<'a> {
 }
 
 impl<'a> EpubBuilder<'a> {
-    fn new(archive: &'a mut zip::ZipArchive<File>) -> Self {
+    fn new(archive: &'a mut zip::ZipArchive<File>, spool: &'a mut MediaSpool) -> Self {
         Self {
             archive,
+            spool,
             next_eid: 1000,
             sections: Vec::new(),
             images: Vec::new(),
@@ -1011,11 +1012,14 @@ impl<'a> EpubBuilder<'a> {
             && orientation == image::metadata::Orientation::NoTransforms
             && is_baseline_jpeg(&raw);
         let bytes = if can_passthrough {
+            drop(decoded);
             raw
         } else {
             let rgb = flatten_to_rgb(&decoded);
+            drop(decoded);
             encode_opaque_jpeg_rgb(&rgb, 90).ok()?
         };
+        let blob = self.spool.store(bytes).ok()?;
         let format_sid = 285u32;
         let idx = self.images.len();
         let res_name = format!("e{idx}");
@@ -1026,7 +1030,7 @@ impl<'a> EpubBuilder<'a> {
             format_sid,
             width: w,
             height: h,
-            bytes,
+            blob,
         });
         let info = (res_name, w, h);
         self.image_by_path.insert(zip_path.to_owned(), info.clone());
@@ -2246,20 +2250,20 @@ fn build_reflowable_container(
         ])
     };
 
-    // Intern image resources & raw blobs
+    // Intern image resources & raw blobs (moved without cloning)
     let mut res_sid_map: HashMap<String, u32> = HashMap::new();
     let mut dependencies: Vec<IonValue> = Vec::new();
-    for asset in &builder.images {
+    for asset in builder.images {
         let res_sid = symtab.intern(&asset.res_name);
         let raw_sid = symtab.intern(&asset.raw_name);
-        res_sid_map.insert(asset.res_name.clone(), res_sid);
+        res_sid_map.insert(asset.res_name, res_sid);
 
         entities.push(KfxEntity {
             ftype: 164,
             fid: Some(res_sid),
             payload: EntityPayload::Ion(IonValue::Struct(vec![
                 (161, IonValue::Symbol(asset.format_sid)),
-                (165, IonValue::String(asset.raw_name.clone())),
+                (165, IonValue::String(asset.raw_name)),
                 (422, IonValue::Int(asset.width as i128)),
                 (423, IonValue::Int(asset.height as i128)),
                 (175, IonValue::Symbol(res_sid)),
@@ -2268,7 +2272,7 @@ fn build_reflowable_container(
         entities.push(KfxEntity {
             ftype: SID_RAW_MEDIA,
             fid: Some(raw_sid),
-            payload: EntityPayload::Raw(asset.bytes.clone()),
+            payload: EntityPayload::RawBlob(asset.blob),
         });
         dependencies.push(IonValue::Struct(vec![
             (155, IonValue::Symbol(res_sid)),

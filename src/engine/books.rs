@@ -1,17 +1,41 @@
 use crate::engine::{
     epub_kfx::compile_epub_to_kfx,
-    images::{OriginalRecord, image_paths, prepare_pages_detailed, source_fingerprint},
+    images::{
+        MediaSpool, OriginalRecord, image_paths, prepare_pages_into_spool,
+        save_cover_thumbnail_from_bytes, save_cover_thumbnail_from_file, source_fingerprint,
+    },
     kfx::{KfxContainer, write_comic_with_progress},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Instant,
 };
 use uuid::Uuid;
+
+struct PendingFileGuard(Option<PathBuf>);
+
+impl PendingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct InspectedSource {
@@ -70,13 +94,19 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        let thumb_path = folder.join("cover-thumb.jpg");
+        let cover = if save_cover_thumbnail_from_file(&pages[0], &thumb_path).is_ok() {
+            thumb_path.to_string_lossy().into_owned()
+        } else {
+            pages[0].to_string_lossy().into_owned()
+        };
         return Ok(InspectedSource {
             kind: "comic".into(),
             title,
             author: String::new(),
             pages: pages.len(),
             source_bytes: total,
-            cover: pages[0].to_string_lossy().into_owned(),
+            cover,
         });
     }
 
@@ -103,9 +133,14 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
     if let Some((cover_ext, bytes)) = cover_data {
         if !bytes.is_empty() {
             fs::create_dir_all(folder)?;
-            let cover_path = folder.join(format!("source-cover.{cover_ext}"));
-            fs::write(&cover_path, bytes)?;
-            cover = cover_path.to_string_lossy().into_owned();
+            let thumb_path = folder.join("cover-thumb.jpg");
+            if save_cover_thumbnail_from_bytes(&bytes, &thumb_path).is_ok() {
+                cover = thumb_path.to_string_lossy().into_owned();
+            } else {
+                let cover_path = folder.join(format!("source-cover.{cover_ext}"));
+                fs::write(&cover_path, bytes)?;
+                cover = cover_path.to_string_lossy().into_owned();
+            }
         }
     }
 
@@ -189,6 +224,7 @@ where
 
     let started = Instant::now();
     let (final_output, pending, result_hash, result_bytes, result_pages, cover, img_src, img_out);
+    let mut pending_guard;
 
     if source.is_dir() {
         let total_pages = paths.len();
@@ -198,7 +234,8 @@ where
             0.03,
         );
         let compress = job.compress;
-        let mut pages = prepare_pages_detailed(&paths, compress, |stats| {
+        let spool = Mutex::new(MediaSpool::new(folder.join("pages.spool")));
+        let mut pages = prepare_pages_into_spool(&paths, compress, Some(&spool), |stats| {
             let pct_note = if compress
                 && stats.source_bytes > 0
                 && stats.output_bytes < stats.source_bytes
@@ -220,9 +257,13 @@ where
             );
         })?;
 
-        // Save only page 0 as a lightweight cover thumbnail for the UI (no duplicate temp pages)
+        // Save a lightweight UI cover thumbnail from page 0 (never holds full-res GPU texture)
         let cover_path = folder.join("cover.jpg");
-        fs::write(&cover_path, &pages[0].data)?;
+        let page0_bytes = pages[0].blob.read_bytes()?;
+        if save_cover_thumbnail_from_bytes(&page0_bytes, &cover_path).is_err() {
+            fs::write(&cover_path, &page0_bytes)?;
+        }
+        drop(page0_bytes);
         img_src = Some(pages.iter().map(|p| p.source_bytes).sum());
         img_out = Some(pages.iter().map(|p| p.bytes).sum());
 
@@ -230,6 +271,7 @@ where
         let identity = Uuid::new_v5(&job_uuid, fingerprint.as_bytes()).to_string();
         final_output = folder.join("book.kfx");
         pending = folder.join("book.pending.kfx");
+        pending_guard = PendingFileGuard::new(pending.clone());
         let summary = write_comic_with_progress(
             &mut pages,
             &pending,
@@ -241,6 +283,8 @@ where
                 progress("converting", msg, 0.80 + 0.18 * frac.clamp(0.0, 1.0));
             },
         )?;
+        drop(pages);
+        drop(spool);
         result_hash = summary.content_hash;
         result_bytes = summary.bytes;
         result_pages = summary.pages;
@@ -259,6 +303,7 @@ where
             "epub" => {
                 final_output = folder.join("book.kfx");
                 pending = folder.join("book.pending.kfx");
+                pending_guard = PendingFileGuard::new(pending.clone());
                 let job_uuid = Uuid::parse_str(&job.id).context("Invalid book identity")?;
                 let identity = Uuid::new_v5(&job_uuid, fingerprint.as_bytes()).to_string();
                 let summary = compile_epub_to_kfx(
@@ -276,29 +321,25 @@ where
                 result_pages = 0;
             }
             "kfx" => {
-                progress("converting", "Reading KFX book…", 0.15);
-                let data = fs::read(&source)?;
-                progress("converting", "Checking KFX structure…", 0.45);
-                KfxContainer::deserialize(&data)?;
+                progress("converting", "Checking KFX structure…", 0.25);
+                KfxContainer::inspect_file(&source)?;
                 final_output = folder.join("book.kfx");
                 pending = folder.join("book.pending.kfx");
-                progress("converting", "Staging KFX book…", 0.78);
-                fs::write(&pending, &data)?;
+                pending_guard = PendingFileGuard::new(pending.clone());
+                progress("converting", "Staging KFX book…", 0.72);
+                result_bytes = fs::copy(&source, &pending)?;
                 result_hash = fingerprint.clone();
-                result_bytes = data.len() as u64;
                 result_pages = 0;
             }
             "mobi" | "azw3" => {
-                progress("converting", "Reading Kindle book…", 0.15);
-                let data = fs::read(&source)?;
-                progress("converting", "Checking DRM-free Kindle book…", 0.45);
-                verify_drm_free_mobi(&data)?;
+                progress("converting", "Checking DRM-free Kindle book…", 0.25);
+                verify_drm_free_mobi_file(&source)?;
                 final_output = folder.join(format!("book.{ext}"));
                 pending = folder.join(format!("book.pending.{ext}"));
-                progress("converting", "Staging Kindle book…", 0.78);
-                fs::write(&pending, &data)?;
+                pending_guard = PendingFileGuard::new(pending.clone());
+                progress("converting", "Staging Kindle book…", 0.72);
+                result_bytes = fs::copy(&source, &pending)?;
                 result_hash = fingerprint.clone();
-                result_bytes = data.len() as u64;
                 result_pages = 0;
             }
             _ => bail!("Unsupported book format: .{ext}"),
@@ -313,10 +354,10 @@ where
     };
     let (after, _) = source_fingerprint(&current_paths, root, &settings_json)?;
     if after != fingerprint {
-        let _ = fs::remove_file(&pending);
         bail!("The source changed while converting. Try again once the files stop changing.");
     }
 
+    pending_guard.disarm();
     crate::platform::replace_file(&pending, &final_output)?;
     let elapsed_seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
     let result = ConversionResult {
@@ -540,43 +581,77 @@ pub(crate) fn detect_image_ext(bytes: &[u8]) -> &'static str {
 }
 
 // ============================================================================
-// Pure-Rust MOBI / AZW3 (PalmDB + MOBI + EXTH) Inspector
+// Pure-Rust O(1)-RAM MOBI / AZW3 (PalmDB + MOBI + EXTH) Inspector
 // ============================================================================
 
-fn parse_pdb_records(data: &[u8]) -> Result<Vec<(usize, usize)>> {
-    if data.len() < 78 {
+const MAX_MOBI_RECORD_READ: u64 = 64 * 1024 * 1024;
+
+struct PdbHeaderInfo {
+    pdb_name: String,
+    records: Vec<(u64, u64)>,
+}
+
+fn read_pdb_header(file: &mut File) -> Result<PdbHeaderInfo> {
+    let file_len = file.metadata()?.len();
+    if file_len < 78 {
         bail!("File is too short to be a MOBI/AZW3 book.");
     }
-    let num_records = u16::from_be_bytes([data[76], data[77]]) as usize;
-    if num_records == 0 || 78 + num_records * 8 > data.len() {
+    let mut header = [0u8; 78];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut header)?;
+
+    let pdb_name = header[0..32]
+        .split(|&b| b == 0)
+        .next()
+        .map(|s| String::from_utf8_lossy(s).trim().to_owned())
+        .unwrap_or_default();
+
+    let num_records = u16::from_be_bytes([header[76], header[77]]) as usize;
+    let table_bytes = (num_records as u64) * 8;
+    if num_records == 0 || 78 + table_bytes > file_len {
         bail!("Invalid MOBI/AZW3 PalmDB record table.");
     }
+
+    let mut table = vec![0u8; num_records * 8];
+    file.read_exact(&mut table)?;
     let mut offsets = Vec::with_capacity(num_records);
     for i in 0..num_records {
-        let base = 78 + i * 8;
-        let off = u32::from_be_bytes(data[base..base + 4].try_into().unwrap()) as usize;
+        let base = i * 8;
+        let off = u32::from_be_bytes(table[base..base + 4].try_into().unwrap()) as u64;
         offsets.push(off);
     }
-    let mut ranges = Vec::with_capacity(num_records);
+
+    let mut records = Vec::with_capacity(num_records);
     for i in 0..num_records {
         let start = offsets[i];
         let end = if i + 1 < num_records {
             offsets[i + 1]
         } else {
-            data.len()
+            file_len
         };
-        if start > end || end > data.len() {
+        if start > end || end > file_len {
             bail!("Corrupt MOBI/AZW3 record offsets.");
         }
-        ranges.push((start, end));
+        records.push((start, end));
     }
-    Ok(ranges)
+    Ok(PdbHeaderInfo { pdb_name, records })
 }
 
-fn verify_drm_free_mobi(data: &[u8]) -> Result<()> {
-    let records = parse_pdb_records(data)?;
-    let (r0_start, r0_end) = records[0];
-    let rec0 = &data[r0_start..r0_end];
+fn read_pdb_record(file: &mut File, range: (u64, u64)) -> Result<Vec<u8>> {
+    let len = range.1.saturating_sub(range.0);
+    if len > MAX_MOBI_RECORD_READ {
+        bail!("MOBI/AZW3 record is unexpectedly large ({len} bytes).");
+    }
+    let mut buf = vec![0u8; len as usize];
+    file.seek(SeekFrom::Start(range.0))?;
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn verify_drm_free_mobi_file(path: &Path) -> Result<()> {
+    let mut file = File::open(path)?;
+    let pdb = read_pdb_header(&mut file)?;
+    let rec0 = read_pdb_record(&mut file, pdb.records[0])?;
     if rec0.len() < 32 || &rec0[16..20] != b"MOBI" {
         bail!("Invalid MOBI/AZW3 header.");
     }
@@ -591,11 +666,16 @@ fn inspect_mobi(
     path: &Path,
     fallback_title: &str,
 ) -> Result<(String, String, Option<(&'static str, Vec<u8>)>)> {
-    let data = fs::read(path)?;
-    verify_drm_free_mobi(&data)?;
-    let records = parse_pdb_records(&data)?;
-    let (r0_start, r0_end) = records[0];
-    let rec0 = &data[r0_start..r0_end];
+    let mut file = File::open(path)?;
+    let pdb = read_pdb_header(&mut file)?;
+    let rec0 = read_pdb_record(&mut file, pdb.records[0])?;
+    if rec0.len() < 32 || &rec0[16..20] != b"MOBI" {
+        bail!("Invalid MOBI/AZW3 header.");
+    }
+    let encryption = u16::from_be_bytes([rec0[12], rec0[13]]);
+    if encryption != 0 {
+        bail!("DRM-protected books are not supported.");
+    }
 
     let mobi_hdr_len = u32::from_be_bytes(rec0[20..24].try_into().unwrap()) as usize;
     let mut title = String::new();
@@ -605,7 +685,7 @@ fn inspect_mobi(
     if rec0.len() >= 92 {
         let fn_off = u32::from_be_bytes(rec0[84..88].try_into().unwrap()) as usize;
         let fn_len = u32::from_be_bytes(rec0[88..92].try_into().unwrap()) as usize;
-        if fn_len > 0 && fn_off + fn_len <= rec0.len() {
+        if fn_len > 0 && fn_off.saturating_add(fn_len) <= rec0.len() {
             title = String::from_utf8_lossy(&rec0[fn_off..fn_off + fn_len])
                 .trim()
                 .to_owned();
@@ -624,10 +704,13 @@ fn inspect_mobi(
     } else {
         0
     };
-    let exth_start = 16 + mobi_hdr_len;
-    if exth_flags & 0x40 != 0 && exth_start + 12 <= rec0.len() && &rec0[exth_start..exth_start + 4] == b"EXTH"
+    let exth_start = 16usize.saturating_add(mobi_hdr_len);
+    if exth_flags & 0x40 != 0
+        && exth_start.saturating_add(12) <= rec0.len()
+        && &rec0[exth_start..exth_start + 4] == b"EXTH"
     {
-        let count = u32::from_be_bytes(rec0[exth_start + 8..exth_start + 12].try_into().unwrap()) as usize;
+        let count = u32::from_be_bytes(rec0[exth_start + 8..exth_start + 12].try_into().unwrap())
+            as usize;
         let mut pos = exth_start + 12;
         for _ in 0..count {
             if pos + 8 > rec0.len() {
@@ -635,7 +718,7 @@ fn inspect_mobi(
             }
             let rtype = u32::from_be_bytes(rec0[pos..pos + 4].try_into().unwrap());
             let rlen = u32::from_be_bytes(rec0[pos + 4..pos + 8].try_into().unwrap()) as usize;
-            if rlen < 8 || pos + rlen > rec0.len() {
+            if rlen < 8 || pos.saturating_add(rlen) > rec0.len() {
                 break;
             }
             let payload = &rec0[pos + 8..pos + rlen];
@@ -662,24 +745,19 @@ fn inspect_mobi(
     }
 
     if title.is_empty() {
-        let pdb_name = data[0..32]
-            .split(|&b| b == 0)
-            .next()
-            .map(|s| String::from_utf8_lossy(s).trim().to_owned())
-            .unwrap_or_default();
-        title = if pdb_name.is_empty() {
+        title = if pdb.pdb_name.is_empty() {
             fallback_title.to_owned()
         } else {
-            pdb_name
+            pdb.pdb_name
         };
     }
 
     let cover = cover_offset.and_then(|off| {
         let rec_idx = first_image_index.checked_add(off)? as usize;
-        let &(start, end) = records.get(rec_idx)?;
-        let bytes = &data[start..end];
+        let &range = pdb.records.get(rec_idx)?;
+        let bytes = read_pdb_record(&mut file, range).ok()?;
         if bytes.len() > 16 {
-            Some((detect_image_ext(bytes), bytes.to_vec()))
+            Some((detect_image_ext(&bytes), bytes))
         } else {
             None
         }
@@ -692,15 +770,12 @@ fn inspect_kfx(
     path: &Path,
     fallback_title: &str,
 ) -> Result<(String, String, Option<(&'static str, Vec<u8>)>)> {
-    let data = fs::read(path)?;
-    let container = KfxContainer::deserialize(&data)?;
-    let meta = container.extract_metadata();
+    let (meta, cover) = KfxContainer::inspect_file(path)?;
     let title = if meta.title.is_empty() {
         fallback_title.to_owned()
     } else {
         meta.title
     };
     let author = meta.authors.join("; ");
-    let cover = container.extract_cover_bytes();
     Ok((title, author, cover))
 }

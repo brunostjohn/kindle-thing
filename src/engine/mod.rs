@@ -433,7 +433,8 @@ mod tests {
         assert_eq!(before, after);
         for page in &pages {
             assert!(page.psnr >= 33.0, "psnr was {}", page.psnr);
-            let img = image::load_from_memory(&page.data).unwrap();
+            let bytes = page.blob.read_bytes().unwrap();
+            let img = image::load_from_memory(&bytes).unwrap();
             assert_eq!((img.width(), img.height()), (page.width, page.height));
         }
         let _ = fs::remove_dir_all(root);
@@ -448,7 +449,7 @@ mod tests {
         let originals: Vec<Vec<u8>> = paths.iter().map(|p| fs::read(p).unwrap()).collect();
         let pages = prepare_pages(&paths, false, |_, _| {}).unwrap();
         for (page, orig) in pages.iter().zip(originals.iter()) {
-            assert_eq!(&page.data, orig);
+            assert_eq!(&page.blob.read_bytes().unwrap(), orig);
         }
         let _ = fs::remove_dir_all(root);
     }
@@ -908,7 +909,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             .filter(|e| e.ftype == 417)
             .filter_map(|e| match &e.payload {
                 EntityPayload::Raw(b) => Some(b.as_slice()),
-                EntityPayload::Ion(_) => None,
+                EntityPayload::Ion(_) | EntityPayload::RawBlob(_) => None,
             })
             .collect();
         assert_eq!(raw_pages.len(), 4);
@@ -947,7 +948,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             .filter(|e| e.ftype == 417)
             .filter_map(|e| match &e.payload {
                 EntityPayload::Raw(b) => Some(b.as_slice()),
-                EntityPayload::Ion(_) => None,
+                EntityPayload::Ion(_) | EntityPayload::RawBlob(_) => None,
             })
             .collect();
         assert_eq!(pt_raw[1], fs::read(&scan_path).unwrap().as_slice());
@@ -1419,5 +1420,107 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         assert_eq!((img.width(), img.height()), (300, 450));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn spooled_kfx_is_byte_identical_to_memory_and_cleans_up_spool() {
+        use crate::engine::{
+            images::{MediaSpool, prepare_pages_into_spool},
+            kfx::{KfxContainer, write_comic_with_progress},
+        };
+
+        let root = temp_dir("spool-kfx");
+        let comic = root.join("comic");
+        copy_dir(&fixtures_dir().join("comic-pages"), &comic);
+        let paths = image_paths(&comic).unwrap();
+        let identity = Uuid::new_v4().to_string();
+
+        // 1. In-memory path (no spool)
+        let mut mem_pages = prepare_pages_into_spool(&paths, true, None, |_| {}).unwrap();
+        let mem_out = root.join("mem.kfx");
+        let mem_summary = write_comic_with_progress(
+            &mut mem_pages,
+            &mem_out,
+            "Spool Parity Test",
+            "Author",
+            "rtl",
+            &identity,
+            |_, _| {},
+        )
+        .unwrap();
+
+        // 2. Forced disk-spool path (threshold = 0 bytes -> every page spills to pages.spool)
+        let spool_path = root.join("pages.spool");
+        let spool_summary = {
+            let spool = Mutex::new(MediaSpool::with_threshold(spool_path.clone(), 0));
+            let mut spooled_pages =
+                prepare_pages_into_spool(&paths, true, Some(&spool), |_| {}).unwrap();
+            assert!(spool.lock().unwrap().spooled_bytes() > 0);
+            assert!(spool_path.is_file());
+            let spooled_out = root.join("spooled.kfx");
+            write_comic_with_progress(
+                &mut spooled_pages,
+                &spooled_out,
+                "Spool Parity Test",
+                "Author",
+                "rtl",
+                &identity,
+                |_, _| {},
+            )
+            .unwrap()
+        };
+        // Spool file must be auto-deleted on drop
+        assert!(!spool_path.exists());
+
+        // Byte-for-byte identical KFX output & payload SHA-1!
+        assert_eq!(mem_summary.content_hash, spool_summary.content_hash);
+        assert_eq!(mem_summary.bytes, spool_summary.bytes);
+        let mem_bytes = fs::read(&mem_out).unwrap();
+        let spooled_bytes = fs::read(root.join("spooled.kfx")).unwrap();
+        assert_eq!(mem_bytes, spooled_bytes);
+
+        // Header-only inspect_file extracts metadata & cover without deserializing whole file
+        let (meta, cover) = KfxContainer::inspect_file(&mem_out).unwrap();
+        assert_eq!(meta.title, "Spool Parity Test");
+        assert_eq!(meta.authors, vec!["Author"]);
+        assert_eq!(meta.cde_content_type, "PDOC");
+        let (ext, cov_bytes) = cover.expect("expected cover from inspect_file");
+        assert_eq!(ext, "jpg");
+        assert!(!cov_bytes.is_empty());
+
+        // Inspecting comic folder generates a lightweight <= 280x400 UI thumbnail
+        let info = inspect_source(&comic, &root.join("inspect-thumb")).unwrap();
+        let thumb_img = image::open(&info.cover).unwrap();
+        assert!(
+            thumb_img.width() <= 280 && thumb_img.height() <= 400,
+            "expected downscaled UI thumbnail, got {}x{}",
+            thumb_img.width(),
+            thumb_img.height()
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mtp_copy_rejects_files_over_4gb_upfront() {
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let mut dev = KindleDevice::with_session(
+            Box::new(FakeSession {
+                state: Arc::clone(&state),
+            }),
+            "Kindle Scribe",
+        );
+        let err = dev
+            .copy(
+                Path::new("/nonexistent/giant.kfx"),
+                "0123456789abcdef",
+                u32::MAX as u64 + 1024,
+                "Giant Omnibus",
+                |_, _, _| {},
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("4 GB"), "unexpected error: {err}");
+        assert_eq!(state.lock().unwrap().puts, 0);
     }
 }
