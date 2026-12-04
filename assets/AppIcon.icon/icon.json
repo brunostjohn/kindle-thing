@@ -1,0 +1,38 @@
+{
+  "fill": {
+    "automatic-gradient": "extended-srgb:0.12000,0.12500,0.14000,1.00000"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "03-Bookmark.svg",
+          "name": "03-Bookmark"
+        },
+        {
+          "image-name": "02-Pages.svg",
+          "name": "02-Pages"
+        },
+        {
+          "image-name": "01-Cover.svg",
+          "name": "01-Cover"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.28
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.08
+      },
+      "name": "Open book"
+    }
+  ],
+  "supported-platforms": {
+    "circles": [
+      "watchOS"
+    ],
+    "squares": "shared"
+  }
+}
