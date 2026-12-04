@@ -137,18 +137,38 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Value>, events: Sender<Val
                     if job.id != identity {
                         bail!("Invalid book identity.");
                     }
-                    let result = convert(&job, &folder, |stage, message, fraction| {
-                        emit(
-                            &events,
-                            json!({
-                                "event": "progress",
-                                "id": identity,
-                                "stage": stage,
-                                "message": message,
-                                "progress": fraction,
-                            }),
-                        );
-                    })?;
+                    let will_copy = request["copy"].as_bool().unwrap_or(false);
+                    let mut last_progress = 0.0f32;
+                    let result = {
+                        let events = events.clone();
+                        let id = identity.clone();
+                        let mut emit_convert = move |stage: &str, message: &str, fraction: f32| {
+                            let (out_stage, out_msg, scaled) = if will_copy {
+                                if stage == "ready"
+                                    && message.starts_with("Using already verified")
+                                {
+                                    ("copying", "Using verified conversion · preparing copy…", 0.03)
+                                } else {
+                                    (stage, message, 0.58 * fraction.clamp(0.0, 1.0))
+                                }
+                            } else {
+                                (stage, message, fraction.clamp(0.0, 1.0))
+                            };
+                            let clamped = scaled.max(last_progress).min(1.0);
+                            last_progress = clamped;
+                            emit(
+                                &events,
+                                json!({
+                                    "event": "progress",
+                                    "id": id,
+                                    "stage": out_stage,
+                                    "message": out_msg,
+                                    "progress": clamped,
+                                }),
+                            );
+                        };
+                        convert(&job, &folder, &mut emit_convert)?
+                    };
                     let mut converted_evt = serde_json::to_value(&result)?;
                     if let Some(obj) = converted_evt.as_object_mut() {
                         obj.insert("event".into(), json!("converted"));
@@ -156,34 +176,56 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Value>, events: Sender<Val
                     }
                     emit(&events, converted_evt);
 
-                    if request["copy"].as_bool().unwrap_or(false) {
+                    if will_copy {
+                        let copy_start = if result.cached { 0.03 } else { 0.58 };
+                        let mut copy_last = copy_start;
+                        if !device.info().connected {
+                            emit(
+                                &events,
+                                json!({
+                                    "event": "progress",
+                                    "id": identity,
+                                    "stage": "copying",
+                                    "message": "Connecting to Kindle over USB…",
+                                    "progress": copy_start,
+                                }),
+                            );
+                        }
                         device.connect()?;
                         let info = device.info();
                         emit(
                             &events,
                             json!({"event": "device", "connected": info.connected, "name": info.name}),
                         );
-                        let receipt = device.copy(
-                            Path::new(&result.output),
-                            &result.sha256,
-                            result.bytes,
-                            &job.title,
-                            |stage, message, fraction| {
-                                emit(
-                                    &events,
-                                    json!({
-                                        "event": "progress",
-                                        "id": identity,
-                                        "stage": stage,
-                                        "message": message,
-                                        "progress": fraction,
-                                    }),
-                                );
-                            },
-                        )?;
+                        let receipt = {
+                            let events = events.clone();
+                            let id = identity.clone();
+                            device.copy(
+                                Path::new(&result.output),
+                                &result.sha256,
+                                result.bytes,
+                                &job.title,
+                                move |stage, message, fraction| {
+                                    let scaled = copy_start
+                                        + (1.0 - copy_start) * fraction.clamp(0.0, 1.0);
+                                    let clamped = scaled.max(copy_last).min(1.0);
+                                    copy_last = clamped;
+                                    emit(
+                                        &events,
+                                        json!({
+                                            "event": "progress",
+                                            "id": id,
+                                            "stage": stage,
+                                            "message": message,
+                                            "progress": clamped,
+                                        }),
+                                    );
+                                },
+                            )?
+                        };
                         let tmp_receipt = folder.join("transfer.tmp");
                         fs::write(&tmp_receipt, serde_json::to_vec_pretty(&receipt)?)?;
-                        fs::rename(&tmp_receipt, folder.join("transfer.json"))?;
+                        crate::platform::replace_file(&tmp_receipt, &folder.join("transfer.json"))?;
 
                         let mut finished_evt = serde_json::to_value(&receipt)?;
                         if let Some(obj) = finished_evt.as_object_mut() {
@@ -939,7 +981,14 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         fn find_file(&mut self, _folder: u64, filename: &str) -> Result<Option<u64>> {
             Ok(self.state.lock().unwrap().files.get(filename).map(|(h, _)| *h))
         }
-        fn put_file(&mut self, _folder: u64, filename: &str, source: &Path, _size: u64) -> Result<u64> {
+        fn put_file(
+            &mut self,
+            _folder: u64,
+            filename: &str,
+            source: &Path,
+            size: u64,
+            on_progress: &mut (dyn FnMut(u64, u64) + Send),
+        ) -> Result<u64> {
             let mut st = self.state.lock().unwrap();
             if st.files.contains_key(filename) {
                 bail!("overwrite attempted");
@@ -948,10 +997,17 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             st.next_handle += 1;
             let h = st.next_handle;
             let data = fs::read(source)?;
+            on_progress(size / 2, size.max(1));
+            on_progress(size, size.max(1));
             st.files.insert(filename.to_owned(), (h, data));
             Ok(h)
         }
-        fn read_file_digest(&mut self, handle: u64) -> Result<(String, u64)> {
+        fn read_file_digest(
+            &mut self,
+            handle: u64,
+            expected_size: u64,
+            on_progress: &mut (dyn FnMut(u64, u64) + Send),
+        ) -> Result<(String, u64)> {
             let st = self.state.lock().unwrap();
             if st.corrupt_read {
                 let bad = b"corrupt";
@@ -962,6 +1018,9 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                 .values()
                 .find(|(h, _)| *h == handle)
                 .ok_or_else(|| anyhow::anyhow!("missing remote handle"))?;
+            let total = expected_size.max(data.len() as u64);
+            on_progress(total / 2, total.max(1));
+            on_progress(total, total.max(1));
             Ok((sha256_hex(data), data.len() as u64))
         }
         fn close(&mut self) -> Result<()> {
@@ -981,7 +1040,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         fs::write(&path, b"an original generated test payload").unwrap();
         let (checksum, size) = file_digest(&path).unwrap();
 
-        // 1. Session reuse + deduplication
+        // 1. Session reuse + deduplication + monotonic streaming progress
         let state = Arc::new(Mutex::new(FakeState::default()));
         let mut dev = KindleDevice::with_session(
             Box::new(FakeSession {
@@ -989,7 +1048,29 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             }),
             "Kindle Scribe",
         );
-        assert!(dev.copy(&path, &checksum, size, "A test book", |_, _, _| {}).unwrap().verified);
+        let mut copy_updates: Vec<(String, String, f32)> = Vec::new();
+        assert!(
+            dev.copy(&path, &checksum, size, "A test book", |stage, msg, p| {
+                copy_updates.push((stage.to_owned(), msg.to_owned(), p));
+            })
+            .unwrap()
+            .verified
+        );
+        assert!(
+            copy_updates.len() >= 6,
+            "expected granular copy/verify progress updates, got {copy_updates:?}"
+        );
+        assert!(copy_updates.iter().any(|(s, m, _)| s == "copying" && m.contains("Copying to Kindle")));
+        assert!(copy_updates.iter().any(|(s, m, _)| s == "verifying" && m.contains("Verifying on Kindle")));
+        for win in copy_updates.windows(2) {
+            assert!(
+                win[1].2 >= win[0].2,
+                "copy progress moved backward: {:?} -> {:?}",
+                win[0],
+                win[1]
+            );
+        }
+        assert!((copy_updates.last().unwrap().2 - 1.0).abs() < 1e-5);
         assert!(dev.copy(&path, &checksum, size, "A test book", |_, _, _| {}).unwrap().verified);
         assert_eq!(state.lock().unwrap().puts, 1);
         assert_eq!(state.lock().unwrap().closed, 0);
@@ -1058,6 +1139,82 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         );
         assert!(dev4.disconnect().is_err());
         assert!(!dev4.is_connected());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn comic_and_epub_conversion_emit_granular_monotonic_progress_to_100_percent() {
+        let root = temp_dir("progress");
+
+        // 1. Comic conversion emits granular monotonic progress across all phases up to 1.0
+        let comic_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: fixtures_dir().join("comic-pages"),
+            title: "Progress Comic".into(),
+            author: "Author".into(),
+            direction: "rtl".into(),
+            compress: true,
+        };
+        let mut comic_events: Vec<(String, String, f32)> = Vec::new();
+        let comic_res = convert(&comic_job, &root.join("comic-out"), |stage, msg, p| {
+            comic_events.push((stage.to_owned(), msg.to_owned(), p));
+        })
+        .unwrap();
+        assert!(!comic_res.cached);
+        assert!(
+            comic_events.len() >= 10,
+            "expected granular comic progress updates, got {comic_events:?}"
+        );
+        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Checking original")));
+        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Preparing page")));
+        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Building the comic")));
+        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Validating KFX")));
+        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Verifying originals")));
+        for win in comic_events.windows(2) {
+            assert!(
+                win[1].2 >= win[0].2,
+                "comic progress went backward: {:?} -> {:?}",
+                win[0],
+                win[1]
+            );
+        }
+        assert!((comic_events.last().unwrap().2 - 1.0).abs() < 1e-5);
+
+        // Cache hit sets cached=true
+        let cached_res = convert(&comic_job, &root.join("comic-out"), |_, _, _| {}).unwrap();
+        assert!(cached_res.cached);
+
+        // 2. EPUB conversion emits granular monotonic progress across chapters & validation up to 1.0
+        let epub_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: fixtures_dir().join("ordinary-book.epub"),
+            title: "Progress EPUB".into(),
+            author: "Author".into(),
+            direction: "ltr".into(),
+            compress: true,
+        };
+        let mut epub_events: Vec<(String, String, f32)> = Vec::new();
+        convert(&epub_job, &root.join("epub-out"), |stage, msg, p| {
+            epub_events.push((stage.to_owned(), msg.to_owned(), p));
+        })
+        .unwrap();
+        assert!(
+            epub_events.len() >= 8,
+            "expected granular epub progress updates, got {epub_events:?}"
+        );
+        assert!(epub_events.iter().any(|(_, m, _)| m.contains("Converting chapter")));
+        assert!(epub_events.iter().any(|(_, m, _)| m.contains("Assembling reflowable KFX")));
+        assert!(epub_events.iter().any(|(_, m, _)| m.contains("Validating KFX")));
+        for win in epub_events.windows(2) {
+            assert!(
+                win[1].2 >= win[0].2,
+                "epub progress went backward: {:?} -> {:?}",
+                win[0],
+                win[1]
+            );
+        }
+        assert!((epub_events.last().unwrap().2 - 1.0).abs() < 1e-5);
 
         let _ = fs::remove_dir_all(root);
     }

@@ -40,6 +40,7 @@ impl KindleThing {
                 }
                 if self.running {
                     self.pending.push_back(identity);
+                    self.batch_total += 1;
                 }
             }
             "progress" => {
@@ -78,6 +79,9 @@ impl KindleThing {
                     }
                     .into();
                 }
+                if self.active.as_ref() == Some(&identity) {
+                    self.batch_completed = self.batch_completed.saturating_add(1);
+                }
                 self.active = None;
                 self.dispatch_next(cx);
             }
@@ -94,6 +98,7 @@ impl KindleThing {
                     self.device_busy = false;
                 }
                 if self.active.as_ref() == Some(&identity) {
+                    self.batch_completed = self.batch_completed.saturating_add(1);
                     self.active = None;
                     self.dispatch_next(cx);
                 }

@@ -28,6 +28,8 @@ pub struct KindleThing {
     notice: Option<String>,
     active: Option<String>,
     pending: VecDeque<String>,
+    batch_total: usize,
+    batch_completed: usize,
     running: bool,
     copy_mode: bool,
     title_input: Entity<InputState>,
@@ -112,6 +114,8 @@ impl KindleThing {
             notice: notice.or(appearance_notice),
             active: None,
             pending: VecDeque::new(),
+            batch_total: 0,
+            batch_completed: 0,
             running: false,
             copy_mode: true,
             title_input,
@@ -290,6 +294,8 @@ impl KindleThing {
             })
             .map(|book| book.id.clone())
             .collect();
+        self.batch_total = self.pending.len();
+        self.batch_completed = 0;
         self.running = true;
         self.dispatch_next(cx);
     }
@@ -322,6 +328,8 @@ impl KindleThing {
             }
         } else {
             self.running = false;
+            self.batch_total = 0;
+            self.batch_completed = 0;
             if self.books.iter().any(|book| book.status == Status::Failed) {
                 self.notice =
                     Some("Some books need attention. Select one to see what happened.".into());

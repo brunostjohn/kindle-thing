@@ -1,7 +1,10 @@
 use crate::engine::{
     epub_kfx::compile_epub_to_kfx,
-    images::{OriginalRecord, image_paths, prepare_pages, sha256_hex, source_digest},
-    kfx::{KfxContainer, write_comic},
+    images::{
+        OriginalRecord, image_paths, prepare_pages_detailed, sha256_hex,
+        source_digest_with_progress,
+    },
+    kfx::{KfxContainer, write_comic_with_progress},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -51,6 +54,8 @@ pub struct ConversionResult {
     pub image_source_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_output_bytes: Option<u64>,
+    #[serde(skip)]
+    pub cached: bool,
 }
 
 pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
@@ -117,10 +122,16 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
     })
 }
 
-pub fn convert<F>(job: &ConvertJob, folder: &Path, mut progress: F) -> Result<ConversionResult>
+pub fn convert<F>(job: &ConvertJob, folder: &Path, mut raw_progress: F) -> Result<ConversionResult>
 where
-    F: FnMut(&str, &str, f32),
+    F: FnMut(&str, &str, f32) + Send,
 {
+    let mut high_water = 0.0f32;
+    let mut progress = move |stage: &str, msg: &str, frac: f32| {
+        let clamped = frac.clamp(0.0, 1.0).max(high_water);
+        high_water = clamped;
+        raw_progress(stage, msg, clamped);
+    };
     let source = job
         .source
         .canonicalize()
@@ -136,7 +147,7 @@ where
     });
     let settings_json = serde_json::to_string(&settings)?;
 
-    progress("converting", "Checking original files", 0.03);
+    progress("converting", "Scanning original files…", 0.01);
     let (paths, root) = if source.is_dir() {
         (image_paths(&source)?, source.as_path())
     } else {
@@ -145,12 +156,24 @@ where
             source.parent().unwrap_or(Path::new("/")),
         )
     };
-    let (fingerprint, originals) = source_digest(&paths, root, &settings_json)?;
+    let (fingerprint, originals) =
+        source_digest_with_progress(&paths, root, &settings_json, |done, total| {
+            let msg = if total > 1 {
+                format!("Checking original files ({done} of {total})")
+            } else {
+                "Checking original file".into()
+            };
+            progress(
+                "converting",
+                &msg,
+                0.01 + 0.05 * (done as f32 / total.max(1) as f32),
+            );
+        })?;
 
     let manifest_path = folder.join("manifest.json");
     if manifest_path.exists() {
         if let Ok(raw) = fs::read_to_string(&manifest_path) {
-            if let Ok(manifest) = serde_json::from_str::<ConversionResult>(&raw) {
+            if let Ok(mut manifest) = serde_json::from_str::<ConversionResult>(&raw) {
                 let cached_output = PathBuf::from(&manifest.output);
                 if manifest.fingerprint == fingerprint
                     && cached_output.is_file()
@@ -158,7 +181,8 @@ where
                         .map(|b| sha256_hex(&b) == manifest.sha256)
                         .unwrap_or(false)
                 {
-                    progress("ready", "Using the already verified conversion", 0.78);
+                    manifest.cached = true;
+                    progress("ready", "Using already verified conversion", 1.0);
                     return Ok(manifest);
                 }
             }
@@ -169,25 +193,49 @@ where
     let (final_output, pending, result_sha, result_bytes, result_pages, cover, img_src, img_out);
 
     if source.is_dir() {
-        let pages = prepare_pages(&paths, &folder.join("pages"), job.compress, |done, count| {
+        let total_pages = paths.len();
+        progress(
+            "converting",
+            &format!("Preparing page 1 of {total_pages}…"),
+            0.06,
+        );
+        let compress = job.compress;
+        let pages = prepare_pages_detailed(&paths, &folder.join("pages"), compress, |stats| {
+            let pct_note = if compress
+                && stats.source_bytes > 0
+                && stats.output_bytes < stats.source_bytes
+            {
+                let saved =
+                    ((stats.source_bytes - stats.output_bytes) * 100) / stats.source_bytes;
+                if saved >= 2 {
+                    format!(" · {saved}% smaller")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             progress(
                 "converting",
-                &format!("Preparing page {done} of {count}"),
-                0.08 + 0.50 * (done as f32 / count as f32),
+                &format!("Preparing page {} of {}{pct_note}", stats.done, stats.total),
+                0.06 + 0.66 * (stats.done as f32 / stats.total.max(1) as f32),
             );
         })?;
-        progress("converting", "Building the comic with its color cover", 0.64);
+
         let job_uuid = Uuid::parse_str(&job.id).context("Invalid book identity")?;
         let identity = Uuid::new_v5(&job_uuid, fingerprint.as_bytes()).to_string();
         final_output = folder.join("book.kfx");
         pending = folder.join("book.pending.kfx");
-        let summary = write_comic(
+        let summary = write_comic_with_progress(
             &pages,
             &pending,
             &job.title,
             &job.author,
             &job.direction,
             &identity,
+            |msg, frac| {
+                progress("converting", msg, 0.72 + 0.22 * frac.clamp(0.0, 1.0));
+            },
         )?;
         result_sha = summary.sha256;
         result_bytes = summary.bytes;
@@ -207,7 +255,6 @@ where
 
         match ext.as_str() {
             "epub" => {
-                progress("converting", "Building reflowable KFX book", 0.25);
                 final_output = folder.join("book.kfx");
                 pending = folder.join("book.pending.kfx");
                 let job_uuid = Uuid::parse_str(&job.id).context("Invalid book identity")?;
@@ -218,28 +265,35 @@ where
                     &job.title,
                     &job.author,
                     &identity,
+                    |msg, frac| {
+                        progress("converting", msg, 0.06 + 0.88 * frac.clamp(0.0, 1.0));
+                    },
                 )?;
                 result_sha = summary.sha256;
                 result_bytes = summary.bytes;
                 result_pages = 0;
             }
             "kfx" => {
-                progress("converting", "Validating the KFX book", 0.35);
+                progress("converting", "Reading KFX book…", 0.15);
                 let data = fs::read(&source)?;
+                progress("converting", "Validating KFX structure…", 0.45);
                 KfxContainer::deserialize(&data)?;
                 final_output = folder.join("book.kfx");
                 pending = folder.join("book.pending.kfx");
+                progress("converting", "Staging KFX book…", 0.75);
                 fs::write(&pending, &data)?;
                 result_sha = sha256_hex(&data);
                 result_bytes = data.len() as u64;
                 result_pages = 0;
             }
             "mobi" | "azw3" => {
-                progress("converting", "Checking the Kindle book", 0.35);
+                progress("converting", "Reading Kindle book…", 0.15);
                 let data = fs::read(&source)?;
+                progress("converting", "Verifying DRM-free Kindle book…", 0.45);
                 verify_drm_free_mobi(&data)?;
                 final_output = folder.join(format!("book.{ext}"));
                 pending = folder.join(format!("book.pending.{ext}"));
+                progress("converting", "Staging Kindle book…", 0.75);
                 fs::write(&pending, &data)?;
                 result_sha = sha256_hex(&data);
                 result_bytes = data.len() as u64;
@@ -255,7 +309,19 @@ where
     } else {
         vec![source.clone()]
     };
-    let (after, _) = source_digest(&current_paths, root, &settings_json)?;
+    let (after, _) =
+        source_digest_with_progress(&current_paths, root, &settings_json, |done, total| {
+            let msg = if total > 1 {
+                format!("Verifying originals unchanged ({done} of {total})")
+            } else {
+                "Verifying original file unchanged".into()
+            };
+            progress(
+                "converting",
+                &msg,
+                0.94 + 0.05 * (done as f32 / total.max(1) as f32),
+            );
+        })?;
     if after != fingerprint {
         let _ = fs::remove_file(&pending);
         bail!("The source changed while converting. Try again once the files stop changing.");
@@ -279,12 +345,13 @@ where
         cover,
         image_source_bytes: img_src,
         image_output_bytes: img_out,
+        cached: false,
     };
 
     let tmp_manifest = manifest_path.with_extension("tmp");
     fs::write(&tmp_manifest, serde_json::to_vec_pretty(&result)?)?;
     crate::platform::replace_file(&tmp_manifest, &manifest_path)?;
-    progress("ready", "Conversion checked and ready to copy", 0.78);
+    progress("ready", "Conversion verified and ready", 1.0);
     Ok(result)
 }
 

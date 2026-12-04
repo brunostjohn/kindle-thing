@@ -11,6 +11,11 @@ use std::{
     fs,
     io::Cursor,
     path::{Component, Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+    },
+    time::{Duration, Instant},
 };
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
@@ -179,15 +184,30 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-pub fn source_digest(
+#[derive(Clone, Copy, Debug)]
+pub struct PrepareStats {
+    pub done: usize,
+    pub total: usize,
+    pub source_bytes: u64,
+    pub output_bytes: u64,
+}
+
+pub fn source_digest_with_progress<F>(
     paths: &[PathBuf],
     root: &Path,
     settings_json: &str,
-) -> Result<(String, Vec<OriginalRecord>)> {
+    mut on_progress: F,
+) -> Result<(String, Vec<OriginalRecord>)>
+where
+    F: FnMut(usize, usize),
+{
     let mut hasher = Sha256::new();
     hasher.update(settings_json.as_bytes());
-    let mut entries = Vec::with_capacity(paths.len());
-    for path in paths {
+    let total = paths.len();
+    let mut entries = Vec::with_capacity(total);
+    let mut last_report = Instant::now() - Duration::from_secs(1);
+
+    for (idx, path) in paths.iter().enumerate() {
         let data = fs::read(path)
             .with_context(|| format!("Couldn't read source file {}", path.display()))?;
         let rel = crate::platform::normalize_rel_path(path.strip_prefix(root).unwrap_or(path));
@@ -199,10 +219,207 @@ pub fn source_digest(
         let encoded = serde_json::to_string(&record)?;
         hasher.update(encoded.as_bytes());
         entries.push(record);
+
+        let done = idx + 1;
+        if done == 1 || done == total || last_report.elapsed() >= Duration::from_millis(60) {
+            on_progress(done, total);
+            last_report = Instant::now();
+        }
     }
     Ok((hex::encode(hasher.finalize()), entries))
 }
 
+fn prepare_single_page(
+    index: usize,
+    path: &Path,
+    folder: &Path,
+    compress: bool,
+) -> Result<PreparedPage> {
+    let original = fs::read(path).with_context(|| format!("Couldn't read {}", path.display()))?;
+    let source_sha256 = sha256_hex(&original);
+
+    let reader = ImageReader::new(Cursor::new(&original))
+        .with_guessed_format()
+        .with_context(|| format!("Couldn't identify image format for {}", path.display()))?;
+    let src_format = reader.format();
+    let mut decoder = reader
+        .into_decoder()
+        .with_context(|| format!("Couldn't decode {}", path.display()))?;
+    let orig_color = decoder.color_type();
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut decoded = DynamicImage::from_decoder(decoder)
+        .with_context(|| format!("Couldn't load image pixels for {}", path.display()))?;
+    if orientation != Orientation::NoTransforms {
+        decoded.apply_orientation(orientation);
+    }
+
+    let rgb = flatten_to_rgb(&decoded);
+    let (width, height) = rgb.dimensions();
+    let bw = is_bw_page(&rgb);
+    let passthrough = src_format == Some(ImageFormat::Jpeg)
+        && matches!(orig_color, ImgColorType::Rgb8 | ImgColorType::L8)
+        && orientation == Orientation::NoTransforms;
+
+    let (final_bytes, psnr, is_color) = if !compress {
+        // Keep original JPEGs byte-exact; normalize PNG/WebP/rotated images at high quality JPEG
+        if passthrough {
+            (original.clone(), 99.0, !bw)
+        } else {
+            let gray_out = bw && index > 0;
+            let (bytes, score) = encode_jpeg_with_guard(&rgb, gray_out, 95, path)?;
+            (bytes, score, !bw)
+        }
+    } else if bw && index > 0 {
+        // Smart B&W comic pipeline (100% Amazon-official opaque baseline grayscale JPEG):
+        // 1. Convert to 1-channel luminance (eliminating RGB tint/chroma overhead)
+        // 2. Gentle true-black (#000000) / pure-white (#FFFFFF) auto-leveling
+        // 3. Adaptive quality binary search (58..=84) targeting PSNR >= 34.5 dB + optimized Huffman
+        let mut luma = rgb_to_luma(&rgb);
+        let leveled = auto_level_bw(&mut luma);
+        let (mut candidate, mut score) = encode_adaptive_luma_jpeg(&luma, width, height, path)?;
+
+        if !leveled
+            && passthrough
+            && orig_color == ImgColorType::L8
+            && original.len() <= candidate.len()
+        {
+            candidate = original.clone();
+            score = 99.0;
+        }
+        (candidate, score, false)
+    } else {
+        // Color page (or cover page): preserve full RGB color with high quality
+        let (mut candidate, mut score) = encode_jpeg_with_guard(&rgb, false, 90, path)?;
+        if passthrough && (candidate.len() >= original.len() || score < 33.0) {
+            candidate = original.clone();
+            score = 99.0;
+        }
+        (candidate, score, !bw)
+    };
+
+    let output = folder.join(format!("{:05}.jpg", index + 1));
+    fs::write(&output, &final_bytes)?;
+    let sha256 = sha256_hex(&final_bytes);
+    Ok(PreparedPage {
+        path: output,
+        source: path.to_path_buf(),
+        source_sha256,
+        sha256,
+        width,
+        height,
+        source_bytes: original.len() as u64,
+        bytes: final_bytes.len() as u64,
+        color: is_color,
+        format: "jpg".into(),
+        psnr,
+    })
+}
+
+pub fn prepare_pages_detailed<F>(
+    paths: &[PathBuf],
+    folder: &Path,
+    compress: bool,
+    progress: F,
+) -> Result<Vec<PreparedPage>>
+where
+    F: FnMut(PrepareStats) + Send,
+{
+    fs::create_dir_all(folder)?;
+    let total = paths.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(total);
+
+    if workers <= 1 {
+        let mut progress = progress;
+        let mut pages = Vec::with_capacity(total);
+        let mut src_acc = 0u64;
+        let mut out_acc = 0u64;
+        for (index, path) in paths.iter().enumerate() {
+            let page = prepare_single_page(index, path, folder, compress)?;
+            src_acc += page.source_bytes;
+            out_acc += page.bytes;
+            pages.push(page);
+            progress(PrepareStats {
+                done: index + 1,
+                total,
+                source_bytes: src_acc,
+                output_bytes: out_acc,
+            });
+        }
+        return Ok(pages);
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let results: Mutex<Vec<Option<PreparedPage>>> = Mutex::new(vec![None; total]);
+    let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let tracker = Mutex::new((0usize, 0u64, 0u64, progress));
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if failed.load(AtomicOrdering::Relaxed) {
+                    break;
+                }
+                let idx = next_index.fetch_add(1, AtomicOrdering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                match prepare_single_page(idx, &paths[idx], folder, compress) {
+                    Ok(page) => {
+                        let src_b = page.source_bytes;
+                        let out_b = page.bytes;
+                        if let Ok(mut slots) = results.lock() {
+                            slots[idx] = Some(page);
+                        }
+                        if let Ok(mut guard) = tracker.lock() {
+                            guard.0 += 1;
+                            guard.1 += src_b;
+                            guard.2 += out_b;
+                            let stats = PrepareStats {
+                                done: guard.0,
+                                total,
+                                source_bytes: guard.1,
+                                output_bytes: guard.2,
+                            };
+                            (guard.3)(stats);
+                        }
+                    }
+                    Err(err) => {
+                        failed.store(true, AtomicOrdering::Relaxed);
+                        if let Ok(mut slot) = first_error.lock() {
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_error.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    let slots = results
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("Image preparation worker panicked."))?;
+    let mut pages = Vec::with_capacity(total);
+    for slot in slots {
+        pages.push(slot.ok_or_else(|| anyhow::anyhow!("A page failed to prepare."))?);
+    }
+    Ok(pages)
+}
+
+#[cfg(test)]
 pub fn prepare_pages<F>(
     paths: &[PathBuf],
     folder: &Path,
@@ -210,96 +427,11 @@ pub fn prepare_pages<F>(
     mut progress: F,
 ) -> Result<Vec<PreparedPage>>
 where
-    F: FnMut(usize, usize),
+    F: FnMut(usize, usize) + Send,
 {
-    fs::create_dir_all(folder)?;
-    let mut pages = Vec::with_capacity(paths.len());
-    let total = paths.len();
-
-    for (index, path) in paths.iter().enumerate() {
-        let original =
-            fs::read(path).with_context(|| format!("Couldn't read {}", path.display()))?;
-        let source_sha256 = sha256_hex(&original);
-
-        let reader = ImageReader::new(Cursor::new(&original))
-            .with_guessed_format()
-            .with_context(|| format!("Couldn't identify image format for {}", path.display()))?;
-        let src_format = reader.format();
-        let mut decoder = reader
-            .into_decoder()
-            .with_context(|| format!("Couldn't decode {}", path.display()))?;
-        let orig_color = decoder.color_type();
-        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-        let mut decoded = DynamicImage::from_decoder(decoder)
-            .with_context(|| format!("Couldn't load image pixels for {}", path.display()))?;
-        if orientation != Orientation::NoTransforms {
-            decoded.apply_orientation(orientation);
-        }
-
-        let rgb = flatten_to_rgb(&decoded);
-        let (width, height) = rgb.dimensions();
-        let bw = is_bw_page(&rgb);
-        let passthrough = src_format == Some(ImageFormat::Jpeg)
-            && matches!(orig_color, ImgColorType::Rgb8 | ImgColorType::L8)
-            && orientation == Orientation::NoTransforms;
-
-        let (final_bytes, psnr, is_color) = if !compress {
-            // Keep original JPEGs byte-exact; normalize PNG/WebP/rotated images at high quality JPEG
-            if passthrough {
-                (original.clone(), 99.0, !bw)
-            } else {
-                let gray_out = bw && index > 0;
-                let (bytes, score) = encode_jpeg_with_guard(&rgb, gray_out, 95, path)?;
-                (bytes, score, !bw)
-            }
-        } else if bw && index > 0 {
-            // Smart B&W comic pipeline (100% Amazon-official opaque baseline grayscale JPEG):
-            // 1. Convert to 1-channel luminance (eliminating RGB tint/chroma overhead)
-            // 2. Gentle true-black (#000000) / pure-white (#FFFFFF) auto-leveling
-            // 3. Adaptive quality binary search (58..=84) targeting PSNR >= 34.5 dB + optimized Huffman
-            let mut luma = rgb_to_luma(&rgb);
-            let leveled = auto_level_bw(&mut luma);
-            let (mut candidate, mut score) =
-                encode_adaptive_luma_jpeg(&luma, width, height, path)?;
-
-            if !leveled
-                && passthrough
-                && orig_color == ImgColorType::L8
-                && original.len() <= candidate.len()
-            {
-                candidate = original.clone();
-                score = 99.0;
-            }
-            (candidate, score, false)
-        } else {
-            // Color page (or cover page): preserve full RGB color with high quality
-            let (mut candidate, mut score) = encode_jpeg_with_guard(&rgb, false, 90, path)?;
-            if passthrough && (candidate.len() >= original.len() || score < 33.0) {
-                candidate = original.clone();
-                score = 99.0;
-            }
-            (candidate, score, !bw)
-        };
-
-        let output = folder.join(format!("{:05}.jpg", index + 1));
-        fs::write(&output, &final_bytes)?;
-        let sha256 = sha256_hex(&final_bytes);
-        pages.push(PreparedPage {
-            path: output,
-            source: path.clone(),
-            source_sha256,
-            sha256,
-            width,
-            height,
-            source_bytes: original.len() as u64,
-            bytes: final_bytes.len() as u64,
-            color: is_color,
-            format: "jpg".into(),
-            psnr,
-        });
-        progress(index + 1, total);
-    }
-    Ok(pages)
+    prepare_pages_detailed(paths, folder, compress, move |stats| {
+        progress(stats.done, stats.total);
+    })
 }
 
 pub(crate) fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {

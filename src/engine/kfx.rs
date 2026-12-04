@@ -4,7 +4,11 @@ use crate::engine::{
 };
 use anyhow::{Context, Result, bail};
 use sha1::{Digest as _, Sha1};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 // Well-known YJ symbol IDs
@@ -438,20 +442,29 @@ impl KfxContainer {
 // Pure-Rust Fixed-Layout Comic KFX Writer & Validator
 // ============================================================================
 
-pub fn write_comic(
+pub fn write_comic_with_progress<F>(
     pages: &[PreparedPage],
     output: &Path,
     title: &str,
     author: &str,
     direction: &str,
     identity: &str,
-) -> Result<ValidationSummary> {
+    mut progress: F,
+) -> Result<ValidationSummary>
+where
+    F: FnMut(&str, f32),
+{
     if pages.is_empty() {
         bail!("A comic needs at least one image.");
     }
     if direction != "rtl" && direction != "ltr" {
         bail!("Unknown reading direction.");
     }
+    let total_pages = pages.len();
+    progress(
+        &format!("Building the comic · packing page 1 of {total_pages}"),
+        0.02,
+    );
 
     let id_uuid = Uuid::parse_str(identity).context("Invalid comic book identity")?;
     let content_id = id_uuid.simple().to_string().to_uppercase();
@@ -623,6 +636,7 @@ pub fn write_comic(
     let mut contains = Vec::with_capacity(pages.len() * 4);
     let mut dependencies = Vec::with_capacity(pages.len() * 2);
 
+    let mut last_pack_report = Instant::now() - Duration::from_secs(1);
     for (index, page) in pages.iter().enumerate() {
         let w = page.width as i128;
         let h = page.height as i128;
@@ -746,6 +760,15 @@ pub fn write_comic(
             (155, IonValue::Symbol(resource)),
             (254, IonValue::List(vec![IonValue::Symbol(raw_id)])),
         ]));
+
+        let done = index + 1;
+        if done == total_pages || last_pack_report.elapsed() >= Duration::from_millis(60) {
+            progress(
+                &format!("Building the comic · packing page {done} of {total_pages}"),
+                0.02 + 0.43 * (done as f32 / total_pages as f32),
+            );
+            last_pack_report = Instant::now();
+        }
     }
     offsets.push(IonValue::Struct(vec![
         (184, IonValue::Int(pages.len() as i128 * 3)),
@@ -791,6 +814,7 @@ pub fn write_comic(
         ])),
     });
 
+    progress("Building the comic · encoding KFX container", 0.48);
     let container = KfxContainer {
         container_id,
         creator_app: "Kindle Thing".into(),
@@ -803,16 +827,40 @@ pub fn write_comic(
     if encoded.is_empty() {
         bail!("The KFX encoder produced no output.");
     }
+    progress(
+        &format!(
+            "Building the comic · writing KFX ({:.1} MB)",
+            encoded.len() as f64 / 1_048_576.0
+        ),
+        0.56,
+    );
     fs::write(output, &encoded)?;
-    validate_comic(output, pages, title, direction)
+    validate_comic_with_progress(output, pages, title, direction, |msg, frac| {
+        progress(msg, 0.62 + 0.38 * frac.clamp(0.0, 1.0));
+    })
 }
 
+#[cfg(test)]
 pub fn validate_comic(
     output: &Path,
     pages: &[PreparedPage],
     title: &str,
     direction: &str,
 ) -> Result<ValidationSummary> {
+    validate_comic_with_progress(output, pages, title, direction, |_, _| {})
+}
+
+pub fn validate_comic_with_progress<F>(
+    output: &Path,
+    pages: &[PreparedPage],
+    title: &str,
+    direction: &str,
+    mut progress: F,
+) -> Result<ValidationSummary>
+where
+    F: FnMut(&str, f32),
+{
+    progress("Validating KFX · reading container", 0.05);
     let data = fs::read(output)?;
     let container = KfxContainer::deserialize(&data)?;
 
@@ -830,7 +878,9 @@ pub fn validate_comic(
         bail!("The converted page count does not match the source.");
     }
 
-    for (section_sym, expected) in section_list.iter().zip(pages.iter()) {
+    let total = pages.len();
+    let mut last_report = Instant::now() - Duration::from_secs(1);
+    for (idx, (section_sym, expected)) in section_list.iter().zip(pages.iter()).enumerate() {
         let section_sid = section_sym
             .as_symbol()
             .ok_or_else(|| anyhow::anyhow!("Invalid section symbol"))?;
@@ -883,6 +933,14 @@ pub fn validate_comic(
         if (w, h) != (expected.width, expected.height) {
             bail!("A converted page changed dimensions.");
         }
+        let done = idx + 1;
+        if done == total || last_report.elapsed() >= Duration::from_millis(60) {
+            progress(
+                &format!("Validating KFX · page {done} of {total}"),
+                0.10 + 0.82 * (done as f32 / total as f32),
+            );
+            last_report = Instant::now();
+        }
     }
 
     let meta = container.extract_metadata();
@@ -898,11 +956,14 @@ pub fn validate_comic(
         bail!("The converted reading direction is incorrect.");
     }
 
-    Ok(ValidationSummary {
+    progress("Validating KFX · computing checksum", 0.96);
+    let summary = ValidationSummary {
         sha256: sha256_hex(&data),
         bytes: data.len() as u64,
         pages: pages.len(),
-    })
+    };
+    progress("Validating KFX · complete", 1.0);
+    Ok(summary)
 }
 
 pub(crate) fn fragment_order(ftype: u32) -> usize {

@@ -15,6 +15,7 @@ use std::{
     fs::{self, File},
     io::{Cursor, Read},
     path::Path,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -605,13 +606,18 @@ struct HeadingEntry {
 // Pure-Rust EPUB → Reflowable KFX Compiler
 // ============================================================================
 
-pub fn compile_epub_to_kfx(
+pub fn compile_epub_to_kfx<F>(
     epub_path: &Path,
     output: &Path,
     title: &str,
     author: &str,
     identity: &str,
-) -> Result<ValidationSummary> {
+    mut progress: F,
+) -> Result<ValidationSummary>
+where
+    F: FnMut(&str, f32),
+{
+    progress("Opening EPUB archive", 0.02);
     let file = File::open(epub_path)
         .with_context(|| format!("Couldn't open EPUB {}", epub_path.display()))?;
     let mut archive = zip::ZipArchive::new(file).context("Couldn't open EPUB archive.")?;
@@ -749,6 +755,7 @@ pub fn compile_epub_to_kfx(
     }
 
     // Parse TOC (prefer EPUB3 nav.xhtml, fall back to EPUB2 toc.ncx)
+    progress("Reading EPUB metadata and table of contents", 0.08);
     let toc_entries = parse_toc(&mut archive, nav_href.as_deref(), ncx_href.as_deref());
 
     // Build sections, images, targets, and headings
@@ -787,7 +794,17 @@ pub fn compile_epub_to_kfx(
     }
 
     // Parse each spine XHTML/HTML document into a KFX section
+    let total_chapters = spine_files.len().max(1);
+    let mut last_chapter_report = Instant::now() - Duration::from_secs(1);
     for (idx, doc_path) in spine_files.iter().enumerate() {
+        let done = idx + 1;
+        if done == 1 || done == total_chapters || last_chapter_report.elapsed() >= Duration::from_millis(50) {
+            progress(
+                &format!("Converting chapter {done} of {total_chapters}"),
+                0.12 + 0.66 * (idx as f32 / total_chapters as f32),
+            );
+            last_chapter_report = Instant::now();
+        }
         let Some(html_bytes) = read_zip_entry(builder.archive, doc_path) else {
             continue;
         };
@@ -855,6 +872,15 @@ pub fn compile_epub_to_kfx(
         bail!("This EPUB contains no readable text or images.");
     }
 
+    let section_count = builder.sections.len();
+    progress(
+        &format!(
+            "Assembling reflowable KFX ({section_count} {})",
+            if section_count == 1 { "section" } else { "sections" }
+        ),
+        0.82,
+    );
+
     // Assemble final CONT v2 KFX container
     let container = build_reflowable_container(
         builder,
@@ -868,9 +894,13 @@ pub fn compile_epub_to_kfx(
         identity,
     );
 
+    progress("Encoding & writing KFX file", 0.90);
     let encoded = container.serialize();
     fs::write(output, &encoded)?;
-    validate_reflowable(output, title)
+    progress("Validating KFX structure", 0.95);
+    let summary = validate_reflowable(output, title)?;
+    progress("Reflowable KFX verified", 1.0);
+    Ok(summary)
 }
 
 // ============================================================================

@@ -54,9 +54,31 @@ impl KindleThing {
                 .child(muted("Pages follow filename order: 1, 2, 10. The first page becomes the cover.", cx))))
             .when(!comic, |view| view.child(div().mb_5().text_sm().text_color(colors.muted_foreground).child("Text stays reflowable, with adjustable fonts and the original book's cover.")))
             .child(div().border_t_1().border_color(colors.border).pt_4().flex().flex_col().gap_3()
-                .child(div().flex().gap_2().items_center().text_sm().font_weight(FontWeight::MEDIUM)
-                    .child(icon(if book.status == Status::Complete { I::CircleCheck } else if book.status == Status::Failed { I::CircleAlert } else { I::Info }))
-                    .child(book.status.label()))
+                .child(div().flex().items_center().justify_between().gap_2()
+                    .child(div().flex().gap_2().items_center().text_sm().font_weight(FontWeight::MEDIUM)
+                        .child(icon(if book.status == Status::Complete { I::CircleCheck } else if book.status == Status::Failed { I::CircleAlert } else { I::Info }))
+                        .child(book.status.label()))
+                    .when(book.status.active() && book.status != Status::Inspecting, |view| {
+                        let pct = (book.progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                        view.child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(colors.foreground).child(format!("{pct}%")))
+                    }))
+                .when(book.status.active() && book.status != Status::Inspecting, |view| {
+                    view.child(
+                        div()
+                            .h(px(6.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(colors.border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(book.progress.clamp(0.0, 1.0)))
+                                    .rounded_full()
+                                    .bg(colors.foreground),
+                            ),
+                    )
+                })
                 .child(div().text_sm().text_color(if book.status == Status::Failed { colors.warning } else { colors.muted_foreground }).child(book.message.chars().take(320).collect::<String>()))
                 .when(book.output_bytes > 0, |view| {
                     let format = book
@@ -80,6 +102,8 @@ impl KindleThing {
                             this.send(request);
                         } else {
                             this.pending = VecDeque::from([retry_id.clone()]);
+                            this.batch_total = 1;
+                            this.batch_completed = 0;
                             this.copy_mode = true; this.running = true; this.dispatch_next(cx);
                         }
                         cx.notify();

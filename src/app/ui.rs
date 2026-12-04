@@ -155,6 +155,9 @@ impl Render for KindleThing {
                             .justify_between()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .pr_4()
                                     .flex()
                                     .flex_col()
                                     .gap_1()
@@ -162,13 +165,16 @@ impl Render for KindleThing {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
                                             .child(self.footer_title()),
                                     )
-                                    .child(muted(if self.connected {
-                                        "Your Kindle stays connected between books."
-                                    } else {
-                                        "You can convert first and connect your Kindle later."
-                                    }, cx)),
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(colors.muted_foreground)
+                                            .truncate()
+                                            .child(self.footer_subtitle()),
+                                    ),
                             )
                             .child(
                                 div()
@@ -239,7 +245,16 @@ impl KindleThing {
     }
 
     fn footer_title(&self) -> String {
-        if self.active.is_some() {
+        if let Some(active_id) = &self.active {
+            if let Some(book) = self.books.iter().find(|b| &b.id == active_id) {
+                let pct = (book.progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                let total = self.batch_total.max(self.batch_completed + self.pending.len() + 1);
+                let current = (self.batch_completed + 1).min(total);
+                if total > 1 {
+                    return format!("Book {current} of {total} · {pct}% — {}", book.title);
+                }
+                return format!("{} · {pct}%", book.title);
+            }
             return format!("Working on your books · {} waiting", self.pending.len());
         }
         let verified = self
@@ -254,6 +269,22 @@ impl KindleThing {
                 "{} · {verified} verified on Kindle",
                 book_count(self.books.len())
             )
+        }
+    }
+
+    fn footer_subtitle(&self) -> String {
+        if let Some(active_id) = &self.active {
+            if let Some(book) = self.books.iter().find(|b| &b.id == active_id) {
+                if !book.message.is_empty() {
+                    return book.message.clone();
+                }
+                return book.status.label().into();
+            }
+        }
+        if self.connected {
+            "Your Kindle stays connected between books.".into()
+        } else {
+            "You can convert first and connect your Kindle later.".into()
         }
     }
 
@@ -692,7 +723,33 @@ impl KindleThing {
                                 },
                                 cx,
                             ))
-                            .child(div().text_xs().text_color(color).child(book.status.label())),
+                            .child({
+                                let status_line = if book.status.active() && !book.message.is_empty()
+                                {
+                                    format!("{} · {}", book.status.label(), book.message)
+                                } else {
+                                    book.status.label().to_owned()
+                                };
+                                div()
+                                    .text_xs()
+                                    .text_color(color)
+                                    .truncate()
+                                    .child(status_line)
+                            }),
+                    )
+                    .when(
+                        book.status.active() && book.status != Status::Inspecting,
+                        |view| {
+                            let pct = (book.progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                            view.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.foreground)
+                                    .flex_shrink_0()
+                                    .child(format!("{pct}%")),
+                            )
+                        },
                     )
                     .when(book.status == Status::Complete, |view| {
                         view.child(icon(I::CircleCheck).text_color(colors.success))
@@ -707,10 +764,11 @@ impl KindleThing {
                     view.child(
                         div()
                             .mt_3()
-                            .h_1()
+                            .h(px(6.))
                             .w_full()
                             .rounded_full()
                             .bg(colors.border)
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .h_full()
