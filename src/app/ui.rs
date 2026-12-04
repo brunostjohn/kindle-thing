@@ -540,7 +540,7 @@ impl KindleThing {
                         )
                         .child(muted(
                             if self.completed_view {
-                                "Readback verified"
+                                "Copied and size-verified"
                             } else {
                                 "Select a book to adjust settings"
                             },

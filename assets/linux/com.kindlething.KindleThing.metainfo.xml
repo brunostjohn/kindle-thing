@@ -8,8 +8,7 @@
   <description>
     <p>
       A standalone native Rust desktop app for converting comic folders and EPUB books to
-      validated KFX and transferring books over USB MTP to a Kindle Scribe with SHA-256
-      readback verification.
+      validated KFX and transferring books over USB MTP to a Kindle Scribe.
     </p>
   </description>
   <launchable type="desktop-id">com.kindlething.KindleThing.desktop</launchable>

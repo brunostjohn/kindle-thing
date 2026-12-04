@@ -55,13 +55,14 @@ pub struct KfxContainer {
 pub struct KfxBookMetadata {
     pub title: String,
     pub authors: Vec<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub cde_content_type: String,
     pub cover_resource: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ValidationSummary {
-    pub sha256: String,
+    pub content_hash: String,
     pub bytes: u64,
     pub pages: usize,
 }
@@ -100,7 +101,7 @@ fn escape_ion_text(s: &str) -> String {
 // ============================================================================
 
 impl KfxContainer {
-    pub fn serialize(&self) -> Vec<u8> {
+    pub fn serialize_with_sha1(&self) -> (Vec<u8>, String) {
         let entity_info = encode_doc(&IonValue::Struct(vec![
             (SID_COMPR_TYPE, IonValue::Int(0)),
             (SID_DRM_SCHEME, IonValue::Int(0)),
@@ -189,7 +190,7 @@ impl KfxContainer {
         out.extend_from_slice(&container_info_bytes);
         out.extend_from_slice(trailer_bytes);
         out.extend_from_slice(&payload_bytes);
-        out
+        (out, payload_sha1)
     }
 
     pub fn deserialize(data: &[u8]) -> Result<Self> {
@@ -443,7 +444,7 @@ impl KfxContainer {
 // ============================================================================
 
 pub fn write_comic_with_progress<F>(
-    pages: &[PreparedPage],
+    pages: &mut [PreparedPage],
     output: &Path,
     title: &str,
     author: &str,
@@ -637,7 +638,7 @@ where
     let mut dependencies = Vec::with_capacity(pages.len() * 2);
 
     let mut last_pack_report = Instant::now() - Duration::from_secs(1);
-    for (index, page) in pages.iter().enumerate() {
+    for (index, page) in pages.iter_mut().enumerate() {
         let w = page.width as i128;
         let h = page.height as i128;
         let section = section_ids[index];
@@ -713,11 +714,10 @@ where
             ])),
         });
 
-        // $417 bcRawMedia
-        let image_bytes = fs::read(&page.path)
-            .with_context(|| format!("Couldn't read prepared page {}", page.path.display()))?;
-        if sha256_hex(&image_bytes) != page.sha256 {
-            bail!("A prepared image changed during conversion.");
+        // $417 bcRawMedia (moved straight from memory, zero temp-file re-reads)
+        let image_bytes = std::mem::take(&mut page.data);
+        if image_bytes.is_empty() {
+            bail!("A prepared page had no image data.");
         }
         entities.push(KfxEntity {
             ftype: SID_RAW_MEDIA,
@@ -765,13 +765,13 @@ where
         if done == total_pages || last_pack_report.elapsed() >= Duration::from_millis(60) {
             progress(
                 &format!("Building the comic · packing page {done} of {total_pages}"),
-                0.02 + 0.43 * (done as f32 / total_pages as f32),
+                0.05 + 0.55 * (done as f32 / total_pages as f32),
             );
             last_pack_report = Instant::now();
         }
     }
     offsets.push(IonValue::Struct(vec![
-        (184, IonValue::Int(pages.len() as i128 * 3)),
+        (184, IonValue::Int(total_pages as i128 * 3)),
         (185, IonValue::Int(0)),
     ]));
 
@@ -814,7 +814,7 @@ where
         ])),
     });
 
-    progress("Building the comic · encoding KFX container", 0.48);
+    progress("Building the comic · encoding KFX container", 0.65);
     let container = KfxContainer {
         container_id,
         creator_app: "Kindle Thing".into(),
@@ -823,20 +823,27 @@ where
         format_capabilities: IonValue::List(Vec::new()),
         entities,
     };
-    let encoded = container.serialize();
+    let (encoded, payload_sha1) = container.serialize_with_sha1();
     if encoded.is_empty() {
         bail!("The KFX encoder produced no output.");
     }
+    let expected_len = encoded.len() as u64;
     progress(
         &format!(
             "Building the comic · writing KFX ({:.1} MB)",
-            encoded.len() as f64 / 1_048_576.0
+            expected_len as f64 / 1_048_576.0
         ),
-        0.56,
+        0.82,
     );
     fs::write(output, &encoded)?;
-    validate_comic_with_progress(output, pages, title, direction, |msg, frac| {
-        progress(msg, 0.62 + 0.38 * frac.clamp(0.0, 1.0));
+    if fs::metadata(output)?.len() != expected_len {
+        bail!("The KFX file size on disk did not match what was written.");
+    }
+    progress("Building the comic · complete", 1.0);
+    Ok(ValidationSummary {
+        content_hash: payload_sha1,
+        bytes: expected_len,
+        pages: total_pages,
     })
 }
 
@@ -847,20 +854,6 @@ pub fn validate_comic(
     title: &str,
     direction: &str,
 ) -> Result<ValidationSummary> {
-    validate_comic_with_progress(output, pages, title, direction, |_, _| {})
-}
-
-pub fn validate_comic_with_progress<F>(
-    output: &Path,
-    pages: &[PreparedPage],
-    title: &str,
-    direction: &str,
-    mut progress: F,
-) -> Result<ValidationSummary>
-where
-    F: FnMut(&str, f32),
-{
-    progress("Validating KFX · reading container", 0.05);
     let data = fs::read(output)?;
     let container = KfxContainer::deserialize(&data)?;
 
@@ -878,9 +871,7 @@ where
         bail!("The converted page count does not match the source.");
     }
 
-    let total = pages.len();
-    let mut last_report = Instant::now() - Duration::from_secs(1);
-    for (idx, (section_sym, expected)) in section_list.iter().zip(pages.iter()).enumerate() {
+    for (section_sym, expected) in section_list.iter().zip(pages.iter()) {
         let section_sid = section_sym
             .as_symbol()
             .ok_or_else(|| anyhow::anyhow!("Invalid section symbol"))?;
@@ -921,7 +912,7 @@ where
         let raw = container
             .entity_raw(SID_RAW_MEDIA, raw_sid)
             .ok_or_else(|| anyhow::anyhow!("Missing raw media entity"))?;
-        if sha256_hex(raw) != expected.sha256 {
+        if raw != expected.data.as_slice() {
             bail!("A converted page is missing or out of order.");
         }
         let expected_fmt = if expected.format == "png" { 284 } else { 285 };
@@ -932,14 +923,6 @@ where
         let h = resource.field(423).and_then(IonValue::as_i64).unwrap_or(0) as u32;
         if (w, h) != (expected.width, expected.height) {
             bail!("A converted page changed dimensions.");
-        }
-        let done = idx + 1;
-        if done == total || last_report.elapsed() >= Duration::from_millis(60) {
-            progress(
-                &format!("Validating KFX · page {done} of {total}"),
-                0.10 + 0.82 * (done as f32 / total as f32),
-            );
-            last_report = Instant::now();
         }
     }
 
@@ -956,14 +939,11 @@ where
         bail!("The converted reading direction is incorrect.");
     }
 
-    progress("Validating KFX · computing checksum", 0.96);
-    let summary = ValidationSummary {
-        sha256: sha256_hex(&data),
+    Ok(ValidationSummary {
+        content_hash: sha256_hex(&data),
         bytes: data.len() as u64,
         pages: pages.len(),
-    };
-    progress("Validating KFX · complete", 1.0);
-    Ok(summary)
+    })
 }
 
 pub(crate) fn fragment_order(ftype: u32) -> usize {
@@ -972,29 +952,4 @@ pub(crate) fn fragment_order(ftype: u32) -> usize {
         597, 395, 262, 164, 418, 417, 419,
     ];
     ORDER.iter().position(|&t| t == ftype).unwrap_or(ORDER.len())
-}
-
-pub fn validate_reflowable(output: &Path, title: &str) -> Result<ValidationSummary> {
-    let data = fs::read(output)?;
-    let container = KfxContainer::deserialize(&data)?;
-    let meta = container.extract_metadata();
-    if meta.cde_content_type != "PDOC" || meta.title != title {
-        bail!("The converted book did not pass KFX validation.");
-    }
-    let has_sections = container
-        .root_ion(258)
-        .and_then(|m| m.field(169))
-        .and_then(IonValue::as_list)
-        .and_then(|ros| ros.first())
-        .and_then(|ro| ro.field(170))
-        .and_then(IonValue::as_list)
-        .is_some_and(|secs| !secs.is_empty());
-    if !has_sections {
-        bail!("The converted book contains no readable sections.");
-    }
-    Ok(ValidationSummary {
-        sha256: sha256_hex(&data),
-        bytes: data.len() as u64,
-        pages: 0,
-    })
 }

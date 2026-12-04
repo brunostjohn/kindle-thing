@@ -84,30 +84,30 @@ The default data directory follows your OS convention via `directories::ProjectD
 - **Linux:** `~/.local/share/kindlething` (or `$XDG_DATA_HOME/kindlething`)
 - **Windows:** `%LOCALAPPDATA%\kindlething\KindleThing\data`
 
-It contains `queue.json`, `appearance.json`, `engine.log`, and a `books/<id>/` directory per import, including `book.kfx` (or native `.azw3`/`.mobi`), a source/conversion manifest, prepared pages, and the verified transfer receipt. Converted files remain available after restarting. The **Output folder** button opens this location.
+It contains `queue.json`, `appearance.json`, `engine.log`, and a `books/<id>/` directory per import, including `book.kfx` (or native `.azw3`/`.mobi`), a cover thumbnail, a conversion manifest, and the transfer receipt. Converted files remain available after restarting. The **Output folder** button opens this location.
 
 ## Transfer and recovery
 
-Copies go into `documents/Kindle Thing/` on the device over pure-Rust USB MTP (`mtp-rs` / `nusb`). Filenames include a content hash. Every transfer is read back over USB and verified against the local SHA-256 and byte length. An identical existing copy is checked and reused. Different existing files are never overwritten.
+Copies go into `documents/Kindle Thing/` on the device over pure-Rust USB MTP (`mtp-rs` via WPD on Windows and `nusb` on macOS/Linux). Filenames include a content hash derived from the KFX payload. After upload, the file's presence and exact byte length are verified over MTP. An existing file matching both name and byte length is reused; a different-sized file is never overwritten.
 
-A disconnected device or failed readback leaves the book incomplete and clears the stale connection so it can be retried. If a corrupt file already occupies the exact destination name, copying stops rather than replacing it; remove that specific failed copy using your normal Kindle file manager before retrying. Previously verified copies and unrelated books are left alone.
+A disconnected device or size mismatch leaves the book incomplete and clears the stale connection so it can be retried. If a partial or conflicting file already occupies the exact destination name, copying stops rather than replacing it; remove that specific file using your normal Kindle file manager before retrying. Previously verified copies and unrelated books are left alone.
 
-Interrupted queue items become **Needs attention** after restart. Unreadable queue data is preserved in a backup before a fresh queue is started. One app instance owns a queue at a time. Source changes and damaged cached output invalidate the conversion cache.
+Interrupted queue items become **Needs attention** after restart. Unreadable queue data is preserved in a backup before a fresh queue is started. One app instance owns a queue at a time. Source metadata changes (`path`, `size`, `mtime`) and damaged cached output invalidate the conversion cache automatically.
 
 ## Implementation and verification
 
 Everything runs in-process in pure Rust:
 
-- `src/app*` — GPUI window, metadata editing, queue, batch controls, and theme persistence
+- `src/app*` — GPUI window, metadata editing, queue, batch controls, live progress, and theme persistence
 - `src/platform.rs` — cross-platform file-manager reveal/open, Windows verbatim path cleanup, portable atomic file replacement, and OS keybindings/USB hints
-- `src/engine/images.rs` — natural ordering, symlink boundary checks, EXIF orientation, tint-aware B&W detection, true-black auto-leveling, adaptive grayscale/color JPEG compression, and PSNR quality guard
+- `src/engine/images.rs` — natural ordering, symlink boundary checks, fast metadata fingerprinting, EXIF orientation, tint-aware B&W detection, true-black auto-leveling, parallel adaptive grayscale/color JPEG compression, and PSNR quality guard
 - `src/engine/ion.rs` — Amazon Ion 1.0 binary encoder/decoder and KFX symbol tables
-- `src/engine/kfx.rs` — KFX (`CONT` v2) container codec and fixed-layout comic KFX writer/validator
+- `src/engine/kfx.rs` — KFX (`CONT` v2) container codec and fixed-layout comic KFX writer
 - `src/engine/epub_kfx.rs` — standalone pure-Rust EPUB 2/3 → reflowable KFX compiler (HTML5/CSS, inline style events, anchors/links, nested lists, native tables, TOC/headings, RTL/Japanese vertical layout, image normalization)
 - `src/engine/books.rs` — EPUB/MOBI/AZW3/KFX metadata & cover inspection, DRM rejection, and manifest caching
-- `src/engine/device.rs` — pure-Rust USB MTP transfer (`mtp-rs` via WPD on Windows and `nusb` on macOS/Linux) with streaming SHA-256 readback verification
+- `src/engine/device.rs` — pure-Rust USB MTP transfer (`mtp-rs` via WPD on Windows and `nusb` on macOS/Linux) with live throughput reporting and MTP size verification
 
-The Rust test suite covers Ion binary encoding/decoding, natural order, hidden files, symlink boundaries, unchanged sources, smart B&W true-black leveling and color-accent/night-scene preservation, exact JPEG retention, both reading directions, page-order rejection, cache reuse/repair, source changes during conversion, failed images, EPUB inspection and standalone reflowable KFX compilation (including nested lists, native tables, mixed `<div>` blocks, emoji offsets, and Japanese RTL), MOBI inspection/DRM rejection, duplicate transfers, overwrite prevention, corrupt readback, and session cleanup.
+The Rust test suite covers Ion binary encoding/decoding, natural order, hidden files, symlink boundaries, unchanged sources, smart B&W true-black leveling and color-accent/night-scene preservation, exact JPEG retention, both reading directions, page-order rejection, cache reuse/repair, source changes during conversion, failed images, EPUB inspection and standalone reflowable KFX compilation (including nested lists, native tables, mixed `<div>` blocks, emoji offsets, and Japanese RTL), MOBI inspection/DRM rejection, monotonic progress reporting, duplicate transfers, overwrite prevention, remote size mismatch handling, and session cleanup.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the implementation boundaries.
 

@@ -145,11 +145,11 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Value>, events: Sender<Val
                         let mut emit_convert = move |stage: &str, message: &str, fraction: f32| {
                             let (out_stage, out_msg, scaled) = if will_copy {
                                 if stage == "ready"
-                                    && message.starts_with("Using already verified")
+                                    && message.starts_with("Using already converted")
                                 {
-                                    ("copying", "Using verified conversion · preparing copy…", 0.03)
+                                    ("copying", "Using converted book · preparing copy…", 0.03)
                                 } else {
-                                    (stage, message, 0.58 * fraction.clamp(0.0, 1.0))
+                                    (stage, message, 0.70 * fraction.clamp(0.0, 1.0))
                                 }
                             } else {
                                 (stage, message, fraction.clamp(0.0, 1.0))
@@ -177,7 +177,7 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Value>, events: Sender<Val
                     emit(&events, converted_evt);
 
                     if will_copy {
-                        let copy_start = if result.cached { 0.03 } else { 0.58 };
+                        let copy_start = if result.cached { 0.03 } else { 0.70 };
                         let mut copy_last = copy_start;
                         if !device.info().connected {
                             emit(
@@ -293,8 +293,8 @@ mod tests {
     use super::*;
     use crate::engine::{
         books::{ConvertJob, convert, inspect_source},
-        device::{DeviceSession, KindleDevice, file_digest},
-        images::{image_paths, prepare_pages, sha256_hex},
+        device::{DeviceSession, KindleDevice},
+        images::{image_paths, prepare_pages},
         kfx::validate_comic,
     };
     use std::{
@@ -365,7 +365,7 @@ mod tests {
         let paths = image_paths(&comic).unwrap();
         let before: Vec<Vec<u8>> = paths.iter().map(|p| fs::read(p).unwrap()).collect();
 
-        let pages = prepare_pages(&paths, &root.join("pages"), true, |_, _| {}).unwrap();
+        let pages = prepare_pages(&paths, true, |_, _| {}).unwrap();
         let dims: Vec<(u32, u32)> = pages.iter().map(|p| (p.width, p.height)).collect();
         assert_eq!(dims, vec![(1200, 1600), (1200, 1600), (2400, 1600)]);
         assert!(pages[0].color);
@@ -377,7 +377,7 @@ mod tests {
         assert_eq!(before, after);
         for page in &pages {
             assert!(page.psnr >= 33.0, "psnr was {}", page.psnr);
-            let img = image::open(&page.path).unwrap();
+            let img = image::load_from_memory(&page.data).unwrap();
             assert_eq!((img.width(), img.height()), (page.width, page.height));
         }
         let _ = fs::remove_dir_all(root);
@@ -388,9 +388,12 @@ mod tests {
         let root = temp_dir("exact");
         let comic = root.join("comic");
         copy_dir(&fixtures_dir().join("comic-pages"), &comic);
-        let pages = prepare_pages(&image_paths(&comic).unwrap(), &root.join("pages"), false, |_, _| {})
-            .unwrap();
-        assert!(pages.iter().all(|p| p.sha256 == p.source_sha256));
+        let paths = image_paths(&comic).unwrap();
+        let originals: Vec<Vec<u8>> = paths.iter().map(|p| fs::read(p).unwrap()).collect();
+        let pages = prepare_pages(&paths, false, |_, _| {}).unwrap();
+        for (page, orig) in pages.iter().zip(originals.iter()) {
+            assert_eq!(&page.data, orig);
+        }
         let _ = fs::remove_dir_all(root);
     }
 
@@ -411,9 +414,7 @@ mod tests {
                 compress: true,
             };
             let res = convert(&job, &root.join("output"), |_, _, _| {}).unwrap();
-            let verify_pages =
-                prepare_pages(&image_paths(&comic).unwrap(), &root.join("verify"), true, |_, _| {})
-                    .unwrap();
+            let verify_pages = prepare_pages(&image_paths(&comic).unwrap(), true, |_, _| {}).unwrap();
             assert!(
                 validate_comic(Path::new(&res.output), &verify_pages, &job.title, direction).is_ok()
             );
@@ -453,13 +454,16 @@ mod tests {
         let mtime = fs::metadata(&output).unwrap().modified().unwrap();
         let second = convert(&job, &out_dir, |_, _, _| {}).unwrap();
         assert_eq!(second.sha256, first.sha256);
+        assert!(second.cached);
         assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), mtime);
 
         // Corrupt output -> automatically rebuilt
         fs::write(&output, b"corrupted").unwrap();
         let repaired = convert(&job, &out_dir, |_, _, _| {}).unwrap();
         assert!(repaired.validated);
-        assert_eq!(sha256_hex(&fs::read(&output).unwrap()), repaired.sha256);
+        assert!(!repaired.cached);
+        assert_eq!(fs::metadata(&output).unwrap().len(), repaired.bytes);
+        assert_eq!(repaired.sha256, first.sha256);
 
         // Damaged manifest -> automatically rebuilt
         fs::write(out_dir.join("manifest.json"), "{broken").unwrap();
@@ -947,7 +951,8 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         };
         let res = convert(&job, &root.join("out"), |_, _, _| {}).unwrap();
         assert!(res.output.ends_with("book.mobi"));
-        assert_eq!(res.sha256, sha256_hex(&pdb));
+        assert_eq!(res.bytes, pdb.len() as u64);
+        assert_eq!(fs::read(&res.output).unwrap(), pdb);
 
         // Verify DRM-encrypted MOBI is rejected
         pdb[86 + 12..86 + 14].copy_from_slice(&2u16.to_be_bytes());
@@ -1002,26 +1007,17 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             st.files.insert(filename.to_owned(), (h, data));
             Ok(h)
         }
-        fn read_file_digest(
-            &mut self,
-            handle: u64,
-            expected_size: u64,
-            on_progress: &mut (dyn FnMut(u64, u64) + Send),
-        ) -> Result<(String, u64)> {
+        fn get_file_size(&mut self, handle: u64) -> Result<u64> {
             let st = self.state.lock().unwrap();
             if st.corrupt_read {
-                let bad = b"corrupt";
-                return Ok((sha256_hex(bad), bad.len() as u64));
+                return Ok(7);
             }
             let (_, data) = st
                 .files
                 .values()
                 .find(|(h, _)| *h == handle)
                 .ok_or_else(|| anyhow::anyhow!("missing remote handle"))?;
-            let total = expected_size.max(data.len() as u64);
-            on_progress(total / 2, total.max(1));
-            on_progress(total, total.max(1));
-            Ok((sha256_hex(data), data.len() as u64))
+            Ok(data.len() as u64)
         }
         fn close(&mut self) -> Result<()> {
             let mut st = self.state.lock().unwrap();
@@ -1037,8 +1033,10 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
     fn mtp_copy_deduplicates_refuses_overwrite_and_recovers_on_error() {
         let root = temp_dir("mtp");
         let path = root.join("book.kfx");
-        fs::write(&path, b"an original generated test payload").unwrap();
-        let (checksum, size) = file_digest(&path).unwrap();
+        let payload = b"an original generated test payload";
+        fs::write(&path, payload).unwrap();
+        let content_hash = "0123456789abcdef0123456789abcdef01234567";
+        let size = payload.len() as u64;
 
         // 1. Session reuse + deduplication + monotonic streaming progress
         let state = Arc::new(Mutex::new(FakeState::default()));
@@ -1050,18 +1048,18 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         );
         let mut copy_updates: Vec<(String, String, f32)> = Vec::new();
         assert!(
-            dev.copy(&path, &checksum, size, "A test book", |stage, msg, p| {
+            dev.copy(&path, content_hash, size, "A test book", |stage, msg, p| {
                 copy_updates.push((stage.to_owned(), msg.to_owned(), p));
             })
             .unwrap()
             .verified
         );
         assert!(
-            copy_updates.len() >= 6,
+            copy_updates.len() >= 5,
             "expected granular copy/verify progress updates, got {copy_updates:?}"
         );
         assert!(copy_updates.iter().any(|(s, m, _)| s == "copying" && m.contains("Copying to Kindle")));
-        assert!(copy_updates.iter().any(|(s, m, _)| s == "verifying" && m.contains("Verifying on Kindle")));
+        assert!(copy_updates.iter().any(|(s, m, _)| s == "verifying" && m.contains("Verifying size")));
         for win in copy_updates.windows(2) {
             assert!(
                 win[1].2 >= win[0].2,
@@ -1071,27 +1069,27 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             );
         }
         assert!((copy_updates.last().unwrap().2 - 1.0).abs() < 1e-5);
-        assert!(dev.copy(&path, &checksum, size, "A test book", |_, _, _| {}).unwrap().verified);
+        assert!(dev.copy(&path, content_hash, size, "A test book", |_, _, _| {}).unwrap().verified);
         assert_eq!(state.lock().unwrap().puts, 1);
         assert_eq!(state.lock().unwrap().closed, 0);
         assert!(dev.is_connected());
 
-        // 2. Existing different file is never overwritten
+        // 2. Existing different-sized file is never overwritten
         {
             let mut st = state.lock().unwrap();
             for (_, (_, data)) in st.files.iter_mut() {
-                *data = b"existing different content".to_vec();
+                *data = b"different".to_vec();
             }
         }
         let err = dev
-            .copy(&path, &checksum, size, "A test book", |_, _, _| {})
+            .copy(&path, content_hash, size, "A test book", |_, _, _| {})
             .unwrap_err()
             .to_string();
         assert!(err.contains("Nothing was overwritten"), "unexpected: {err}");
         assert_eq!(state.lock().unwrap().puts, 1);
         assert!(!dev.is_connected());
 
-        // 3. Bad readback fails and clears connection
+        // 3. Mismatched remote size after upload fails and clears connection
         let state2 = Arc::new(Mutex::new(FakeState {
             corrupt_read: true,
             ..Default::default()
@@ -1103,14 +1101,14 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             "Kindle Scribe",
         );
         let err = dev2
-            .copy(&path, &checksum, size, "A test book", |_, _, _| {})
+            .copy(&path, content_hash, size, "A test book", |_, _, _| {})
             .unwrap_err()
             .to_string();
-        assert!(err.contains("readback did not match"), "unexpected: {err}");
+        assert!(err.contains("file size did not match"), "unexpected: {err}");
         assert!(!dev2.is_connected());
         assert_eq!(state2.lock().unwrap().closed, 1);
 
-        // 4. Local corruption rejected before upload
+        // 4. Local size change rejected before upload
         let state3 = Arc::new(Mutex::new(FakeState::default()));
         let mut dev3 = KindleDevice::with_session(
             Box::new(FakeSession {
@@ -1120,7 +1118,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         );
         fs::write(&path, b"changed locally").unwrap();
         let err = dev3
-            .copy(&path, &checksum, size, "A test book", |_, _, _| {})
+            .copy(&path, content_hash, size, "A test book", |_, _, _| {})
             .unwrap_err()
             .to_string();
         assert!(err.contains("converted file changed"), "unexpected: {err}");
@@ -1163,14 +1161,12 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         .unwrap();
         assert!(!comic_res.cached);
         assert!(
-            comic_events.len() >= 10,
+            comic_events.len() >= 8,
             "expected granular comic progress updates, got {comic_events:?}"
         );
-        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Checking original")));
+        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Scanning original")));
         assert!(comic_events.iter().any(|(_, m, _)| m.contains("Preparing page")));
         assert!(comic_events.iter().any(|(_, m, _)| m.contains("Building the comic")));
-        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Validating KFX")));
-        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Verifying originals")));
         for win in comic_events.windows(2) {
             assert!(
                 win[1].2 >= win[0].2,
@@ -1185,7 +1181,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         let cached_res = convert(&comic_job, &root.join("comic-out"), |_, _, _| {}).unwrap();
         assert!(cached_res.cached);
 
-        // 2. EPUB conversion emits granular monotonic progress across chapters & validation up to 1.0
+        // 2. EPUB conversion emits granular monotonic progress across chapters up to 1.0
         let epub_job = ConvertJob {
             id: Uuid::new_v4().to_string(),
             source: fixtures_dir().join("ordinary-book.epub"),
@@ -1200,12 +1196,11 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         })
         .unwrap();
         assert!(
-            epub_events.len() >= 8,
+            epub_events.len() >= 6,
             "expected granular epub progress updates, got {epub_events:?}"
         );
         assert!(epub_events.iter().any(|(_, m, _)| m.contains("Converting chapter")));
         assert!(epub_events.iter().any(|(_, m, _)| m.contains("Assembling reflowable KFX")));
-        assert!(epub_events.iter().any(|(_, m, _)| m.contains("Validating KFX")));
         for win in epub_events.windows(2) {
             assert!(
                 win[1].2 >= win[0].2,

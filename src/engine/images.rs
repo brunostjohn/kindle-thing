@@ -15,35 +15,30 @@ use std::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
     },
-    time::{Duration, Instant},
+    time::UNIX_EPOCH,
 };
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 
-fn default_jpg_format() -> String {
-    "jpg".into()
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OriginalRecord {
     pub path: String,
-    pub sha256: String,
     pub bytes: u64,
+    #[serde(default)]
+    pub mtime_nanos: u128,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct PreparedPage {
-    pub path: PathBuf,
-    pub source: PathBuf,
-    pub source_sha256: String,
-    pub sha256: String,
+    pub data: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub source_bytes: u64,
     pub bytes: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub color: bool,
-    #[serde(default = "default_jpg_format")]
     pub format: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub psnr: f64,
 }
 
@@ -192,51 +187,41 @@ pub struct PrepareStats {
     pub output_bytes: u64,
 }
 
-pub fn source_digest_with_progress<F>(
+/// Fast metadata-only source fingerprint using `(relative_path, size, mtime)`.
+/// Avoids reading entire comic folders off disk just to check cache validity.
+pub fn source_fingerprint(
     paths: &[PathBuf],
     root: &Path,
     settings_json: &str,
-    mut on_progress: F,
-) -> Result<(String, Vec<OriginalRecord>)>
-where
-    F: FnMut(usize, usize),
-{
+) -> Result<(String, Vec<OriginalRecord>)> {
     let mut hasher = Sha256::new();
     hasher.update(settings_json.as_bytes());
-    let total = paths.len();
-    let mut entries = Vec::with_capacity(total);
-    let mut last_report = Instant::now() - Duration::from_secs(1);
+    let mut entries = Vec::with_capacity(paths.len());
 
-    for (idx, path) in paths.iter().enumerate() {
-        let data = fs::read(path)
-            .with_context(|| format!("Couldn't read source file {}", path.display()))?;
+    for path in paths {
+        let meta = fs::metadata(path)
+            .with_context(|| format!("Couldn't stat source file {}", path.display()))?;
         let rel = crate::platform::normalize_rel_path(path.strip_prefix(root).unwrap_or(path));
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let record = OriginalRecord {
             path: rel,
-            sha256: sha256_hex(&data),
-            bytes: data.len() as u64,
+            bytes: meta.len(),
+            mtime_nanos,
         };
         let encoded = serde_json::to_string(&record)?;
         hasher.update(encoded.as_bytes());
         entries.push(record);
-
-        let done = idx + 1;
-        if done == 1 || done == total || last_report.elapsed() >= Duration::from_millis(60) {
-            on_progress(done, total);
-            last_report = Instant::now();
-        }
     }
     Ok((hex::encode(hasher.finalize()), entries))
 }
 
-fn prepare_single_page(
-    index: usize,
-    path: &Path,
-    folder: &Path,
-    compress: bool,
-) -> Result<PreparedPage> {
+fn prepare_single_page(index: usize, path: &Path, compress: bool) -> Result<PreparedPage> {
     let original = fs::read(path).with_context(|| format!("Couldn't read {}", path.display()))?;
-    let source_sha256 = sha256_hex(&original);
 
     let reader = ImageReader::new(Cursor::new(&original))
         .with_guessed_format()
@@ -297,18 +282,13 @@ fn prepare_single_page(
         (candidate, score, !bw)
     };
 
-    let output = folder.join(format!("{:05}.jpg", index + 1));
-    fs::write(&output, &final_bytes)?;
-    let sha256 = sha256_hex(&final_bytes);
+    let out_len = final_bytes.len() as u64;
     Ok(PreparedPage {
-        path: output,
-        source: path.to_path_buf(),
-        source_sha256,
-        sha256,
+        data: final_bytes,
         width,
         height,
         source_bytes: original.len() as u64,
-        bytes: final_bytes.len() as u64,
+        bytes: out_len,
         color: is_color,
         format: "jpg".into(),
         psnr,
@@ -317,14 +297,12 @@ fn prepare_single_page(
 
 pub fn prepare_pages_detailed<F>(
     paths: &[PathBuf],
-    folder: &Path,
     compress: bool,
     progress: F,
 ) -> Result<Vec<PreparedPage>>
 where
     F: FnMut(PrepareStats) + Send,
 {
-    fs::create_dir_all(folder)?;
     let total = paths.len();
     if total == 0 {
         return Ok(Vec::new());
@@ -342,7 +320,7 @@ where
         let mut src_acc = 0u64;
         let mut out_acc = 0u64;
         for (index, path) in paths.iter().enumerate() {
-            let page = prepare_single_page(index, path, folder, compress)?;
+            let page = prepare_single_page(index, path, compress)?;
             src_acc += page.source_bytes;
             out_acc += page.bytes;
             pages.push(page);
@@ -372,7 +350,7 @@ where
                 if idx >= total {
                     break;
                 }
-                match prepare_single_page(idx, &paths[idx], folder, compress) {
+                match prepare_single_page(idx, &paths[idx], compress) {
                     Ok(page) => {
                         let src_b = page.source_bytes;
                         let out_b = page.bytes;
@@ -422,14 +400,13 @@ where
 #[cfg(test)]
 pub fn prepare_pages<F>(
     paths: &[PathBuf],
-    folder: &Path,
     compress: bool,
     mut progress: F,
 ) -> Result<Vec<PreparedPage>>
 where
     F: FnMut(usize, usize) + Send,
 {
-    prepare_pages_detailed(paths, folder, compress, move |stats| {
+    prepare_pages_detailed(paths, compress, move |stats| {
         progress(stats.done, stats.total);
     })
 }

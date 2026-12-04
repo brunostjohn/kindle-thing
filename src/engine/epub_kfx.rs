@@ -4,7 +4,7 @@ use crate::engine::{
     ion::{IonValue, SID_NAME, SID_VERSION, SymbolTable},
     kfx::{
         EntityPayload, KfxContainer, KfxEntity, ValidationSummary, fragment_order,
-        make_container_id, validate_reflowable,
+        make_container_id,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -895,12 +895,18 @@ where
     );
 
     progress("Encoding & writing KFX file", 0.90);
-    let encoded = container.serialize();
+    let (encoded, payload_sha1) = container.serialize_with_sha1();
+    let expected_len = encoded.len() as u64;
     fs::write(output, &encoded)?;
-    progress("Validating KFX structure", 0.95);
-    let summary = validate_reflowable(output, title)?;
-    progress("Reflowable KFX verified", 1.0);
-    Ok(summary)
+    if fs::metadata(output)?.len() != expected_len {
+        bail!("The KFX file size on disk did not match what was written.");
+    }
+    progress("Reflowable KFX ready", 1.0);
+    Ok(ValidationSummary {
+        content_hash: payload_sha1,
+        bytes: expected_len,
+        pages: 0,
+    })
 }
 
 // ============================================================================

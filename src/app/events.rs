@@ -73,9 +73,9 @@ impl KindleThing {
                     };
                     book.progress = 1.0;
                     book.message = if event["copied"] == true {
-                        "SHA-256 readback verified"
+                        "Copied and verified on Kindle"
                     } else {
-                        "Converted and checked. Connect your Kindle to copy."
+                        "Converted and ready. Connect your Kindle to copy."
                     }
                     .into();
                 }

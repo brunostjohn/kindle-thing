@@ -40,7 +40,8 @@ reflowable KFX (`PDOC`) in pure Rust. Native MOBI, AZW3, and KFX files are
 validated and copied directly.
 
 The worker holds one MTP session across a batch. It never overwrites a different
-existing Kindle file. Every copied file is read back and checked by SHA-256.
+existing Kindle file, and verifies each uploaded copy's presence and exact byte
+length over MTP without downloading the file back across USB.
 Conversion is available without a connected device; completed output is retained
 for a later copy. Explicit disconnect releases USB, and the app does not silently
 reconnect after the user asks to eject.

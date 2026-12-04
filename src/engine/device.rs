@@ -1,12 +1,11 @@
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures::stream;
-use mtp_rs::mtp::{ByteRange, MtpDevice, NewObjectInfo, ObjectHandle, Storage};
+use mtp_rs::mtp::{MtpDevice, NewObjectInfo, ObjectHandle, Storage};
 use nusb::MaybeFuture as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
+    fs::{self, File},
     io::Read,
     ops::ControlFlow,
     path::Path,
@@ -76,12 +75,7 @@ pub trait DeviceSession: Send {
         size: u64,
         on_progress: &mut (dyn FnMut(u64, u64) + Send),
     ) -> Result<u64>;
-    fn read_file_digest(
-        &mut self,
-        handle: u64,
-        expected_size: u64,
-        on_progress: &mut (dyn FnMut(u64, u64) + Send),
-    ) -> Result<(String, u64)>;
+    fn get_file_size(&mut self, handle: u64) -> Result<u64>;
     fn close(&mut self) -> Result<()>;
 }
 
@@ -241,31 +235,10 @@ impl DeviceSession for UsbMtpSession {
         })
     }
 
-    fn read_file_digest(
-        &mut self,
-        handle: u64,
-        expected_size: u64,
-        on_progress: &mut (dyn FnMut(u64, u64) + Send),
-    ) -> Result<(String, u64)> {
-        let mut last_report = Instant::now() - Duration::from_secs(1);
+    fn get_file_size(&mut self, handle: u64) -> Result<u64> {
         smol::block_on(async {
-            let mut download = self
-                .storage
-                .download(ObjectHandle(handle), ByteRange::Full)
-                .await?;
-            let mut hasher = Sha256::new();
-            let mut total = 0u64;
-            while let Some(chunk) = download.next_chunk().await {
-                let bytes = chunk?;
-                hasher.update(&bytes);
-                total += bytes.len() as u64;
-                if total >= expected_size || last_report.elapsed() >= Duration::from_millis(80) {
-                    on_progress(total, expected_size.max(total));
-                    last_report = Instant::now();
-                }
-            }
-            on_progress(total, expected_size.max(total));
-            Ok((hex::encode(hasher.finalize()), total))
+            let info = self.storage.get_object_info(ObjectHandle(handle)).await?;
+            Ok(info.size)
         })
     }
 
@@ -356,7 +329,7 @@ impl KindleDevice {
     fn copy_inner<F>(
         &mut self,
         output: &Path,
-        expected_hash: &str,
+        content_hash: &str,
         expected_size: u64,
         title: &str,
         mut progress: F,
@@ -368,16 +341,10 @@ impl KindleDevice {
             progress("copying", "Connecting to Kindle over USB…", 0.02);
         }
         self.connect()?;
-        progress("copying", "Checking local book checksum…", 0.05);
-        let (local_hash, local_size) = file_digest_with_progress(output, expected_size, |done, total| {
-            let frac = done as f32 / total.max(1) as f32;
-            progress(
-                "copying",
-                &format!("Checking local book checksum ({:.0}%)", frac * 100.0),
-                0.05 + 0.04 * frac,
-            );
-        })?;
-        if local_hash != expected_hash || local_size != expected_size {
+        let local_size = fs::metadata(output)
+            .with_context(|| format!("Couldn't find converted file {}", output.display()))?
+            .len();
+        if local_size != expected_size {
             bail!("The converted file changed. Convert it again before copying.");
         }
 
@@ -385,7 +352,7 @@ impl KindleDevice {
             .session
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Kindle session is not connected."))?;
-        progress("copying", "Checking Kindle Documents folder…", 0.10);
+        progress("copying", "Checking Kindle Documents folder…", 0.05);
         let folder = session.ensure_kindle_thing_folder()?;
         let ext = output
             .extension()
@@ -393,53 +360,41 @@ impl KindleDevice {
             .filter(|e| !e.is_empty())
             .unwrap_or("kfx");
         let slug = sanitize_slug(title);
-        let short_hash = &expected_hash[..expected_hash.len().min(16)];
+        let short_hash = &content_hash[..content_hash.len().min(16)];
         let filename = format!("{slug}-{short_hash}.{ext}");
 
         if let Some(remote_handle) = session.find_file(folder, &filename)? {
-            progress("verifying", "Verifying existing copy on Kindle…", 0.12);
-            let started = Instant::now();
-            let mut cb = |done: u64, total: u64| {
-                let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-                let msg = format_transfer_progress("Verifying existing copy", done, total, started);
-                progress("verifying", &msg, 0.12 + 0.87 * frac);
-            };
-            let (remote_hash, remote_size) =
-                session.read_file_digest(remote_handle, expected_size, &mut cb)?;
-            if remote_hash != expected_hash || remote_size != expected_size {
+            progress("verifying", "Checking existing copy on Kindle…", 0.70);
+            let remote_size = session.get_file_size(remote_handle)?;
+            if remote_size != expected_size {
                 bail!(
                     "A different file already uses this name on the Kindle. Nothing was overwritten."
                 );
             }
         } else {
-            progress("copying", "Copying to Kindle…", 0.12);
+            progress("copying", "Copying to Kindle…", 0.08);
             let upload_started = Instant::now();
             let mut upload_cb = |done: u64, total: u64| {
                 let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
                 let msg = format_transfer_progress("Copying to Kindle", done, total, upload_started);
-                progress("copying", &msg, 0.12 + 0.46 * frac);
+                progress("copying", &msg, 0.08 + 0.88 * frac);
             };
             let remote_handle =
                 session.put_file(folder, &filename, output, expected_size, &mut upload_cb)?;
 
-            progress("verifying", "Reading back from Kindle to verify…", 0.58);
-            let verify_started = Instant::now();
-            let mut verify_cb = |done: u64, total: u64| {
-                let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-                let msg = format_transfer_progress("Verifying on Kindle", done, total, verify_started);
-                progress("verifying", &msg, 0.58 + 0.41 * frac);
-            };
-            let (remote_hash, remote_size) =
-                session.read_file_digest(remote_handle, expected_size, &mut verify_cb)?;
-            if remote_hash != expected_hash || remote_size != expected_size {
-                bail!("The Kindle readback did not match. The book has not been marked complete.");
+            progress("verifying", "Verifying size on Kindle…", 0.97);
+            let remote_size = session.get_file_size(remote_handle)?;
+            if remote_size != expected_size {
+                bail!(
+                    "The Kindle file size did not match ({remote_size} vs {expected_size} bytes). The book has not been marked complete."
+                );
             }
         }
 
-        progress("verifying", "SHA-256 readback verified", 1.0);
+        progress("verifying", "Copied and verified on Kindle", 1.0);
         Ok(TransferReceipt {
             path: vec!["documents".into(), REMOTE_SUBFOLDER.into(), filename],
-            sha256: expected_hash.to_owned(),
+            sha256: content_hash.to_owned(),
             bytes: expected_size,
             verified: true,
         })
@@ -469,44 +424,6 @@ fn format_transfer_progress(verb: &str, done: u64, total: u64, started: Instant)
     } else {
         format!("{verb} · {bytes_text}")
     }
-}
-
-#[cfg(test)]
-pub fn file_digest(path: &Path) -> Result<(String, u64)> {
-    file_digest_with_progress(path, 0, |_, _| {})
-}
-
-fn file_digest_with_progress<F>(
-    path: &Path,
-    expected_size: u64,
-    mut on_progress: F,
-) -> Result<(String, u64)>
-where
-    F: FnMut(u64, u64),
-{
-    let mut file = File::open(path)?;
-    let total_expected = if expected_size > 0 {
-        expected_size
-    } else {
-        file.metadata().map(|m| m.len()).unwrap_or(0)
-    };
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    let mut last_report = Instant::now();
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-        if total_expected >= 8 * 1024 * 1024 && last_report.elapsed() >= Duration::from_millis(80) {
-            on_progress(total.min(total_expected), total_expected);
-            last_report = Instant::now();
-        }
-    }
-    Ok((hex::encode(hasher.finalize()), total))
 }
 
 fn sanitize_slug(title: &str) -> String {
