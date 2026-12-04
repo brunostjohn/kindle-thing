@@ -12,7 +12,6 @@ impl KindleThing {
         match kind {
             "hello" => {
                 self.engine_ready = event["kfx"].as_bool().unwrap_or(true);
-                self.previewer_ready = event["previewer"].as_bool().unwrap_or(false);
             }
             "device" => {
                 self.connected = event["connected"].as_bool().unwrap_or(false);

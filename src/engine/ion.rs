@@ -107,13 +107,6 @@ impl IonValue {
         }
     }
 
-    pub fn as_struct_mut(&mut self) -> Option<&mut Vec<(u32, IonValue)>> {
-        match self {
-            Self::Struct(fields) => Some(fields),
-            _ => None,
-        }
-    }
-
     pub fn as_list(&self) -> Option<&[IonValue]> {
         match self {
             Self::List(items) => Some(items),
@@ -126,29 +119,6 @@ impl IonValue {
             .iter()
             .find(|(k, _)| *k == sid)
             .map(|(_, v)| v)
-    }
-
-    pub fn field_mut(&mut self, sid: u32) -> Option<&mut IonValue> {
-        self.as_struct_mut()?
-            .iter_mut()
-            .find(|(k, _)| *k == sid)
-            .map(|(_, v)| v)
-    }
-
-    pub fn set_field(&mut self, sid: u32, value: IonValue) {
-        if let Some(fields) = self.as_struct_mut() {
-            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| *k == sid) {
-                *slot = value;
-            } else {
-                fields.push((sid, value));
-            }
-        }
-    }
-
-    pub fn remove_field(&mut self, sid: u32) -> Option<IonValue> {
-        let fields = self.as_struct_mut()?;
-        let idx = fields.iter().position(|(k, _)| *k == sid)?;
-        Some(fields.remove(idx).1)
     }
 }
 
@@ -194,11 +164,6 @@ impl SymbolTable {
             .iter()
             .position(|s| s == name)
             .map(|idx| self.local_start() + idx as u32)
-    }
-
-    pub fn local_name(&self, sid: u32) -> Option<&str> {
-        let idx = sid.checked_sub(self.local_start())? as usize;
-        self.local_symbols.get(idx).map(String::as_str)
     }
 
     /// Encode as a KFX `$ion_symbol_table` annotated Ion binary document.

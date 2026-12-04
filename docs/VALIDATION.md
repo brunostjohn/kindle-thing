@@ -59,3 +59,15 @@ There is no configured CI for this standalone local project.
 - Cross-checked both pure-Rust comic KFX and pure-Rust EPUB KFX outputs against the independent `YJ_Book.decode_book()` reference decoder: zero structural errors, verified metadata (`title`, `author`, `PDOC`), reading order, and embedded covers.
 - `./scripts/bundle.sh`: release build, `codesign --verify --deep --strict`, `otool -L` (only macOS system frameworks, zero third-party dylibs), and `--remap-path-prefix` check (zero local home-path strings in release binary) all passed.
 - Real-hardware MTP transfer against a plugged-in Kindle Scribe remains to be exercised on device.
+
+## Pure-Rust EPUB→KFX compiler & smart true-black B&W comics — 2026-12-04
+
+- Added standalone pure-Rust EPUB 2/3 → reflowable KFX compiler (`src/engine/epub_kfx.rs`) and removed all Kindle Previewer CLI / KPF SQLite (`rusqlite`) / `png` code and dependencies.
+- Upgraded comic image preparation (`src/engine/images.rs`) with paper-tint-aware B&W detection, gentle true-black (`#000000`) / pure-white (`#FFFFFF`) auto-leveling with dark-scene protection, and adaptive grayscale JPEG compression (`58..=84`, PSNR ≥ 34.5 dB, opaque `$285` format) while preserving color artwork and small color SFX accents in full RGB.
+- Cross-checked 4 adversarial stress-test EPUBs (EPUB 3 complex novel with CSS/unicode/inline spans/footnotes/links/lists/HR/PNG/GIF/WebP, EPUB 2 legacy with NCX/SVG cover/native table/`<pre>`, Japanese RTL vertical with BOM/emoji offsets/nested `<ul>`/table/empty anchor/missing `<img>`, and messy mixed bare-text + `<p>` inside `<div>`) against official Amazon Kindle Previewer 3 (`YJ_Book` deep diff):
+  - `0` structural `reported_errors` and `0` `YJ_Book` warnings across all 4 EPUBs and an 8-page mixed-chaos stress-test comic.
+  - Exact 100% parity on metadata, sections, headings, TOC, links, anchors, nested list counts, native `$278` table AST, `$142` style-event `(offset, len, style, link)` tuples (including 4-byte emoji scalar offsets and full-block inline style promotion), Japanese vertical-RL `$538`/`$585` markers, and opaque `$285` image normalization.
+  - Note: random container/asset IDs (`CR!...`), random book GUIDs, generated internal symbol names, and image encoder quantizer bytes naturally differ even across consecutive official Kindle Previewer runs; structural and semantic output matches official KFX.
+- `cargo test --locked`: 20/20 Rust tests passed with 0 compiler warnings.
+- `./scripts/bundle.sh`: release build, `codesign --verify --deep --strict`, `otool -L` (macOS system frameworks only), and `strings` home-path check all passed.
+- Real-hardware USB MTP transfer and on-device Kindle Scribe rendering remain to be tested with a physical cable.

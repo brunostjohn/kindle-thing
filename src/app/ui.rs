@@ -431,25 +431,12 @@ impl KindleThing {
                     } else {
                         I::CircleAlert
                     }))
-                    .child(if self.engine_ready && self.previewer_ready {
-                        "All formats ready"
-                    } else if self.engine_ready {
-                        "Comics ready · Previewer optional"
+                    .child(if self.engine_ready {
+                        "Standalone engine ready"
                     } else {
                         "Starting engine"
                     }),
             )
-            .when(self.engine_ready && !self.previewer_ready, |view| {
-                view.child(
-                    Button::new("setup-help")
-                        .ghost()
-                        .small()
-                        .label("Get Kindle Previewer")
-                        .on_click(|_, _, cx| {
-                            cx.open_url("https://www.amazon.com/Kindle-Previewer/b?node=21381691011")
-                        }),
-                )
-            })
             .into_any_element()
     }
 

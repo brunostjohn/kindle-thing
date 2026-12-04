@@ -13,9 +13,9 @@ Open **`dist/Kindle Thing.app`**. The app runs locally; book contents are not up
 
 Each selected comic folder becomes one book. Nested folders are included in natural filename order (`1`, `2`, `10`); the first image is the cover. Put the cover first, and use sortable chapter/page names. This app does not infer volume boundaries or fetch missing chapters and covers. JPG, JPEG, PNG and WebP are supported; extract archives before importing.
 
-Smart compression keeps color pages in color, preserves dimensions and double-page spreads, and never enlarges an already smaller ordinary JPEG. Turn it off to retain original JPEG bytes when no orientation correction is needed. PNG/WebP and rotated images are normalized to JPEG. Compression is lossy and has a quality guard; it does not crop, resize, split spreads, or apply gamma changes.
+Smart compression detects B&W pages even with mild paper tint, gently levels washed-out ink to true `#000000` black and off-white paper to `#FFFFFF` white (skipping dark/moody scenes), and encodes them as compact 1-channel opaque grayscale JPEGs with adaptive quality (PSNR ≥ 34.5 dB). Pages with color artwork or small color accents (such as colored SFX) stay full RGB color. Dimensions and double-page spreads are preserved, and already-smaller clean JPEGs are never enlarged. Turn compression off to retain original JPEG bytes when no orientation correction is needed. PNG/WebP and rotated images are normalized to opaque JPEG.
 
-Ordinary EPUB books are converted to reflowable KFX with their metadata and covers (requires Amazon Kindle Previewer). MOBI, AZW3, and KFX files are validated and copied natively with no external software. DRM-protected books are not supported.
+Ordinary EPUB books are compiled locally to reflowable KFX in pure Rust (supporting EPUB 2 & 3, metadata, covers, CSS styles, headings, inline formatting, links, anchors, nested lists, native tables, RTL/Japanese vertical text, and images) with zero external software. MOBI, AZW3, and KFX files are validated and copied natively. DRM-protected books are not supported.
 
 Your source files are read-only. The Kindle connection stays open across the batch. **Stop after this book** finishes the current conversion/copy safely and leaves the rest queued. Closing during work also waits for the current book. Removing an item from the list does not delete its source, generated output, or Kindle copy.
 
@@ -23,8 +23,7 @@ The app follows macOS appearance by default. Use **View → Appearance → Light
 
 ## Requirements
 
-- **Comics, MOBI/AZW3/KFX, and Kindle USB MTP transfer:** **No external software required.** Everything runs standalone in pure Rust (no Python, no Calibre, no plugins).
-- **EPUB → reflowable KFX conversion (optional):** [Amazon Kindle Previewer](https://www.amazon.com/Kindle-Previewer/b?node=21381691011) (Kindle Previewer 3 or 4). On Apple Silicon Macs, Kindle Previewer 3 requires Rosetta 2.
+- **No external software required.** Comics, EPUB → reflowable KFX, MOBI/AZW3/KFX, and Kindle USB MTP transfers all run 100% standalone in pure Rust (no Python, no Calibre, no Kindle Previewer, no plugins).
 
 Close Calibre or other MTP file managers before connecting the Scribe so the USB MTP session isn't locked.
 
@@ -48,7 +47,6 @@ cargo run -- /path/to/comic-folder /path/to/book.epub
 
 Environment overrides:
 
-- `KINDLE_THING_PREVIEWER`: full path to Kindle Previewer `.app` or CLI binary.
 - `KINDLE_THING_DATA`: application data directory, useful for isolated test queues.
 
 The default data directory is `~/Library/Application Support/com.kindlething.KindleThing`. It contains `queue.json`, `appearance.json`, `engine.log`, and a `books/<id>/` directory per import, including `book.kfx` (or native `.azw3`/`.mobi`), a source/conversion manifest, optional per-book conversion log, prepared pages, and the verified transfer receipt. Converted files remain available after restarting. The **Output folder** button reveals this location.
@@ -66,16 +64,17 @@ Interrupted queue items become **Needs attention** after restart. Unreadable que
 Everything runs in-process in pure Rust:
 
 - `src/app*` — GPUI window, metadata editing, queue, batch controls, and theme persistence
-- `src/engine/images.rs` — natural ordering, symlink boundary checks, EXIF orientation, grayscale detection, smart JPEG compression, and PSNR quality guard
+- `src/engine/images.rs` — natural ordering, symlink boundary checks, EXIF orientation, tint-aware B&W detection, true-black auto-leveling, adaptive grayscale/color JPEG compression, and PSNR quality guard
 - `src/engine/ion.rs` — Amazon Ion 1.0 binary encoder/decoder and KFX symbol tables
-- `src/engine/kfx.rs` — KFX (`CONT` v2) container codec, fixed-layout comic KFX writer/validator, and KPF-to-KFX repackager
-- `src/engine/books.rs` — EPUB/MOBI/AZW3/KFX metadata & cover inspection, caching, and optional Kindle Previewer CLI orchestration
+- `src/engine/kfx.rs` — KFX (`CONT` v2) container codec and fixed-layout comic KFX writer/validator
+- `src/engine/epub_kfx.rs` — standalone pure-Rust EPUB 2/3 → reflowable KFX compiler (HTML5/CSS, inline style events, anchors/links, nested lists, native tables, TOC/headings, RTL/Japanese vertical layout, image normalization)
+- `src/engine/books.rs` — EPUB/MOBI/AZW3/KFX metadata & cover inspection, DRM rejection, and manifest caching
 - `src/engine/device.rs` — pure-Rust USB MTP transfer (`mtp-rs` on `nusb`) with streaming SHA-256 readback verification
 
-The Rust test suite covers Ion binary encoding/decoding, natural order, hidden files, symlink boundaries, unchanged sources, compression, exact JPEG retention, both reading directions, page-order rejection, cache reuse/repair, source changes during conversion, failed images, EPUB inspection, duplicate transfers, overwrite prevention, corrupt readback, and session cleanup.
+The Rust test suite covers Ion binary encoding/decoding, natural order, hidden files, symlink boundaries, unchanged sources, smart B&W true-black leveling and color-accent/night-scene preservation, exact JPEG retention, both reading directions, page-order rejection, cache reuse/repair, source changes during conversion, failed images, EPUB inspection and standalone reflowable KFX compilation (including nested lists, native tables, mixed `<div>` blocks, emoji offsets, and Japanese RTL), MOBI inspection/DRM rejection, duplicate transfers, overwrite prevention, corrupt readback, and session cleanup.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the implementation boundaries.
 
 ## Dependencies and format references
 
-The interface uses [GPUI Kit](https://github.com/longbridge/gpui-kit) and its bundled Lucide icons. USB MTP uses [mtp-rs](https://crates.io/crates/mtp-rs) on `nusb`. Amazon Kindle Previewer is optional separately installed vendor software used only for EPUB → KFX conversion.
+The interface uses [GPUI Kit](https://github.com/longbridge/gpui-kit) and its bundled Lucide icons. USB MTP uses [mtp-rs](https://crates.io/crates/mtp-rs) on `nusb`. HTML/XML parsing uses `html5ever` and `roxmltree`. No external runtime or vendor tools are required.

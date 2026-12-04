@@ -15,6 +15,10 @@ use std::{
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 
+fn default_jpg_format() -> String {
+    "jpg".into()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OriginalRecord {
     pub path: String,
@@ -33,6 +37,8 @@ pub struct PreparedPage {
     pub source_bytes: u64,
     pub bytes: u64,
     pub color: bool,
+    #[serde(default = "default_jpg_format")]
+    pub format: String,
     pub psnr: f64,
 }
 
@@ -117,7 +123,6 @@ fn collect_recursive(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<
         let meta = fs::metadata(&path);
         match meta {
             Ok(m) if m.is_dir() => {
-                // Prevent escaping root via directory symlinks as well
                 let canon = path.canonicalize()?;
                 if !canon.starts_with(root) {
                     bail!("An image links outside the selected folder.");
@@ -130,7 +135,6 @@ fn collect_recursive(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<
                 }
             }
             Err(_) => {
-                // Broken symlink with image extension: resolve fails cleanly below
                 if has_image_ext(&path) {
                     out.push(path);
                 }
@@ -215,6 +219,7 @@ where
     fs::create_dir_all(folder)?;
     let mut pages = Vec::with_capacity(paths.len());
     let total = paths.len();
+
     for (index, path) in paths.iter().enumerate() {
         let original =
             fs::read(path).with_context(|| format!("Couldn't read {}", path.display()))?;
@@ -223,7 +228,7 @@ where
         let reader = ImageReader::new(Cursor::new(&original))
             .with_guessed_format()
             .with_context(|| format!("Couldn't identify image format for {}", path.display()))?;
-        let format = reader.format();
+        let src_format = reader.format();
         let mut decoder = reader
             .into_decoder()
             .with_context(|| format!("Couldn't decode {}", path.display()))?;
@@ -237,39 +242,52 @@ where
 
         let rgb = flatten_to_rgb(&decoded);
         let (width, height) = rgb.dimensions();
-        let grayscale = is_grayscale(&rgb);
-        let gray_output = grayscale && index > 0;
-        let quality = if compress {
-            if gray_output { 85 } else { 90 }
-        } else {
-            95
-        };
-
-        let mut candidate = encode_jpeg(&rgb, gray_output, quality)?;
-        let mut psnr = compute_psnr(&rgb, &candidate)?;
-
-        let passthrough = format == Some(ImageFormat::Jpeg)
+        let bw = is_bw_page(&rgb);
+        let passthrough = src_format == Some(ImageFormat::Jpeg)
             && matches!(orig_color, ImgColorType::Rgb8 | ImgColorType::L8)
             && orientation == Orientation::NoTransforms;
 
-        if passthrough && (!compress || candidate.len() >= original.len() || psnr < 33.0) {
-            candidate = original.clone();
-            psnr = 99.0;
-        } else if psnr < 33.0 {
-            candidate = encode_jpeg(&rgb, false, 100)?;
-            psnr = compute_psnr(&rgb, &candidate)?;
-            if psnr < 33.0 {
-                let name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                bail!("This image could not be encoded without excessive quality loss: {name}");
+        let (final_bytes, psnr, is_color) = if !compress {
+            // Keep original JPEGs byte-exact; normalize PNG/WebP/rotated images at high quality JPEG
+            if passthrough {
+                (original.clone(), 99.0, !bw)
+            } else {
+                let gray_out = bw && index > 0;
+                let (bytes, score) = encode_jpeg_with_guard(&rgb, gray_out, 95, path)?;
+                (bytes, score, !bw)
             }
-        }
+        } else if bw && index > 0 {
+            // Smart B&W comic pipeline (100% Amazon-official opaque baseline grayscale JPEG):
+            // 1. Convert to 1-channel luminance (eliminating RGB tint/chroma overhead)
+            // 2. Gentle true-black (#000000) / pure-white (#FFFFFF) auto-leveling
+            // 3. Adaptive quality binary search (58..=84) targeting PSNR >= 34.5 dB + optimized Huffman
+            let mut luma = rgb_to_luma(&rgb);
+            let leveled = auto_level_bw(&mut luma);
+            let (mut candidate, mut score) =
+                encode_adaptive_luma_jpeg(&luma, width, height, path)?;
+
+            if !leveled
+                && passthrough
+                && orig_color == ImgColorType::L8
+                && original.len() <= candidate.len()
+            {
+                candidate = original.clone();
+                score = 99.0;
+            }
+            (candidate, score, false)
+        } else {
+            // Color page (or cover page): preserve full RGB color with high quality
+            let (mut candidate, mut score) = encode_jpeg_with_guard(&rgb, false, 90, path)?;
+            if passthrough && (candidate.len() >= original.len() || score < 33.0) {
+                candidate = original.clone();
+                score = 99.0;
+            }
+            (candidate, score, !bw)
+        };
 
         let output = folder.join(format!("{:05}.jpg", index + 1));
-        fs::write(&output, &candidate)?;
-        let sha256 = sha256_hex(&candidate);
+        fs::write(&output, &final_bytes)?;
+        let sha256 = sha256_hex(&final_bytes);
         pages.push(PreparedPage {
             path: output,
             source: path.clone(),
@@ -278,8 +296,9 @@ where
             width,
             height,
             source_bytes: original.len() as u64,
-            bytes: candidate.len() as u64,
-            color: !grayscale,
+            bytes: final_bytes.len() as u64,
+            color: is_color,
+            format: "jpg".into(),
             psnr,
         });
         progress(index + 1, total);
@@ -287,7 +306,7 @@ where
     Ok(pages)
 }
 
-fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
+pub(crate) fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
     if img.color().has_alpha() {
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
@@ -308,11 +327,203 @@ fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
     }
 }
 
-fn is_grayscale(rgb: &RgbImage) -> bool {
-    rgb.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2])
+pub(crate) fn encode_opaque_jpeg_rgb(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>> {
+    encode_rgb_jpeg(rgb, false, quality)
 }
 
-fn encode_jpeg(rgb: &RgbImage, gray: bool, quality: u8) -> Result<Vec<u8>> {
+/// Paper-tint-aware B&W detector:
+/// - Forgives uniform subtle paper warmth/coolness (up to ±18 channel offset) and JPEG chroma noise
+/// - Preserves any page with real color artwork, colored panels, or even small (~0.03%) colored SFX accents.
+pub fn is_bw_page(rgb: &RgbImage) -> bool {
+    let total = (rgb.width() as u64) * (rgb.height() as u64);
+    if total == 0 {
+        return true;
+    }
+
+    // Pass 1: estimate global average paper tint (R-G and B-G)
+    let mut sum_rg: i64 = 0;
+    let mut sum_bg: i64 = 0;
+    for p in rgb.pixels() {
+        let [r, g, b] = p.0;
+        sum_rg += r as i64 - g as i64;
+        sum_bg += b as i64 - g as i64;
+    }
+    let avg_rg = (sum_rg / total as i64) as i32;
+    let avg_bg = (sum_bg / total as i64) as i32;
+
+    // If the whole page has a strong color cast (e.g., heavily tinted color scene), keep it color!
+    if avg_rg.abs() > 18 || avg_bg.abs() > 18 || (avg_rg - avg_bg).abs() > 24 {
+        return false;
+    }
+
+    // Pass 2: check per-pixel residual chroma relative to the subtle paper tint AND raw strong chroma
+    let mut residual_mild: u64 = 0;
+    let mut strong_accent: u64 = 0;
+    for p in rgb.pixels() {
+        let [r, g, b] = p.0;
+        let drg = (r as i32 - g as i32 - avg_rg).abs();
+        let dbg = (b as i32 - g as i32 - avg_bg).abs();
+        let drb = ((r as i32 - b as i32) - (avg_rg - avg_bg)).abs();
+        let res_chroma = drg.max(dbg).max(drb);
+        if res_chroma > 16 {
+            residual_mild += 1;
+        }
+        let raw_chroma = (r.max(g).max(b) - r.min(g).min(b)) as i32;
+        if raw_chroma > 34 && res_chroma > 22 {
+            strong_accent += 1;
+        }
+    }
+
+    // <= 0.20% residual mild chroma AND <= 0.03% strong color accents => B&W page
+    residual_mild * 10_000 <= total * 20 && strong_accent * 10_000 <= total * 3
+}
+
+fn rgb_to_luma(rgb: &RgbImage) -> Vec<u8> {
+    rgb.pixels()
+        .map(|p| {
+            let [r, g, b] = p.0;
+            if r == g && g == b {
+                r
+            } else {
+                ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32 + 128) >> 8) as u8
+            }
+        })
+        .collect()
+}
+
+/// Gentle true-black / pure-white auto-leveling for B&W comic pages.
+///
+/// Snaps washed-out dark-gray ink (up to level 36) to true `#000000` and dingy
+/// off-white paper (down to level 230) to pure `#FFFFFF` while smoothly rescaling
+/// midtones/screentones. Skips low-contrast or dark-mood scenes so art isn't distorted.
+/// Returns `true` if pixel values were adjusted.
+pub fn auto_level_bw(luma: &mut [u8]) -> bool {
+    if luma.is_empty() {
+        return false;
+    }
+    let mut hist = [0u64; 256];
+    for &v in luma.iter() {
+        hist[v as usize] += 1;
+    }
+    let total = luma.len() as u64;
+    let percentile = |num: u64, den: u64| -> u8 {
+        let target = (total * num) / den;
+        let mut acc = 0u64;
+        for (val, &count) in hist.iter().enumerate() {
+            acc += count;
+            if acc >= target {
+                return val as u8;
+            }
+        }
+        255
+    };
+
+    let p01 = percentile(1, 100);
+    let p02 = percentile(2, 100);
+    let p98 = percentile(98, 100);
+
+    // Guard: only level pages that clearly have dark ink and light paper
+    if p02 > 64 || p98 < 210 {
+        return false;
+    }
+
+    let black_point: u8 = if p01 > 0 {
+        p01.min(36)
+    } else {
+        let dark_noise: u64 = hist[1..=8].iter().sum();
+        if dark_noise > 0 && hist[0] > 0 { 6 } else { 0 }
+    };
+    let white_point: u8 = p98.max(230);
+
+    if black_point == 0 && white_point == 255 {
+        return false;
+    }
+    if white_point.saturating_sub(black_point) < 160 {
+        return false;
+    }
+
+    let mut lut = [0u8; 256];
+    let span = (white_point - black_point) as u32;
+    for v in 0..=255u32 {
+        lut[v as usize] = if v <= black_point as u32 {
+            0
+        } else if v >= white_point as u32 {
+            255
+        } else {
+            (((v - black_point as u32) * 255 + span / 2) / span) as u8
+        };
+    }
+
+    let mut changed = false;
+    for px in luma.iter_mut() {
+        let mapped = lut[*px as usize];
+        if mapped != *px {
+            *px = mapped;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn encode_adaptive_luma_jpeg(
+    luma: &[u8],
+    width: u32,
+    height: u32,
+    path: &Path,
+) -> Result<(Vec<u8>, f64)> {
+    let mut lo: u8 = 58;
+    let mut hi: u8 = 84;
+    let mut best: Option<(Vec<u8>, f64)> = None;
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = encode_luma_jpeg(luma, width, height, mid)?;
+        let score = compute_luma_psnr(luma, &candidate)?;
+        if score >= 34.5 {
+            best = Some((candidate, score));
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if let Some(winner) = best {
+        return Ok(winner);
+    }
+    for q in [86u8, 90, 95, 100] {
+        let candidate = encode_luma_jpeg(luma, width, height, q)?;
+        let score = compute_luma_psnr(luma, &candidate)?;
+        if score >= 33.0 {
+            return Ok((candidate, score));
+        }
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    bail!("This image could not be encoded without excessive quality loss: {name}");
+}
+
+fn encode_jpeg_with_guard(
+    rgb: &RgbImage,
+    gray: bool,
+    quality: u8,
+    path: &Path,
+) -> Result<(Vec<u8>, f64)> {
+    let candidate = encode_rgb_jpeg(rgb, gray, quality)?;
+    let psnr = compute_rgb_psnr(rgb, &candidate)?;
+    if psnr >= 33.0 {
+        return Ok((candidate, psnr));
+    }
+    let fallback = encode_rgb_jpeg(rgb, false, 100)?;
+    let fallback_psnr = compute_rgb_psnr(rgb, &fallback)?;
+    if fallback_psnr < 33.0 {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        bail!("This image could not be encoded without excessive quality loss: {name}");
+    }
+    Ok((fallback, fallback_psnr))
+}
+
+fn encode_rgb_jpeg(rgb: &RgbImage, gray: bool, quality: u8) -> Result<Vec<u8>> {
     let (w, h) = rgb.dimensions();
     let w16 = u16::try_from(w).context("Image width exceeds JPEG maximum (65535)")?;
     let h16 = u16::try_from(h).context("Image height exceeds JPEG maximum (65535)")?;
@@ -321,7 +532,7 @@ fn encode_jpeg(rgb: &RgbImage, gray: bool, quality: u8) -> Result<Vec<u8>> {
     encoder.set_sampling_factor(SamplingFactor::F_1_1);
     encoder.set_optimized_huffman_tables(true);
     if gray {
-        let luma: Vec<u8> = rgb.pixels().map(|p| p.0[0]).collect();
+        let luma = rgb_to_luma(rgb);
         encoder.encode(&luma, w16, h16, JpegColor::Luma)?;
     } else {
         encoder.encode(rgb.as_raw(), w16, h16, JpegColor::Rgb)?;
@@ -329,7 +540,26 @@ fn encode_jpeg(rgb: &RgbImage, gray: bool, quality: u8) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn compute_psnr(reference: &RgbImage, jpeg_bytes: &[u8]) -> Result<f64> {
+fn encode_luma_jpeg(luma: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>> {
+    let w16 = u16::try_from(width).context("Image width exceeds JPEG maximum (65535)")?;
+    let h16 = u16::try_from(height).context("Image height exceeds JPEG maximum (65535)")?;
+    let mut buf = Vec::new();
+    let mut encoder = JpegEncoder::new(&mut buf, quality);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.set_optimized_huffman_tables(true);
+    encoder.encode(luma, w16, h16, JpegColor::Luma)?;
+    Ok(buf)
+}
+
+fn psnr_from_sq_sum(sq_sum: u64, count: usize) -> f64 {
+    if count == 0 || sq_sum == 0 {
+        return 99.0;
+    }
+    let mse = sq_sum as f64 / count as f64;
+    10.0 * (255.0 * 255.0 / mse).log10()
+}
+
+fn compute_rgb_psnr(reference: &RgbImage, jpeg_bytes: &[u8]) -> Result<f64> {
     let decoded = image::load_from_memory_with_format(jpeg_bytes, ImageFormat::Jpeg)
         .context("Failed to re-decode encoded JPEG for quality check")?
         .to_rgb8();
@@ -343,10 +573,21 @@ fn compute_psnr(reference: &RgbImage, jpeg_bytes: &[u8]) -> Result<f64> {
         let d = a as i64 - b as i64;
         sq_sum += (d * d) as u64;
     }
-    let mse = sq_sum as f64 / ref_raw.len() as f64;
-    if mse == 0.0 {
-        Ok(99.0)
-    } else {
-        Ok(10.0 * (255.0 * 255.0 / mse).log10())
+    Ok(psnr_from_sq_sum(sq_sum, ref_raw.len()))
+}
+
+fn compute_luma_psnr(reference: &[u8], jpeg_bytes: &[u8]) -> Result<f64> {
+    let decoded = image::load_from_memory_with_format(jpeg_bytes, ImageFormat::Jpeg)
+        .context("Failed to re-decode encoded grayscale JPEG for quality check")?
+        .to_luma8();
+    let dec_raw = decoded.as_raw();
+    if reference.len() != dec_raw.len() || reference.is_empty() {
+        bail!("Decoded grayscale dimensions did not match reference");
     }
+    let mut sq_sum: u64 = 0;
+    for (&a, &b) in reference.iter().zip(dec_raw.iter()) {
+        let d = a as i64 - b as i64;
+        sq_sum += (d * d) as u64;
+    }
+    Ok(psnr_from_sq_sum(sq_sum, reference.len()))
 }

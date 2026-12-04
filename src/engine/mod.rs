@@ -1,12 +1,13 @@
 pub mod books;
 pub mod device;
+pub mod epub_kfx;
 pub mod images;
 pub mod ion;
 pub mod kfx;
 
 use anyhow::{Context, Result, bail};
 use async_channel::{Receiver, Sender, unbounded};
-use books::{ConvertJob, convert, find_previewer, inspect_source};
+use books::{ConvertJob, convert, inspect_source};
 use device::KindleDevice;
 use serde_json::{Value, json};
 use std::{
@@ -64,14 +65,10 @@ fn emit(tx: &Sender<Value>, value: Value) {
 fn run_worker(root: PathBuf, requests: mpsc::Receiver<Value>, events: Sender<Value>) {
     let log_path = root.join("engine.log");
     let mut device = KindleDevice::new();
-    let previewer_ready = find_previewer().is_some();
 
     append_log(
         &log_path,
-        &format!(
-            "Standalone Rust engine started (previewer_ready={previewer_ready}, root={})",
-            root.display()
-        ),
+        &format!("Standalone Rust engine started (root={})", root.display()),
     );
 
     emit(
@@ -81,7 +78,6 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Value>, events: Sender<Val
             "version": 2,
             "standalone": true,
             "kfx": true,
-            "previewer": previewer_ready,
             "root": root,
         }),
     );
@@ -468,10 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn epub_converts_to_validated_kfx_when_previewer_is_available() {
-        if find_previewer().is_none() {
-            return;
-        }
+    fn epub_converts_to_validated_kfx_standalone() {
         let root = temp_dir("epub-kfx");
         let job = ConvertJob {
             id: Uuid::new_v4().to_string(),
@@ -495,6 +488,367 @@ mod tests {
         assert_eq!(inspected.title, "Custom Title for Kindle");
         assert_eq!(inspected.author, "Author One; Author Two");
         assert!(!inspected.cover.is_empty());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bw_levels_makes_washed_out_blacks_true_black_and_preserves_color_accents() {
+        use crate::engine::images::{auto_level_bw, is_bw_page};
+        use image::{Rgb, RgbImage};
+
+        // 1. Washed-out B&W scan with slight warm tint (RGB noise +-4, black floor ~24, paper ~244)
+        let mut scan = RgbImage::from_pixel(200, 200, Rgb([244, 243, 240]));
+        for y in 20..80 {
+            for x in 20..80 {
+                scan.put_pixel(x, y, Rgb([24, 25, 22]));
+            }
+        }
+        for y in 100..150 {
+            for x in 20..180 {
+                scan.put_pixel(x, y, Rgb([130, 129, 131]));
+            }
+        }
+        assert!(is_bw_page(&scan), "slightly tinted B&W scan should classify as B&W");
+
+        let mut luma: Vec<u8> = scan.pixels().map(|p| p.0[0]).collect();
+        assert!(auto_level_bw(&mut luma));
+        // Dark ink became true black (0), paper became pure white (255), midtones preserved
+        assert_eq!(luma[20 * 200 + 20], 0);
+        assert_eq!(luma[0], 255);
+        let mid = luma[110 * 200 + 50];
+        assert!((100..=150).contains(&mid), "midtone unexpectedly shifted to {mid}");
+
+        // 2. Page with a small red accent (~1% of pixels) MUST remain color!
+        let mut accented = scan.clone();
+        for y in 0..20 {
+            for x in 0..20 {
+                accented.put_pixel(x, y, Rgb([220, 30, 30]));
+            }
+        }
+        assert!(!is_bw_page(&accented), "page with small red accent must stay color");
+    }
+
+    #[test]
+    fn pure_rust_rich_epub_compiles_with_formatting_links_lists_images_and_toc() {
+        use std::io::Write;
+        let root = temp_dir("rich-epub");
+        let epub = root.join("rich.epub");
+        {
+            let f = fs::File::create(&epub).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let deflated = zip::write::SimpleFileOptions::default();
+
+            z.start_file("mimetype", stored).unwrap();
+            z.write_all(b"application/epub+zip").unwrap();
+            z.start_file("META-INF/container.xml", deflated).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("OEBPS/content.opf", deflated).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">rich-rust</dc:identifier><dc:title>Rich Rust Book</dc:title><dc:creator>Rust Author</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="css" href="style.css" media-type="text/css"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/><item id="cover" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/></manifest><spine><itemref idref="ch1"/><itemref idref="ch2"/></spine></package>"#).unwrap();
+            z.start_file("OEBPS/style.css", deflated).unwrap();
+            z.write_all(b"p { text-indent: 1.5em; } .center { text-align: center; text-indent: 0; } blockquote { font-style: italic; }").unwrap();
+            z.start_file("OEBPS/nav.xhtml", deflated).unwrap();
+            z.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Chapter One</a></li><li><a href="ch2.xhtml">Chapter Two</a></li></ol></nav></body></html>"#).unwrap();
+            z.start_file("OEBPS/ch1.xhtml", deflated).unwrap();
+            z.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head><body><h1 id="top">Chapter One</h1><p>Normal with <em>italic</em>, <strong>bold</strong>, <b><i>both</i></b>, <u>under</u>, <s>strike</s>, x<sup>2</sup>, H<sub>2</sub>O, <code>code()</code>, <a href="ch2.xhtml#n1">internal</a> and <a href="https://example.com">external</a>.</p><p class="center">Centered<br/>line</p><blockquote><p>Quoted text.</p></blockquote><hr/><ul><li>Bullet A</li><li>Bullet B</li></ul><ol><li>Num 1</li><li>Num 2</li></ol><pre>pre  line 1
+pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap();
+            z.start_file("OEBPS/ch2.xhtml", deflated).unwrap();
+            z.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head><body><h2>Chapter Two</h2><p id="n1">Back to <a href="ch1.xhtml#top">top</a>.</p></body></html>"#).unwrap();
+            z.start_file("OEBPS/cover.jpg", deflated).unwrap();
+            z.write_all(&fs::read(fixtures_dir().join("comic-pages/page-1.jpg")).unwrap()).unwrap();
+            z.finish().unwrap();
+        }
+
+        let job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: epub,
+            title: "Rich Rust Book".into(),
+            author: "Rust Author".into(),
+            direction: "ltr".into(),
+            compress: true,
+        };
+        let res = convert(&job, &root.join("out"), |_, _, _| {}).unwrap();
+        assert!(res.validated);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn adversarial_rtl_nested_lists_tables_mixed_divs_and_emoji_offsets() {
+        use crate::engine::ion::IonValue;
+        use crate::engine::kfx::{EntityPayload, KfxContainer};
+        use std::io::Write;
+
+        let root = temp_dir("adversarial-epub");
+        let epub = root.join("adversarial.epub");
+        {
+            let f = fs::File::create(&epub).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let deflated = zip::write::SimpleFileOptions::default();
+
+            z.start_file("mimetype", stored).unwrap();
+            z.write_all(b"application/epub+zip").unwrap();
+            z.start_file("META-INF/container.xml", deflated).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("OEBPS/content.opf", deflated).unwrap();
+            z.write_all(r#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">adv-1</dc:identifier><dc:title>日本語と絵文字テスト</dc:title><dc:creator>夏目漱石</dc:creator><dc:language>ja</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine page-progression-direction="rtl"><itemref idref="ch1"/></spine></package>"#.as_bytes()).unwrap();
+            z.start_file("OEBPS/nav.xhtml", deflated).unwrap();
+            z.write_all(r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml#target-a">第一章</a></li></ol></nav></body></html>"#.as_bytes()).unwrap();
+            z.start_file("OEBPS/ch1.xhtml", deflated).unwrap();
+            z.write_all("\u{feff}<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><a id=\"target-a\"></a><h1>第一章</h1><p>Emoji test 📚✨ <em>after emoji</em> and <strong>bold</strong>.</p><ul><li>Outer one<ul><li>Inner A</li><li>Inner B</li></ul></li><li>Outer two</li></ul><table><tr><td>Cell A</td><td><em>Cell B</em></td></tr><tr><td></td><td><a href=\"#target-a\">Jump top</a></td></tr></table><div>Bare leading text with <em>emphasis</em> inside div.<p>Middle paragraph.</p>Bare trailing <strong>bold text</strong> after paragraph.</div><p><img src=\"missing.png\" alt=\"missing\"/></p></body></html>".as_bytes()).unwrap();
+            z.finish().unwrap();
+        }
+
+        let job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: epub,
+            title: "日本語と絵文字テスト".into(),
+            author: "夏目漱石".into(),
+            direction: "rtl".into(),
+            compress: true,
+        };
+        let res = convert(&job, &root.join("out"), |_, _, _| {}).unwrap();
+        assert!(res.validated);
+
+        let kfx = KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
+        // Verify Japanese vertical RTL document_data & content_features
+        let doc_data = kfx.root_ion(538).expect("missing $538 document_data");
+        assert_eq!(doc_data.field(560).and_then(IonValue::as_symbol), Some(559));
+        assert_eq!(doc_data.field(192).and_then(IonValue::as_symbol), Some(376));
+
+        let features = kfx
+            .root_ion(585)
+            .and_then(|f| f.field(590))
+            .and_then(IonValue::as_list)
+            .expect("missing $585 features");
+        let feature_names: Vec<&str> = features
+            .iter()
+            .filter_map(|f| f.field(492).and_then(IonValue::as_str))
+            .collect();
+        assert!(feature_names.contains(&"yj_table"));
+        assert!(feature_names.contains(&"yj_table_viewer"));
+        assert!(feature_names.contains(&"jpvertical-reflow-language"));
+
+        // Verify all text strings & emoji/mixed-div style events
+        let mut texts = Vec::new();
+        for ent in &kfx.entities {
+            if ent.ftype == 145 {
+                if let EntityPayload::Ion(v) = &ent.payload {
+                    if let Some(list) = v.field(146).and_then(IonValue::as_list) {
+                        for item in list {
+                            if let Some(s) = item.as_str() {
+                                texts.push(s.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            texts,
+            vec![
+                "第一章",
+                "Emoji test 📚✨ after emoji and bold.",
+                "Outer one",
+                "Inner A",
+                "Inner B",
+                "Outer two",
+                "Cell A",
+                "Cell B",
+                "Jump top",
+                "Bare leading text with emphasis inside div.",
+                "Middle paragraph.",
+                "Bare trailing bold text after paragraph.",
+            ]
+        );
+
+        fn walk_story_counts(
+            val: &IonValue,
+            lists: &mut usize,
+            tables: &mut usize,
+            events: &mut Vec<(i128, i128, bool, bool)>,
+        ) {
+            if let Some(fields) = val.as_struct() {
+                if let Some(t) = val.field(159).and_then(IonValue::as_symbol) {
+                    if t == 276 {
+                        *lists += 1;
+                    } else if t == 278 {
+                        *tables += 1;
+                    }
+                }
+                if let Some(ev_list) = val.field(142).and_then(IonValue::as_list) {
+                    for ev in ev_list {
+                        let off = ev.field(143).and_then(IonValue::as_i64).unwrap_or(0) as i128;
+                        let len = ev.field(144).and_then(IonValue::as_i64).unwrap_or(0) as i128;
+                        events.push((off, len, ev.field(157).is_some(), ev.field(179).is_some()));
+                    }
+                }
+                for (_, v) in fields {
+                    walk_story_counts(v, lists, tables, events);
+                }
+            } else if let Some(items) = val.as_list() {
+                for item in items {
+                    walk_story_counts(item, lists, tables, events);
+                }
+            }
+        }
+        let mut lists = 0;
+        let mut tables = 0;
+        let mut style_events = Vec::new();
+        for ent in &kfx.entities {
+            if ent.ftype == 259 {
+                if let EntityPayload::Ion(v) = &ent.payload {
+                    walk_story_counts(v, &mut lists, &mut tables, &mut style_events);
+                }
+            }
+        }
+        assert_eq!(lists, 2, "nested <ul> must produce 2 $276 list nodes");
+        assert_eq!(tables, 1, "native table must produce 1 $278 table node");
+        // Notice: <td><em>Cell B</em></td> promoted full-block italic onto block style (no (0, 6) event)
+        assert_eq!(
+            style_events,
+            vec![
+                (14, 11, true, false), // "after emoji" after 2 4-byte emojis
+                (30, 4, true, false),  // "bold"
+                (0, 8, false, true),   // "Jump top" link
+                (23, 8, true, false),  // "emphasis" in bare leading div text
+                (14, 9, true, false),  // "bold text" in bare trailing div text
+            ]
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn smart_bw_comic_levels_blacks_preserves_color_accents_and_night_scenes() {
+        use crate::engine::kfx::{EntityPayload, KfxContainer};
+        use image::{DynamicImage, Rgb, RgbImage, Rgba, RgbaImage};
+
+        let root = temp_dir("smart-bw-comic");
+        let comic = root.join("Manga Vol 1");
+        fs::create_dir_all(&comic).unwrap();
+
+        // Page 1: RGBA PNG cover with transparency
+        let mut cover = RgbaImage::from_pixel(240, 320, Rgba([20, 90, 210, 255]));
+        for y in 0..40 {
+            for x in 0..40 {
+                cover.put_pixel(x, y, Rgba([255, 0, 0, 128]));
+            }
+        }
+        DynamicImage::ImageRgba8(cover)
+            .save(comic.join("01-cover.png"))
+            .unwrap();
+
+        // Page 2: Washed-out warm-tinted B&W scan saved as RGB JPEG
+        let mut scan = RgbImage::from_pixel(400, 560, Rgb([244, 240, 232]));
+        for y in 40..200 {
+            for x in 40..360 {
+                scan.put_pixel(x, y, Rgb([26, 24, 22]));
+            }
+        }
+        for y in 240..440 {
+            for x in 40..360 {
+                let g = 90 + ((x + y) % 80) as u8;
+                scan.put_pixel(x, y, Rgb([g + 3, g, g.saturating_sub(2)]));
+            }
+        }
+        let scan_path = comic.join("02-bw-scan.jpg");
+        DynamicImage::ImageRgb8(scan).save(&scan_path).unwrap();
+
+        // Page 3: B&W page with a red SFX accent (~2% of pixels) -> MUST stay RGB
+        let mut sfx = RgbImage::from_pixel(400, 560, Rgb([250, 250, 250]));
+        for y in 20..120 {
+            for x in 20..380 {
+                sfx.put_pixel(x, y, Rgb([10, 10, 10]));
+            }
+        }
+        for y in 200..260 {
+            for x in 100..220 {
+                sfx.put_pixel(x, y, Rgb([225, 20, 25]));
+            }
+        }
+        DynamicImage::ImageRgb8(sfx)
+            .save(comic.join("03-red-sfx.jpg"))
+            .unwrap();
+
+        // Page 4: Dark moody B&W night scene (no white paper) -> grayscale, NOT crushed to 0/255
+        let mut night = RgbImage::from_pixel(400, 560, Rgb([32, 32, 32]));
+        for y in 60..220 {
+            for x in 60..340 {
+                let v = 40 + ((x / 4) % 60) as u8;
+                night.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        DynamicImage::ImageRgb8(night)
+            .save(comic.join("04-night.jpg"))
+            .unwrap();
+
+        // Test compressed smart B&W pipeline
+        let job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: comic.clone(),
+            title: "Smart BW Comic".into(),
+            author: "Mangaka".into(),
+            direction: "rtl".into(),
+            compress: true,
+        };
+        let res = convert(&job, &root.join("out-compressed"), |_, _, _| {}).unwrap();
+        assert!(res.validated);
+        assert_eq!(res.pages, 4);
+
+        let kfx = KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
+        let raw_pages: Vec<&[u8]> = kfx
+            .entities
+            .iter()
+            .filter(|e| e.ftype == 417)
+            .filter_map(|e| match &e.payload {
+                EntityPayload::Raw(b) => Some(b.as_slice()),
+                EntityPayload::Ion(_) => None,
+            })
+            .collect();
+        assert_eq!(raw_pages.len(), 4);
+
+        // Page 1: RGB opaque JPEG cover
+        let p1 = image::load_from_memory(raw_pages[0]).unwrap();
+        assert_eq!(p1.color(), image::ColorType::Rgb8);
+
+        // Page 2: Grayscale L8 JPEG with true #000000 black & #FFFFFF white
+        let p2 = image::load_from_memory(raw_pages[1]).unwrap();
+        assert_eq!(p2.color(), image::ColorType::L8);
+        let p2_luma = p2.to_luma8();
+        assert_eq!(p2_luma.as_raw().iter().copied().min(), Some(0));
+        assert_eq!(p2_luma.as_raw().iter().copied().max(), Some(255));
+
+        // Page 3: Red SFX page preserved as full RGB
+        let p3 = image::load_from_memory(raw_pages[2]).unwrap();
+        assert_eq!(p3.color(), image::ColorType::Rgb8);
+
+        // Page 4: Dark night scene converted to L8 grayscale without crushing shadows/highlights
+        let p4 = image::load_from_memory(raw_pages[3]).unwrap();
+        assert_eq!(p4.color(), image::ColorType::L8);
+        let p4_luma = p4.to_luma8();
+        let p4_min = p4_luma.as_raw().iter().copied().min().unwrap();
+        let p4_max = p4_luma.as_raw().iter().copied().max().unwrap();
+        assert!(p4_min >= 10 && p4_max <= 140, "night scene was crushed: ({p4_min}, {p4_max})");
+
+        // Test compress=false preserves original JPEGs byte-for-byte
+        let mut passthrough_job = job.clone();
+        passthrough_job.compress = false;
+        let pt_res = convert(&passthrough_job, &root.join("out-passthrough"), |_, _, _| {}).unwrap();
+        let pt_kfx = KfxContainer::deserialize(&fs::read(&pt_res.output).unwrap()).unwrap();
+        let pt_raw: Vec<&[u8]> = pt_kfx
+            .entities
+            .iter()
+            .filter(|e| e.ftype == 417)
+            .filter_map(|e| match &e.payload {
+                EntityPayload::Raw(b) => Some(b.as_slice()),
+                EntityPayload::Ion(_) => None,
+            })
+            .collect();
+        assert_eq!(pt_raw[1], fs::read(&scan_path).unwrap().as_slice());
 
         let _ = fs::remove_dir_all(root);
     }

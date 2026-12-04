@@ -1,6 +1,7 @@
 use crate::engine::{
+    epub_kfx::compile_epub_to_kfx,
     images::{OriginalRecord, image_paths, prepare_pages, sha256_hex, source_digest},
-    kfx::{KfxContainer, convert_kpf_to_kfx, write_comic},
+    kfx::{KfxContainer, write_comic},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -8,16 +9,9 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use uuid::Uuid;
-
-#[derive(Clone, Debug)]
-pub struct PreviewerApp {
-    pub executable: PathBuf,
-    pub arg_prefix: &'static str,
-}
 
 #[derive(Clone, Debug)]
 pub struct InspectedSource {
@@ -57,58 +51,6 @@ pub struct ConversionResult {
     pub image_source_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_output_bytes: Option<u64>,
-}
-
-pub fn find_previewer() -> Option<PreviewerApp> {
-    let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
-    if let Some(env_path) = std::env::var_os("KINDLE_THING_PREVIEWER") {
-        let p = PathBuf::from(env_path);
-        if p.is_dir() {
-            candidates.push((p.join("Contents/MacOS/KindlePreviewer4CLI"), "--"));
-            candidates.push((p.join("Contents/MacOS/Kindle Previewer 3"), "-"));
-        } else {
-            let prefix = if p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.contains('4'))
-            {
-                "--"
-            } else {
-                "-"
-            };
-            candidates.push((p, prefix));
-        }
-    }
-    candidates.push((
-        PathBuf::from("/Applications/Kindle Previewer 4.app/Contents/MacOS/KindlePreviewer4CLI"),
-        "--",
-    ));
-    candidates.push((
-        PathBuf::from("/Applications/Kindle Previewer 3.app/Contents/MacOS/Kindle Previewer 3"),
-        "-",
-    ));
-    candidates.push((
-        PathBuf::from("/Applications/Kindle Previewer.app/Contents/MacOS/Kindle Previewer 3"),
-        "-",
-    ));
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        candidates.push((
-            home.join("Applications/Kindle Previewer 4.app/Contents/MacOS/KindlePreviewer4CLI"),
-            "--",
-        ));
-        candidates.push((
-            home.join("Applications/Kindle Previewer 3.app/Contents/MacOS/Kindle Previewer 3"),
-            "-",
-        ));
-    }
-    candidates
-        .into_iter()
-        .find(|(path, _)| path.is_file())
-        .map(|(executable, arg_prefix)| PreviewerApp {
-            executable,
-            arg_prefix,
-        })
 }
 
 pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
@@ -189,7 +131,7 @@ where
         "author": job.author,
         "compress": job.compress,
         "direction": job.direction,
-        "engine_version": 2,
+        "engine_version": 3,
         "title": job.title,
     });
     let settings_json = serde_json::to_string(&settings)?;
@@ -265,42 +207,18 @@ where
 
         match ext.as_str() {
             "epub" => {
-                let previewer = find_previewer().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Install Amazon Kindle Previewer to convert EPUB books to KFX."
-                    )
-                })?;
-                progress("converting", "Converting the book with Kindle Previewer", 0.18);
-                let kpf_work = folder.join(format!("kpf-work-{}", Uuid::new_v4()));
-                fs::create_dir_all(&kpf_work)?;
-                let kpf_res = run_kindle_previewer(
-                    &previewer,
-                    &source,
-                    &kpf_work,
-                    &folder.join("conversion.log"),
-                );
-                let kpf_path = match kpf_res {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = fs::remove_dir_all(&kpf_work);
-                        return Err(e);
-                    }
-                };
-                progress("converting", "Packaging and validating the KFX book", 0.68);
+                progress("converting", "Building reflowable KFX book", 0.25);
                 final_output = folder.join("book.kfx");
                 pending = folder.join("book.pending.kfx");
                 let job_uuid = Uuid::parse_str(&job.id).context("Invalid book identity")?;
                 let identity = Uuid::new_v5(&job_uuid, fingerprint.as_bytes()).to_string();
-                let summary_res = convert_kpf_to_kfx(
-                    &kpf_path,
+                let summary = compile_epub_to_kfx(
+                    &source,
                     &pending,
                     &job.title,
                     &job.author,
                     &identity,
-                    &kpf_work,
-                );
-                let _ = fs::remove_dir_all(&kpf_work);
-                let summary = summary_res?;
+                )?;
                 result_sha = summary.sha256;
                 result_bytes = summary.bytes;
                 result_pages = 0;
@@ -366,83 +284,6 @@ where
     fs::rename(&tmp_manifest, &manifest_path)?;
     progress("ready", "Conversion checked and ready to copy", 0.78);
     Ok(result)
-}
-
-fn run_kindle_previewer(
-    previewer: &PreviewerApp,
-    input: &Path,
-    out_dir: &Path,
-    log_path: &Path,
-) -> Result<PathBuf> {
-    let log_file = File::create(log_path)?;
-    let stderr_file = log_file.try_clone()?;
-
-    let mut cmd = Command::new(&previewer.executable);
-    cmd.arg(input)
-        .arg(format!("{}convert", previewer.arg_prefix))
-        .arg(format!("{}locale", previewer.arg_prefix))
-        .arg("en")
-        .arg(format!("{}output", previewer.arg_prefix))
-        .arg(out_dir)
-        .current_dir(out_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(stderr_file));
-
-    let mut child = cmd
-        .spawn()
-        .context("Couldn't launch Amazon Kindle Previewer.")?;
-
-    let deadline = Instant::now() + Duration::from_secs(1000);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("Kindle Previewer timed out while converting the book.");
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    };
-
-    if let Some(kpf) = find_first_kpf(out_dir) {
-        return Ok(kpf);
-    }
-
-    let log_tail = fs::read_to_string(log_path)
-        .unwrap_or_default()
-        .chars()
-        .rev()
-        .take(1500)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect::<String>();
-    bail!(
-        "Book conversion failed (exit {}). Check that Amazon Kindle Previewer is installed and the EPUB is DRM-free. {}",
-        status.code().unwrap_or(-1),
-        log_tail.trim()
-    );
-}
-
-fn find_first_kpf(dir: &Path) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            if let Some(found) = find_first_kpf(&p) {
-                return Some(found);
-            }
-        } else if p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("kpf"))
-        {
-            return Some(p);
-        }
-    }
-    None
 }
 
 // ============================================================================
@@ -582,7 +423,7 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<(String, String, Op
     ))
 }
 
-fn resolve_zip_relative(base_file: &str, href: &str) -> String {
+pub(crate) fn resolve_zip_relative(base_file: &str, href: &str) -> String {
     let clean_href = href.split('#').next().unwrap_or(href);
     let mut parts: Vec<&str> = base_file
         .rsplit_once('/')
@@ -600,7 +441,7 @@ fn resolve_zip_relative(base_file: &str, href: &str) -> String {
     parts.join("/")
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -620,7 +461,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn detect_image_ext(bytes: &[u8]) -> &'static str {
+pub(crate) fn detect_image_ext(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "png"
     } else if bytes.starts_with(b"GIF8") {

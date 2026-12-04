@@ -24,16 +24,20 @@ document is the source for both `Assets.car` and the fallback ICNS in the bundle
 
 Rust owns the entire stack in-process: the GPUI interface, queue persistence,
 image preparation, Amazon Ion 1.0 & KFX (`CONT` v2) serialization/validation,
-EPUB/MOBI/AZW3/KFX metadata inspection, KPF-to-KFX repackaging, and pure-Rust
-USB MTP transfers via `mtp-rs` (`nusb`). There is no Python runtime, Calibre
-installation, or plugin dependency.
+EPUB 2/3 → reflowable KFX compilation, EPUB/MOBI/AZW3/KFX metadata inspection,
+and pure-Rust USB MTP transfers via `mtp-rs` (`nusb`). There is no Python
+runtime, Calibre installation, Kindle Previewer, SQLite C FFI, or plugin
+dependency.
 
 Comic folders are naturally ordered and fully decoded before conversion. The
 first page is the cover. Fixed-layout KFX preserves image dimensions, spreads,
-and reading direction. Compression keeps color pages and protects text quality.
-Ordinary EPUB books optionally invoke Amazon Kindle Previewer CLI directly and
-repackage the resulting KPF into validated reflowable KFX (`PDOC`). Native
-MOBI, AZW3, and KFX files are validated and copied directly without Previewer.
+and reading direction. Smart B&W compression detects monochrome pages (even
+with mild paper tint), levels washed-out blacks to true `#000000` and dingy
+paper to `#FFFFFF` (guarding dark/low-contrast scenes), and encodes compact
+1-channel grayscale JPEGs while preserving pages with color artwork or colored
+accents in full RGB. Ordinary EPUB books compile directly to validated
+reflowable KFX (`PDOC`) in pure Rust. Native MOBI, AZW3, and KFX files are
+validated and copied directly.
 
 The worker holds one MTP session across a batch. It never overwrites a different
 existing Kindle file. Every copied file is read back and checked by SHA-256.
