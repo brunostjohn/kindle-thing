@@ -1,0 +1,67 @@
+name: Main Push
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Test
+    uses: ./.github/workflows/build.yml
+    with:
+      artifact_prefix: main
+      cache_prefix: main
+      retention_days: 30
+
+  bundle:
+    name: Package Main Artifacts
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: main-*
+          path: main-artifacts
+          merge-multiple: true
+
+      - name: Add Linux udev rules and SHA256SUMS
+        run: |
+          cp assets/linux/99-kindle-thing.rules main-artifacts/
+          (cd main-artifacts && sha256sum * > ../SHA256SUMS.txt)
+          mv SHA256SUMS.txt main-artifacts/SHA256SUMS.txt
+          cat main-artifacts/SHA256SUMS.txt
+
+      - name: Upload combined main artifact bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: kindle-thing-main-${{ github.sha }}
+          path: main-artifacts/*
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Write build summary
+        run: |
+          {
+            echo "### Main Build (\`${GITHUB_SHA:0:7}\`)"
+            echo ""
+            echo "| Artifact | Size | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            for f in main-artifacts/*; do
+              name="$(basename "$f")"
+              [ "$name" = "SHA256SUMS.txt" ] && continue
+              size="$(du -h "$f" | cut -f1)"
+              sha="$(sha256sum "$f" | awk '{print $1}')"
+              echo "| \`$name\` | $size | \`$sha\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

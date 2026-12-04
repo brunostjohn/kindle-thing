@@ -6,7 +6,11 @@ Everything runs locally; book contents are never uploaded anywhere.
 
 ## Platforms & releases
 
-GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) builds and packages all six targets:
+GitHub Actions runs a shared 6-target matrix (`.github/workflows/build.yml`) across three workflows:
+
+- **Pull requests** (`.github/workflows/pr.yml`): tests and builds all six targets on PRs to `main`, uploading 7-day preview artifacts + checksum summary.
+- **`main` pushes** (`.github/workflows/main.yml`): tests, builds, and uploads per-target artifacts plus a combined `kindle-thing-main-<sha>` bundle with `SHA256SUMS.txt` (30-day retention).
+- **Tagged releases** (`.github/workflows/release.yml`): pushing a `v*` tag (e.g. `git tag v0.1.0 && git push --tags`) builds all six targets, attaches them with `99-kindle-thing.rules` and `SHA256SUMS.txt` to a GitHub Release (auto-marking `v*-*` tags as prereleases), and uploads a 90-day release artifact bundle.
 
 | OS | Architecture | Artifact |
 | --- | --- | --- |

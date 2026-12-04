@@ -1,0 +1,48 @@
+name: Pull Request
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Test
+    uses: ./.github/workflows/build.yml
+    with:
+      artifact_prefix: pr-${{ github.event.pull_request.number }}
+      cache_prefix: pr
+      retention_days: 7
+
+  summary:
+    name: PR Artifact Summary
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pr-${{ github.event.pull_request.number }}-*
+          path: pr-artifacts
+          merge-multiple: true
+
+      - name: Write build summary
+        run: |
+          {
+            echo "### PR #${{ github.event.pull_request.number }} Build Artifacts"
+            echo ""
+            echo "| Artifact | Size | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            for f in pr-artifacts/*; do
+              name="$(basename "$f")"
+              size="$(du -h "$f" | cut -f1)"
+              sha="$(sha256sum "$f" | awk '{print $1}')"
+              echo "| \`$name\` | $size | \`$sha\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,20 +1,26 @@
-name: CI
+name: Build Matrix
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  workflow_call:
+    inputs:
+      artifact_prefix:
+        description: Prefix for uploaded artifact names
+        type: string
+        default: build
+      cache_prefix:
+        description: Prefix for Rust cargo cache keys
+        type: string
+        default: ci
+      retention_days:
+        description: Artifact retention in days
+        type: number
+        default: 14
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  matrix:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -100,7 +106,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.os }}-${{ matrix.arch }}
+          key: ${{ inputs.cache_prefix }}-${{ matrix.os }}-${{ matrix.arch }}
 
       - name: Run test suite
         if: matrix.run_tests
@@ -126,6 +132,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: kindle-thing-${{ matrix.os }}-${{ matrix.arch }}
+          name: ${{ inputs.artifact_prefix }}-${{ matrix.os }}-${{ matrix.arch }}
           path: ${{ matrix.artifact }}
+          retention-days: ${{ inputs.retention_days }}
           if-no-files-found: error
