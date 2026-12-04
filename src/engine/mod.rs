@@ -8,8 +8,11 @@ pub mod kfx;
 use anyhow::{Context, Result, bail};
 use async_channel::{Receiver, Sender, unbounded};
 use books::{ConvertJob, InspectedSource, convert, inspect_source};
-use device::KindleDevice;
+use device::{KindleDevice, is_kindle_mtp_device, kindle_device_name, scan_connected_kindles};
+use futures::{StreamExt as _, future::Either};
+use nusb::hotplug::HotplugEvent;
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -23,6 +26,7 @@ const MAX_LOG_BYTES: u64 = 512 * 1024;
 pub enum Request {
     Connect,
     Disconnect,
+    UsbChanged,
     Inspect { id: String, source: PathBuf },
     Run { job: ConvertJob, copy: bool },
     Shutdown,
@@ -33,14 +37,12 @@ pub enum Stage {
     Converting,
     Ready,
     Copying,
-    Verifying,
 }
 
 impl Stage {
     fn from_label(label: &str) -> Self {
         match label {
             "copying" => Self::Copying,
-            "verifying" => Self::Verifying,
             "ready" => Self::Ready,
             _ => Self::Converting,
         }
@@ -51,6 +53,7 @@ impl Stage {
 pub enum Event {
     Hello,
     Device {
+        detected: bool,
         connected: bool,
         name: String,
         released: bool,
@@ -94,10 +97,11 @@ impl Engine {
 
         let (req_tx, req_rx) = mpsc::channel::<Request>();
         let (evt_tx, evt_rx) = unbounded::<Event>();
+        let watcher_tx = req_tx.clone();
 
         std::thread::Builder::new()
             .name("kindle-thing-engine".into())
-            .spawn(move || run_worker(root, req_rx, evt_tx))
+            .spawn(move || run_worker(root, req_rx, watcher_tx, evt_tx))
             .context("Couldn't start the conversion engine thread.")?;
 
         Ok((Self { input: req_tx }, evt_rx))
@@ -133,7 +137,73 @@ fn emit(tx: &Sender<Event>, event: Event) {
     let _ = tx.send_blocking(event);
 }
 
-fn run_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events: Sender<Event>) {
+fn spawn_usb_watcher(
+    initial: Vec<(nusb::DeviceId, String)>,
+    notify: mpsc::Sender<Request>,
+    stop_rx: Receiver<()>,
+) {
+    let Ok(watch) = nusb::watch_devices() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-usb".into())
+        .spawn(move || {
+            let mut tracked: HashMap<nusb::DeviceId, String> = initial.into_iter().collect();
+            let mut watch = watch;
+            smol::block_on(async move {
+                loop {
+                    let next_evt = watch.next();
+                    let stop = stop_rx.recv();
+                    match futures::future::select(Box::pin(next_evt), Box::pin(stop)).await {
+                        Either::Left((Some(HotplugEvent::Connected(info)), _)) => {
+                            if is_kindle_mtp_device(&info) {
+                                tracked.insert(info.id(), kindle_device_name(&info));
+                                if notify.send(Request::UsbChanged).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Either::Left((Some(HotplugEvent::Disconnected(id)), _)) => {
+                            if tracked.remove(&id).is_some()
+                                && notify.send(Request::UsbChanged).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Either::Left((None, _)) | Either::Right(_) => break,
+                    }
+                }
+            });
+        });
+}
+
+fn emit_usb_state(device: &KindleDevice, kindles: &[(nusb::DeviceId, String)], events: &Sender<Event>, released: bool) {
+    let info = device.info();
+    let detected = !kindles.is_empty() || info.connected;
+    let name = if info.connected {
+        info.name
+    } else if let Some((_, usb_name)) = kindles.first() {
+        usb_name.clone()
+    } else {
+        "Your Kindle".into()
+    };
+    emit(
+        events,
+        Event::Device {
+            detected,
+            connected: info.connected,
+            name,
+            released,
+        },
+    );
+}
+
+fn run_worker(
+    root: PathBuf,
+    requests: mpsc::Receiver<Request>,
+    notify_tx: mpsc::Sender<Request>,
+    events: Sender<Event>,
+) {
     let log_path = root.join("engine.log");
     let mut device = KindleDevice::new();
 
@@ -144,6 +214,11 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events: Sender<E
 
     emit(&events, Event::Hello);
 
+    let initial_kindles = scan_connected_kindles();
+    emit_usb_state(&device, &initial_kindles, &events, false);
+    let (_stop_tx, stop_rx) = unbounded::<()>();
+    spawn_usb_watcher(initial_kindles, notify_tx, stop_rx);
+
     while let Ok(request) = requests.recv() {
         if matches!(request, Request::Shutdown) {
             break;
@@ -152,6 +227,7 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events: Sender<E
         let (op_name, book_id): (&'static str, Option<String>) = match &request {
             Request::Connect => ("connect", None),
             Request::Disconnect => ("disconnect", None),
+            Request::UsbChanged => ("usb_changed", None),
             Request::Inspect { id, .. } => ("inspect", Some(id.clone())),
             Request::Run { job, .. } => ("run", Some(job.id.clone())),
             Request::Shutdown => unreachable!(),
@@ -159,11 +235,20 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events: Sender<E
 
         let result: Result<()> = (|| match request {
             Request::Shutdown => Ok(()),
+            Request::UsbChanged => {
+                let kindles = scan_connected_kindles();
+                if kindles.is_empty() && device.info().connected {
+                    let _ = device.disconnect();
+                }
+                emit_usb_state(&device, &kindles, &events, false);
+                Ok(())
+            }
             Request::Connect => {
                 let info = device.connect()?;
                 emit(
                     &events,
                     Event::Device {
+                        detected: true,
                         connected: info.connected,
                         name: info.name,
                         released: false,
@@ -173,14 +258,8 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events: Sender<E
             }
             Request::Disconnect => {
                 let _ = device.disconnect();
-                emit(
-                    &events,
-                    Event::Device {
-                        connected: false,
-                        name: "Kindle Scribe".into(),
-                        released: true,
-                    },
-                );
+                let kindles = scan_connected_kindles();
+                emit_usb_state(&device, &kindles, &events, true);
                 Ok(())
             }
             Request::Inspect { id, source } => {
@@ -259,6 +338,7 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events: Sender<E
                     emit(
                         &events,
                         Event::Device {
+                            detected: true,
                             connected: info.connected,
                             name: info.name,
                             released: false,
@@ -309,15 +389,8 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events: Sender<E
                     book_id.as_deref().unwrap_or("")
                 ),
             );
-            let info = device.info();
-            emit(
-                &events,
-                Event::Device {
-                    connected: info.connected,
-                    name: info.name,
-                    released: false,
-                },
-            );
+            let kindles = scan_connected_kindles();
+            emit_usb_state(&device, &kindles, &events, false);
             emit(
                 &events,
                 Event::Error {
@@ -1104,19 +1177,17 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             "Kindle Scribe",
         );
         let mut copy_updates: Vec<(String, String, f32)> = Vec::new();
-        assert!(
-            dev.copy(&path, content_hash, size, "A test book", |stage, msg, p| {
+        let receipt = dev
+            .copy(&path, content_hash, size, "A test book", |stage, msg, p| {
                 copy_updates.push((stage.to_owned(), msg.to_owned(), p));
             })
-            .unwrap()
-            .verified
-        );
+            .unwrap();
+        assert_eq!(receipt.bytes, size);
         assert!(
-            copy_updates.len() >= 5,
-            "expected granular copy/verify progress updates, got {copy_updates:?}"
+            copy_updates.len() >= 4,
+            "expected granular copy progress updates, got {copy_updates:?}"
         );
         assert!(copy_updates.iter().any(|(s, m, _)| s == "copying" && m.contains("Copying to Kindle")));
-        assert!(copy_updates.iter().any(|(s, m, _)| s == "verifying" && m.contains("Verifying size")));
         for win in copy_updates.windows(2) {
             assert!(
                 win[1].2 >= win[0].2,
@@ -1126,7 +1197,12 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             );
         }
         assert!((copy_updates.last().unwrap().2 - 1.0).abs() < 1e-5);
-        assert!(dev.copy(&path, content_hash, size, "A test book", |_, _, _| {}).unwrap().verified);
+        assert_eq!(
+            dev.copy(&path, content_hash, size, "A test book", |_, _, _| {})
+                .unwrap()
+                .bytes,
+            size
+        );
         assert_eq!(state.lock().unwrap().puts, 1);
         assert_eq!(state.lock().unwrap().closed, 0);
         assert!(dev.is_connected());
@@ -1279,6 +1355,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
 
         let (engine, rx) = Engine::start(&root).unwrap();
         assert!(matches!(rx.recv_blocking().unwrap(), Event::Hello));
+        assert!(matches!(rx.recv_blocking().unwrap(), Event::Device { .. }));
         assert!(root.join("engine.log.old").is_file());
         assert!(fs::metadata(&log_path).unwrap().len() < MAX_LOG_BYTES);
 
@@ -1290,13 +1367,17 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                 source: source.clone(),
             })
             .unwrap();
-        match rx.recv_blocking().unwrap() {
-            Event::Inspected { id: got_id, info } => {
-                assert_eq!(got_id, id);
-                assert_eq!(info.kind, "book");
-                assert_eq!(info.title, "A Small Book for Kindle Thing");
+        loop {
+            match rx.recv_blocking().unwrap() {
+                Event::Device { .. } => continue,
+                Event::Inspected { id: got_id, info } => {
+                    assert_eq!(got_id, id);
+                    assert_eq!(info.kind, "book");
+                    assert_eq!(info.title, "A Small Book for Kindle Thing");
+                    break;
+                }
+                other => panic!("expected Inspected, got {other:?}"),
             }
-            other => panic!("expected Inspected, got {other:?}"),
         }
 
         engine
@@ -1337,14 +1418,20 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                     saw_finished = true;
                     break;
                 }
-                Event::Progress { .. } => {}
+                Event::Progress { .. } | Event::Device { .. } => {}
                 other => panic!("unexpected event: {other:?}"),
             }
         }
         assert!(saw_converted && saw_finished);
 
         drop(engine);
-        assert!(matches!(rx.recv_blocking().unwrap(), Event::Closed));
+        loop {
+            match rx.recv_blocking().unwrap() {
+                Event::Closed => break,
+                Event::Device { .. } => continue,
+                other => panic!("expected Closed, got {other:?}"),
+            }
+        }
         let _ = fs::remove_dir_all(root);
     }
 

@@ -16,15 +16,28 @@ impl KindleThing {
                 self.engine_state = EngineState::Ready;
             }
             Event::Device {
+                detected,
                 connected,
                 name,
                 released,
             } => {
+                self.device_detected = detected;
                 self.connected = connected;
                 self.device_name = name;
                 self.device_action = None;
                 if released {
+                    self.device_ejected = detected;
                     self.notice = Some("Kindle released. You can unplug it now.".into());
+                } else if connected || !detected {
+                    self.device_ejected = false;
+                    if !detected
+                        && self
+                            .notice
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with("Kindle released."))
+                    {
+                        self.notice = None;
+                    }
                 }
             }
             Event::Inspected { id, info } => {
@@ -54,7 +67,6 @@ impl KindleThing {
                 if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
                     book.status = match stage {
                         Stage::Copying => Status::Copying,
-                        Stage::Verifying => Status::Verifying,
                         Stage::Ready => Status::Ready,
                         Stage::Converting => Status::Converting,
                     };
@@ -86,9 +98,9 @@ impl KindleThing {
                     };
                     book.progress = 1.0;
                     book.message = if copied {
-                        "Copied and verified on Kindle"
+                        "Copied to Kindle"
                     } else {
-                        "Converted and ready. Connect your Kindle to copy."
+                        "Converted and ready. Plug in your Kindle to copy."
                     }
                     .into();
                     should_persist = true;
@@ -122,7 +134,9 @@ impl KindleThing {
             }
             Event::Closed => {
                 self.engine_state = EngineState::Stopped;
+                self.device_detected = false;
                 self.connected = false;
+                self.device_ejected = false;
                 self.device_action = None;
                 self.running = false;
                 self.pending.clear();

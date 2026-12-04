@@ -16,6 +16,44 @@ const AMAZON_VENDOR_ID: u16 = 0x1949;
 const USB_CLASS_MASS_STORAGE: u8 = 0x08;
 const REMOTE_SUBFOLDER: &str = "Kindle Thing";
 
+/// Returns `true` if `dev` is an Amazon MTP Kindle (vendor `0x1949`, non-mass-storage).
+pub fn is_kindle_mtp_device(dev: &nusb::DeviceInfo) -> bool {
+    if dev.vendor_id() != AMAZON_VENDOR_ID {
+        return false;
+    }
+    if dev.class() == USB_CLASS_MASS_STORAGE {
+        return false;
+    }
+    let mut has_intf = false;
+    let mut all_mass_storage = true;
+    for intf in dev.interfaces() {
+        has_intf = true;
+        if intf.class() != USB_CLASS_MASS_STORAGE {
+            all_mass_storage = false;
+            break;
+        }
+    }
+    !(has_intf && all_mass_storage)
+}
+
+pub fn kindle_device_name(dev: &nusb::DeviceInfo) -> String {
+    dev.product_string()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Kindle".into())
+}
+
+/// Passive, read-only USB scan of currently attached MTP Kindles (never claims the USB interface).
+pub fn scan_connected_kindles() -> Vec<(nusb::DeviceId, String)> {
+    let Ok(list) = nusb::list_devices().wait() else {
+        return Vec::new();
+    };
+    list.filter(is_kindle_mtp_device)
+        .map(|dev| (dev.id(), kindle_device_name(&dev)))
+        .collect()
+}
+
 /// Discover Amazon USB VID/PID pairs for non-mass-storage Kindles so `mtp-rs` matches
 /// vendor-class (0xFF) MTP Kindles on Windows WPD without needing raw WinUSB access.
 fn discover_amazon_mtp_vid_pids() -> Vec<(u16, u16)> {
@@ -24,22 +62,7 @@ fn discover_amazon_mtp_vid_pids() -> Vec<(u16, u16)> {
     };
     let mut pairs = Vec::new();
     for dev in list {
-        if dev.vendor_id() != AMAZON_VENDOR_ID {
-            continue;
-        }
-        if dev.class() == USB_CLASS_MASS_STORAGE {
-            continue;
-        }
-        let mut has_intf = false;
-        let mut all_mass_storage = true;
-        for intf in dev.interfaces() {
-            has_intf = true;
-            if intf.class() != USB_CLASS_MASS_STORAGE {
-                all_mass_storage = false;
-                break;
-            }
-        }
-        if has_intf && all_mass_storage {
+        if !is_kindle_mtp_device(&dev) {
             continue;
         }
         let pair = (dev.vendor_id(), dev.product_id());
@@ -61,7 +84,6 @@ pub struct TransferReceipt {
     pub path: Vec<String>,
     pub sha256: String,
     pub bytes: u64,
-    pub verified: bool,
 }
 
 pub trait DeviceSession: Send {
@@ -370,7 +392,7 @@ impl KindleDevice {
         let filename = format!("{slug}-{short_hash}.{ext}");
 
         if let Some(remote_handle) = session.find_file(folder, &filename)? {
-            progress("verifying", "Checking existing copy on Kindle…", 0.70);
+            progress("copying", "Already on Kindle", 0.90);
             let remote_size = session.get_file_size(remote_handle)?;
             if remote_size != expected_size {
                 bail!(
@@ -383,12 +405,11 @@ impl KindleDevice {
             let mut upload_cb = |done: u64, total: u64| {
                 let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
                 let msg = format_transfer_progress("Copying to Kindle", done, total, upload_started);
-                progress("copying", &msg, 0.08 + 0.88 * frac);
+                progress("copying", &msg, 0.08 + 0.90 * frac);
             };
             let remote_handle =
                 session.put_file(folder, &filename, output, expected_size, &mut upload_cb)?;
 
-            progress("verifying", "Verifying size on Kindle…", 0.97);
             let remote_size = session.get_file_size(remote_handle)?;
             if remote_size != expected_size {
                 bail!(
@@ -397,12 +418,11 @@ impl KindleDevice {
             }
         }
 
-        progress("verifying", "Copied and verified on Kindle", 1.0);
+        progress("copying", "Copied to Kindle", 1.0);
         Ok(TransferReceipt {
             path: vec!["documents".into(), REMOTE_SUBFOLDER.into(), filename],
             sha256: content_hash.to_owned(),
             bytes: expected_size,
-            verified: true,
         })
     }
 }

@@ -8,8 +8,8 @@ pub enum Status {
     Queued,
     Converting,
     Ready,
+    #[serde(alias = "verifying")]
     Copying,
-    Verifying,
     Complete,
     Failed,
 }
@@ -22,17 +22,13 @@ impl Status {
             Self::Converting => "Converting",
             Self::Ready => "Ready to copy",
             Self::Copying => "Copying",
-            Self::Verifying => "Verifying",
-            Self::Complete => "Verified on Kindle",
+            Self::Complete => "On Kindle",
             Self::Failed => "Needs attention",
         }
     }
 
     pub fn active(self) -> bool {
-        matches!(
-            self,
-            Self::Inspecting | Self::Converting | Self::Copying | Self::Verifying
-        )
+        matches!(self, Self::Inspecting | Self::Converting | Self::Copying)
     }
 }
 

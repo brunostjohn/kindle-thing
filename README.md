@@ -28,7 +28,7 @@ Tag a release (e.g. `git tag v0.1.0 && git push --tags`) to publish all six arti
 1. Drop a folder of comic pages or EPUB/MOBI/AZW3/KFX files into the window. The **Comic folder** and **Book files** buttons open native file pickers too.
 2. Select a book to adjust its title and author. Comic folders default to right-to-left reading; choose left-to-right for western comics.
 3. Choose **Convert only** to prepare books offline, or **Convert & copy** with your Scribe connected by USB.
-4. Wait for **Verified on Kindle**, then click **Eject Kindle** before unplugging.
+4. Wait for **On Kindle**, then click **Eject Kindle** before unplugging.
 
 Each selected comic folder becomes one book. Nested folders are included in natural filename order (`1`, `2`, `10`); the first image is the cover. Put the cover first, and use sortable chapter/page names. This app does not infer volume boundaries or fetch missing chapters and covers. JPG, JPEG, PNG and WebP are supported; extract archives before importing.
 
@@ -92,9 +92,9 @@ It contains `queue.json`, `appearance.json`, `engine.log`, and a `books/<id>/` d
 
 ## Transfer and recovery
 
-Copies go into `documents/Kindle Thing/` on the device over pure-Rust USB MTP (`mtp-rs` via WPD on Windows and `nusb` on macOS/Linux). Filenames include a content hash derived from the KFX payload. After upload, the file's presence and exact byte length are verified over MTP. An existing file matching both name and byte length is reused; a different-sized file is never overwritten.
+Copies go into `documents/Kindle Thing/` on the device over pure-Rust USB MTP (`mtp-rs` via WPD on Windows and `nusb` on macOS/Linux). Filenames include a content hash derived from the KFX payload. An existing file matching both name and byte length is reused; a different-sized file is never overwritten.
 
-A disconnected device or size mismatch leaves the book incomplete and clears the stale connection so it can be retried. If a partial or conflicting file already occupies the exact destination name, copying stops rather than replacing it; remove that specific file using your normal Kindle file manager before retrying. Previously verified copies and unrelated books are left alone.
+A disconnected device or size mismatch leaves the book incomplete and clears the stale connection so it can be retried. If a partial or conflicting file already occupies the exact destination name, copying stops rather than replacing it; remove that specific file using your normal Kindle file manager before retrying. Existing copies and unrelated books are left alone.
 
 Interrupted queue items become **Needs attention** after restart. Unreadable queue data is preserved in a backup before a fresh queue is started. One app instance owns a queue at a time. Source metadata changes (`path`, `size`, `mtime`) and damaged cached output invalidate the conversion cache automatically.
 
@@ -109,7 +109,7 @@ Everything runs in-process in pure Rust:
 - `src/engine/kfx.rs` — KFX (`CONT` v2) container codec and fixed-layout comic KFX writer
 - `src/engine/epub_kfx.rs` — standalone pure-Rust EPUB 2/3 → reflowable KFX compiler (HTML5/CSS, inline style events, anchors/links, nested lists, native tables, TOC/headings, RTL/Japanese vertical layout, image normalization)
 - `src/engine/books.rs` — EPUB/MOBI/AZW3/KFX metadata & cover inspection, DRM rejection, and manifest caching
-- `src/engine/device.rs` — pure-Rust USB MTP transfer (`mtp-rs` via WPD on Windows and `nusb` on macOS/Linux) with live throughput reporting and MTP size verification
+- `src/engine/device.rs` — pure-Rust USB MTP transfer (`mtp-rs` via WPD on Windows and `nusb` on macOS/Linux) with native USB hotplug auto-detection and live throughput reporting
 
 The Rust test suite covers Ion binary encoding/decoding, natural order, hidden files, symlink boundaries, unchanged sources, smart B&W true-black leveling and color-accent/night-scene preservation, exact JPEG retention, both reading directions, page-order rejection, cache reuse/repair, source changes during conversion, failed images, EPUB inspection and standalone reflowable KFX compilation (including nested lists, native tables, mixed `<div>` blocks, emoji offsets, and Japanese RTL), MOBI inspection/DRM rejection, monotonic progress reporting, duplicate transfers, overwrite prevention, remote size mismatch handling, and session cleanup.
 

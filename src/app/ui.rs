@@ -91,7 +91,7 @@ impl Render for KindleThing {
                                         ),
                                     )
                                     .child(muted(if self.completed_view {
-                                        "Books copied and verified, ready to read."
+                                        "Books copied to your Kindle, ready to read."
                                     } else {
                                         "A little less managing files. A little more reading."
                                     }, cx)),
@@ -257,7 +257,7 @@ impl KindleThing {
             }
             return format!("Working on your books · {} waiting", self.pending.len());
         }
-        let verified = self
+        let on_kindle = self
             .books
             .iter()
             .filter(|book| book.status == Status::Complete)
@@ -265,10 +265,7 @@ impl KindleThing {
         if self.books.is_empty() {
             "Your originals always stay untouched.".into()
         } else {
-            format!(
-                "{} · {verified} verified on Kindle",
-                book_count(self.books.len())
-            )
+            format!("{} · {on_kindle} on Kindle", book_count(self.books.len()))
         }
     }
 
@@ -283,8 +280,15 @@ impl KindleThing {
         }
         if self.connected {
             "Your Kindle stays connected between books.".into()
+        } else if self.device_detected && self.device_ejected {
+            format!(
+                "{} ejected. Unplug or start a transfer to reconnect.",
+                self.device_name
+            )
+        } else if self.device_detected {
+            format!("{} detected — ready to copy.", self.device_name)
         } else {
-            "You can convert first and connect your Kindle later.".into()
+            "You can convert first and plug in your Kindle later.".into()
         }
     }
 
@@ -411,52 +415,69 @@ impl KindleThing {
                             .items_center()
                             .justify_between()
                             .child(icon(I::Tablet))
-                            .child(div().size_2().rounded_full().bg(if self.connected {
-                                colors.success
-                            } else {
-                                colors.border
-                            })),
+                            .child(div().size_2().rounded_full().bg(
+                                if self.connected || (self.device_detected && !self.device_ejected)
+                                {
+                                    colors.success
+                                } else {
+                                    colors.border
+                                },
+                            )),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(
-                                if self.connected {
-                                    self.device_name.clone()
-                                } else {
-                                    "Your Kindle".into()
-                                },
-                            ))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(if self.connected || self.device_detected {
+                                        self.device_name.clone()
+                                    } else {
+                                        "Your Kindle".into()
+                                    }),
+                            )
                             .child(muted(
                                 match self.device_action {
                                     Some(DeviceAction::Connecting) => "Connecting…",
                                     Some(DeviceAction::Ejecting) => "Ejecting…",
                                     None if self.connected => "Connected over USB",
+                                    None if self.device_detected && self.device_ejected => {
+                                        "Safe to unplug"
+                                    }
+                                    None if self.device_detected => "Ready over USB",
                                     None => "Connect with a USB cable",
                                 },
                                 cx,
                             )),
                     )
-                    .child(
-                        Button::new("device-action")
-                            .outline()
-                            .small()
-                            .w_full()
-                            .label(if self.connected {
-                                "Eject Kindle"
-                            } else {
-                                "Connect Kindle"
-                            })
-                            .disabled(
-                                self.device_busy() || self.active.is_some() || !self.engine_ready(),
+                    .when(
+                        self.connected || (self.device_detected && self.device_ejected),
+                        |view| {
+                            view.child(
+                                Button::new("device-action")
+                                    .outline()
+                                    .small()
+                                    .w_full()
+                                    .label(if self.connected {
+                                        "Eject Kindle"
+                                    } else {
+                                        "Reconnect"
+                                    })
+                                    .disabled(
+                                        self.device_busy()
+                                            || self.active.is_some()
+                                            || !self.engine_ready(),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.device_action(this.connected, cx)
+                                    })),
                             )
-                            .on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.device_action(this.connected, cx)
-                                }),
-                            ),
+                        },
                     ),
             )
             .child(
@@ -541,7 +562,7 @@ impl KindleThing {
                         )
                         .child(muted(
                             if self.completed_view {
-                                "Copied and size-verified"
+                                "Ready to read"
                             } else {
                                 "Select a book to adjust settings"
                             },
@@ -568,7 +589,7 @@ impl KindleThing {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child("Your reading pile starts here"),
                             )
-                            .child(muted("Verified copies will appear after a transfer.", cx)),
+                            .child(muted("Books you copy to your Kindle will appear here.", cx)),
                     )
                 },
             )
@@ -651,7 +672,7 @@ impl KindleThing {
                         .text_color(colors.muted_foreground)
                         .child("Color covers")
                         .child("Smart compression")
-                        .child("Verified copies"),
+                        .child("Direct USB transfer"),
                 )
             })
             .into_any_element()
