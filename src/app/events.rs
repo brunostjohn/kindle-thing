@@ -1,132 +1,147 @@
 use super::*;
+use crate::engine::{Event, Stage};
 
 impl KindleThing {
     pub(super) fn handle_event(
         &mut self,
-        event: Value,
+        event: Event,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let kind = event["event"].as_str().unwrap_or("");
-        let identity = event["id"].as_str().unwrap_or("").to_string();
-        match kind {
-            "hello" => {
-                self.engine_ready = event["kfx"].as_bool().unwrap_or(true);
+        let mut should_persist = false;
+        let mut dispatched = false;
+
+        match event {
+            Event::Hello => {
+                self.engine_state = EngineState::Ready;
             }
-            "device" => {
-                self.connected = event["connected"].as_bool().unwrap_or(false);
-                self.device_name = event["name"].as_str().unwrap_or("Kindle Scribe").into();
-                self.device_busy = false;
-                if event["released"] == true {
+            Event::Device {
+                connected,
+                name,
+                released,
+            } => {
+                self.connected = connected;
+                self.device_name = name;
+                self.device_action = None;
+                if released {
                     self.notice = Some("Kindle released. You can unplug it now.".into());
                 }
             }
-            "inspected" => {
-                if let Some(book) = self.books.iter_mut().find(|book| book.id == identity) {
-                    book.kind = event["kind"].as_str().unwrap_or("book").into();
-                    book.title = event["title"].as_str().unwrap_or(&book.title).into();
-                    book.author = event["author"].as_str().unwrap_or("").into();
-                    book.pages = event["pages"].as_u64().unwrap_or(0) as usize;
-                    book.source_bytes = event["source_bytes"].as_u64().unwrap_or(0);
-                    book.cover = event["cover"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from);
+            Event::Inspected { id, info } => {
+                if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
+                    book.kind = info.kind;
+                    if !info.title.is_empty() {
+                        book.title = info.title;
+                    }
+                    book.author = info.author;
+                    book.pages = info.pages;
+                    book.source_bytes = info.source_bytes;
+                    book.cover = (!info.cover.is_empty()).then(|| PathBuf::from(info.cover));
                     book.status = Status::Queued;
                     book.message = "Ready when you are".into();
+                    should_persist = true;
                 }
-                if self.selected.as_ref() == Some(&identity) {
-                    self.select(identity.clone(), window, cx);
-                }
-                if self.running {
-                    self.pending.push_back(identity);
-                    self.batch_total += 1;
+                if self.selected.as_ref() == Some(&id) {
+                    self.select(id, window, cx);
                 }
             }
-            "progress" => {
-                if let Some(book) = self.books.iter_mut().find(|book| book.id == identity) {
-                    book.status = match event["stage"].as_str() {
-                        Some("copying") => Status::Copying,
-                        Some("verifying") => Status::Verifying,
-                        Some("ready") => Status::Ready,
-                        _ => Status::Converting,
+            Event::Progress {
+                id,
+                stage,
+                message,
+                progress,
+            } => {
+                if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
+                    book.status = match stage {
+                        Stage::Copying => Status::Copying,
+                        Stage::Verifying => Status::Verifying,
+                        Stage::Ready => Status::Ready,
+                        Stage::Converting => Status::Converting,
                     };
-                    book.progress = event["progress"].as_f64().unwrap_or(0.0) as f32;
-                    book.message = event["message"].as_str().unwrap_or("").into();
+                    book.progress = progress;
+                    book.message = message;
                 }
             }
-            "converted" => {
-                if let Some(book) = self.books.iter_mut().find(|book| book.id == identity) {
-                    book.output = event["output"].as_str().map(PathBuf::from);
-                    book.output_bytes = event["bytes"].as_u64().unwrap_or(0);
-                    if let Some(cover) = event["cover"].as_str() {
-                        book.cover = Some(cover.into());
+            Event::Converted {
+                id,
+                output,
+                bytes,
+                cover,
+            } => {
+                if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
+                    book.output = Some(output);
+                    book.output_bytes = bytes;
+                    if let Some(cover) = cover {
+                        book.cover = Some(cover);
                     }
+                    should_persist = true;
                 }
             }
-            "finished" => {
-                if let Some(book) = self.books.iter_mut().find(|book| book.id == identity) {
-                    book.status = if event["copied"] == true {
+            Event::Finished { id, copied } => {
+                if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
+                    book.status = if copied {
                         Status::Complete
                     } else {
                         Status::Ready
                     };
                     book.progress = 1.0;
-                    book.message = if event["copied"] == true {
+                    book.message = if copied {
                         "Copied and verified on Kindle"
                     } else {
                         "Converted and ready. Connect your Kindle to copy."
                     }
                     .into();
+                    should_persist = true;
                 }
-                if self.active.as_ref() == Some(&identity) {
-                    self.batch_completed = self.batch_completed.saturating_add(1);
-                }
-                self.active = None;
-                self.dispatch_next(cx);
-            }
-            "error" => {
-                let message = event["message"]
-                    .as_str()
-                    .unwrap_or("Something went wrong. Try again.")
-                    .to_string();
-                if let Some(book) = self.books.iter_mut().find(|book| book.id == identity) {
-                    book.status = Status::Failed;
-                    book.message = message;
-                } else {
-                    self.notice = Some(message);
-                    self.device_busy = false;
-                }
-                if self.active.as_ref() == Some(&identity) {
+                if self.active.as_ref() == Some(&id) {
                     self.batch_completed = self.batch_completed.saturating_add(1);
                     self.active = None;
                     self.dispatch_next(cx);
+                    dispatched = true;
                 }
             }
-            "fatal" | "closed" => {
-                self.engine_ready = false;
+            Event::Error { id, message } => {
+                let matched_book = id.as_deref().and_then(|book_id| {
+                    self.books.iter_mut().find(|book| book.id == book_id)
+                });
+                if let Some(book) = matched_book {
+                    book.status = Status::Failed;
+                    book.progress = 0.0;
+                    book.message = message;
+                    should_persist = true;
+                } else {
+                    self.notice = Some(message);
+                    self.device_action = None;
+                }
+                if id.is_some() && self.active == id {
+                    self.batch_completed = self.batch_completed.saturating_add(1);
+                    self.active = None;
+                    self.dispatch_next(cx);
+                    dispatched = true;
+                }
+            }
+            Event::Closed => {
+                self.engine_state = EngineState::Stopped;
                 self.connected = false;
+                self.device_action = None;
                 self.running = false;
+                self.pending.clear();
                 if let Some(identity) = self.active.take() {
                     if let Some(book) = self.books.iter_mut().find(|book| book.id == identity) {
                         book.status = Status::Failed;
+                        book.progress = 0.0;
                         book.message = "The engine stopped. Reopen the app to retry.".into();
+                        should_persist = true;
                     }
                 }
-                if kind == "fatal" {
-                    self.notice = Some(
-                        event["message"]
-                            .as_str()
-                            .unwrap_or("The engine stopped.")
-                            .into(),
-                    );
-                }
             }
-            _ => {}
         }
-        if kind != "progress" {
+
+        if should_persist && !dispatched {
             self.persist();
         }
-        cx.notify();
+        if !dispatched {
+            cx.notify();
+        }
     }
 }

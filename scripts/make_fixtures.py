@@ -5,9 +5,26 @@ import zipfile
 root = Path(__file__).resolve().parents[1]
 folder = root / "tests/fixtures/comic-pages"
 folder.mkdir(parents=True, exist_ok=True)
-font_path = "/System/Library/Fonts/Supplemental/Arial.ttf"
-font = ImageFont.truetype(font_path, 70)
-small = ImageFont.truetype(font_path, 30)
+
+
+def load_font(size: int):
+    for candidate in (
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+    ):
+        if Path(candidate).is_file():
+            return ImageFont.truetype(candidate, size)
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+font = load_font(70)
+small = load_font(30)
 for number, size in [(1, (1200, 1600)), (2, (1200, 1600)), (10, (2400, 1600))]:
     image = Image.new("RGB", size, "#f8fafc" if number == 1 else "white")
     draw = ImageDraw.Draw(image)

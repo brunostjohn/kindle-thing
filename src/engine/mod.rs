@@ -7,9 +7,8 @@ pub mod kfx;
 
 use anyhow::{Context, Result, bail};
 use async_channel::{Receiver, Sender, unbounded};
-use books::{ConvertJob, convert, inspect_source};
+use books::{ConvertJob, InspectedSource, convert, inspect_source};
 use device::KindleDevice;
-use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -18,18 +17,83 @@ use std::{
 };
 use uuid::Uuid;
 
+const MAX_LOG_BYTES: u64 = 512 * 1024;
+
+#[derive(Clone, Debug)]
+pub enum Request {
+    Connect,
+    Disconnect,
+    Inspect { id: String, source: PathBuf },
+    Run { job: ConvertJob, copy: bool },
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Converting,
+    Ready,
+    Copying,
+    Verifying,
+}
+
+impl Stage {
+    fn from_label(label: &str) -> Self {
+        match label {
+            "copying" => Self::Copying,
+            "verifying" => Self::Verifying,
+            "ready" => Self::Ready,
+            _ => Self::Converting,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Hello,
+    Device {
+        connected: bool,
+        name: String,
+        released: bool,
+    },
+    Inspected {
+        id: String,
+        info: InspectedSource,
+    },
+    Progress {
+        id: String,
+        stage: Stage,
+        message: String,
+        progress: f32,
+    },
+    Converted {
+        id: String,
+        output: PathBuf,
+        bytes: u64,
+        cover: Option<PathBuf>,
+    },
+    Finished {
+        id: String,
+        copied: bool,
+    },
+    Error {
+        id: Option<String>,
+        message: String,
+    },
+    Closed,
+}
+
 pub struct Engine {
-    input: mpsc::Sender<Value>,
+    input: mpsc::Sender<Request>,
 }
 
 impl Engine {
-    pub fn start(root: &Path) -> Result<(Self, Receiver<Value>)> {
+    pub fn start(root: &Path) -> Result<(Self, Receiver<Event>)> {
         let root = root.to_path_buf();
         fs::create_dir_all(&root)?;
         fs::create_dir_all(root.join("books"))?;
 
-        let (req_tx, req_rx) = mpsc::channel::<Value>();
-        let (evt_tx, evt_rx) = unbounded::<Value>();
+        let (req_tx, req_rx) = mpsc::channel::<Request>();
+        let (evt_tx, evt_rx) = unbounded::<Event>();
 
         std::thread::Builder::new()
             .name("kindle-thing-engine".into())
@@ -39,30 +103,37 @@ impl Engine {
         Ok((Self { input: req_tx }, evt_rx))
     }
 
-    pub fn send(&self, value: Value) -> Result<()> {
+    pub fn send(&self, request: Request) -> Result<()> {
         self.input
-            .send(value)
+            .send(request)
             .map_err(|_| anyhow::anyhow!("The conversion engine is unavailable."))
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let _ = self.input.send(json!({"op": "shutdown"}));
+        let _ = self.input.send(Request::Shutdown);
     }
 }
 
 fn append_log(log_path: &Path, line: &str) {
+    if fs::metadata(log_path)
+        .map(|m| m.len() >= MAX_LOG_BYTES)
+        .unwrap_or(false)
+    {
+        let backup = log_path.with_extension("log.old");
+        let _ = crate::platform::replace_file(log_path, &backup);
+    }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
         let _ = writeln!(file, "{line}");
     }
 }
 
-fn emit(tx: &Sender<Value>, value: Value) {
-    let _ = tx.send_blocking(value);
+fn emit(tx: &Sender<Event>, event: Event) {
+    let _ = tx.send_blocking(event);
 }
 
-fn run_worker(root: PathBuf, requests: mpsc::Receiver<Value>, events: Sender<Value>) {
+fn run_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events: Sender<Event>) {
     let log_path = root.join("engine.log");
     let mut device = KindleDevice::new();
 
@@ -71,209 +142,194 @@ fn run_worker(root: PathBuf, requests: mpsc::Receiver<Value>, events: Sender<Val
         &format!("Standalone Rust engine started (root={})", root.display()),
     );
 
-    emit(
-        &events,
-        json!({
-            "event": "hello",
-            "version": 2,
-            "standalone": true,
-            "kfx": true,
-            "root": root,
-        }),
-    );
+    emit(&events, Event::Hello);
 
     while let Ok(request) = requests.recv() {
-        let operation = request["op"].as_str().unwrap_or("").to_owned();
-        let identity = request["id"].as_str().unwrap_or("").to_owned();
-
-        let result: Result<()> = (|| {
-            match operation.as_str() {
-                "shutdown" => return Ok(()),
-                "connect" => {
-                    let info = device.connect()?;
-                    emit(
-                        &events,
-                        json!({"event": "device", "connected": info.connected, "name": info.name}),
-                    );
-                    return Ok(());
-                }
-                "disconnect" => {
-                    let _ = device.disconnect();
-                    emit(
-                        &events,
-                        json!({"event": "device", "connected": false, "name": "Kindle Scribe", "released": true}),
-                    );
-                    return Ok(());
-                }
-                _ => {}
-            }
-
-            Uuid::parse_str(&identity).context("Invalid book identity.")?;
-            let folder = root.join("books").join(&identity);
-
-            match operation.as_str() {
-                "inspect" => {
-                    let source = request["source"]
-                        .as_str()
-                        .context("Missing source path.")?;
-                    let info = inspect_source(Path::new(source), &folder)?;
-                    emit(
-                        &events,
-                        json!({
-                            "event": "inspected",
-                            "id": identity,
-                            "kind": info.kind,
-                            "title": info.title,
-                            "author": info.author,
-                            "pages": info.pages,
-                            "source_bytes": info.source_bytes,
-                            "cover": info.cover,
-                        }),
-                    );
-                }
-                "run" => {
-                    let job: ConvertJob = serde_json::from_value(request["job"].clone())
-                        .context("Invalid conversion job payload.")?;
-                    if job.id != identity {
-                        bail!("Invalid book identity.");
-                    }
-                    let will_copy = request["copy"].as_bool().unwrap_or(false);
-                    let mut last_progress = 0.0f32;
-                    let result = {
-                        let events = events.clone();
-                        let id = identity.clone();
-                        let mut emit_convert = move |stage: &str, message: &str, fraction: f32| {
-                            let (out_stage, out_msg, scaled) = if will_copy {
-                                if stage == "ready"
-                                    && message.starts_with("Using already converted")
-                                {
-                                    ("copying", "Using converted book · preparing copy…", 0.03)
-                                } else {
-                                    (stage, message, 0.70 * fraction.clamp(0.0, 1.0))
-                                }
-                            } else {
-                                (stage, message, fraction.clamp(0.0, 1.0))
-                            };
-                            let clamped = scaled.max(last_progress).min(1.0);
-                            last_progress = clamped;
-                            emit(
-                                &events,
-                                json!({
-                                    "event": "progress",
-                                    "id": id,
-                                    "stage": out_stage,
-                                    "message": out_msg,
-                                    "progress": clamped,
-                                }),
-                            );
-                        };
-                        convert(&job, &folder, &mut emit_convert)?
-                    };
-                    let mut converted_evt = serde_json::to_value(&result)?;
-                    if let Some(obj) = converted_evt.as_object_mut() {
-                        obj.insert("event".into(), json!("converted"));
-                        obj.insert("id".into(), json!(identity));
-                    }
-                    emit(&events, converted_evt);
-
-                    if will_copy {
-                        let copy_start = if result.cached { 0.03 } else { 0.70 };
-                        let mut copy_last = copy_start;
-                        if !device.info().connected {
-                            emit(
-                                &events,
-                                json!({
-                                    "event": "progress",
-                                    "id": identity,
-                                    "stage": "copying",
-                                    "message": "Connecting to Kindle over USB…",
-                                    "progress": copy_start,
-                                }),
-                            );
-                        }
-                        device.connect()?;
-                        let info = device.info();
-                        emit(
-                            &events,
-                            json!({"event": "device", "connected": info.connected, "name": info.name}),
-                        );
-                        let receipt = {
-                            let events = events.clone();
-                            let id = identity.clone();
-                            device.copy(
-                                Path::new(&result.output),
-                                &result.sha256,
-                                result.bytes,
-                                &job.title,
-                                move |stage, message, fraction| {
-                                    let scaled = copy_start
-                                        + (1.0 - copy_start) * fraction.clamp(0.0, 1.0);
-                                    let clamped = scaled.max(copy_last).min(1.0);
-                                    copy_last = clamped;
-                                    emit(
-                                        &events,
-                                        json!({
-                                            "event": "progress",
-                                            "id": id,
-                                            "stage": stage,
-                                            "message": message,
-                                            "progress": clamped,
-                                        }),
-                                    );
-                                },
-                            )?
-                        };
-                        let tmp_receipt = folder.join("transfer.tmp");
-                        fs::write(&tmp_receipt, serde_json::to_vec_pretty(&receipt)?)?;
-                        crate::platform::replace_file(&tmp_receipt, &folder.join("transfer.json"))?;
-
-                        let mut finished_evt = serde_json::to_value(&receipt)?;
-                        if let Some(obj) = finished_evt.as_object_mut() {
-                            obj.insert("event".into(), json!("finished"));
-                            obj.insert("id".into(), json!(identity));
-                            obj.insert("copied".into(), json!(true));
-                        }
-                        emit(&events, finished_evt);
-                    } else {
-                        emit(
-                            &events,
-                            json!({"event": "finished", "id": identity, "copied": false}),
-                        );
-                    }
-                }
-                _ => bail!("Unknown worker operation."),
-            }
-            Ok(())
-        })();
-
-        if operation == "shutdown" {
+        if matches!(request, Request::Shutdown) {
             break;
         }
+
+        let (op_name, book_id): (&'static str, Option<String>) = match &request {
+            Request::Connect => ("connect", None),
+            Request::Disconnect => ("disconnect", None),
+            Request::Inspect { id, .. } => ("inspect", Some(id.clone())),
+            Request::Run { job, .. } => ("run", Some(job.id.clone())),
+            Request::Shutdown => unreachable!(),
+        };
+
+        let result: Result<()> = (|| match request {
+            Request::Shutdown => Ok(()),
+            Request::Connect => {
+                let info = device.connect()?;
+                emit(
+                    &events,
+                    Event::Device {
+                        connected: info.connected,
+                        name: info.name,
+                        released: false,
+                    },
+                );
+                Ok(())
+            }
+            Request::Disconnect => {
+                let _ = device.disconnect();
+                emit(
+                    &events,
+                    Event::Device {
+                        connected: false,
+                        name: "Kindle Scribe".into(),
+                        released: true,
+                    },
+                );
+                Ok(())
+            }
+            Request::Inspect { id, source } => {
+                Uuid::parse_str(&id).context("Invalid book identity.")?;
+                let folder = root.join("books").join(&id);
+                let info = inspect_source(&source, &folder)?;
+                emit(&events, Event::Inspected { id, info });
+                Ok(())
+            }
+            Request::Run { job, copy } => {
+                Uuid::parse_str(&job.id).context("Invalid book identity.")?;
+                let id = job.id.clone();
+                let folder = root.join("books").join(&id);
+                let mut last_progress = 0.0f32;
+                let result = {
+                    let events = events.clone();
+                    let id = id.clone();
+                    let mut emit_convert = move |stage: &str, message: &str, fraction: f32| {
+                        let (out_stage, out_msg, scaled) = if copy {
+                            if stage == "ready" && message.starts_with("Using already converted") {
+                                (Stage::Copying, "Using converted book · preparing copy…", 0.03)
+                            } else {
+                                (
+                                    Stage::from_label(stage),
+                                    message,
+                                    0.70 * fraction.clamp(0.0, 1.0),
+                                )
+                            }
+                        } else {
+                            (Stage::from_label(stage), message, fraction.clamp(0.0, 1.0))
+                        };
+                        let clamped = scaled.max(last_progress).min(1.0);
+                        last_progress = clamped;
+                        emit(
+                            &events,
+                            Event::Progress {
+                                id: id.clone(),
+                                stage: out_stage,
+                                message: out_msg.to_owned(),
+                                progress: clamped,
+                            },
+                        );
+                    };
+                    convert(&job, &folder, &mut emit_convert)?
+                };
+                emit(
+                    &events,
+                    Event::Converted {
+                        id: id.clone(),
+                        output: PathBuf::from(&result.output),
+                        bytes: result.bytes,
+                        cover: result
+                            .cover
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from),
+                    },
+                );
+
+                if copy {
+                    let copy_start = if result.cached { 0.03 } else { 0.70 };
+                    let mut copy_last = copy_start;
+                    if !device.info().connected {
+                        emit(
+                            &events,
+                            Event::Progress {
+                                id: id.clone(),
+                                stage: Stage::Copying,
+                                message: "Connecting to Kindle over USB…".into(),
+                                progress: copy_start,
+                            },
+                        );
+                    }
+                    device.connect()?;
+                    let info = device.info();
+                    emit(
+                        &events,
+                        Event::Device {
+                            connected: info.connected,
+                            name: info.name,
+                            released: false,
+                        },
+                    );
+                    let receipt = {
+                        let events = events.clone();
+                        let id = id.clone();
+                        device.copy(
+                            Path::new(&result.output),
+                            &result.sha256,
+                            result.bytes,
+                            &job.title,
+                            move |stage, message, fraction| {
+                                let scaled =
+                                    copy_start + (1.0 - copy_start) * fraction.clamp(0.0, 1.0);
+                                let clamped = scaled.max(copy_last).min(1.0);
+                                copy_last = clamped;
+                                emit(
+                                    &events,
+                                    Event::Progress {
+                                        id: id.clone(),
+                                        stage: Stage::from_label(stage),
+                                        message: message.to_owned(),
+                                        progress: clamped,
+                                    },
+                                );
+                            },
+                        )?
+                    };
+                    let tmp_receipt = folder.join("transfer.tmp");
+                    fs::write(&tmp_receipt, serde_json::to_vec_pretty(&receipt)?)?;
+                    crate::platform::replace_file(&tmp_receipt, &folder.join("transfer.json"))?;
+
+                    emit(&events, Event::Finished { id, copied: true });
+                } else {
+                    emit(&events, Event::Finished { id, copied: false });
+                }
+                Ok(())
+            }
+        })();
 
         if let Err(error) = result {
             append_log(
                 &log_path,
-                &format!("Error during '{operation}' (id={identity}): {error:#}"),
+                &format!(
+                    "Error during '{op_name}' (id={}): {error:#}",
+                    book_id.as_deref().unwrap_or("")
+                ),
             );
             let info = device.info();
             emit(
                 &events,
-                json!({"event": "device", "connected": info.connected, "name": info.name}),
+                Event::Device {
+                    connected: info.connected,
+                    name: info.name,
+                    released: false,
+                },
             );
             emit(
                 &events,
-                json!({
-                    "event": "error",
-                    "id": if identity.is_empty() { Value::Null } else { Value::String(identity) },
-                    "operation": operation,
-                    "message": error.to_string(),
-                }),
+                Event::Error {
+                    id: book_id,
+                    message: error.to_string(),
+                },
             );
         }
     }
 
     let _ = device.disconnect();
-    emit(&events, json!({"event": "closed"}));
+    emit(&events, Event::Closed);
 }
 
 pub fn app_data() -> Result<PathBuf> {
@@ -1211,6 +1267,83 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         }
         assert!((epub_events.last().unwrap().2 - 1.0).abs() < 1e-5);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn typed_engine_channel_inspects_converts_and_rotates_oversized_log() {
+        let root = temp_dir("engine-ipc");
+        let log_path = root.join("engine.log");
+        fs::write(&log_path, vec![b'x'; (MAX_LOG_BYTES + 16) as usize]).unwrap();
+
+        let (engine, rx) = Engine::start(&root).unwrap();
+        assert!(matches!(rx.recv_blocking().unwrap(), Event::Hello));
+        assert!(root.join("engine.log.old").is_file());
+        assert!(fs::metadata(&log_path).unwrap().len() < MAX_LOG_BYTES);
+
+        let id = Uuid::new_v4().to_string();
+        let source = fixtures_dir().join("ordinary-book.epub");
+        engine
+            .send(Request::Inspect {
+                id: id.clone(),
+                source: source.clone(),
+            })
+            .unwrap();
+        match rx.recv_blocking().unwrap() {
+            Event::Inspected { id: got_id, info } => {
+                assert_eq!(got_id, id);
+                assert_eq!(info.kind, "book");
+                assert_eq!(info.title, "A Small Book for Kindle Thing");
+            }
+            other => panic!("expected Inspected, got {other:?}"),
+        }
+
+        engine
+            .send(Request::Run {
+                job: ConvertJob {
+                    id: id.clone(),
+                    source,
+                    title: "A Small Book for Kindle Thing".into(),
+                    author: "Kindle Thing".into(),
+                    direction: "ltr".into(),
+                    compress: true,
+                },
+                copy: false,
+            })
+            .unwrap();
+
+        let mut saw_converted = false;
+        let mut saw_finished = false;
+        while let Ok(evt) = rx.recv_blocking() {
+            match evt {
+                Event::Converted {
+                    id: got_id,
+                    output,
+                    bytes,
+                    ..
+                } => {
+                    assert_eq!(got_id, id);
+                    assert!(output.is_file());
+                    assert!(bytes > 0);
+                    saw_converted = true;
+                }
+                Event::Finished {
+                    id: got_id,
+                    copied,
+                } => {
+                    assert_eq!(got_id, id);
+                    assert!(!copied);
+                    saw_finished = true;
+                    break;
+                }
+                Event::Progress { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(saw_converted && saw_finished);
+
+        drop(engine);
+        assert!(matches!(rx.recv_blocking().unwrap(), Event::Closed));
         let _ = fs::remove_dir_all(root);
     }
 }

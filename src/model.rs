@@ -82,15 +82,48 @@ impl Book {
     }
 
     pub fn editable(&self) -> bool {
-        !self.status.active() && self.output.is_none() && !self.kind.is_empty()
+        !self.status.active() && self.status != Status::Complete && !self.kind.is_empty()
+    }
+
+    pub fn invalidate_output_on_edit(&mut self) {
+        if self.output.is_some() || matches!(self.status, Status::Ready | Status::Failed) {
+            self.output = None;
+            self.output_bytes = 0;
+            self.progress = 0.0;
+            self.status = Status::Queued;
+            self.message = "Settings updated · ready to convert".into();
+        }
+    }
+
+    pub fn to_convert_job(&self) -> crate::engine::books::ConvertJob {
+        crate::engine::books::ConvertJob {
+            id: self.id.clone(),
+            source: self.source.clone(),
+            title: self.title.clone(),
+            author: self.author.clone(),
+            direction: self.direction.clone(),
+            compress: self.compress,
+        }
     }
 }
 
 pub fn human_bytes(bytes: u64) -> String {
-    if bytes >= 1_073_741_824 {
-        format!("{:.2} GB", bytes as f64 / 1_073_741_824.0)
+    const GIB: u64 = 1_073_741_824;
+    const MIB: u64 = 1_048_576;
+    const KIB: u64 = 1_024;
+    if bytes >= GIB {
+        format!("{:.2} GB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        let kb = bytes as f64 / KIB as f64;
+        if kb < 100.0 {
+            format!("{kb:.1} KB")
+        } else {
+            format!("{kb:.0} KB")
+        }
     } else {
-        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+        format!("{bytes} B")
     }
 }
 
@@ -111,7 +144,8 @@ pub fn restore_books(path: &std::path::Path) -> anyhow::Result<Vec<Book>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Book, Status, restore_books};
+    use super::{Book, Status, human_bytes, restore_books};
+    use std::path::PathBuf;
 
     #[test]
     fn interrupted_work_is_recoverable_but_completion_is_retained() {
@@ -127,5 +161,33 @@ mod tests {
         assert_eq!(restored[0].status, Status::Failed);
         assert_eq!(restored[1].status, Status::Complete);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn converted_books_stay_editable_and_invalidate_stale_output_on_edit() {
+        let mut book = Book::new("/tmp/comic".into());
+        assert!(!book.editable()); // still inspecting / kind empty
+        book.kind = "comic".into();
+        book.status = Status::Ready;
+        book.output = Some(PathBuf::from("/tmp/book.kfx"));
+        book.output_bytes = 12345;
+        assert!(book.editable());
+
+        book.invalidate_output_on_edit();
+        assert_eq!(book.status, Status::Queued);
+        assert!(book.output.is_none());
+        assert_eq!(book.output_bytes, 0);
+
+        book.status = Status::Complete;
+        assert!(!book.editable());
+    }
+
+    #[test]
+    fn human_bytes_formats_small_and_large_sizes() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(4_096), "4.0 KB");
+        assert_eq!(human_bytes(256 * 1024), "256 KB");
+        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(human_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
     }
 }

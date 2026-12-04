@@ -102,7 +102,7 @@ impl Render for KindleThing {
                                     .icon(I::FolderOpen)
                                     .label("Output folder")
                                     .on_click(cx.listener(|this, _, _, _| {
-                                        this.open_folder(&this.root.join("books"))
+                                        this.open_output_folder()
                                     })),
                             ),
                     )
@@ -185,7 +185,7 @@ impl Render for KindleThing {
                                             Button::new("convert-only")
                                                 .outline()
                                                 .label("Convert only")
-                                                .disabled(!needs_conversion || !self.engine_ready)
+                                                .disabled(!needs_conversion || !self.engine_ready())
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.start_batch(false, cx)
                                                 })),
@@ -210,7 +210,7 @@ impl Render for KindleThing {
                                             .primary()
                                             .icon(I::ArrowRight)
                                             .label("Convert & copy")
-                                            .disabled(!eligible || !self.engine_ready)
+                                            .disabled(!eligible || !self.engine_ready())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.start_batch(true, cx)
                                             }))
@@ -358,6 +358,7 @@ impl KindleThing {
                             )
                             .when(!self.completed_view, |button| button.bg(colors.accent))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.flush_metadata();
                                 this.completed_view = false;
                                 this.selected = None;
                                 cx.notify();
@@ -386,6 +387,7 @@ impl KindleThing {
                             )
                             .when(self.completed_view, |button| button.bg(colors.accent))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.flush_metadata();
                                 this.completed_view = true;
                                 this.selected = None;
                                 cx.notify();
@@ -428,12 +430,11 @@ impl KindleThing {
                                 },
                             ))
                             .child(muted(
-                                if self.device_busy {
-                                    "Connecting…"
-                                } else if self.connected {
-                                    "Connected over USB"
-                                } else {
-                                    "Connect with a USB cable"
+                                match self.device_action {
+                                    Some(DeviceAction::Connecting) => "Connecting…",
+                                    Some(DeviceAction::Ejecting) => "Ejecting…",
+                                    None if self.connected => "Connected over USB",
+                                    None => "Connect with a USB cable",
                                 },
                                 cx,
                             )),
@@ -449,7 +450,7 @@ impl KindleThing {
                                 "Connect Kindle"
                             })
                             .disabled(
-                                self.device_busy || self.active.is_some() || !self.engine_ready,
+                                self.device_busy() || self.active.is_some() || !self.engine_ready(),
                             )
                             .on_click(
                                 cx.listener(|this, _, _, cx| {
@@ -472,15 +473,15 @@ impl KindleThing {
                             .flex()
                             .gap_2()
                             .items_center()
-                            .child(icon(if self.engine_ready {
-                                I::CircleCheck
-                            } else {
-                                I::CircleAlert
+                            .child(icon(match self.engine_state {
+                                EngineState::Ready => I::CircleCheck,
+                                EngineState::Starting => I::Info,
+                                EngineState::Stopped => I::CircleAlert,
                             }))
-                            .child(if self.engine_ready {
-                                "Engine ready"
-                            } else {
-                                "Starting engine"
+                            .child(match self.engine_state {
+                                EngineState::Ready => "Engine ready",
+                                EngineState::Starting => "Starting engine",
+                                EngineState::Stopped => "Engine stopped",
                             }),
                     )
                     .child(
@@ -522,7 +523,7 @@ impl KindleThing {
             .px_8()
             .py_6()
             .when(!self.completed_view, |view| {
-                view.child(self.drop_zone(self.books.is_empty(), cx))
+                view.child(self.drop_zone(visible.is_empty(), cx))
             })
             .when(!visible.is_empty(), |view| {
                 view.child(
@@ -718,6 +719,12 @@ impl KindleThing {
                                         book.pages,
                                         human_bytes(book.source_bytes)
                                     )
+                                } else if book.kind.is_empty() {
+                                    if book.status == Status::Inspecting {
+                                        "Reading files…".into()
+                                    } else {
+                                        "Unrecognized item".into()
+                                    }
                                 } else {
                                     format!("Book · {}", human_bytes(book.source_bytes))
                                 },
