@@ -436,15 +436,22 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<(String, String, Op
             let id = item.attribute("id").unwrap_or("");
             let href = item.attribute("href").unwrap_or("");
             let media_type = item.attribute("media-type").unwrap_or("");
-            if props.split_whitespace().any(|p| p == "cover-image") && !href.is_empty() {
+            let is_image = media_type.starts_with("image/");
+            if props.split_whitespace().any(|p| p == "cover-image") && !href.is_empty() && is_image
+            {
                 cover_href = Some(href.to_owned());
                 break;
             }
-            if meta_cover_id.as_deref() == Some(id) && !href.is_empty() {
+            if is_image
+                && !href.is_empty()
+                && meta_cover_id
+                    .as_deref()
+                    .is_some_and(|mc| mc == id || mc == href)
+            {
                 cover_href = Some(href.to_owned());
             }
             if fallback_cover_href.is_none()
-                && media_type.starts_with("image/")
+                && is_image
                 && (id.to_ascii_lowercase().contains("cover")
                     || href.to_ascii_lowercase().contains("cover"))
             {

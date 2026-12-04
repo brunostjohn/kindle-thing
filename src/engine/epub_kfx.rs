@@ -1,6 +1,6 @@
 use crate::engine::{
-    books::{detect_image_ext, percent_decode, resolve_zip_relative},
-    images::{encode_opaque_jpeg_rgb, flatten_to_rgb},
+    books::{percent_decode, resolve_zip_relative},
+    images::{encode_opaque_jpeg_rgb, flatten_to_rgb, is_baseline_jpeg},
     ion::{IonValue, SID_NAME, SID_VERSION, SymbolTable},
     kfx::{
         EntityPayload, KfxContainer, KfxEntity, ValidationSummary, fragment_order,
@@ -9,6 +9,7 @@ use crate::engine::{
 };
 use anyhow::{Context, Result, bail};
 use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
+use image::ImageDecoder as _;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -682,6 +683,7 @@ where
     let mut nav_href: Option<String> = None;
     let mut ncx_href: Option<String> = None;
     let mut cover_zip_path: Option<String> = None;
+    let mut cover_doc_path: Option<String> = None;
     let mut fallback_cover_path: Option<String> = None;
 
     if let Some(manifest) = opf_doc
@@ -700,24 +702,62 @@ where
                 continue;
             }
             let resolved = resolve_zip_relative(&opf_path, href);
+            let is_image = media_type.starts_with("image/");
             if props.split_whitespace().any(|p| p == "nav") {
                 nav_href = Some(resolved.clone());
             }
             if media_type == "application/x-dtbncx+xml" {
                 ncx_href = Some(resolved.clone());
             }
-            if props.split_whitespace().any(|p| p == "cover-image") {
+            let matches_meta_cover = meta_cover_id.as_deref().is_some_and(|mc| {
+                mc == id.as_str() || mc == href || resolve_zip_relative(&opf_path, mc) == resolved
+            });
+            if props.split_whitespace().any(|p| p == "cover-image") && is_image {
                 cover_zip_path = Some(resolved.clone());
-            } else if meta_cover_id.as_deref() == Some(id.as_str()) {
-                cover_zip_path = Some(resolved.clone());
+            } else if matches_meta_cover {
+                if is_image {
+                    if cover_zip_path.is_none() {
+                        cover_zip_path = Some(resolved.clone());
+                    }
+                } else if cover_doc_path.is_none() {
+                    cover_doc_path = Some(resolved.clone());
+                }
             } else if fallback_cover_path.is_none()
-                && media_type.starts_with("image/")
+                && is_image
                 && (id.to_ascii_lowercase().contains("cover")
                     || href.to_ascii_lowercase().contains("cover"))
             {
                 fallback_cover_path = Some(resolved.clone());
             }
             manifest_by_id.insert(id, (resolved, media_type, props));
+        }
+    }
+    if cover_zip_path.is_none() && cover_doc_path.is_none() {
+        if let Some(guide) = opf_doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "guide")
+        {
+            for reference in guide
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "reference")
+            {
+                if reference
+                    .attribute("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("cover"))
+                {
+                    if let Some(href) = reference.attribute("href").filter(|s| !s.is_empty()) {
+                        cover_doc_path = Some(resolve_zip_relative(&opf_path, href));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if cover_zip_path.is_none() {
+        if let Some(ref doc_path) = cover_doc_path {
+            if let Some(img_path) = extract_first_image_from_xhtml(&mut archive, doc_path) {
+                cover_zip_path = Some(img_path);
+            }
         }
     }
     let cover_zip_path = cover_zip_path.or(fallback_cover_path);
@@ -950,10 +990,27 @@ impl<'a> EpubBuilder<'a> {
         if raw.is_empty() {
             return None;
         }
-        let decoded = image::load_from_memory(&raw).ok()?;
+        let reader = image::ImageReader::new(Cursor::new(&raw))
+            .with_guessed_format()
+            .ok()?;
+        let src_format = reader.format();
+        let mut decoder = reader.into_decoder().ok()?;
+        let orig_color = decoder.color_type();
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+        if orientation != image::metadata::Orientation::NoTransforms {
+            decoded.apply_orientation(orientation);
+        }
         let (w, h) = (decoded.width(), decoded.height());
-        // Amazon official KFX reflowable books normalize all images (PNG/GIF/WebP/alpha) to opaque JPEG ($285).
-        let bytes = if detect_image_ext(&raw) == "jpg" && !decoded.color().has_alpha() {
+        // Amazon official KFX reflowable books normalize all images (PNG/GIF/WebP/alpha/CMYK/progressive/rotated)
+        // to opaque baseline JPEG ($285).
+        let can_passthrough = src_format == Some(image::ImageFormat::Jpeg)
+            && matches!(orig_color, image::ColorType::Rgb8 | image::ColorType::L8)
+            && orientation == image::metadata::Orientation::NoTransforms
+            && is_baseline_jpeg(&raw);
+        let bytes = if can_passthrough {
             raw
         } else {
             let rgb = flatten_to_rgb(&decoded);
@@ -975,6 +1032,42 @@ impl<'a> EpubBuilder<'a> {
         self.image_by_path.insert(zip_path.to_owned(), info.clone());
         Some(info)
     }
+}
+
+fn extract_first_image_from_xhtml(
+    archive: &mut zip::ZipArchive<File>,
+    doc_path: &str,
+) -> Option<String> {
+    let bytes = read_zip_entry(archive, doc_path)?;
+    let html = String::from_utf8_lossy(&bytes);
+    let dom = parse_document(RcDom::default(), ParseOpts::default())
+        .from_utf8()
+        .read_from(&mut Cursor::new(html.as_bytes()))
+        .ok()?;
+    fn find_img(node: &Handle) -> Option<String> {
+        if let Some(tag) = elem_tag(node) {
+            if tag == "img" {
+                if let Some(src) = elem_attr(node, "src").filter(|s| !s.trim().is_empty()) {
+                    return Some(src);
+                }
+            } else if tag == "image" {
+                if let Some(href) = elem_attr(node, "href")
+                    .or_else(|| elem_attr(node, "xlink:href"))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return Some(href);
+                }
+            }
+        }
+        for child in node.children.borrow().iter() {
+            if let Some(found) = find_img(child) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let href = find_img(&dom.document)?;
+    Some(resolve_zip_relative(doc_path, &href))
 }
 
 #[derive(Clone, Default)]
@@ -2167,8 +2260,8 @@ fn build_reflowable_container(
             payload: EntityPayload::Ion(IonValue::Struct(vec![
                 (161, IonValue::Symbol(asset.format_sid)),
                 (165, IonValue::String(asset.raw_name.clone())),
-                (422, IonValue::dec_int(asset.width as i128)),
-                (423, IonValue::dec_int(asset.height as i128)),
+                (422, IonValue::Int(asset.width as i128)),
+                (423, IonValue::Int(asset.height as i128)),
                 (175, IonValue::Symbol(res_sid)),
             ])),
         });

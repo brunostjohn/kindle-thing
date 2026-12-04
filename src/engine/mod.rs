@@ -1346,4 +1346,78 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         assert!(matches!(rx.recv_blocking().unwrap(), Event::Closed));
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn epub_with_guide_xhtml_svg_cover_produces_pdoc_baseline_rgb_cover() {
+        use crate::engine::{images::is_baseline_jpeg, kfx::KfxContainer};
+        use image::{DynamicImage, Rgb, RgbImage};
+        use std::io::Write;
+
+        let root = temp_dir("epub-svg-cover");
+        let epub = root.join("svg-cover.epub");
+
+        // Vibrant colorful PNG cover whose filename does NOT contain "cover"
+        let mut art = RgbImage::new(300, 450);
+        for y in 0..450u32 {
+            for x in 0..300u32 {
+                art.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        ((x * 255) / 299) as u8,
+                        ((y * 255) / 449) as u8,
+                        210,
+                    ]),
+                );
+            }
+        }
+        let png_path = root.join("art.png");
+        DynamicImage::ImageRgb8(art).save(&png_path).unwrap();
+        let png_bytes = fs::read(&png_path).unwrap();
+
+        {
+            let f = fs::File::create(&epub).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let deflated = zip::write::SimpleFileOptions::default();
+
+            z.start_file("mimetype", stored).unwrap();
+            z.write_all(b"application/epub+zip").unwrap();
+            z.start_file("META-INF/container.xml", deflated).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            // <meta name="cover"> points to XHTML wrapper (common in real-world EPUB2), image filename has no "cover"
+            z.start_file("OEBPS/content.opf", deflated).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">svg-cover-1</dc:identifier><dc:title>SVG Cover Book</dc:title><dc:creator>Test</dc:creator><dc:language>en</dc:language><meta name="cover" content="titlepage"/></metadata><manifest><item id="titlepage" href="titlepage.xhtml" media-type="application/xhtml+xml"/><item id="img1" href="images/0001.png" media-type="image/png"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="titlepage"/><itemref idref="ch1"/></spine><guide><reference type="cover" href="titlepage.xhtml"/></guide></package>"#).unwrap();
+            z.start_file("OEBPS/titlepage.xhtml", deflated).unwrap();
+            z.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><body xmlns:xlink="http://www.w3.org/1999/xlink"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 450"><image width="300" height="450" xlink:href="images/0001.png"/></svg></body></html>"#).unwrap();
+            z.start_file("OEBPS/ch1.xhtml", deflated).unwrap();
+            z.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter One</h1><p>Hello world.</p></body></html>"#).unwrap();
+            z.start_file("OEBPS/images/0001.png", deflated).unwrap();
+            z.write_all(&png_bytes).unwrap();
+            z.finish().unwrap();
+        }
+
+        let job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: epub,
+            title: "SVG Cover Book".into(),
+            author: "Test".into(),
+            direction: "ltr".into(),
+            compress: true,
+        };
+        let res = convert(&job, &root.join("out"), |_, _, _| {}).unwrap();
+        let kfx = KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
+        let meta = kfx.extract_metadata();
+        assert_eq!(meta.cde_content_type, "PDOC");
+        assert!(meta.cover_resource.is_some());
+        let (ext, cov_bytes) = kfx.extract_cover_bytes().expect("expected extracted cover");
+        assert_eq!(ext, "jpg");
+        assert!(is_baseline_jpeg(&cov_bytes));
+        let img = image::load_from_memory(&cov_bytes).unwrap();
+        assert_eq!(img.color(), image::ColorType::Rgb8);
+        assert_eq!((img.width(), img.height()), (300, 450));
+
+        let _ = fs::remove_dir_all(root);
+    }
 }

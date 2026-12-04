@@ -243,7 +243,8 @@ fn prepare_single_page(index: usize, path: &Path, compress: bool) -> Result<Prep
     let bw = is_bw_page(&rgb);
     let passthrough = src_format == Some(ImageFormat::Jpeg)
         && matches!(orig_color, ImgColorType::Rgb8 | ImgColorType::L8)
-        && orientation == Orientation::NoTransforms;
+        && orientation == Orientation::NoTransforms
+        && is_baseline_jpeg(&original);
 
     let (final_bytes, psnr, is_color) = if !compress {
         // Keep original JPEGs byte-exact; normalize PNG/WebP/rotated images at high quality JPEG
@@ -434,6 +435,49 @@ pub(crate) fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
 
 pub(crate) fn encode_opaque_jpeg_rgb(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>> {
     encode_rgb_jpeg(rgb, false, quality)
+}
+
+/// Returns `true` only if `data` is a standard SOF0 baseline DCT JPEG (not progressive/lossless).
+pub(crate) fn is_baseline_jpeg(data: &[u8]) -> bool {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return false;
+    }
+    let mut i = 2usize;
+    while i + 3 < data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0xC0 {
+            return true; // SOF0 Baseline DCT
+        }
+        if matches!(marker, 0xC1..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            return false; // Progressive / arithmetic / lossless
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            break; // Start of scan / EOI
+        }
+        if matches!(marker, 0xD0..=0xD8 | 0x01) {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        i += seg_len;
+    }
+    false
 }
 
 /// Paper-tint-aware B&W detector:
