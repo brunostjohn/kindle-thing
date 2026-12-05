@@ -116,7 +116,7 @@ impl UsbMtpSession {
             .filter(|d| d.vendor_id == AMAZON_VENDOR_ID)
             .collect();
         if devices.is_empty() {
-            bail!("Connect your Scribe with a USB data cable, then try again.");
+            bail!("Connect your Kindle with a USB data cable, then try again.");
         }
         if devices.len() > 1 {
             bail!("Connect only the Kindle you want to copy to.");
@@ -126,7 +126,7 @@ impl UsbMtpSession {
             .product
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Kindle Scribe".into());
+            .unwrap_or_else(|| "Kindle".into());
         let location = target.location_id;
 
         smol::block_on(async move {
@@ -287,7 +287,7 @@ impl KindleDevice {
     pub fn new() -> Self {
         Self {
             session: None,
-            name: "Kindle Scribe".into(),
+            name: "Kindle".into(),
         }
     }
 

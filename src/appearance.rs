@@ -1,89 +1,28 @@
 use gpui_kit::{
-    Action, App, Hsla, Menu, MenuItem, Window, WindowAppearance,
+    App, Hsla, Menu, MenuItem, Window, WindowAppearance,
     component::{Theme, ThemeColor, ThemeMode},
     px, rgb,
 };
-use serde::{Deserialize, Serialize};
-use std::path::Path;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Appearance {
-    #[default]
-    System,
-    Light,
-    Dark,
+pub fn resolve_system(system: WindowAppearance) -> ThemeMode {
+    system.into()
 }
 
-impl Appearance {
-    pub fn load(root: &Path) -> anyhow::Result<Self> {
-        let path = root.join("appearance.json");
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
-    }
+pub fn setup_menus(cx: &mut App) {
+    cx.set_menus([
+        Menu::new("Kindle Thing").items([MenuItem::action("Quit Kindle Thing", crate::Quit)]),
+        Menu::new("File").items([MenuItem::action("Open Books…", crate::OpenBooks)]),
+    ]);
+}
 
-    pub fn save(self, root: &Path) -> anyhow::Result<()> {
-        let temporary = root.join("appearance.tmp");
-        std::fs::write(&temporary, serde_json::to_vec(&self)?)?;
-        crate::platform::replace_file(&temporary, &root.join("appearance.json"))?;
-        Ok(())
-    }
-
-    pub const fn next(self) -> Self {
-        match self {
-            Self::System => Self::Light,
-            Self::Light => Self::Dark,
-            Self::Dark => Self::System,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::System => "System",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
-        }
-    }
-
-    pub fn resolve(self, system: WindowAppearance) -> ThemeMode {
-        match self {
-            Self::System => system.into(),
-            Self::Light => ThemeMode::Light,
-            Self::Dark => ThemeMode::Dark,
-        }
-    }
-
-    fn update_menus(self, cx: &mut App) {
-        let option = |name: &str, mode, action: Box<dyn Action>| MenuItem::Action {
-            name: name.to_owned().into(),
-            action,
-            os_action: None,
-            checked: self == mode,
-            disabled: false,
-        };
-        cx.set_menus([
-            Menu::new("Kindle Thing").items([MenuItem::action("Quit Kindle Thing", crate::Quit)]),
-            Menu::new("File").items([MenuItem::action("Open Books…", crate::OpenBooks)]),
-            Menu::new("View").items([MenuItem::submenu(Menu::new("Appearance").items([
-                option("System", Self::System, Box::new(crate::UseSystemAppearance)),
-                option("Light", Self::Light, Box::new(crate::UseLightAppearance)),
-                option("Dark", Self::Dark, Box::new(crate::UseDarkAppearance)),
-            ]))]),
-        ]);
-    }
-
-    pub fn apply(self, window: &mut Window, cx: &mut App) {
-        self.update_menus(cx);
-        let mode = self.resolve(window.appearance());
-        Theme::change(mode, None, cx);
-        Theme::update(cx, |theme| {
-            theme.colors = palette(mode);
-            theme.radius = px(7.);
-        });
-        window.refresh();
-    }
+pub fn apply_system(window: &mut Window, cx: &mut App) {
+    let mode = resolve_system(window.appearance());
+    Theme::change(mode, None, cx);
+    Theme::update(cx, |theme| {
+        theme.colors = palette(mode);
+        theme.radius = px(7.);
+    });
+    window.refresh();
 }
 
 pub fn palette(mode: ThemeMode) -> ThemeColor {
@@ -140,6 +79,8 @@ pub fn palette(mode: ThemeMode) -> ThemeColor {
     colors.list_active_border = colors.ring;
     colors.success = color(0x15803d, 0x4ade80);
     colors.warning = color(0xa15c00, 0xfbbf24);
+    colors.switch = color(0xd4d4d8, 0x3f3f46);
+    colors.switch_thumb = colors.background;
     colors.progress_bar = colors.foreground;
     colors.scrollbar_thumb = color(0xc4c4ca, 0x45454e);
     colors.scrollbar_thumb_hover = color(0xa1a1aa, 0x65656f);
@@ -151,39 +92,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_modes_ignore_the_system_and_system_tracks_it() {
+    fn resolves_system_appearance() {
         assert_eq!(
-            Appearance::Dark.resolve(WindowAppearance::Light),
+            resolve_system(WindowAppearance::VibrantDark),
             ThemeMode::Dark
         );
-        assert_eq!(
-            Appearance::Light.resolve(WindowAppearance::Dark),
-            ThemeMode::Light
-        );
-        assert_eq!(
-            Appearance::System.resolve(WindowAppearance::VibrantDark),
-            ThemeMode::Dark
-        );
-        assert_eq!(
-            Appearance::System.resolve(WindowAppearance::Light),
-            ThemeMode::Light
-        );
+        assert_eq!(resolve_system(WindowAppearance::Dark), ThemeMode::Dark);
+        assert_eq!(resolve_system(WindowAppearance::Light), ThemeMode::Light);
     }
 
-    #[test]
-    fn preference_survives_restart_without_touching_the_queue() {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("queue.json"), "original queue").unwrap();
-        assert_eq!(Appearance::load(&root).unwrap(), Appearance::System);
-        Appearance::Dark.save(&root).unwrap();
-        assert_eq!(Appearance::load(&root).unwrap(), Appearance::Dark);
-        assert_eq!(
-            std::fs::read_to_string(root.join("queue.json")).unwrap(),
-            "original queue"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
     #[test]
     fn text_remains_readable_on_both_palettes() {
         let luminance = |color: Hsla| {

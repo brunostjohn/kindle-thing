@@ -23,7 +23,7 @@ impl Status {
             Self::Ready => "Ready to copy",
             Self::Copying => "Copying",
             Self::Complete => "On Kindle",
-            Self::Failed => "Needs attention",
+            Self::Failed => "Failed",
         }
     }
 
@@ -91,7 +91,7 @@ impl Book {
         }
     }
 
-    pub fn to_convert_job(&self) -> crate::engine::books::ConvertJob {
+    pub fn to_convert_job(&self, settings: &crate::settings::Settings) -> crate::engine::books::ConvertJob {
         crate::engine::books::ConvertJob {
             id: self.id.clone(),
             source: self.source.clone(),
@@ -99,6 +99,10 @@ impl Book {
             author: self.author.clone(),
             direction: self.direction.clone(),
             compress: self.compress,
+            spread_mode: settings.spread_mode,
+            crop_margins: settings.crop_margins,
+            slice_webtoons: settings.slice_webtoons,
+            rainbow_eraser: settings.rainbow_eraser,
         }
     }
 }
@@ -123,6 +127,7 @@ pub fn human_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
 pub fn restore_books(path: &std::path::Path) -> anyhow::Result<Vec<Book>> {
     if !path.exists() {
         return Ok(Vec::new());

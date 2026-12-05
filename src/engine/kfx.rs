@@ -738,6 +738,8 @@ where
 
     let mut symtab = SymbolTable::new();
     let nav_id = symtab.intern(&Uuid::new_v5(&id_uuid, b"nav").to_string());
+    let has_chapters = pages.iter().any(|p| p.chapter.is_some());
+    let toc_nav_id = has_chapters.then(|| symtab.intern("nav_toc"));
     let section_ids: Vec<u32> = (0..pages.len())
         .map(|i| symtab.intern(&format!("c{i}")))
         .collect();
@@ -867,7 +869,41 @@ where
         ])),
     });
 
-    // $389 book_navigation
+    // $389 book_navigation (landmarks + automatic chapter TOC when subfolders exist)
+    let mut nav_containers = Vec::new();
+    if let Some(toc_sid) = toc_nav_id {
+        let toc_units: Vec<IonValue> = pages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, page)| {
+                let label = page.chapter.as_ref()?;
+                let eid = 1000 + index as i128 * 3;
+                Some(IonValue::Annotated(
+                    vec![393],
+                    Box::new(IonValue::Struct(vec![
+                        (241, IonValue::Struct(vec![(244, IonValue::String(label.clone()))])),
+                        (
+                            246,
+                            IonValue::Struct(vec![
+                                (155, IonValue::Int(eid)),
+                                (143, IonValue::Int(0)),
+                            ]),
+                        ),
+                    ])),
+                ))
+            })
+            .collect();
+        if !toc_units.is_empty() {
+            nav_containers.push(IonValue::Annotated(
+                vec![391],
+                Box::new(IonValue::Struct(vec![
+                    (235, IonValue::Symbol(212)),
+                    (239, IonValue::Symbol(toc_sid)),
+                    (247, IonValue::List(toc_units)),
+                ])),
+            ));
+        }
+    }
     let nav_unit = IonValue::Annotated(
         vec![393],
         Box::new(IonValue::Struct(vec![
@@ -879,20 +915,20 @@ where
             ),
         ])),
     );
-    let nav_container = IonValue::Annotated(
+    nav_containers.push(IonValue::Annotated(
         vec![391],
         Box::new(IonValue::Struct(vec![
             (235, IonValue::Symbol(236)),
             (239, IonValue::Symbol(nav_id)),
             (247, IonValue::List(vec![nav_unit])),
         ])),
-    );
+    ));
     entities.push(KfxEntity {
         ftype: 389,
         fid: None,
         payload: EntityPayload::Ion(IonValue::List(vec![IonValue::Struct(vec![
             (178, IonValue::Symbol(351)),
-            (392, IonValue::List(vec![nav_container])),
+            (392, IonValue::List(nav_containers)),
         ])])),
     });
 

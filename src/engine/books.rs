@@ -1,16 +1,22 @@
-use crate::engine::{
-    epub_kfx::compile_epub_to_kfx,
-    images::{
-        MediaSpool, OriginalRecord, image_paths, prepare_pages_into_spool,
-        save_cover_thumbnail_from_bytes, save_cover_thumbnail_from_file, source_fingerprint,
+use crate::{
+    engine::{
+        epub_kfx::compile_epub_to_kfx,
+        images::{
+            ComicPageInputs, ImageOptions, MediaSpool, OriginalRecord, cbz_image_entries,
+            flatten_to_rgb, image_paths, is_bw_page, is_cbz, is_comic_source,
+            prepare_comic_into_spool, read_cbz_entry, save_cover_thumbnail_from_bytes,
+            save_cover_thumbnail_from_file, source_fingerprint,
+        },
+        kfx::{KfxContainer, write_comic_with_progress},
     },
-    kfx::{KfxContainer, write_comic_with_progress},
+    settings::SpreadMode,
 };
 use anyhow::{Context, Result, bail};
+use image::{ColorType as ImgColorType, DynamicImage, ImageDecoder as _, ImageReader};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Mutex,
     time::Instant,
@@ -42,12 +48,13 @@ pub struct InspectedSource {
     pub kind: String,
     pub title: String,
     pub author: String,
+    pub direction: String,
     pub pages: usize,
     pub source_bytes: u64,
     pub cover: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ConvertJob {
     pub id: String,
     pub source: PathBuf,
@@ -55,6 +62,14 @@ pub struct ConvertJob {
     pub author: String,
     pub direction: String,
     pub compress: bool,
+    #[serde(default)]
+    pub spread_mode: SpreadMode,
+    #[serde(default)]
+    pub crop_margins: bool,
+    #[serde(default)]
+    pub slice_webtoons: bool,
+    #[serde(default)]
+    pub rainbow_eraser: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -94,6 +109,8 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        let comic_info = read_comic_info_folder(&path);
+        let direction = detect_comic_direction_folder(&path, &pages, &comic_info);
         let thumb_path = folder.join("cover-thumb.jpg");
         let cover = if save_cover_thumbnail_from_file(&pages[0], &thumb_path).is_ok() {
             thumb_path.to_string_lossy().into_owned()
@@ -103,9 +120,41 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         return Ok(InspectedSource {
             kind: "comic".into(),
             title,
-            author: String::new(),
+            author: comic_info.writer.unwrap_or_default(),
+            direction,
             pages: pages.len(),
             source_bytes: total,
+            cover,
+        });
+    }
+
+    if is_cbz(&path) {
+        let entries = cbz_image_entries(&path)?;
+        let source_bytes = fs::metadata(&path)?.len();
+        let title = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let comic_info = read_comic_info_cbz(&path);
+        let direction = detect_comic_direction_cbz(&path, &entries, &comic_info);
+        let mut cover = String::new();
+        if let Ok(first_bytes) = read_cbz_entry(&path, &entries[0]) {
+            if !first_bytes.is_empty() {
+                fs::create_dir_all(folder)?;
+                let thumb_path = folder.join("cover-thumb.jpg");
+                if save_cover_thumbnail_from_bytes(&first_bytes, &thumb_path).is_ok() {
+                    cover = thumb_path.to_string_lossy().into_owned();
+                }
+            }
+        }
+        return Ok(InspectedSource {
+            kind: "comic".into(),
+            title,
+            author: comic_info.writer.unwrap_or_default(),
+            direction,
+            pages: entries.len(),
+            source_bytes,
             cover,
         });
     }
@@ -122,11 +171,17 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         .to_string_lossy()
         .into_owned();
 
-    let (title, author, cover_data) = match ext.as_str() {
+    let (title, author, direction, cover_data) = match ext.as_str() {
         "epub" => inspect_epub(&path, &fallback_title)?,
-        "mobi" | "azw3" => inspect_mobi(&path, &fallback_title)?,
-        "kfx" => inspect_kfx(&path, &fallback_title)?,
-        _ => bail!("Choose a folder of images, or an EPUB, MOBI, AZW3, or KFX book."),
+        "mobi" | "azw3" => {
+            let (t, a, c) = inspect_mobi(&path, &fallback_title)?;
+            (t, a, "ltr".into(), c)
+        }
+        "kfx" => {
+            let (t, a, c) = inspect_kfx(&path, &fallback_title)?;
+            (t, a, "ltr".into(), c)
+        }
+        _ => bail!("Choose a folder of images, or a CBZ, EPUB, MOBI, AZW3, or KFX book."),
     };
 
     let mut cover = String::new();
@@ -148,6 +203,7 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         kind: "book".into(),
         title,
         author,
+        direction,
         pages: 0,
         source_bytes,
         cover,
@@ -173,8 +229,12 @@ where
     let settings = serde_json::json!({
         "author": job.author,
         "compress": job.compress,
+        "crop_margins": job.crop_margins,
         "direction": job.direction,
-        "engine_version": 4,
+        "engine_version": 5,
+        "rainbow_eraser": job.rainbow_eraser,
+        "slice_webtoons": job.slice_webtoons,
+        "spread_mode": job.spread_mode.as_str(),
         "title": job.title,
     });
     let settings_json = serde_json::to_string(&settings)?;
@@ -226,36 +286,60 @@ where
     let (final_output, pending, result_hash, result_bytes, result_pages, cover, img_src, img_out);
     let mut pending_guard;
 
-    if source.is_dir() {
-        let total_pages = paths.len();
+    if is_comic_source(&source) {
+        let cbz_entries = if is_cbz(&source) {
+            Some(cbz_image_entries(&source)?)
+        } else {
+            None
+        };
+        let total_pages = cbz_entries.as_ref().map_or(paths.len(), Vec::len);
         progress(
             "converting",
             &format!("Preparing page 1 of {total_pages}…"),
             0.03,
         );
         let compress = job.compress;
+        let img_options = ImageOptions {
+            compress,
+            direction: job.direction.clone(),
+            spread_mode: job.spread_mode,
+            crop_margins: job.crop_margins,
+            slice_webtoons: job.slice_webtoons,
+            rainbow_eraser: job.rainbow_eraser,
+        };
+        let comic_inputs = match &cbz_entries {
+            Some(entries) => ComicPageInputs::Cbz {
+                archive_path: &source,
+                entries,
+            },
+            None => ComicPageInputs::Folder {
+                root: &source,
+                paths: &paths,
+            },
+        };
         let spool = Mutex::new(MediaSpool::new(folder.join("pages.spool")));
-        let mut pages = prepare_pages_into_spool(&paths, compress, Some(&spool), |stats| {
-            let pct_note = if compress
-                && stats.source_bytes > 0
-                && stats.output_bytes < stats.source_bytes
-            {
-                let saved =
-                    ((stats.source_bytes - stats.output_bytes) * 100) / stats.source_bytes;
-                if saved >= 2 {
-                    format!(" · {saved}% smaller")
+        let mut pages =
+            prepare_comic_into_spool(comic_inputs, &img_options, Some(&spool), |stats| {
+                let pct_note = if compress
+                    && stats.source_bytes > 0
+                    && stats.output_bytes < stats.source_bytes
+                {
+                    let saved =
+                        ((stats.source_bytes - stats.output_bytes) * 100) / stats.source_bytes;
+                    if saved >= 2 {
+                        format!(" · {saved}% smaller")
+                    } else {
+                        String::new()
+                    }
                 } else {
                     String::new()
-                }
-            } else {
-                String::new()
-            };
-            progress(
-                "converting",
-                &format!("Preparing page {} of {}{pct_note}", stats.done, stats.total),
-                0.03 + 0.77 * (stats.done as f32 / stats.total.max(1) as f32),
-            );
-        })?;
+                };
+                progress(
+                    "converting",
+                    &format!("Preparing page {} of {}{pct_note}", stats.done, stats.total),
+                    0.03 + 0.77 * (stats.done as f32 / stats.total.max(1) as f32),
+                );
+            })?;
 
         // Save a lightweight UI cover thumbnail from page 0 (never holds full-res GPU texture)
         let cover_path = folder.join("cover.jpg");
@@ -390,7 +474,10 @@ where
 // Pure-Rust EPUB Metadata & Cover Inspector
 // ============================================================================
 
-fn inspect_epub(path: &Path, fallback_title: &str) -> Result<(String, String, Option<(&'static str, Vec<u8>)>)> {
+fn inspect_epub(
+    path: &Path,
+    fallback_title: &str,
+) -> Result<(String, String, String, Option<(&'static str, Vec<u8>)>)> {
     let file = File::open(path)?;
     let mut archive = zip::ZipArchive::new(file).context("Couldn't open EPUB archive.")?;
 
@@ -433,6 +520,7 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<(String, String, Op
 
     let mut title = String::new();
     let mut authors = Vec::new();
+    let mut language = String::new();
     let mut meta_cover_id: Option<String> = None;
 
     if let Some(meta_node) = opf_doc
@@ -451,6 +539,11 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<(String, String, Op
                         authors.push(a.to_owned());
                     }
                 }
+                "language" if language.is_empty() => {
+                    if let Some(l) = child.text().map(str::trim).filter(|s| !s.is_empty()) {
+                        language = l.to_ascii_lowercase();
+                    }
+                }
                 "meta" => {
                     if child.attribute("name") == Some("cover") {
                         if let Some(c) = child.attribute("content") {
@@ -462,6 +555,18 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<(String, String, Op
             }
         }
     }
+
+    let spine_dir = opf_doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "spine")
+        .and_then(|s| s.attribute("page-progression-direction"))
+        .map(|v| v.trim().to_ascii_lowercase());
+    let direction = match spine_dir.as_deref() {
+        Some("rtl") => "rtl".into(),
+        Some("ltr") => "ltr".into(),
+        _ if is_rtl_language(&language) => "rtl".into(),
+        _ => "ltr".into(),
+    };
 
     let mut cover_href: Option<String> = None;
     let mut fallback_cover_href: Option<String> = None;
@@ -526,8 +631,422 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<(String, String, Op
             title
         },
         authors.join("; "),
+        direction,
         cover,
     ))
+}
+
+// ============================================================================
+// Manga vs Western Comic / Manhwa Reading-Direction Auto-Detection
+// ============================================================================
+
+const MAX_COMIC_INFO_BYTES: u64 = 1024 * 1024;
+const MAX_INSPECT_SAMPLE_PIXELS: u64 = 40_000_000;
+
+#[derive(Default)]
+struct ComicInfo {
+    direction: Option<&'static str>,
+    writer: Option<String>,
+}
+
+fn is_rtl_language(lang: &str) -> bool {
+    let base = lang.split(['-', '_']).next().unwrap_or("");
+    matches!(base, "ja" | "jpn" | "ar" | "ara" | "he" | "heb" | "fa" | "ur")
+}
+
+fn parse_comic_info_xml(raw: &str) -> ComicInfo {
+    let Ok(doc) = roxmltree::Document::parse(raw) else {
+        return ComicInfo::default();
+    };
+    let mut info = ComicInfo::default();
+    let mut lang_dir: Option<&'static str> = None;
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        let Some(text) = node.text().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match node.tag_name().name() {
+            "Manga" => match text.to_ascii_lowercase().as_str() {
+                "yes" | "yesandrighttoleft" => info.direction = Some("rtl"),
+                "no" => info.direction = Some("ltr"),
+                _ => {}
+            },
+            "LanguageISO" => {
+                let lower = text.to_ascii_lowercase();
+                if is_rtl_language(&lower) {
+                    lang_dir = Some("rtl");
+                } else if matches!(lower.split(['-', '_']).next(), Some("ko" | "kor")) {
+                    lang_dir = Some("ltr");
+                }
+            }
+            "Writer" if info.writer.is_none() => {
+                info.writer = Some(text.to_owned());
+            }
+            _ => {}
+        }
+    }
+    if info.direction.is_none() {
+        info.direction = lang_dir;
+    }
+    info
+}
+
+fn read_comic_info_folder(folder: &Path) -> ComicInfo {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return ComicInfo::default();
+    };
+    let xml_path = entries
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("ComicInfo.xml"))
+        });
+    let Some(xml_path) = xml_path else {
+        return ComicInfo::default();
+    };
+    if fs::metadata(&xml_path)
+        .map(|m| m.len() > MAX_COMIC_INFO_BYTES)
+        .unwrap_or(true)
+    {
+        return ComicInfo::default();
+    }
+    fs::read_to_string(&xml_path)
+        .map(|raw| parse_comic_info_xml(&raw))
+        .unwrap_or_default()
+}
+
+fn read_comic_info_cbz(cbz_path: &Path) -> ComicInfo {
+    let Ok(file) = File::open(cbz_path) else {
+        return ComicInfo::default();
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return ComicInfo::default();
+    };
+    let mut xml_name = None;
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() || entry.size() > MAX_COMIC_INFO_BYTES {
+            continue;
+        }
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        let norm = raw_name.replace('\\', "/");
+        if norm
+            .rsplit('/')
+            .next()
+            .is_some_and(|f| f.eq_ignore_ascii_case("ComicInfo.xml"))
+        {
+            xml_name = Some(raw_name.into_owned());
+            break;
+        }
+    }
+    let Some(name) = xml_name else {
+        return ComicInfo::default();
+    };
+    let Ok(mut entry) = archive.by_name(&name) else {
+        return ComicInfo::default();
+    };
+    let mut raw = String::new();
+    if entry.read_to_string(&mut raw).is_ok() {
+        parse_comic_info_xml(&raw)
+    } else {
+        ComicInfo::default()
+    }
+}
+
+fn contains_ascii_phrase(haystack: &str, phrase: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle = phrase.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(phrase) {
+        let pos = start + rel;
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after = pos + needle.len();
+        let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn contains_japanese_kana(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}'))
+}
+
+fn contains_korean_hangul(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}'))
+}
+
+fn has_western_issue_pattern(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+    }
+    contains_ascii_phrase(lower, "issue")
+}
+
+fn detect_comic_direction_folder(
+    folder: &Path,
+    pages: &[PathBuf],
+    comic_info: &ComicInfo,
+) -> String {
+    let filenames: Vec<String> = pages
+        .iter()
+        .take(16)
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        .collect();
+    detect_comic_direction_common(folder, pages.len(), &filenames, comic_info, |idx| {
+        fs::read(&pages[idx]).ok()
+    })
+}
+
+fn detect_comic_direction_cbz(
+    cbz_path: &Path,
+    entries: &[String],
+    comic_info: &ComicInfo,
+) -> String {
+    let filenames: Vec<String> = entries
+        .iter()
+        .take(16)
+        .map(|e| e.replace('\\', "/"))
+        .collect();
+    let mut archive = File::open(cbz_path)
+        .ok()
+        .and_then(|f| zip::ZipArchive::new(f).ok());
+    detect_comic_direction_common(cbz_path, entries.len(), &filenames, comic_info, |idx| {
+        let arch = archive.as_mut()?;
+        let mut entry = arch.by_name(&entries[idx]).ok()?;
+        let mut buf = Vec::with_capacity(entry.size().min(32 * 1024 * 1024) as usize);
+        entry.read_to_end(&mut buf).ok()?;
+        Some(buf)
+    })
+}
+
+fn detect_comic_direction_common<F>(
+    source: &Path,
+    page_count: usize,
+    sample_filenames: &[String],
+    comic_info: &ComicInfo,
+    mut load_page_bytes: F,
+) -> String
+where
+    F: FnMut(usize) -> Option<Vec<u8>>,
+{
+    // Tier 1: Explicit ComicInfo.xml metadata
+    if let Some(dir) = comic_info.direction {
+        return dir.into();
+    }
+
+    // Collect source name (stem for CBZ, dir name for folder) + immediate parent folder name
+    let mut path_labels = Vec::new();
+    let own_name = if source.is_file() {
+        source.file_stem()
+    } else {
+        source.file_name()
+    };
+    if let Some(name) = own_name.and_then(|n| n.to_str()) {
+        path_labels.push(name.to_owned());
+    }
+    if let Some(parent) = source
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        path_labels.push(parent.to_owned());
+    }
+    let joined_lower = path_labels.join(" ").to_ascii_lowercase();
+
+    // Tier 2a: Explicit RTL / LTR overrides in folder or parent name
+    const EXPLICIT_RTL: &[&str] = &["rtl", "right-to-left", "right to left"];
+    const EXPLICIT_LTR: &[&str] = &["ltr", "left-to-right", "left to right"];
+    let explicit_rtl = EXPLICIT_RTL
+        .iter()
+        .any(|p| contains_ascii_phrase(&joined_lower, p));
+    let explicit_ltr = EXPLICIT_LTR
+        .iter()
+        .any(|p| contains_ascii_phrase(&joined_lower, p));
+    if explicit_rtl && !explicit_ltr {
+        return "rtl".into();
+    }
+    if explicit_ltr && !explicit_rtl {
+        return "ltr".into();
+    }
+
+    // Tier 2b: Strong manga vs western/manhwa keywords
+    const STRONG_MANGA: &[&str] = &[
+        "manga",
+        "tankobon",
+        "tankoubon",
+        "doujin",
+        "doujinshi",
+        "shonen",
+        "shounen",
+        "shojo",
+        "shoujo",
+        "seinen",
+        "josei",
+        "isekai",
+        "kodansha",
+        "shueisha",
+        "shogakukan",
+        "hakusensha",
+        "kadokawa",
+        "viz",
+        "yen press",
+        "seven seas",
+        "tokyopop",
+        "danke-empire",
+        "jpn",
+    ];
+    const STRONG_LTR: &[&str] = &[
+        "manhwa",
+        "webtoon",
+        "webtoons",
+        "manhua",
+        "western",
+        "marvel",
+        "dc comics",
+        "image comics",
+        "vertigo",
+        "idw",
+        "boom studios",
+        "dynamite",
+        "valiant",
+        "archie",
+        "franco-belge",
+        "graphic novel",
+        "graphic novels",
+    ];
+    let strong_manga = STRONG_MANGA
+        .iter()
+        .any(|p| contains_ascii_phrase(&joined_lower, p));
+    let strong_ltr = STRONG_LTR
+        .iter()
+        .any(|p| contains_ascii_phrase(&joined_lower, p));
+    if strong_manga && !strong_ltr {
+        return "rtl".into();
+    }
+    if strong_ltr && !strong_manga {
+        return "ltr".into();
+    }
+
+    // Tier 2c: Japanese Kana (RTL) vs Korean Hangul (LTR) in folder or page filenames
+    let mut script_samples: Vec<&str> = path_labels.iter().map(String::as_str).collect();
+    for name in sample_filenames {
+        script_samples.push(name.as_str());
+    }
+    if script_samples.iter().any(|s| contains_japanese_kana(s)) {
+        return "rtl".into();
+    }
+    if script_samples.iter().any(|s| contains_korean_hangul(s)) {
+        return "ltr".into();
+    }
+
+    // Weak path tie-breakers for B&W western comics (e.g. Comics/The Walking Dead #001)
+    let has_comics_label = contains_ascii_phrase(&joined_lower, "comics")
+        || contains_ascii_phrase(&joined_lower, "comic");
+    let has_issue_tag = path_labels
+        .first()
+        .is_some_and(|s| has_western_issue_pattern(&s.to_ascii_lowercase()));
+
+    // Tier 3: Visual sampling of up to 7 evenly spaced interior pages
+    let start = if page_count >= 10 {
+        3
+    } else if page_count >= 4 {
+        1
+    } else {
+        0
+    };
+    let end = if page_count >= 8 {
+        page_count - 1
+    } else {
+        page_count
+    };
+    let interior_len = end.max(start + 1).min(page_count).saturating_sub(start);
+    let sample_count = interior_len.min(7);
+    let mut sampled_webtoon = 0usize;
+    let mut sampled_dims = 0usize;
+    let mut bw_pages = 0usize;
+    let mut color_pages = 0usize;
+
+    for i in 0..sample_count {
+        let rel_idx = if sample_count <= 1 {
+            0
+        } else {
+            i * (interior_len - 1) / (sample_count - 1)
+        };
+        let Some(bytes) = load_page_bytes(start + rel_idx) else {
+            continue;
+        };
+        let Ok(reader) = ImageReader::new(Cursor::new(&bytes)).with_guessed_format() else {
+            continue;
+        };
+        let Ok(decoder) = reader.into_decoder() else {
+            continue;
+        };
+        let (w, h) = decoder.dimensions();
+        if w == 0 || h == 0 {
+            continue;
+        }
+        sampled_dims += 1;
+        if (h as f32) / (w as f32) >= 2.0 {
+            sampled_webtoon += 1;
+        }
+        if matches!(
+            decoder.color_type(),
+            ImgColorType::L8 | ImgColorType::La8 | ImgColorType::L16 | ImgColorType::La16
+        ) {
+            bw_pages += 1;
+            continue;
+        }
+        if (w as u64).saturating_mul(h as u64) > MAX_INSPECT_SAMPLE_PIXELS {
+            continue;
+        }
+        if let Ok(img) = DynamicImage::from_decoder(decoder) {
+            let rgb = flatten_to_rgb(&img);
+            if is_bw_page(&rgb) {
+                bw_pages += 1;
+            } else {
+                color_pages += 1;
+            }
+        }
+    }
+
+    // Vertical strip webtoons / manhwa are always LTR
+    if sampled_dims > 0 && sampled_webtoon * 2 >= sampled_dims {
+        return "ltr".into();
+    }
+
+    let color_checked = bw_pages + color_pages;
+    if color_checked > 0 {
+        if bw_pages * 2 >= color_checked {
+            if has_comics_label && has_issue_tag {
+                return "ltr".into();
+            }
+            return "rtl".into();
+        }
+        return "ltr".into();
+    }
+
+    if has_comics_label || has_issue_tag {
+        "ltr".into()
+    } else {
+        "rtl".into()
+    }
 }
 
 pub(crate) fn resolve_zip_relative(base_file: &str, href: &str) -> String {

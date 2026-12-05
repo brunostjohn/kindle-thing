@@ -30,6 +30,7 @@
       <key>LSHandlerRank</key><string>Alternate</string>
       <key>CFBundleTypeExtensions</key>
       <array>
+        <string>cbz</string>
         <string>epub</string>
         <string>mobi</string>
         <string>azw3</string>

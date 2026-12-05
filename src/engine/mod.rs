@@ -1,6 +1,9 @@
 pub mod books;
 pub mod device;
 pub mod epub_kfx;
+#[cfg(feature = "fake-ui")]
+pub mod fake;
+pub mod filters;
 pub mod images;
 pub mod ion;
 pub mod kfx;
@@ -27,6 +30,8 @@ pub enum Request {
     Connect,
     Disconnect,
     UsbChanged,
+    #[cfg(feature = "fake-ui")]
+    FakeSetPlugged(bool),
     Inspect { id: String, source: PathBuf },
     Run { job: ConvertJob, copy: bool },
     Shutdown,
@@ -90,6 +95,7 @@ pub struct Engine {
 }
 
 impl Engine {
+    #[cfg_attr(feature = "fake-ui", allow(dead_code))]
     pub fn start(root: &Path) -> Result<(Self, Receiver<Event>)> {
         let root = root.to_path_buf();
         fs::create_dir_all(&root)?;
@@ -103,6 +109,23 @@ impl Engine {
             .name("kindle-thing-engine".into())
             .spawn(move || run_worker(root, req_rx, watcher_tx, evt_tx))
             .context("Couldn't start the conversion engine thread.")?;
+
+        Ok((Self { input: req_tx }, evt_rx))
+    }
+
+    #[cfg(feature = "fake-ui")]
+    pub fn start_fake(root: &Path) -> Result<(Self, Receiver<Event>)> {
+        let root = root.to_path_buf();
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(root.join("books"))?;
+
+        let (req_tx, req_rx) = mpsc::channel::<Request>();
+        let (evt_tx, evt_rx) = unbounded::<Event>();
+
+        std::thread::Builder::new()
+            .name("kindle-thing-fake-engine".into())
+            .spawn(move || fake::run_fake_worker(root, req_rx, evt_tx))
+            .context("Couldn't start the fake UI engine thread.")?;
 
         Ok((Self { input: req_tx }, evt_rx))
     }
@@ -228,6 +251,8 @@ fn run_worker(
             Request::Connect => ("connect", None),
             Request::Disconnect => ("disconnect", None),
             Request::UsbChanged => ("usb_changed", None),
+            #[cfg(feature = "fake-ui")]
+            Request::FakeSetPlugged(_) => ("fake_set_plugged", None),
             Request::Inspect { id, .. } => ("inspect", Some(id.clone())),
             Request::Run { job, .. } => ("run", Some(job.id.clone())),
             Request::Shutdown => unreachable!(),
@@ -235,6 +260,8 @@ fn run_worker(
 
         let result: Result<()> = (|| match request {
             Request::Shutdown => Ok(()),
+            #[cfg(feature = "fake-ui")]
+            Request::FakeSetPlugged(_) => Ok(()),
             Request::UsbChanged => {
                 let kindles = scan_connected_kindles();
                 if kindles.is_empty() && device.info().connected {
@@ -405,6 +432,7 @@ fn run_worker(
     emit(&events, Event::Closed);
 }
 
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
 pub fn app_data() -> Result<PathBuf> {
     if let Some(root) = std::env::var_os("KINDLE_THING_DATA") {
         if root.is_empty() {
@@ -432,7 +460,7 @@ mod tests {
     };
 
     fn fixtures_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures")
     }
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -542,6 +570,7 @@ mod tests {
                 author: "Test Author".into(),
                 direction: direction.into(),
                 compress: true,
+                ..Default::default()
             };
             let res = convert(&job, &root.join("output"), |_, _, _| {}).unwrap();
             let verify_pages = prepare_pages(&image_paths(&comic).unwrap(), true, |_, _| {}).unwrap();
@@ -577,6 +606,7 @@ mod tests {
             author: String::new(),
             direction: "rtl".into(),
             compress: true,
+            ..Default::default()
         };
 
         let first = convert(&job, &out_dir, |_, _, _| {}).unwrap();
@@ -649,6 +679,7 @@ mod tests {
             author: "Author One; Author Two".into(),
             direction: "ltr".into(),
             compress: true,
+            ..Default::default()
         };
         let res = convert(&job, &root.join("out"), |_, _, _| {}).unwrap();
         assert!(res.validated);
@@ -744,6 +775,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             author: "Rust Author".into(),
             direction: "ltr".into(),
             compress: true,
+            ..Default::default()
         };
         let res = convert(&job, &root.join("out"), |_, _, _| {}).unwrap();
         assert!(res.validated);
@@ -785,6 +817,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             author: "夏目漱石".into(),
             direction: "rtl".into(),
             compress: true,
+            ..Default::default()
         };
         let res = convert(&job, &root.join("out"), |_, _, _| {}).unwrap();
         assert!(res.validated);
@@ -970,6 +1003,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             author: "Mangaka".into(),
             direction: "rtl".into(),
             compress: true,
+            ..Default::default()
         };
         let res = convert(&job, &root.join("out-compressed"), |_, _, _| {}).unwrap();
         assert!(res.validated);
@@ -1078,6 +1112,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             author: info.author.clone(),
             direction: "ltr".into(),
             compress: true,
+            ..Default::default()
         };
         let res = convert(&job, &root.join("out"), |_, _, _| {}).unwrap();
         assert!(res.output.ends_with("book.mobi"));
@@ -1286,6 +1321,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             author: "Author".into(),
             direction: "rtl".into(),
             compress: true,
+            ..Default::default()
         };
         let mut comic_events: Vec<(String, String, f32)> = Vec::new();
         let comic_res = convert(&comic_job, &root.join("comic-out"), |stage, msg, p| {
@@ -1322,6 +1358,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             author: "Author".into(),
             direction: "ltr".into(),
             compress: true,
+            ..Default::default()
         };
         let mut epub_events: Vec<(String, String, f32)> = Vec::new();
         convert(&epub_job, &root.join("epub-out"), |stage, msg, p| {
@@ -1389,6 +1426,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                     author: "Kindle Thing".into(),
                     direction: "ltr".into(),
                     compress: true,
+                    ..Default::default()
                 },
                 copy: false,
             })
@@ -1493,6 +1531,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             author: "Test".into(),
             direction: "ltr".into(),
             compress: true,
+            ..Default::default()
         };
         let res = convert(&job, &root.join("out"), |_, _, _| {}).unwrap();
         let kfx = KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
@@ -1609,5 +1648,499 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             .to_string();
         assert!(err.contains("4 GB"), "unexpected error: {err}");
         assert_eq!(state.lock().unwrap().puts, 0);
+    }
+
+    #[test]
+    fn autodetects_manga_rtl_vs_western_comic_and_manhwa_ltr() {
+        use image::{Rgb, RgbImage};
+
+        let root = temp_dir("direction");
+        let write_page = |path: &Path, w: u32, h: u32, color: bool| {
+            let mut img = RgbImage::from_pixel(w, h, Rgb([248, 248, 248]));
+            for y in 20..h.saturating_sub(20) {
+                for x in 20..w.saturating_sub(20) {
+                    if color {
+                        img.put_pixel(x, y, Rgb([220, 60, 40]));
+                    } else if (x + y) % 4 == 0 {
+                        img.put_pixel(x, y, Rgb([18, 18, 18]));
+                    }
+                }
+            }
+            img.save(path).unwrap();
+        };
+
+        // 1. Unnamed folder with color cover + B&W interior -> auto-detected as Manga (RTL)
+        let bw_manga = root.join("vol01");
+        fs::create_dir_all(&bw_manga).unwrap();
+        write_page(&bw_manga.join("001.jpg"), 200, 300, true);
+        for i in 2..=6 {
+            write_page(&bw_manga.join(format!("{i:03}.jpg")), 200, 300, false);
+        }
+        let info = inspect_source(&bw_manga, &root.join("out-1")).unwrap();
+        assert_eq!(info.direction, "rtl");
+
+        // 2. Unnamed folder with full-color interior -> Western comic (LTR)
+        let color_comic = root.join("book01");
+        fs::create_dir_all(&color_comic).unwrap();
+        for i in 1..=6 {
+            write_page(&color_comic.join(format!("{i:03}.jpg")), 200, 300, true);
+        }
+        let info = inspect_source(&color_comic, &root.join("out-2")).unwrap();
+        assert_eq!(info.direction, "ltr");
+
+        // 3. ComicInfo.xml <Manga>Yes</Manga> overrides full-color interior & reads <Writer>
+        let colored_manga = root.join("colored-with-meta");
+        fs::create_dir_all(&colored_manga).unwrap();
+        for i in 1..=4 {
+            write_page(&colored_manga.join(format!("{i:03}.jpg")), 200, 300, true);
+        }
+        fs::write(
+            colored_manga.join("ComicInfo.xml"),
+            "<ComicInfo><Manga>Yes</Manga><Writer>Eiichiro Oda</Writer></ComicInfo>",
+        )
+        .unwrap();
+        let info = inspect_source(&colored_manga, &root.join("out-3")).unwrap();
+        assert_eq!(info.direction, "rtl");
+        assert_eq!(info.author, "Eiichiro Oda");
+
+        // 4. ComicInfo.xml <Manga>No</Manga> overrides B&W interior
+        let bw_western = root.join("bw-indie");
+        fs::create_dir_all(&bw_western).unwrap();
+        for i in 1..=4 {
+            write_page(&bw_western.join(format!("{i:03}.jpg")), 200, 300, false);
+        }
+        fs::write(
+            bw_western.join("ComicInfo.xml"),
+            "<ComicInfo><Manga>No</Manga></ComicInfo>",
+        )
+        .unwrap();
+        let info = inspect_source(&bw_western, &root.join("out-4")).unwrap();
+        assert_eq!(info.direction, "ltr");
+
+        // 5. Japanese Kana title with full-color pages -> Manga (RTL)
+        let jp_manga = root.join("ワンピース 第1巻");
+        fs::create_dir_all(&jp_manga).unwrap();
+        for i in 1..=4 {
+            write_page(&jp_manga.join(format!("{i:03}.jpg")), 200, 300, true);
+        }
+        let info = inspect_source(&jp_manga, &root.join("out-5")).unwrap();
+        assert_eq!(info.direction, "rtl");
+
+        // 6. Tall vertical webtoon strip (even B&W) -> Manhwa/Webtoon (LTR)
+        let webtoon = root.join("strip-episode");
+        fs::create_dir_all(&webtoon).unwrap();
+        for i in 1..=4 {
+            write_page(&webtoon.join(format!("{i:03}.jpg")), 120, 400, false);
+        }
+        let info = inspect_source(&webtoon, &root.join("out-6")).unwrap();
+        assert_eq!(info.direction, "ltr");
+
+        // 7. Western B&W single-issue inside Comics/ folder -> LTR
+        let bw_issue = root.join("Comics").join("The Walking Dead #001");
+        fs::create_dir_all(&bw_issue).unwrap();
+        for i in 1..=4 {
+            write_page(&bw_issue.join(format!("{i:03}.jpg")), 200, 300, false);
+        }
+        let info = inspect_source(&bw_issue, &root.join("out-7")).unwrap();
+        assert_eq!(info.direction, "ltr");
+
+        // 8. Full-color volume inside a Manga/ parent folder -> RTL
+        let parent_manga = root.join("Manga").join("Colored Volume 1");
+        fs::create_dir_all(&parent_manga).unwrap();
+        for i in 1..=4 {
+            write_page(&parent_manga.join(format!("{i:03}.jpg")), 200, 300, true);
+        }
+        let info = inspect_source(&parent_manga, &root.join("out-8")).unwrap();
+        assert_eq!(info.direction, "rtl");
+
+        // 9. Ordinary English EPUB -> LTR
+        let epub_info =
+            inspect_source(&fixtures_dir().join("ordinary-book.epub"), &root.join("out-9"))
+                .unwrap();
+        assert_eq!(epub_info.direction, "ltr");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cbz_inspects_comic_info_and_converts_with_auto_chapter_toc_and_spread_split() {
+        use crate::engine::ion::IonValue;
+        use crate::engine::kfx::KfxContainer;
+        use crate::settings::SpreadMode;
+        use image::{Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let root = temp_dir("cbz-toc");
+        let cbz_path = root.join("Test Volume 01.cbz");
+
+        let encode_page = |w: u32, h: u32, left_rgb: [u8; 3], right_rgb: [u8; 3]| -> Vec<u8> {
+            let mut img = RgbImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let c = if x < w / 2 { left_rgb } else { right_rgb };
+                    img.put_pixel(x, y, Rgb(c));
+                }
+            }
+            let mut buf = Vec::new();
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Jpeg)
+                .unwrap();
+            buf
+        };
+
+        // Build a CBZ with a single wrapper folder, root cover, Chapter 1 (including a wide spread),
+        // Chapter 2, and ComicInfo.xml!
+        {
+            let file = fs::File::create(&cbz_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("Vol1/ComicInfo.xml", opts).unwrap();
+            zip.write_all(b"<ComicInfo><Manga>Yes</Manga><Writer>Test Mangaka</Writer></ComicInfo>")
+                .unwrap();
+            zip.start_file("Vol1/000-cover.jpg", opts).unwrap();
+            zip.write_all(&encode_page(200, 300, [200, 50, 50], [50, 50, 200]))
+                .unwrap();
+            zip.start_file("Vol1/Chapter 01/001.jpg", opts).unwrap();
+            zip.write_all(&encode_page(200, 300, [240, 240, 240], [30, 30, 30]))
+                .unwrap();
+            // Wide spread page inside Chapter 01: left side bright red, right side bright blue
+            zip.start_file("Vol1/Chapter 01/002-spread.jpg", opts)
+                .unwrap();
+            zip.write_all(&encode_page(400, 200, [220, 40, 40], [40, 60, 220]))
+                .unwrap();
+            zip.start_file("Vol1/Chapter 02/001.jpg", opts).unwrap();
+            zip.write_all(&encode_page(200, 300, [240, 240, 240], [20, 20, 20]))
+                .unwrap();
+            zip.finish().unwrap();
+        }
+
+        // Inspect CBZ
+        let info = inspect_source(&cbz_path, &root.join("inspect")).unwrap();
+        assert_eq!(info.kind, "comic");
+        assert_eq!(info.title, "Test Volume 01");
+        assert_eq!(info.author, "Test Mangaka");
+        assert_eq!(info.direction, "rtl");
+        assert_eq!(info.pages, 4);
+        assert!(Path::new(&info.cover).is_file());
+
+        // Convert with SpreadMode::Keep -> 4 pages, Chapter 01 @ eid 1003, Chapter 02 @ eid 1009
+        let keep_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: cbz_path.clone(),
+            title: info.title.clone(),
+            author: info.author.clone(),
+            direction: "rtl".into(),
+            compress: true,
+            spread_mode: SpreadMode::Keep,
+            crop_margins: false,
+            slice_webtoons: false,
+            rainbow_eraser: false,
+        };
+        let keep_res = convert(&keep_job, &root.join("out-keep"), |_, _, _| {}).unwrap();
+        assert_eq!(keep_res.pages, 4);
+        fn unwrap_ann(v: &IonValue) -> &IonValue {
+            match v {
+                IonValue::Annotated(_, inner) => inner.as_ref(),
+                other => other,
+            }
+        }
+        let extract_toc = |kfx: &KfxContainer| -> Vec<(String, i128)> {
+            let nav_root = kfx.root_ion(389).expect("missing $389 book_navigation");
+            let mut out = Vec::new();
+            if let IonValue::List(orders) = nav_root {
+                for order in orders {
+                    if let Some(IonValue::List(containers)) = order.field(392) {
+                        for cont in containers {
+                            let cont = unwrap_ann(cont);
+                            if cont.field(235).and_then(IonValue::as_symbol) == Some(212) {
+                                if let Some(IonValue::List(units)) = cont.field(247) {
+                                    for unit in units {
+                                        let unit = unwrap_ann(unit);
+                                        let label = unit
+                                            .field(241)
+                                            .and_then(|r| r.field(244))
+                                            .and_then(IonValue::as_str)
+                                            .unwrap()
+                                            .to_owned();
+                                        let eid = unit
+                                            .field(246)
+                                            .and_then(|t| t.field(155))
+                                            .and_then(IonValue::as_i64)
+                                            .unwrap() as i128;
+                                        out.push((label, eid));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let kfx_keep = KfxContainer::deserialize(&fs::read(&keep_res.output).unwrap()).unwrap();
+        assert_eq!(
+            extract_toc(&kfx_keep),
+            vec![("Chapter 01".into(), 1003), ("Chapter 02".into(), 1009)]
+        );
+
+        // Convert with SpreadMode::Split (RTL) -> 5 pages, Chapter 02 shifts to eid 1012!
+        let split_job = ConvertJob {
+            spread_mode: SpreadMode::Split,
+            ..keep_job.clone()
+        };
+        let split_res = convert(&split_job, &root.join("out-split"), |_, _, _| {}).unwrap();
+        assert_eq!(split_res.pages, 5);
+        let kfx_split = KfxContainer::deserialize(&fs::read(&split_res.output).unwrap()).unwrap();
+        assert_eq!(
+            extract_toc(&kfx_split),
+            vec![("Chapter 01".into(), 1003), ("Chapter 02".into(), 1012)]
+        );
+
+        // Verify RTL split put the right half (blue) BEFORE the left half (red)
+        let raw_pages: Vec<&[u8]> = kfx_split
+            .entities
+            .iter()
+            .filter(|e| e.ftype == 417)
+            .filter_map(|e| match &e.payload {
+                crate::engine::kfx::EntityPayload::Raw(b) => Some(b.as_slice()),
+                _ => None,
+            })
+            .collect();
+        let half_1 = image::load_from_memory(raw_pages[2]).unwrap().to_rgb8();
+        let half_2 = image::load_from_memory(raw_pages[3]).unwrap().to_rgb8();
+        let p1 = half_1.get_pixel(100, 100).0;
+        let p2 = half_2.get_pixel(100, 100).0;
+        assert!(p1[2] > p1[0] + 100, "RTL split first half should be blue (right half), got {p1:?}");
+        assert!(p2[0] > p2[2] + 100, "RTL split second half should be red (left half), got {p2:?}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn filters_crop_margins_slice_webtoons_handle_spreads_and_erase_rainbow() {
+        use crate::engine::filters::{
+            apply_spread_mode, crop_page_margins, erase_rainbow_luma, erase_rainbow_rgb,
+            slice_webtoon_strip,
+        };
+        use crate::settings::SpreadMode;
+        use image::{Rgb, RgbImage};
+
+        // 1. Margin cropping trims wide white borders while keeping artwork intact
+        let mut bordered = RgbImage::from_pixel(400, 500, Rgb([252, 252, 250]));
+        for y in 60..440 {
+            for x in 50..350 {
+                bordered.put_pixel(x, y, Rgb([30, 30, 30]));
+            }
+        }
+        let (cropped, did_crop) = crop_page_margins(bordered);
+        assert!(did_crop);
+        assert!(cropped.width() <= 310 && cropped.width() >= 300, "width={}", cropped.width());
+        assert!(cropped.height() <= 390 && cropped.height() >= 380, "height={}", cropped.height());
+
+        // Mostly-blank page is protected by 40% area guard
+        let mut minimal = RgbImage::from_pixel(400, 500, Rgb([255, 255, 255]));
+        for y in 230..270 {
+            for x in 180..220 {
+                minimal.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
+        let (kept, did_crop_min) = crop_page_margins(minimal);
+        assert!(!did_crop_min);
+        assert_eq!(kept.dimensions(), (400, 500));
+
+        // 2. Webtoon vertical strip slicing cuts at uniform horizontal panel gutters
+        let mut strip = RgbImage::from_pixel(200, 900, Rgb([255, 255, 255]));
+        // Draw 3 colorful panels separated by clean white gutters at y=280..310 and y=590..620
+        for (y0, y1, color) in [
+            (10u32, 280u32, [210u8, 60, 40]),
+            (310, 590, [40, 170, 90]),
+            (620, 880, [40, 90, 210]),
+        ] {
+            for y in y0..y1 {
+                for x in 10..190 {
+                    strip.put_pixel(x, y, Rgb(color));
+                }
+            }
+        }
+        let (slices, sliced) = slice_webtoon_strip(strip);
+        assert!(sliced);
+        assert_eq!(slices.len(), 3, "expected 3 panel slices, got {}", slices.len());
+        let total_h: u32 = slices.iter().map(|s| s.height()).sum();
+        assert_eq!(total_h, 900);
+        // First cut should land inside the 280..310 gutter
+        assert!((280..=310).contains(&slices[0].height()), "first cut at {}", slices[0].height());
+
+        // 3. Spread rotation swaps width and height; LTR split orders left before right
+        let mut spread = RgbImage::new(400, 200);
+        for y in 0..200 {
+            for x in 0..400 {
+                spread.put_pixel(x, y, if x < 200 { Rgb([200, 20, 20]) } else { Rgb([20, 20, 200]) });
+            }
+        }
+        let (rotated, did_rot) = apply_spread_mode(spread.clone(), SpreadMode::Rotate, "ltr");
+        assert!(did_rot);
+        assert_eq!(rotated.len(), 1);
+        assert_eq!(rotated[0].dimensions(), (200, 400));
+
+        let (ltr_halves, did_split) = apply_spread_mode(spread, SpreadMode::Split, "ltr");
+        assert!(did_split);
+        assert_eq!(ltr_halves.len(), 2);
+        assert!(ltr_halves[0].get_pixel(50, 50).0[0] > 150);
+        assert!(ltr_halves[1].get_pixel(50, 50).0[2] > 150);
+
+        // 4. Rainbow eraser suppresses 45-degree diagonal halftone screentones (freq ~0.354 cyc/px)
+        //    while preserving crisp horizontal ink bars and avoiding tile boundary seams (x=192).
+        let (w, h) = (320u32, 240u32);
+        let mut diag_luma = vec![128u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                // High-frequency 45° diagonal grating: period ~2.83px -> r = sqrt(0.25^2 + 0.25^2) = 0.3536
+                let phase = ((x + y) as f32) * std::f32::consts::FRAC_PI_2;
+                let v = (128.0 + 90.0 * phase.sin()).round().clamp(0.0, 255.0) as u8;
+                diag_luma[(y * w + x) as usize] = v;
+            }
+        }
+        let var_before: f64 = diag_luma
+            .iter()
+            .map(|&v| {
+                let d = v as f64 - 128.0;
+                d * d
+            })
+            .sum::<f64>()
+            / diag_luma.len() as f64;
+        erase_rainbow_luma(&mut diag_luma, w, h);
+        let var_after: f64 = diag_luma
+            .iter()
+            .map(|&v| {
+                let d = v as f64 - 128.0;
+                d * d
+            })
+            .sum::<f64>()
+            / diag_luma.len() as f64;
+        assert!(
+            var_after < var_before * 0.08,
+            "expected >=92% diagonal moiré energy reduction, before={var_before:.1} after={var_after:.1}"
+        );
+
+        // Crisp horizontal bar across tile boundary (x=192) stays sharp with zero seam
+        let mut horiz = RgbImage::from_pixel(320, 128, Rgb([245, 245, 245]));
+        for y in 50..78 {
+            for x in 0..320 {
+                horiz.put_pixel(x, y, Rgb([15, 15, 15]));
+            }
+        }
+        erase_rainbow_rgb(&mut horiz);
+        assert!(horiz.get_pixel(192, 64).0[0] < 25, "horizontal ink bar should stay crisp");
+        assert!(horiz.get_pixel(192, 20).0[0] > 235, "white paper should stay clean");
+    }
+
+    #[cfg(feature = "fake-ui")]
+    #[test]
+    fn fake_engine_seeds_books_and_simulates_usb_and_transfers() {
+        let root = temp_dir("fake-ui");
+        let seeded = fake::seed_sample_books(&root);
+        assert_eq!(seeded.len(), 5);
+        for book in &seeded {
+            assert!(
+                book.cover.as_ref().is_some_and(|p| p.is_file()),
+                "expected cover thumbnail for {}",
+                book.title
+            );
+        }
+
+        let (engine, rx) = Engine::start_fake(&root).unwrap();
+        assert!(matches!(rx.recv_blocking().unwrap(), Event::Hello));
+        match rx.recv_blocking().unwrap() {
+            Event::Device {
+                detected,
+                connected,
+                ..
+            } => {
+                assert!(detected);
+                assert!(!connected);
+            }
+            other => panic!("expected initial Device event, got {other:?}"),
+        }
+
+        // Unplug fake Kindle -> copy fails cleanly
+        engine.send(Request::FakeSetPlugged(false)).unwrap();
+        match rx.recv_blocking().unwrap() {
+            Event::Device {
+                detected,
+                connected,
+                ..
+            } => {
+                assert!(!detected);
+                assert!(!connected);
+            }
+            other => panic!("expected unplugged Device event, got {other:?}"),
+        }
+
+        let ready_book = seeded
+            .iter()
+            .find(|b| b.status == crate::model::Status::Ready)
+            .expect("expected seeded Ready book");
+        engine
+            .send(Request::Run {
+                job: ready_book.to_convert_job(&crate::settings::Settings::default()),
+                copy: true,
+            })
+            .unwrap();
+        let mut saw_unplugged_err = false;
+        while let Ok(evt) = rx.recv_blocking() {
+            if let Event::Error { id, message } = evt {
+                assert_eq!(id.as_deref(), Some(ready_book.id.as_str()));
+                assert!(message.contains("USB"), "unexpected error: {message}");
+                saw_unplugged_err = true;
+                break;
+            }
+        }
+        assert!(saw_unplugged_err);
+
+        // Plug fake Kindle back in -> cached Ready book copies cleanly to Finished(copied: true)
+        engine.send(Request::FakeSetPlugged(true)).unwrap();
+        match rx.recv_blocking().unwrap() {
+            Event::Device { detected: true, .. } => {}
+            other => panic!("expected plugged Device event, got {other:?}"),
+        }
+        engine
+            .send(Request::Run {
+                job: ready_book.to_convert_job(&crate::settings::Settings::default()),
+                copy: true,
+            })
+            .unwrap();
+        let mut saw_finished = false;
+        while let Ok(evt) = rx.recv_blocking() {
+            if let Event::Finished { id, copied } = evt {
+                assert_eq!(id, ready_book.id);
+                assert!(copied);
+                saw_finished = true;
+                break;
+            }
+        }
+        assert!(saw_finished);
+
+        // Extra sample book inspects cleanly via fake worker (even with canonicalized path)
+        let extra = fake::create_extra_sample_source(&root, 0)
+            .canonicalize()
+            .unwrap();
+        let extra_id = Uuid::new_v4().to_string();
+        engine
+            .send(Request::Inspect {
+                id: extra_id.clone(),
+                source: extra,
+            })
+            .unwrap();
+        match rx.recv_blocking().unwrap() {
+            Event::Inspected { id, info } => {
+                assert_eq!(id, extra_id);
+                assert_eq!(info.kind, "comic");
+                assert!(Path::new(&info.cover).is_file());
+            }
+            other => panic!("expected Inspected event, got {other:?}"),
+        }
+
+        drop(engine);
+        let _ = fs::remove_dir_all(root);
     }
 }

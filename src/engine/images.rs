@@ -1,3 +1,10 @@
+use crate::{
+    engine::filters::{
+        apply_spread_mode, crop_page_margins, erase_rainbow_luma, erase_rainbow_rgb,
+        slice_webtoon_strip,
+    },
+    settings::SpreadMode,
+};
 use anyhow::{Context, Result, bail};
 use image::{
     ColorType as ImgColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage,
@@ -163,6 +170,154 @@ pub struct PreparedPage {
     pub format: String,
     #[cfg_attr(not(test), allow(dead_code))]
     pub psnr: f64,
+    pub chapter: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageOptions {
+    pub compress: bool,
+    pub direction: String,
+    pub spread_mode: SpreadMode,
+    pub crop_margins: bool,
+    pub slice_webtoons: bool,
+    pub rainbow_eraser: bool,
+}
+
+impl ImageOptions {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn simple(compress: bool) -> Self {
+        Self {
+            compress,
+            direction: "rtl".into(),
+            spread_mode: SpreadMode::Keep,
+            crop_margins: false,
+            slice_webtoons: false,
+            rainbow_eraser: false,
+        }
+    }
+}
+
+pub fn is_cbz(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+}
+
+pub fn is_comic_source(path: &Path) -> bool {
+    path.is_dir() || is_cbz(path)
+}
+
+fn is_hidden_zip_path(name: &str) -> bool {
+    name.split('/').any(|seg| {
+        seg.is_empty() || seg == ".." || seg.starts_with('.') || seg == "__MACOSX"
+    })
+}
+
+fn has_image_ext_str(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+pub fn cbz_image_entries(path: &Path) -> Result<Vec<String>> {
+    let file = File::open(path)
+        .with_context(|| format!("Couldn't open CBZ archive {}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("Couldn't read CBZ archive {}", path.display()))?;
+    let mut entries = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        let name = raw_name.replace('\\', "/");
+        if is_hidden_zip_path(&name) || !has_image_ext_str(&name) {
+            continue;
+        }
+        entries.push(raw_name.into_owned());
+    }
+    if entries.is_empty() {
+        bail!("This CBZ archive has no JPG, PNG, or WebP pages.");
+    }
+    entries.sort_by(|a, b| {
+        natural_key(&a.replace('\\', "/")).cmp(&natural_key(&b.replace('\\', "/")))
+    });
+    Ok(entries)
+}
+
+pub fn read_cbz_entry(path: &Path, entry_name: &str) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    let mut entry = archive.by_name(entry_name)?;
+    let mut buf = Vec::with_capacity(entry.size().min(64 * 1024 * 1024) as usize);
+    entry.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Extract automatic chapter TOC markers from nested subfolder paths (e.g. `Chapter 01/001.jpg`,
+/// `Chapter 02/001.jpg`). Strips a single common wrapper directory if present and emits a chapter
+/// label on the first page of each chapter folder when at least 2 chapters (or 1 named chapter
+/// following a root-level cover) exist.
+pub fn extract_chapter_markers(rel_paths: &[String]) -> Vec<Option<String>> {
+    let n = rel_paths.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut parts: Vec<Vec<&str>> = rel_paths
+        .iter()
+        .map(|p| p.split('/').filter(|s| !s.is_empty()).collect())
+        .collect();
+
+    // Strip a single shared top-level wrapper folder (common in downloaded CBZs)
+    while parts.iter().all(|segs| segs.len() >= 2) {
+        let first = parts[0][0];
+        if parts.iter().all(|segs| segs[0] == first) {
+            for segs in &mut parts {
+                segs.remove(0);
+            }
+        } else {
+            break;
+        }
+    }
+
+    let folder_of: Vec<Option<String>> = parts
+        .iter()
+        .map(|segs| {
+            if segs.len() >= 2 {
+                Some(segs[..segs.len() - 1].join(" / "))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut distinct_folders = Vec::new();
+    for f in folder_of.iter().flatten() {
+        if distinct_folders.last() != Some(f) {
+            distinct_folders.push(f.clone());
+        }
+    }
+    let has_root_cover = folder_of.first().is_some_and(Option::is_none);
+    let meaningful = distinct_folders.len() >= 2 || (has_root_cover && !distinct_folders.is_empty());
+    if !meaningful {
+        return vec![None; n];
+    }
+
+    let mut markers = vec![None; n];
+    let mut prev: Option<&str> = None;
+    for (i, folder) in folder_of.iter().enumerate() {
+        if let Some(name) = folder.as_deref() {
+            if prev != Some(name) {
+                markers[i] = Some(name.to_owned());
+                prev = Some(name);
+            }
+        }
+    }
+    markers
 }
 
 #[derive(Eq, PartialEq)]
@@ -388,26 +543,30 @@ impl DecodeBudget {
     }
 }
 
-fn prepare_single_page(
+fn prepare_single_page_bytes(
     index: usize,
-    path: &Path,
-    compress: bool,
+    label: &Path,
+    original: Vec<u8>,
+    chapter: Option<String>,
+    options: &ImageOptions,
     budget: &DecodeBudget,
     spool: Option<&Mutex<MediaSpool>>,
-) -> Result<PreparedPage> {
-    // Peek dimensions from the header (~1 KB) so we can enforce JPEG dimension bounds
-    // and bound concurrent in-flight pixel memory before allocating full buffers.
-    let (peek_w, peek_h) = ImageReader::open(path)
-        .with_context(|| format!("Couldn't open {}", path.display()))?
+) -> Result<Vec<PreparedPage>> {
+    let source_bytes = original.len() as u64;
+
+    let peek_reader = ImageReader::new(Cursor::new(&original))
         .with_guessed_format()
-        .with_context(|| format!("Couldn't identify image format for {}", path.display()))?
+        .with_context(|| format!("Couldn't identify image format for {}", label.display()))?;
+    let (peek_w, peek_h) = peek_reader
         .into_dimensions()
-        .with_context(|| format!("Couldn't read image dimensions for {}", path.display()))?;
+        .with_context(|| format!("Couldn't read image dimensions for {}", label.display()))?;
     if peek_w == 0 || peek_h == 0 {
-        bail!("Image has zero dimensions: {}", path.display());
+        bail!("Image has zero dimensions: {}", label.display());
     }
-    if peek_w > u16::MAX as u32 || peek_h > u16::MAX as u32 {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let can_slice_height =
+        options.slice_webtoons && peek_w >= 64 && (peek_h as f32) / (peek_w as f32) >= 2.0;
+    if peek_w > u16::MAX as u32 || (!can_slice_height && peek_h > u16::MAX as u32) {
+        let name = label.file_name().unwrap_or_default().to_string_lossy();
         bail!(
             "Page dimensions ({peek_w}×{peek_h}) exceed JPEG's 65,535 px limit: {name}"
         );
@@ -417,109 +576,233 @@ fn prepare_single_page(
         .saturating_mul(8);
     let _permit = budget.acquire(estimated_bytes);
 
-    let original = fs::read(path).with_context(|| format!("Couldn't read {}", path.display()))?;
-    let source_bytes = original.len() as u64;
-
     let reader = ImageReader::new(Cursor::new(&original))
         .with_guessed_format()
-        .with_context(|| format!("Couldn't identify image format for {}", path.display()))?;
+        .with_context(|| format!("Couldn't identify image format for {}", label.display()))?;
     let src_format = reader.format();
     let mut decoder = reader
         .into_decoder()
-        .with_context(|| format!("Couldn't decode {}", path.display()))?;
+        .with_context(|| format!("Couldn't decode {}", label.display()))?;
     let orig_color = decoder.color_type();
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut decoded = DynamicImage::from_decoder(decoder)
-        .with_context(|| format!("Couldn't load image pixels for {}", path.display()))?;
+        .with_context(|| format!("Couldn't load image pixels for {}", label.display()))?;
     if orientation != Orientation::NoTransforms {
         decoded.apply_orientation(orientation);
     }
 
     let rgb = flatten_to_rgb(&decoded);
-    drop(decoded); // Free decoded DynamicImage immediately before encoding/PSNR
-    let (width, height) = rgb.dimensions();
-    let bw = is_bw_page(&rgb);
-    let passthrough = src_format == Some(ImageFormat::Jpeg)
-        && matches!(orig_color, ImgColorType::Rgb8 | ImgColorType::L8)
-        && orientation == Orientation::NoTransforms
-        && is_baseline_jpeg(&original);
-    let original_opt = if passthrough { Some(original) } else { None };
+    drop(decoded);
 
-    let (final_bytes, psnr, is_color) = if !compress {
-        // Keep original JPEGs byte-exact; normalize PNG/WebP/rotated images at high quality JPEG
-        if let Some(orig) = original_opt {
-            (orig, 99.0, !bw)
+    let mut transformed = orientation != Orientation::NoTransforms;
+
+    // 1. Double-page spread handling (skip cover at index 0)
+    let spread_pages = if index > 0 {
+        let (pages, changed) = apply_spread_mode(rgb, options.spread_mode, &options.direction);
+        transformed |= changed;
+        pages
+    } else {
+        vec![rgb]
+    };
+
+    // 2. Webtoon / vertical strip slicing (skip normal covers; allow ultra-tall strip even at index 0)
+    let mut sub_pages: Vec<RgbImage> = Vec::with_capacity(spread_pages.len());
+    for page_img in spread_pages {
+        let allow_slice = options.slice_webtoons
+            && (index > 0
+                || (page_img.width() > 0
+                    && (page_img.height() as f32) / (page_img.width() as f32) >= 3.0));
+        if allow_slice {
+            let (slices, sliced) = slice_webtoon_strip(page_img);
+            transformed |= sliced;
+            sub_pages.extend(slices);
         } else {
-            let gray_out = bw && index > 0;
-            let (bytes, score) = encode_jpeg_with_guard(&rgb, gray_out, 95, path)?;
-            (bytes, score, !bw)
+            sub_pages.push(page_img);
         }
-    } else if bw && index > 0 {
-        // Smart B&W comic pipeline (100% Amazon-official opaque baseline grayscale JPEG):
-        // 1. Convert to 1-channel luminance (eliminating RGB tint/chroma overhead)
-        // 2. Gentle true-black (#000000) / pure-white (#FFFFFF) auto-leveling
-        // 3. Adaptive quality binary search (58..=84) targeting PSNR >= 34.5 dB + optimized Huffman
-        let mut luma = rgb_to_luma(&rgb);
-        let leveled = auto_level_bw(&mut luma);
-        let (mut candidate, mut score) = encode_adaptive_luma_jpeg(&luma, width, height, path)?;
+    }
 
-        if !leveled
-            && orig_color == ImgColorType::L8
-            && let Some(orig) = original_opt
-            && orig.len() <= candidate.len()
-        {
-            candidate = orig;
-            score = 99.0;
+    // 3. Automatic margin cropping (only when smart compression is enabled; never crop cover)
+    if options.compress && options.crop_margins && index > 0 {
+        for page_img in &mut sub_pages {
+            let owned = std::mem::take(page_img);
+            let (cropped, did_crop) = crop_page_margins(owned);
+            transformed |= did_crop;
+            *page_img = cropped;
         }
-        (candidate, score, false)
-    } else {
-        // Color page (or cover page): preserve full RGB color with high quality
-        let (mut candidate, mut score) = encode_jpeg_with_guard(&rgb, false, 90, path)?;
-        if let Some(orig) = original_opt
-            && (candidate.len() >= orig.len() || score < 33.0)
-        {
-            candidate = orig;
-            score = 99.0;
-        }
-        (candidate, score, !bw)
-    };
-    drop(rgb);
+    }
 
-    let out_len = final_bytes.len() as u64;
-    let blob = if let Some(spool_lock) = spool {
-        spool_lock
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Media spool lock poisoned."))?
-            .store(final_bytes)?
+    let passthrough_base = !transformed
+        && sub_pages.len() == 1
+        && src_format == Some(ImageFormat::Jpeg)
+        && matches!(orig_color, ImgColorType::Rgb8 | ImgColorType::L8)
+        && is_baseline_jpeg(&original);
+    let mut original_opt = if passthrough_base {
+        Some(original)
     } else {
-        MediaBlob::Memory(final_bytes)
+        None
     };
 
-    Ok(PreparedPage {
-        blob,
-        width,
-        height,
-        source_bytes,
-        bytes: out_len,
-        color: is_color,
-        format: "jpg".into(),
-        psnr,
-    })
+    let mut chapter_slot = chapter;
+    let mut out_pages = Vec::with_capacity(sub_pages.len());
+
+    for (sub_idx, mut sub_rgb) in sub_pages.into_iter().enumerate() {
+        let (width, height) = sub_rgb.dimensions();
+        if width > u16::MAX as u32 || height > u16::MAX as u32 {
+            let name = label.file_name().unwrap_or_default().to_string_lossy();
+            bail!("Page dimensions ({width}×{height}) exceed JPEG's 65,535 px limit: {name}");
+        }
+        let is_cover = index == 0 && sub_idx == 0;
+        let bw = is_bw_page(&sub_rgb);
+        let apply_rainbow = options.compress && options.rainbow_eraser && !is_cover;
+
+        let (final_bytes, psnr, is_color) = if !options.compress {
+            // Keep original JPEGs byte-exact when untouched; otherwise encode high quality JPEG
+            if let Some(orig) = original_opt.take() {
+                (orig, 99.0, !bw)
+            } else {
+                let gray_out = bw && !is_cover;
+                let (bytes, score) = encode_jpeg_with_guard(&sub_rgb, gray_out, 95, label)?;
+                (bytes, score, !bw)
+            }
+        } else if bw && !is_cover {
+            // Smart B&W comic pipeline (opaque baseline grayscale JPEG):
+            // 1. Convert to 1-channel luminance
+            // 2. Gentle true-black / pure-white auto-leveling
+            // 3. Optional Kaleido 3 / Colorsoft diagonal-frequency rainbow eraser
+            // 4. Adaptive quality binary search (58..=84) targeting PSNR >= 34.5 dB
+            let mut luma = rgb_to_luma(&sub_rgb);
+            let leveled = auto_level_bw(&mut luma);
+            if apply_rainbow {
+                erase_rainbow_luma(&mut luma, width, height);
+            }
+            let (mut candidate, mut score) =
+                encode_adaptive_luma_jpeg(&luma, width, height, label)?;
+
+            if !leveled
+                && !apply_rainbow
+                && orig_color == ImgColorType::L8
+                && let Some(orig) = original_opt.take()
+                && orig.len() <= candidate.len()
+            {
+                candidate = orig;
+                score = 99.0;
+            }
+            (candidate, score, false)
+        } else {
+            // Color page (or cover page): preserve full RGB color with high quality
+            if apply_rainbow {
+                erase_rainbow_rgb(&mut sub_rgb);
+            }
+            let (mut candidate, mut score) = encode_jpeg_with_guard(&sub_rgb, false, 90, label)?;
+            if !apply_rainbow
+                && let Some(orig) = original_opt.take()
+                && (candidate.len() >= orig.len() || score < 33.0)
+            {
+                candidate = orig;
+                score = 99.0;
+            }
+            (candidate, score, !bw)
+        };
+        drop(sub_rgb);
+
+        let out_len = final_bytes.len() as u64;
+        let blob = if let Some(spool_lock) = spool {
+            spool_lock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Media spool lock poisoned."))?
+                .store(final_bytes)?
+        } else {
+            MediaBlob::Memory(final_bytes)
+        };
+
+        out_pages.push(PreparedPage {
+            blob,
+            width,
+            height,
+            source_bytes: if sub_idx == 0 { source_bytes } else { 0 },
+            bytes: out_len,
+            color: is_color,
+            format: "jpg".into(),
+            psnr,
+            chapter: chapter_slot.take(),
+        });
+    }
+
+    Ok(out_pages)
 }
 
-pub fn prepare_pages_into_spool<F>(
-    paths: &[PathBuf],
-    compress: bool,
+pub enum ComicPageInputs<'a> {
+    Folder {
+        root: &'a Path,
+        paths: &'a [PathBuf],
+    },
+    Cbz {
+        archive_path: &'a Path,
+        entries: &'a [String],
+    },
+}
+
+pub fn prepare_comic_into_spool<F>(
+    inputs: ComicPageInputs<'_>,
+    options: &ImageOptions,
     spool: Option<&Mutex<MediaSpool>>,
     progress: F,
 ) -> Result<Vec<PreparedPage>>
 where
     F: FnMut(PrepareStats) + Send,
 {
-    let total = paths.len();
+    let (total, rel_paths): (usize, Vec<String>) = match inputs {
+        ComicPageInputs::Folder { root, paths } => (
+            paths.len(),
+            paths
+                .iter()
+                .map(|p| crate::platform::normalize_rel_path(p.strip_prefix(root).unwrap_or(p)))
+                .collect(),
+        ),
+        ComicPageInputs::Cbz { entries, .. } => (
+            entries.len(),
+            entries.iter().map(|e| e.replace('\\', "/")).collect(),
+        ),
+    };
     if total == 0 {
         return Ok(Vec::new());
     }
+    let chapters = extract_chapter_markers(&rel_paths);
+    let cbz_lock = match inputs {
+        ComicPageInputs::Cbz { archive_path, .. } => {
+            let file = File::open(archive_path)
+                .with_context(|| format!("Couldn't open CBZ archive {}", archive_path.display()))?;
+            let archive = zip::ZipArchive::new(file)
+                .with_context(|| format!("Couldn't read CBZ archive {}", archive_path.display()))?;
+            Some(Mutex::new(archive))
+        }
+        ComicPageInputs::Folder { .. } => None,
+    };
+
+    let read_entry = |idx: usize| -> Result<(PathBuf, Vec<u8>)> {
+        match inputs {
+            ComicPageInputs::Folder { paths, .. } => {
+                let p = &paths[idx];
+                let bytes =
+                    fs::read(p).with_context(|| format!("Couldn't read {}", p.display()))?;
+                Ok((p.clone(), bytes))
+            }
+            ComicPageInputs::Cbz { entries, .. } => {
+                let name = &entries[idx];
+                let mut guard = cbz_lock
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("CBZ archive lock poisoned."))?;
+                let mut entry = guard
+                    .by_name(name)
+                    .with_context(|| format!("Couldn't read {name} from CBZ archive"))?;
+                let mut buf = Vec::with_capacity(entry.size().min(64 * 1024 * 1024) as usize);
+                entry.read_to_end(&mut buf)?;
+                Ok((PathBuf::from(name), buf))
+            }
+        }
+    };
 
     let budget = DecodeBudget::new(MAX_INFLIGHT_DECODE_BYTES);
     let workers = std::thread::available_parallelism()
@@ -533,13 +816,24 @@ where
         let mut pages = Vec::with_capacity(total);
         let mut src_acc = 0u64;
         let mut out_acc = 0u64;
-        for (index, path) in paths.iter().enumerate() {
-            let page = prepare_single_page(index, path, compress, &budget, spool)?;
-            src_acc += page.source_bytes;
-            out_acc += page.bytes;
-            pages.push(page);
+        for idx in 0..total {
+            let (label, raw) = read_entry(idx)?;
+            let batch = prepare_single_page_bytes(
+                idx,
+                &label,
+                raw,
+                chapters[idx].clone(),
+                options,
+                &budget,
+                spool,
+            )?;
+            for p in &batch {
+                src_acc += p.source_bytes;
+                out_acc += p.bytes;
+            }
+            pages.extend(batch);
             progress(PrepareStats {
-                done: index + 1,
+                done: idx + 1,
                 total,
                 source_bytes: src_acc,
                 output_bytes: out_acc,
@@ -556,7 +850,7 @@ where
 
     let next_index = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
-    let results: Mutex<Vec<Option<PreparedPage>>> = Mutex::new(vec![None; total]);
+    let results: Mutex<Vec<Option<Vec<PreparedPage>>>> = Mutex::new(vec![None; total]);
     let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let tracker = Mutex::new((0usize, 0u64, 0u64, progress));
 
@@ -570,12 +864,23 @@ where
                 if idx >= total {
                     break;
                 }
-                match prepare_single_page(idx, &paths[idx], compress, &budget, spool) {
-                    Ok(page) => {
-                        let src_b = page.source_bytes;
-                        let out_b = page.bytes;
+                let step = read_entry(idx).and_then(|(label, raw)| {
+                    prepare_single_page_bytes(
+                        idx,
+                        &label,
+                        raw,
+                        chapters[idx].clone(),
+                        options,
+                        &budget,
+                        spool,
+                    )
+                });
+                match step {
+                    Ok(batch) => {
+                        let src_b: u64 = batch.iter().map(|p| p.source_bytes).sum();
+                        let out_b: u64 = batch.iter().map(|p| p.bytes).sum();
                         if let Ok(mut slots) = results.lock() {
-                            slots[idx] = Some(page);
+                            slots[idx] = Some(batch);
                         }
                         if let Ok(mut guard) = tracker.lock() {
                             guard.0 += 1;
@@ -618,9 +923,32 @@ where
         .map_err(|_| anyhow::anyhow!("Image preparation worker panicked."))?;
     let mut pages = Vec::with_capacity(total);
     for slot in slots {
-        pages.push(slot.ok_or_else(|| anyhow::anyhow!("A page failed to prepare."))?);
+        let batch = slot.ok_or_else(|| anyhow::anyhow!("A page failed to prepare."))?;
+        pages.extend(batch);
     }
     Ok(pages)
+}
+
+#[cfg(test)]
+pub fn prepare_pages_into_spool<F>(
+    paths: &[PathBuf],
+    compress: bool,
+    spool: Option<&Mutex<MediaSpool>>,
+    progress: F,
+) -> Result<Vec<PreparedPage>>
+where
+    F: FnMut(PrepareStats) + Send,
+{
+    let root = paths
+        .first()
+        .and_then(|p| p.parent())
+        .unwrap_or_else(|| Path::new(""));
+    prepare_comic_into_spool(
+        ComicPageInputs::Folder { root, paths },
+        &ImageOptions::simple(compress),
+        spool,
+        progress,
+    )
 }
 
 /// Write a lightweight RGB JPEG thumbnail (max 280×400 px) for the desktop UI so queueing

@@ -2,7 +2,12 @@
 name = "kindle-thing"
 version = "0.1.0"
 edition = "2024"
-description = "A quiet home for getting books onto your Kindle Scribe"
+license = "GPL-3.0-only"
+description = "A quiet home for getting books onto your Kindle"
+
+[features]
+default = []
+fake-ui = []
 
 [dependencies]
 gpui-kit = "=0.8.0"
@@ -26,12 +31,16 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2-z
 roxmltree = "0.21"
 mtp-rs = "0.41"
 nusb = "0.2"
+gpui-updater-core = "0.4"
 
 [profile.dev]
 debug = 0
 incremental = true
 
 [profile.release]
-strip = "symbols"
-lto = "thin"
+codegen-units = 1
+debug = false
+lto = "fat"
+panic = "abort"
+strip = true
 

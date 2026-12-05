@@ -1,6 +1,3 @@
 /target/
 /dist/
-/tests/work/
-__pycache__/
-*.pyc
 .DS_Store

@@ -1,0 +1,54 @@
+name: Bug report
+description: Report a bug in conversion, USB transfer, or the UI
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows (x64)
+        - Windows (ARM64)
+        - Linux (x64)
+        - Linux (ARM64)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: App version or commit
+      placeholder: e.g. v0.1.0 or abc1234
+    validations:
+      required: true
+
+  - type: input
+    id: kindle
+    attributes:
+      label: Kindle model (if USB / on-device issue)
+      placeholder: e.g. Kindle Scribe Colorsoft, Paperwhite 12th gen
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What broke vs what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include the input format (folder, CBZ, EPUB, MOBI, AZW3, KFX), rough size, and any non-default Settings.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error message
+      description: Paste the error text shown in the app or relevant lines from engine.log (no personal paths/books needed).
+      render: text

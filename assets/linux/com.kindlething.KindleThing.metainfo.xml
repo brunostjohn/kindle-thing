@@ -2,13 +2,13 @@
 <component type="desktop-application">
   <id>com.kindlething.KindleThing</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT</project_license>
+  <project_license>GPL-3.0-only</project_license>
   <name>Kindle Thing</name>
-  <summary>Prepare and copy comics and books to your Kindle Scribe</summary>
+  <summary>Prepare and copy comics and books to your Kindle</summary>
   <description>
     <p>
       A standalone native Rust desktop app for converting comic folders and EPUB books to
-      validated KFX and transferring books over USB MTP to a Kindle Scribe.
+      validated KFX and transferring books over USB MTP to a Kindle.
     </p>
   </description>
   <launchable type="desktop-id">com.kindlething.KindleThing.desktop</launchable>

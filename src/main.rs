@@ -8,41 +8,53 @@ mod appearance;
 mod engine;
 mod model;
 mod platform;
+mod settings;
+mod updater;
 
 use gpui_kit::{component::TitleBar, *};
 use std::path::PathBuf;
 
-gpui_kit::actions!(
-    kindle_thing,
-    [
-        Quit,
-        OpenBooks,
-        UseSystemAppearance,
-        UseLightAppearance,
-        UseDarkAppearance
-    ]
-);
+gpui_kit::actions!(kindle_thing, [Quit, OpenBooks]);
 
 fn main() {
-    let root = engine::app_data().expect("Unable to locate application data");
-    std::fs::create_dir_all(&root).expect("Unable to create application data");
     let imports: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    let instance_lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join("app.lock"))
-        .expect("Unable to open app lock");
-    if instance_lock.try_lock().is_err() {
-        if !platform::notify_running_instance(&root, &imports) {
-            eprintln!("Kindle Thing is already running. Use the existing window.");
-        }
-        return;
-    }
 
-    let (incoming_tx, incoming_rx) = async_channel::unbounded::<Vec<PathBuf>>();
-    let ipc_guard = platform::start_instance_ipc(&root, incoming_tx.clone());
+    #[cfg(feature = "fake-ui")]
+    let (root, incoming_tx, incoming_rx) = {
+        let raw_root =
+            std::env::temp_dir().join(format!("kindle-thing-fake-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&raw_root).expect("Unable to create fake UI sandbox directory");
+        let root = raw_root
+            .canonicalize()
+            .map(platform::clean_path)
+            .unwrap_or(raw_root);
+        let (incoming_tx, incoming_rx) = async_channel::unbounded::<Vec<PathBuf>>();
+        (root, incoming_tx, incoming_rx)
+    };
+
+    #[cfg(not(feature = "fake-ui"))]
+    let (root, instance_lock, incoming_tx, incoming_rx, ipc_guard) = {
+        let root = engine::app_data().expect("Unable to locate application data");
+        std::fs::create_dir_all(&root).expect("Unable to create application data");
+        let instance_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("app.lock"))
+            .expect("Unable to open app lock");
+        if instance_lock.try_lock().is_err() {
+            if !platform::notify_running_instance(&root, &imports) {
+                eprintln!("Kindle Thing is already running. Use the existing window.");
+            }
+            return;
+        }
+        let (incoming_tx, incoming_rx) = async_channel::unbounded::<Vec<PathBuf>>();
+        let ipc_guard = platform::start_instance_ipc(&root, incoming_tx.clone());
+        (root, instance_lock, incoming_tx, incoming_rx, ipc_guard)
+    };
+
+    updater::cleanup_leftovers();
 
     let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     application.on_open_urls(move |urls| {
@@ -67,13 +79,17 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
+        let bounds = Bounds::centered(None, size(px(960.), px(700.)), cx);
+        #[cfg(feature = "fake-ui")]
+        let window_title = "Kindle Thing · Fake UI Mode";
+        #[cfg(not(feature = "fake-ui"))]
+        let window_title = "Kindle Thing";
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(980.), px(640.))),
+                window_min_size: Some(size(px(740.), px(560.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Kindle Thing".into()),
+                    title: Some(window_title.into()),
                     ..TitleBar::title_bar_options()
                 }),
                 ..TitleBar::window_options()
@@ -81,15 +97,22 @@ fn main() {
             cx,
             move |window, cx| {
                 cx.new(|cx| {
-                    app::KindleThing::new(
-                        root,
-                        imports,
-                        incoming_rx,
-                        instance_lock,
-                        ipc_guard,
-                        window,
-                        cx,
-                    )
+                    #[cfg(feature = "fake-ui")]
+                    {
+                        app::KindleThing::new(root, imports, incoming_rx, window, cx)
+                    }
+                    #[cfg(not(feature = "fake-ui"))]
+                    {
+                        app::KindleThing::new(
+                            root,
+                            imports,
+                            incoming_rx,
+                            instance_lock,
+                            ipc_guard,
+                            window,
+                            cx,
+                        )
+                    }
                 })
             },
         )

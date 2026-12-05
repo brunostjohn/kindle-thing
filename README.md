@@ -1,120 +1,157 @@
-# Kindle Thing
+<!-- rumdl-disable MD033 MD041 -->
+<a id="readme-top"></a>
 
-A standalone native Rust / GPUI desktop app for **macOS, Windows, and Linux (`aarch64` & `amd64`)** with a shadcn-style interface for getting comic folders and ordinary books onto a Kindle Scribe.
+<div align="center">
+  <a href="https://github.com/brunostjohn/kindle-thing">
+    <img src="assets/icon.svg" alt="Kindle Thing logo" width="96" height="96">
+  </a>
 
-Everything runs locally; book contents are never uploaded anywhere.
+  <h3 align="center">Kindle Thing</h3>
 
-## Platforms & releases
+  <p align="center">
+    A standalone native Rust desktop app for getting comics, manga, and books onto a Kindle.
+    <br />
+    <a href="#getting-started"><strong>Getting started »</strong></a>
+    <br />
+    <br />
+    <a href="#about-the-project">About</a>
+    &middot;
+    <a href="#getting-started">Getting started</a>
+    &middot;
+    <a href="#building">Building</a>
+  </p>
+</div>
 
-GitHub Actions runs a shared 6-target matrix (`.github/workflows/build.yml`) across three workflows:
+<details>
+  <summary>Table of Contents</summary>
+  <ol>
+    <li><a href="#about-the-project">About the project</a></li>
+    <li><a href="#getting-started">Getting started</a></li>
+    <li><a href="#building">Building</a></li>
+    <li><a href="#contributing">Contributing</a></li>
+    <li><a href="#sponsors">Sponsors</a></li>
+    <li><a href="#license">License</a></li>
+    <li><a href="#contact">Contact</a></li>
+    <li><a href="#acknowledgments">Acknowledgments</a></li>
+  </ol>
+</details>
 
-- **Pull requests** (`.github/workflows/pr.yml`): tests and builds all six targets on PRs to `main`, uploading 7-day preview artifacts + checksum summary.
-- **`main` pushes** (`.github/workflows/main.yml`): tests, builds, and uploads per-target artifacts plus a combined `kindle-thing-main-<sha>` bundle with `SHA256SUMS.txt` (30-day retention).
-- **Tagged releases** (`.github/workflows/release.yml`): pushing a `v*` tag (e.g. `git tag v0.1.0 && git push --tags`) builds all six targets, attaches them with `99-kindle-thing.rules` and `SHA256SUMS.txt` to a GitHub Release (auto-marking `v*-*` tags as prereleases), and uploads a 90-day release artifact bundle.
+## About the project
 
-| OS | Architecture | Artifact |
-| --- | --- | --- |
-| macOS | `aarch64` (Apple Silicon) | `Kindle-Thing-macos-aarch64.zip` (`Kindle Thing.app`) |
-| macOS | `amd64` (Intel) | `Kindle-Thing-macos-amd64.zip` (`Kindle Thing.app`) |
-| Windows | `amd64` (x64) | `Kindle-Thing-windows-amd64.zip` (`kindle-thing.exe`) |
-| Windows | `aarch64` (ARM64) | `Kindle-Thing-windows-aarch64.zip` (`kindle-thing.exe`) |
-| Linux | `amd64` (x86_64) | `Kindle-Thing-linux-amd64.AppImage` |
-| Linux | `aarch64` (ARM64) | `Kindle-Thing-linux-aarch64.AppImage` |
+Kindle Thing is a fast, standalone native desktop app (macOS, Windows, and Linux on `aarch64` & `amd64`) built in pure Rust and GPUI. Everything runs locally in-process, with no Calibre, Kindle Previewer, KindleGen, Python, or cloud uploads.
 
-Tag a release (e.g. `git tag v0.1.0 && git push --tags`) to publish all six artifacts and `SHA256SUMS.txt` automatically.
+- **Comics & manga (folders or `.cbz`)** compile directly to fixed-layout KFX (`CONT` v2) with colorful covers, automatic manga (RTL) vs western comic / manhwa (LTR) reading-direction detection (`ComicInfo.xml`, naming/script cues, and interior page sampling), and an automatic Kindle chapter Table of Contents from nested subfolders.
+- **Smart image pipeline:** tint-aware B&W detection with true-black / pure-white auto-leveling (preserving color pages and small colored accents), adaptive baseline JPEG compression (PSNR ≥ 34.5 dB), outer margin cropping, vertical webtoon strip slicing at horizontal gutters, Kaleido 3 / Colorsoft 2D FFT rainbow moiré suppression, and configurable double-page spreads (`Keep` / `Split` / `Rotate`).
+- **Books (`.epub`, `.mobi`, `.azw3`, `.kfx`):** pure-Rust EPUB 2 & 3 → reflowable KFX compiler (styles, covers, TOC, links, nested lists, tables, RTL/Japanese vertical text, and images) plus native passthrough for DRM-free MOBI, AZW3, and KFX files.
+- **Direct USB MTP transfer:** passive zero-polling Kindle USB hotplug auto-detection and direct transfers via `mtp-rs` (`nusb` on macOS/Linux, built-in WPD on Windows with no Zadig driver swap).
+- **Auto-updates:** automatically checks GitHub Releases, verifies downloads against `SHA256SUMS.txt` (plus optional Minisign signatures), installs `.dmg` / `.exe` / `.AppImage` updates in the background, and shows a **Restart to update** button once ready (deferring cleanly to package managers when managed externally).
 
-## Use it
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-1. Drop a folder of comic pages or EPUB/MOBI/AZW3/KFX files into the window. The **Comic folder** and **Book files** buttons open native file pickers too.
-2. Select a book to adjust its title and author. Comic folders default to right-to-left reading; choose left-to-right for western comics.
-3. Choose **Convert only** to prepare books offline, or **Convert & copy** with your Scribe connected by USB.
-4. Wait for **On Kindle**, then click **Eject Kindle** before unplugging.
+## Getting started
 
-Each selected comic folder becomes one book. Nested folders are included in natural filename order (`1`, `2`, `10`); the first image is the cover. Put the cover first, and use sortable chapter/page names. This app does not infer volume boundaries or fetch missing chapters and covers. JPG, JPEG, PNG and WebP are supported; extract archives before importing.
+Grab a prebuilt binary from [Releases](https://github.com/brunostjohn/kindle-thing/releases) (macOS, Windows, and Linux `aarch64` / `amd64`), or build from source below.
 
-Smart compression detects B&W pages even with mild paper tint, gently levels washed-out ink to true `#000000` black and off-white paper to `#FFFFFF` white (skipping dark/moody scenes), and encodes them as compact 1-channel opaque grayscale JPEGs with adaptive quality (PSNR ≥ 34.5 dB). Pages with color artwork or small color accents (such as colored SFX) stay full RGB color. Dimensions and double-page spreads are preserved, and already-smaller clean JPEGs are never enlarged. Turn compression off to retain original JPEG bytes when no orientation correction is needed. PNG/WebP and rotated images are normalized to opaque JPEG.
+1. Drop comic folders or `.cbz`, `.epub`, `.mobi`, `.azw3`, or `.kfx` files into the window (or use **Comic folder** / **Book files**).
+2. Reading direction is auto-detected. Click any book to edit its title, author, direction, or compression, or open **Settings** for spread handling (`Keep` default, `Split`, or `Rotate`), margin cropping, webtoon slicing, and the Colorsoft rainbow eraser.
+3. Click **Convert only** to prepare books offline, or **Convert & copy** with your Kindle plugged in over USB.
+4. Click **Eject** before unplugging.
 
-Ordinary EPUB books are compiled locally to reflowable KFX in pure Rust (supporting EPUB 2 & 3, metadata, covers, CSS styles, headings, inline formatting, links, anchors, nested lists, native tables, RTL/Japanese vertical text, and images) with zero external software. MOBI, AZW3, and KFX files are validated and copied natively. DRM-protected books are not supported.
-
-Your source files are read-only. The Kindle connection stays open across the batch. **Stop after this book** finishes the current conversion/copy safely and leaves the rest queued. Closing during work also waits for the current book. Removing an item from the list does not delete its source, generated output, or Kindle copy.
-
-The app follows your OS appearance by default. Click the theme icon at the bottom of the sidebar (or use **View → Appearance → Light / Dark / System** in the macOS menu bar) to switch themes. The choice is remembered across launches, and the title bar matches the app.
-
-## Requirements
-
-- **No external software required.** Comics, EPUB → reflowable KFX, MOBI/AZW3/KFX, and Kindle USB MTP transfers all run 100% standalone in pure Rust (no Python, no Calibre, no Kindle Previewer, no plugins).
-- **Windows:** Uses the built-in Windows Portable Devices (WPD) API via `mtp-rs` — no Zadig/WinUSB driver swap needed. Close File Explorer windows or Calibre accessing the Kindle before connecting.
-- **Linux:** Uses `nusb` USB MTP directly. Install the included udev rule so your user can access Kindle USB without root, and unmount any desktop auto-mount (`gvfs-mtp`) or close Calibre before connecting:
+Platform USB notes:
+- **macOS:** close Calibre or other MTP file managers before connecting. Prebuilt bundles are ad-hoc signed rather than notarized.
+- **Windows:** uses built-in WPD; close File Explorer windows or Calibre accessing the Kindle before connecting.
+- **Linux:** install the included udev rule and unmount `gvfs-mtp` (or close Calibre) before connecting:
   ```sh
   sudo cp assets/linux/99-kindle-thing.rules /etc/udev/rules.d/
   sudo udevadm control --reload-rules && sudo udevadm trigger
   ```
-- **macOS:** Close Calibre or other MTP file managers before connecting. Local macOS bundles are ad-hoc signed rather than notarized.
 
-## Build and package
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-Install a current stable Rust toolchain (`1.90+`):
+## Building
 
-- **macOS:** Xcode (`xcode-select`), for Metal shaders and icon compilation.
+`cargo run` should cut it (with a stable Rust `1.90+` toolchain).
+
+Dependencies by platform:
+
+- **macOS**
+  - Xcode (`xcode-select`, for Metal shaders)
+- **Linux**
+  - `pkg-config`
+  - `libfontconfig1-dev`
+  - `libfreetype-dev`
+  - `libxkbcommon-dev`
+  - `libxkbcommon-x11-dev`
+  - `libxcb1-dev`
+  - `libxcb-shape0-dev`
+  - `libxcb-xfixes0-dev`
+  - `libxcb-render0-dev`
+  - `libx11-dev`
+  - `libwayland-dev`
+  - `libvulkan-dev`
+- **Windows**
+  - Visual Studio Build Tools (MSVC)
+  - Windows 10/11 SDK (with `fxc.exe`)
+
+### UI testing & dev options
+
+- **Fake UI mode** (isolated temp sandbox with seeded books & simulated USB/transfers; compiled out of default builds):
   ```sh
-  cargo test --locked
-  ./scripts/bundle.sh                                # host arch -> dist/Kindle Thing.app
-  ./scripts/bundle.sh --target x86_64-apple-darwin --zip
-  ./scripts/bundle.sh --target aarch64-apple-darwin --zip
+  cargo run --features fake-ui
   ```
-- **Linux (AppImage):** `pkg-config`, `libfontconfig1-dev`, `libfreetype-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxcb1-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`, `libxcb-render0-dev`, `libx11-dev`, `libwayland-dev`, `libvulkan-dev`, `desktop-file-utils`, `file`.
+- **Import via CLI:**
   ```sh
-  cargo test --locked
-  ./scripts/package-linux.sh                         # -> dist/Kindle-Thing-linux-<arch>.AppImage
+  cargo run -- /path/to/comic.cbz /path/to/book.epub
   ```
-- **Windows:** Visual Studio Build Tools (MSVC + Windows 10/11 SDK with `fxc.exe`) and Python 3 (for embedding `assets/AppIcon.ico`).
-  ```powershell
-  cargo test --locked
-  pwsh -File scripts/package-windows.ps1             # -> dist/Kindle-Thing-windows-<arch>.zip
-  ```
+- **Data directory override:** set `KINDLE_THING_DATA` to isolate `queue.json`, `settings.json`, `engine.log`, and `books/`.
 
-Optional command-line arguments import source paths, for example:
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+## Contributing
+
+Pull requests are accepted, but straight slop won't be merged. Before opening a PR, verify both default and `fake-ui` targets pass cleanly with zero warnings:
 
 ```sh
-cargo run -- /path/to/comic-folder /path/to/book.epub
+cargo test --locked
+cargo test --locked --features fake-ui
 ```
 
-Environment overrides:
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-- `KINDLE_THING_DATA`: application data directory, useful for isolated test queues.
+## Sponsors
 
-The default data directory follows your OS convention via `directories::ProjectDirs`:
-- **macOS:** `~/Library/Application Support/com.kindlething.KindleThing`
-- **Linux:** `~/.local/share/kindlething` (or `$XDG_DATA_HOME/kindlething`)
-- **Windows:** `%LOCALAPPDATA%\kindlething\KindleThing\data`
+Thank you for your ongoing support. [Click here to become my sponsor.](https://github.com/sponsors/brunostjohn)
 
-It contains `queue.json`, `appearance.json`, `engine.log`, and a `books/<id>/` directory per import, including `book.kfx` (or native `.azw3`/`.mobi`), a cover thumbnail, a conversion manifest, and the transfer receipt. Converted files remain available after restarting. The **Output folder** button opens this location.
+<!-- sponsors --><!-- sponsors -->
 
-## Transfer and recovery
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-Copies go into `documents/Kindle Thing/` on the device over pure-Rust USB MTP (`mtp-rs` via WPD on Windows and `nusb` on macOS/Linux). Filenames include a content hash derived from the KFX payload. An existing file matching both name and byte length is reused; a different-sized file is never overwritten.
+## License
 
-A disconnected device or size mismatch leaves the book incomplete and clears the stale connection so it can be retried. If a partial or conflicting file already occupies the exact destination name, copying stops rather than replacing it; remove that specific file using your normal Kindle file manager before retrying. Existing copies and unrelated books are left alone.
+Licensed under GPL-3.0-only (see [LICENSE](LICENSE)).
 
-Interrupted queue items become **Needs attention** after restart. Unreadable queue data is preserved in a backup before a fresh queue is started. One app instance owns a queue at a time. Source metadata changes (`path`, `size`, `mtime`) and damaged cached output invalidate the conversion cache automatically.
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-## Implementation and verification
+## Contact
 
-Everything runs in-process in pure Rust:
+Bruno St John: [@brunostjohn](https://x.com/brunostjohn) on Twitter.
 
-- `src/app*` — GPUI window, metadata editing, queue, batch controls, live progress, and theme persistence
-- `src/platform.rs` — cross-platform file-manager reveal/open, Windows verbatim path cleanup, portable atomic file replacement, and OS keybindings/USB hints
-- `src/engine/images.rs` — natural ordering, symlink boundary checks, fast metadata fingerprinting, EXIF orientation, tint-aware B&W detection, true-black auto-leveling, parallel adaptive grayscale/color JPEG compression, and PSNR quality guard
-- `src/engine/ion.rs` — Amazon Ion 1.0 binary encoder/decoder and KFX symbol tables
-- `src/engine/kfx.rs` — KFX (`CONT` v2) container codec and fixed-layout comic KFX writer
-- `src/engine/epub_kfx.rs` — standalone pure-Rust EPUB 2/3 → reflowable KFX compiler (HTML5/CSS, inline style events, anchors/links, nested lists, native tables, TOC/headings, RTL/Japanese vertical layout, image normalization)
-- `src/engine/books.rs` — EPUB/MOBI/AZW3/KFX metadata & cover inspection, DRM rejection, and manifest caching
-- `src/engine/device.rs` — pure-Rust USB MTP transfer (`mtp-rs` via WPD on Windows and `nusb` on macOS/Linux) with native USB hotplug auto-detection and live throughput reporting
+Project link: [github.com/brunostjohn/kindle-thing](https://github.com/brunostjohn/kindle-thing)
 
-The Rust test suite covers Ion binary encoding/decoding, natural order, hidden files, symlink boundaries, unchanged sources, smart B&W true-black leveling and color-accent/night-scene preservation, exact JPEG retention, both reading directions, page-order rejection, cache reuse/repair, source changes during conversion, failed images, EPUB inspection and standalone reflowable KFX compilation (including nested lists, native tables, mixed `<div>` blocks, emoji offsets, and Japanese RTL), MOBI inspection/DRM rejection, monotonic progress reporting, duplicate transfers, overwrite prevention, remote size mismatch handling, and session cleanup.
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the implementation boundaries.
+## Acknowledgments
 
-## Dependencies and format references
+Thanks to these projects and crates:
 
-The interface uses [GPUI Kit](https://github.com/longbridge/gpui-kit) and its bundled Lucide icons. USB MTP uses [mtp-rs](https://crates.io/crates/mtp-rs) on `nusb`. HTML/XML parsing uses `html5ever` and `roxmltree`. No external runtime or vendor tools are required.
+- [GPUI](https://www.gpui.rs), [GPUI Kit](https://github.com/longbridge/gpui-kit), and [gpui-updater](https://github.com/AprilNEA/gpui-updater)
+- [Kindle Comic Converter (KCC)](https://github.com/ciromattia/kcc) for inspiration on comic processing, Kaleido 3 rainbow artifact suppression, margin cropping, spread handling, and webtoon slicing
+- [mtp-rs](https://crates.io/crates/mtp-rs) and [nusb](https://crates.io/crates/nusb)
+- [image](https://crates.io/crates/image) and [jpeg-encoder](https://crates.io/crates/jpeg-encoder)
+- [html5ever](https://crates.io/crates/html5ever), [roxmltree](https://crates.io/crates/roxmltree), and [zip](https://crates.io/crates/zip)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+---
+
+Amazon, Kindle, Kindle Scribe, and Kindle Colorsoft are trademarks of Amazon.com, Inc. or its affiliates. This project claims no ownership of them and intends no infringement.

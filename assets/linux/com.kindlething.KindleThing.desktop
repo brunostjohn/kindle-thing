@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Kindle Thing
-Comment=Prepare and copy comics and books to your Kindle Scribe
+Comment=Prepare and copy comics and books to your Kindle
 Exec=kindle-thing %F
 Icon=com.kindlething.KindleThing
 Terminal=false
 Categories=Utility;Office;
-MimeType=application/epub+zip;application/x-mobipocket-ebook;inode/directory;
+MimeType=application/vnd.comicbook+zip;application/epub+zip;application/x-mobipocket-ebook;inode/directory;
 StartupWMClass=kindle-thing
 Keywords=kindle;ebook;epub;kfx;comic;manga;scribe;

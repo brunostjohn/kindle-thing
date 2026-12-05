@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.output/
+.tanstack/
+.vinxi/
+.nitro/
+.taste-skill/
+shots/
+.DS_Store
+*.local

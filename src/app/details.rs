@@ -180,25 +180,6 @@ impl KindleThing {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_compression(cx)
                                 })),
-                        )
-                        .child(muted(
-                            "Color stays color. Page dimensions and spreads are preserved.",
-                            cx,
-                        ))
-                        .child(muted(
-                            "Pages follow filename order: 1, 2, 10. The first page becomes the cover.",
-                            cx,
-                        )),
-                )
-            })
-            .when(!comic && !book.kind.is_empty(), |view| {
-                view.child(
-                    div()
-                        .mb_5()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(
-                            "Text stays reflowable, with adjustable fonts and the original book's cover.",
                         ),
                 )
             })
@@ -265,15 +246,21 @@ impl KindleThing {
                             )
                         },
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(if book.status == Status::Failed {
-                                colors.warning
-                            } else {
-                                colors.muted_foreground
-                            })
-                            .child(truncate_message(&book.message, 320)),
+                    .when(
+                        (book.status == Status::Failed || book.status.active())
+                            && !book.message.is_empty(),
+                        |view| {
+                            view.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(if book.status == Status::Failed {
+                                        colors.warning
+                                    } else {
+                                        colors.muted_foreground
+                                    })
+                                    .child(truncate_message(&book.message, 320)),
+                            )
+                        },
                     )
                     .when(book.output_bytes > 0, |view| {
                         let format = book
@@ -330,14 +317,16 @@ impl KindleThing {
                             .label("Show source")
                             .on_click(cx.listener(move |this, _, _, _| this.reveal(&source))),
                     )
-                    .child(
-                        Button::new("logs-folder")
-                            .ghost()
-                            .small()
-                            .justify_start()
-                            .label("View conversion logs")
-                            .on_click(cx.listener(|this, _, _, _| this.reveal_logs())),
-                    )
+                    .when(book.status == Status::Failed, |view| {
+                        view.child(
+                            Button::new("logs-folder")
+                                .ghost()
+                                .small()
+                                .justify_start()
+                                .label("View conversion logs")
+                                .on_click(cx.listener(|this, _, _, _| this.reveal_logs())),
+                        )
+                    })
                     .when(
                         !book.status.active() && self.active.as_ref() != Some(&book.id),
                         |view| {
@@ -352,15 +341,6 @@ impl KindleThing {
                                     })),
                             )
                         },
-                    )
-                    .child(
-                        div()
-                            .mt_2()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child(
-                                "Removes the temporary converted copy. Originals and Kindle copies are untouched.",
-                            ),
                     ),
             )
             .into_any_element()

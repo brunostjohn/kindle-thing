@@ -9,15 +9,19 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
 const INSTANCE_IPC_FILE: &str = "app.ipc";
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
 const MAX_IPC_BYTES: u64 = 64 * 1024;
 
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
 #[derive(Deserialize, Serialize)]
 struct InstanceMessage {
     token: String,
     paths: Vec<PathBuf>,
 }
 
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
 pub struct InstanceIpcGuard {
     path: PathBuf,
 }
@@ -30,6 +34,7 @@ impl Drop for InstanceIpcGuard {
 
 /// Listen on an ephemeral loopback port so a second launch (or CLI invocation while already open)
 /// activates the existing window and forwards any file/folder paths to import.
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
 pub fn start_instance_ipc(
     root: &Path,
     incoming: async_channel::Sender<Vec<PathBuf>>,
@@ -83,6 +88,7 @@ pub fn start_instance_ipc(
 }
 
 /// Forward CLI arguments (or an empty wake signal) to an already-running instance.
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
 pub fn notify_running_instance(root: &Path, paths: &[PathBuf]) -> bool {
     let Ok(raw) = fs::read_to_string(root.join(INSTANCE_IPC_FILE)) else {
         return false;

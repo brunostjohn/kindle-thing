@@ -27,17 +27,8 @@ impl KindleThing {
                 self.device_action = None;
                 if released {
                     self.device_ejected = detected;
-                    self.notice = Some("Kindle released. You can unplug it now.".into());
                 } else if connected || !detected {
                     self.device_ejected = false;
-                    if !detected
-                        && self
-                            .notice
-                            .as_deref()
-                            .is_some_and(|n| n.starts_with("Kindle released."))
-                    {
-                        self.notice = None;
-                    }
                 }
             }
             Event::Inspected { id, info } => {
@@ -47,6 +38,7 @@ impl KindleThing {
                         book.title = info.title;
                     }
                     book.author = info.author;
+                    book.direction = info.direction;
                     book.pages = info.pages;
                     book.source_bytes = info.source_bytes;
                     book.cover = (!info.cover.is_empty()).then(|| PathBuf::from(info.cover));

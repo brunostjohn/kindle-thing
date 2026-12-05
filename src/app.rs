@@ -2,11 +2,14 @@ mod details;
 mod events;
 mod ui;
 
+#[cfg(not(feature = "fake-ui"))]
+use crate::{model::restore_books, platform::InstanceIpcGuard};
 use crate::{
-    appearance::Appearance,
+    appearance,
     engine::{Engine, Request},
-    model::{Book, Status, restore_books},
-    platform::InstanceIpcGuard,
+    model::{Book, Status},
+    settings::{Settings, SpreadMode},
+    updater::{self, UpdateEvent, UpdateState},
 };
 use gpui_kit::{
     component::input::{InputEvent, InputState},
@@ -27,12 +30,25 @@ enum DeviceAction {
     Ejecting,
 }
 
+#[cfg(feature = "fake-ui")]
+struct FakeSandboxGuard(PathBuf);
+
+#[cfg(feature = "fake-ui")]
+impl Drop for FakeSandboxGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct KindleThing {
     books: Vec<Book>,
-    appearance: Appearance,
+    settings: Settings,
     selected: Option<String>,
     completed_view: bool,
+    settings_view: bool,
     root: PathBuf,
+    #[cfg(feature = "fake-ui")]
+    fake_sample_seq: usize,
     engine: Option<Engine>,
     engine_state: EngineState,
     device_detected: bool,
@@ -51,8 +67,16 @@ pub struct KindleThing {
     title_input: Entity<InputState>,
     author_input: Entity<InputState>,
     focus: FocusHandle,
-    _instance_lock: std::fs::File,
+    update_state: UpdateState,
+    update_cancel: Option<gpui_updater_core::CancelToken>,
+    update_restart_path: Option<PathBuf>,
+    update_generation: u64,
+    #[cfg(not(feature = "fake-ui"))]
+    _instance_lock: Option<std::fs::File>,
+    #[cfg(not(feature = "fake-ui"))]
     _ipc_guard: Option<InstanceIpcGuard>,
+    #[cfg(feature = "fake-ui")]
+    _fake_sandbox: FakeSandboxGuard,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -61,11 +85,14 @@ impl KindleThing {
         root: PathBuf,
         imports: Vec<PathBuf>,
         incoming: async_channel::Receiver<Vec<PathBuf>>,
-        instance_lock: std::fs::File,
-        ipc_guard: Option<InstanceIpcGuard>,
+        #[cfg(not(feature = "fake-ui"))] instance_lock: std::fs::File,
+        #[cfg(not(feature = "fake-ui"))] ipc_guard: Option<InstanceIpcGuard>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(feature = "fake-ui")]
+        let (books, notice) = (crate::engine::fake::seed_sample_books(&root), None);
+        #[cfg(not(feature = "fake-ui"))]
         let (books, notice) = match restore_books(&root.join("queue.json")) {
             Ok(books) => (books, None),
             Err(error) => {
@@ -82,14 +109,15 @@ impl KindleThing {
                 (Vec::new(), Some(notice))
             }
         };
-        let (appearance, appearance_notice) = match Appearance::load(&root) {
+        let (settings, settings_notice) = match Settings::load(&root) {
             Ok(value) => (value, None),
             Err(error) => (
-                Appearance::System,
-                Some(format!("Couldn't read appearance settings: {error}")),
+                Settings::default(),
+                Some(format!("Couldn't read saved settings: {error}")),
             ),
         };
-        appearance.apply(window, cx);
+        appearance::setup_menus(cx);
+        appearance::apply_system(window, cx);
         let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Book title"));
         let author_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Author (optional)"));
@@ -107,11 +135,9 @@ impl KindleThing {
             .collect();
         let theme_weak = cx.entity().downgrade();
         subscriptions.push(window.observe_window_appearance(move |window, cx| {
-            let _ = theme_weak.update(cx, |this, cx| {
-                if this.appearance == Appearance::System {
-                    this.appearance.apply(window, cx);
-                    cx.notify();
-                }
+            let _ = theme_weak.update(cx, |_, cx| {
+                appearance::apply_system(window, cx);
+                cx.notify();
             });
         }));
         let weak = cx.entity().downgrade();
@@ -121,12 +147,17 @@ impl KindleThing {
         });
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        #[cfg(feature = "fake-ui")]
+        let fake_sandbox = FakeSandboxGuard(root.clone());
         let mut app = Self {
             books,
-            appearance,
+            settings,
             selected: None,
             completed_view: false,
+            settings_view: false,
             root,
+            #[cfg(feature = "fake-ui")]
+            fake_sample_seq: 0,
             engine: None,
             engine_state: EngineState::Starting,
             device_detected: false,
@@ -134,7 +165,7 @@ impl KindleThing {
             device_ejected: false,
             device_action: None,
             device_name: "Your Kindle".into(),
-            notice: notice.or(appearance_notice),
+            notice: notice.or(settings_notice),
             active: None,
             pending: VecDeque::new(),
             batch_total: 0,
@@ -145,11 +176,23 @@ impl KindleThing {
             title_input,
             author_input,
             focus,
-            _instance_lock: instance_lock,
+            update_state: UpdateState::Idle,
+            update_cancel: None,
+            update_restart_path: None,
+            update_generation: 0,
+            #[cfg(not(feature = "fake-ui"))]
+            _instance_lock: Some(instance_lock),
+            #[cfg(not(feature = "fake-ui"))]
             _ipc_guard: ipc_guard,
+            #[cfg(feature = "fake-ui")]
+            _fake_sandbox: fake_sandbox,
             _subscriptions: subscriptions,
         };
-        match Engine::start(&app.root) {
+        #[cfg(feature = "fake-ui")]
+        let engine_start = Engine::start_fake(&app.root);
+        #[cfg(not(feature = "fake-ui"))]
+        let engine_start = Engine::start(&app.root);
+        match engine_start {
             Ok((engine, receiver)) => {
                 app.engine = Some(engine);
                 cx.spawn_in(window, async move |this, cx| {
@@ -189,6 +232,8 @@ impl KindleThing {
         if !imports.is_empty() {
             app.import_paths(imports, window, cx);
         }
+        #[cfg(not(feature = "fake-ui"))]
+        app.start_update(true, window, cx);
         app
     }
 
@@ -202,6 +247,11 @@ impl KindleThing {
 
     pub fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
         self.flush_metadata();
+        if matches!(self.update_state, UpdateState::Installing { .. }) {
+            self.notice = Some("Finishing update installation. Wait a moment before closing.".into());
+            cx.notify();
+            return false;
+        }
         if self.active.is_some() {
             self.notice = Some(if self.running {
                 "A book is still in progress. Click \"Stop after this book\" or wait for it to finish before closing."
@@ -285,6 +335,7 @@ impl KindleThing {
             last_target = Some((identity, false));
         }
         if let Some((identity, is_complete)) = last_target {
+            self.settings_view = false;
             self.completed_view = !added_any && is_complete;
             self.select(identity, window, cx);
         }
@@ -303,7 +354,7 @@ impl KindleThing {
                 if folders {
                     "Choose comic folders"
                 } else {
-                    "Choose EPUB, MOBI, AZW3, or KFX books"
+                    "Choose CBZ, EPUB, MOBI, AZW3, or KFX books"
                 }
                 .into(),
             ),
@@ -418,7 +469,7 @@ impl KindleThing {
                 book.status = Status::Converting;
                 book.progress = 0.01;
                 book.message = "Starting conversion".into();
-                book.to_convert_job()
+                book.to_convert_job(&self.settings)
             };
             let request = Request::Run {
                 job,
@@ -442,10 +493,6 @@ impl KindleThing {
         self.running = false;
         self.batch_total = 0;
         self.batch_completed = 0;
-        if self.books.iter().any(|book| book.status == Status::Failed) {
-            self.notice =
-                Some("Some books need attention. Select one to see what happened.".into());
-        }
         self.persist();
         cx.notify();
     }
@@ -504,18 +551,179 @@ impl KindleThing {
         cx.notify();
     }
 
-    fn set_appearance(
-        &mut self,
-        appearance: Appearance,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.appearance = appearance;
-        appearance.apply(window, cx);
-        if let Err(error) = appearance.save(&self.root) {
-            self.notice = Some(format!("Couldn't save appearance: {error}"));
-        }
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.flush_metadata();
+        self.selected = None;
+        self.settings_view = true;
         cx.notify();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_view = false;
+        cx.notify();
+    }
+
+    fn persist_settings(&mut self) {
+        if let Err(error) = self.settings.save(&self.root) {
+            self.notice = Some(format!("Couldn't save settings: {error}"));
+        }
+    }
+
+    fn invalidate_ready_comics(&mut self) {
+        let mut changed = false;
+        for book in &mut self.books {
+            if book.kind == "comic"
+                && self.active.as_deref() != Some(book.id.as_str())
+                && book.status == Status::Ready
+            {
+                book.invalidate_output_on_edit();
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist();
+        }
+    }
+
+    fn set_spread_mode(&mut self, mode: SpreadMode, cx: &mut Context<Self>) {
+        if self.settings.spread_mode != mode {
+            self.settings.spread_mode = mode;
+            self.persist_settings();
+            self.invalidate_ready_comics();
+            cx.notify();
+        }
+    }
+
+    fn toggle_crop_margins(&mut self, cx: &mut Context<Self>) {
+        self.settings.crop_margins = !self.settings.crop_margins;
+        self.persist_settings();
+        self.invalidate_ready_comics();
+        cx.notify();
+    }
+
+    fn toggle_slice_webtoons(&mut self, cx: &mut Context<Self>) {
+        self.settings.slice_webtoons = !self.settings.slice_webtoons;
+        self.persist_settings();
+        self.invalidate_ready_comics();
+        cx.notify();
+    }
+
+    fn toggle_rainbow_eraser(&mut self, cx: &mut Context<Self>) {
+        self.settings.rainbow_eraser = !self.settings.rainbow_eraser;
+        self.persist_settings();
+        self.invalidate_ready_comics();
+        cx.notify();
+    }
+
+    fn start_update(&mut self, silent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_state.is_busy()
+            || matches!(
+                self.update_state,
+                UpdateState::ManagedExternally { .. } | UpdateState::ReadyToRestart { .. }
+            )
+        {
+            return;
+        }
+        self.update_generation = self.update_generation.wrapping_add(1);
+        let generation = self.update_generation;
+        let cancel = updater::new_cancel_token();
+        self.update_cancel = Some(cancel.clone());
+        self.update_restart_path = None;
+        if !silent {
+            self.update_state = UpdateState::Checking;
+            cx.notify();
+        }
+        let receiver = updater::spawn_update(self.root.join("updates"), cancel);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = receiver.recv().await {
+                let mut stop = false;
+                let updated = this.update(cx, |view, cx| {
+                    if view.update_generation != generation {
+                        stop = true;
+                        return;
+                    }
+                    match event {
+                        UpdateEvent::ManagedExternally { label, command } => {
+                            view.update_cancel = None;
+                            view.update_state = UpdateState::ManagedExternally { label, command };
+                            stop = true;
+                        }
+                        UpdateEvent::UpToDate => {
+                            view.update_cancel = None;
+                            view.update_state = UpdateState::UpToDate;
+                            stop = true;
+                        }
+                        UpdateEvent::Downloading {
+                            version,
+                            done,
+                            total,
+                        } => {
+                            view.update_state = UpdateState::Downloading {
+                                version,
+                                done,
+                                total,
+                            };
+                        }
+                        UpdateEvent::Installing { version } => {
+                            view.update_cancel = None;
+                            view.update_state = UpdateState::Installing { version };
+                        }
+                        UpdateEvent::ReadyToRestart {
+                            version,
+                            restart_path,
+                        } => {
+                            view.update_cancel = None;
+                            view.update_restart_path = restart_path;
+                            view.update_state = UpdateState::ReadyToRestart { version };
+                            stop = true;
+                        }
+                        UpdateEvent::Failed(message) => {
+                            view.update_cancel = None;
+                            view.update_state = if silent {
+                                UpdateState::Idle
+                            } else {
+                                UpdateState::Error(message)
+                            };
+                            stop = true;
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() || stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        if !self.can_close(cx) {
+            return;
+        }
+        #[cfg(feature = "fake-ui")]
+        {
+            let version = match &self.update_state {
+                UpdateState::ReadyToRestart { version } => version.clone(),
+                _ => return,
+            };
+            self.update_state = UpdateState::UpToDate;
+            self.update_restart_path = None;
+            self.notice = Some(format!("Simulated restart into Kindle Thing v{version}."));
+            cx.notify();
+        }
+        #[cfg(not(feature = "fake-ui"))]
+        {
+            if !matches!(self.update_state, UpdateState::ReadyToRestart { .. }) {
+                return;
+            }
+            self._ipc_guard = None;
+            self._instance_lock = None;
+            if let Some(path) = self.update_restart_path.take() {
+                cx.set_restart_path(path);
+            }
+            cx.restart();
+        }
     }
 
     fn open_output_folder(&self) {
@@ -532,6 +740,47 @@ impl KindleThing {
             let _ = std::fs::create_dir_all(&self.root);
             crate::platform::open_folder(&self.root);
         }
+    }
+
+    #[cfg(feature = "fake-ui")]
+    fn fake_toggle_usb(&mut self, cx: &mut Context<Self>) {
+        if !self.engine_ready() {
+            return;
+        }
+        let next = !self.device_detected;
+        self.send(Request::FakeSetPlugged(next));
+        cx.notify();
+    }
+
+    #[cfg(feature = "fake-ui")]
+    fn fake_add_sample(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let seq = self.fake_sample_seq;
+        self.fake_sample_seq = self.fake_sample_seq.saturating_add(1);
+        let path = crate::engine::fake::create_extra_sample_source(&self.root, seq);
+        self.import_paths(vec![path], window, cx);
+    }
+
+    #[cfg(feature = "fake-ui")]
+    fn fake_reset(&mut self, cx: &mut Context<Self>) {
+        if self.active.is_some() {
+            return;
+        }
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.cancel();
+        }
+        self.update_generation = self.update_generation.wrapping_add(1);
+        self.update_state = UpdateState::Idle;
+        self.update_restart_path = None;
+        let _ = std::fs::remove_dir_all(self.root.join("books"));
+        let _ = std::fs::remove_dir_all(self.root.join("fake-sources"));
+        let _ = std::fs::remove_dir_all(self.root.join("fake-covers"));
+        self.books = crate::engine::fake::seed_sample_books(&self.root);
+        self.selected = None;
+        self.completed_view = false;
+        self.notice = None;
+        self.fake_sample_seq = 0;
+        self.persist();
+        cx.notify();
     }
 
     fn reveal(&self, path: &std::path::Path) {
