@@ -387,7 +387,10 @@ impl KfxContainer {
         };
 
         let mut entries: Vec<(u32, u32, u64, u64)> = Vec::with_capacity(index_len / 24);
-        for chunk in header[index_offset..index_offset + index_len].chunks_exact(24) {
+        for chunk in header[index_offset..index_offset + index_len]
+            .as_chunks::<24>()
+            .0
+        {
             let fid_sid = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
             let ftype = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
             let rel_off = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
@@ -596,7 +599,10 @@ impl KfxContainer {
         }
 
         let mut entities = Vec::with_capacity(index_len / 24);
-        for chunk in data[index_offset..index_offset + index_len].chunks_exact(24) {
+        for chunk in data[index_offset..index_offset + index_len]
+            .as_chunks::<24>()
+            .0
+        {
             let fid_sid = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
             let ftype = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
             let rel_off = u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize;

@@ -449,11 +449,11 @@ fn filter_luma_plane(src: &[f32], width: usize, height: usize) -> Vec<f32> {
             }
 
             // Forward 2D FFT
-            for row in tile.chunks_exact_mut(FFT_TILE) {
+            for row in tile.as_chunks_mut::<FFT_TILE>().0 {
                 fft_1d(row, false);
             }
             transpose_tile(&mut tile);
-            for row in tile.chunks_exact_mut(FFT_TILE) {
+            for row in tile.as_chunks_mut::<FFT_TILE>().0 {
                 fft_1d(row, false);
             }
 
@@ -465,11 +465,11 @@ fn filter_luma_plane(src: &[f32], width: usize, height: usize) -> Vec<f32> {
             }
 
             // Inverse 2D FFT
-            for row in tile.chunks_exact_mut(FFT_TILE) {
+            for row in tile.as_chunks_mut::<FFT_TILE>().0 {
                 fft_1d(row, true);
             }
             transpose_tile(&mut tile);
-            for row in tile.chunks_exact_mut(FFT_TILE) {
+            for row in tile.as_chunks_mut::<FFT_TILE>().0 {
                 fft_1d(row, true);
             }
 
@@ -512,12 +512,12 @@ pub fn erase_rainbow_rgb(rgb: &mut RgbImage) {
     }
     let raw: &mut [u8] = rgb.as_mut();
     let mut y_plane = Vec::with_capacity(w * h);
-    for px in raw.chunks_exact(3) {
+    for px in raw.as_chunks::<3>().0 {
         let y = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
         y_plane.push(y);
     }
     let filtered = filter_luma_plane(&y_plane, w, h);
-    for (i, px) in raw.chunks_exact_mut(3).enumerate() {
+    for (i, px) in raw.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         let delta = filtered[i] - y_plane[i];
         px[0] = (px[0] as f32 + delta).round().clamp(0.0, 255.0) as u8;
         px[1] = (px[1] as f32 + delta).round().clamp(0.0, 255.0) as u8;

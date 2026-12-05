@@ -1298,7 +1298,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         // 2. Existing different-sized file is never overwritten
         {
             let mut st = state.lock().unwrap();
-            for (_, (_, data)) in st.files.iter_mut() {
+            for (_, data) in st.files.values_mut() {
                 *data = b"different".to_vec();
             }
         }
