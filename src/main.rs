@@ -14,7 +14,7 @@ mod updater;
 use gpui_kit::{component::TitleBar, *};
 use std::path::PathBuf;
 
-gpui_kit::actions!(kindle_thing, [Quit, OpenBooks]);
+gpui_kit::actions!(kindle_thing, [Quit, OpenBooks, OpenSettings]);
 
 fn main() {
     let imports: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -72,6 +72,7 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new(platform::quit_keybinding(), Quit, None),
             KeyBinding::new(platform::open_keybinding(), OpenBooks, None),
+            KeyBinding::new(platform::settings_keybinding(), OpenSettings, None),
         ]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

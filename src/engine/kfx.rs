@@ -1,15 +1,19 @@
+#[cfg(test)]
+use crate::engine::{images::PreparedPage, ion::SID_VERSION};
 use crate::engine::{
-    images::{MediaBlob, PreparedPage, sha256_hex},
-    ion::{IonValue, SID_VERSION, SymbolTable, decode_single, encode_doc},
+    images::{MediaBlob, sha256_hex},
+    ion::{IonValue, SymbolTable, decode_single, encode_doc},
 };
 use anyhow::{Context, Result, bail};
 use sha1::{Digest as _, Sha1};
+#[cfg(test)]
+use std::time::{Duration, Instant};
 use std::{
     fs::{self, File},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
+#[cfg(test)]
 use uuid::Uuid;
 
 // Well-known YJ symbol IDs
@@ -24,6 +28,7 @@ const SID_DOC_SYM_OFFSET: u32 = 415;
 const SID_DOC_SYM_LEN: u32 = 416;
 const SID_RAW_MEDIA: u32 = 417;
 const SID_RAW_FONT: u32 = 418;
+#[cfg(test)]
 const SID_ENTITY_MAP: u32 = 419;
 const SID_FORMAT_CAPS: u32 = 593;
 const SID_FORMAT_CAPS_OFFSET: u32 = 594;
@@ -61,6 +66,7 @@ pub struct KfxContainer {
 pub struct KfxBookMetadata {
     pub title: String,
     pub authors: Vec<String>,
+    pub asin: String,
     #[cfg_attr(not(test), allow(dead_code))]
     pub cde_content_type: String,
     pub cover_resource: Option<String>,
@@ -453,6 +459,7 @@ impl KfxContainer {
             KfxBookMetadata {
                 title: String::new(),
                 authors: Vec::new(),
+                asin: String::new(),
                 cde_content_type: String::new(),
                 cover_resource: None,
             }
@@ -722,6 +729,7 @@ impl KfxContainer {
             KfxBookMetadata {
                 title: String::new(),
                 authors: Vec::new(),
+                asin: String::new(),
                 cde_content_type: String::new(),
                 cover_resource: None,
             }
@@ -749,6 +757,7 @@ impl KfxContainer {
 fn parse_metadata_ion(md: &IonValue) -> KfxBookMetadata {
     let mut title = String::new();
     let mut authors = Vec::new();
+    let mut asin = String::new();
     let mut cde_content_type = String::new();
     let mut cover_resource = None;
 
@@ -763,6 +772,7 @@ fn parse_metadata_ion(md: &IonValue) -> KfxBookMetadata {
                     match key {
                         "title" => title = val.to_owned(),
                         "author" if !val.is_empty() => authors.push(val.to_owned()),
+                        "ASIN" if !val.is_empty() => asin = val.to_owned(),
                         "cde_content_type" => cde_content_type = val.to_owned(),
                         "cover_image" if !val.is_empty() => cover_resource = Some(val.to_owned()),
                         _ => {}
@@ -774,6 +784,7 @@ fn parse_metadata_ion(md: &IonValue) -> KfxBookMetadata {
     KfxBookMetadata {
         title,
         authors,
+        asin,
         cde_content_type,
         cover_resource,
     }
@@ -783,6 +794,8 @@ fn parse_metadata_ion(md: &IonValue) -> KfxBookMetadata {
 // Pure-Rust Fixed-Layout Comic KFX Writer & Validator
 // ============================================================================
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn write_comic_with_progress<F>(
     pages: &mut [PreparedPage],
     output: &Path,
@@ -790,6 +803,7 @@ pub fn write_comic_with_progress<F>(
     author: &str,
     direction: &str,
     identity: &str,
+    asin: Option<&str>,
     mut progress: F,
 ) -> Result<ValidationSummary>
 where
@@ -808,7 +822,12 @@ where
     );
 
     let id_uuid = Uuid::parse_str(identity).context("Invalid comic book identity")?;
-    let content_id = id_uuid.simple().to_string().to_uppercase();
+    let synthetic_id = id_uuid.simple().to_string().to_uppercase();
+    let real_asin = asin.and_then(crate::engine::metadata::normalize_asin);
+    let (effective_id, cde_content_type) = match real_asin {
+        Some(real) => (real, "EBOK"),
+        None => (synthetic_id, "PDOC"),
+    };
     let container_id = make_container_id(&format!("comic:{identity}"));
 
     let mut symtab = SymbolTable::new();
@@ -869,11 +888,14 @@ where
     let kv =
         |k: &str, v: IonValue| IonValue::Struct(vec![(492, IonValue::String(k.into())), (307, v)]);
     let mut title_entries = vec![
-        kv("ASIN", IonValue::String(content_id.clone())),
+        kv("ASIN", IonValue::String(effective_id.clone())),
         kv("asset_id", IonValue::String(container_id.clone())),
         kv("book_id", IonValue::String(identity.into())),
-        kv("cde_content_type", IonValue::String("PDOC".into())),
-        kv("content_id", IonValue::String(content_id)),
+        kv(
+            "cde_content_type",
+            IonValue::String(cde_content_type.into()),
+        ),
+        kv("content_id", IonValue::String(effective_id)),
         kv("cover_image", IonValue::String("e0".into())),
         kv("is_sample", IonValue::Bool(false)),
         kv("language", IonValue::String("en-US".into())),

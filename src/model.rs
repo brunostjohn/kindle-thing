@@ -39,16 +39,42 @@ pub struct Book {
     pub kind: String,
     pub title: String,
     pub author: String,
+    #[serde(default)]
+    pub series: String,
+    #[serde(default)]
+    pub series_index: String,
+    #[serde(default)]
+    pub isbn: String,
+    #[serde(default)]
+    pub asin: String,
     pub direction: String,
     pub compress: bool,
+    #[serde(default)]
+    pub panel_mode: Option<crate::settings::ComicPanelMode>,
     pub pages: usize,
     pub source_bytes: u64,
     pub output_bytes: u64,
     pub output: Option<PathBuf>,
     pub cover: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_cover: Option<PathBuf>,
     pub status: Status,
     pub progress: f32,
     pub message: String,
+    #[serde(skip)]
+    pub lookup_pending: bool,
+    #[serde(skip)]
+    pub author_edited: bool,
+    #[serde(skip)]
+    pub series_edited: bool,
+    #[serde(skip)]
+    pub isbn_edited: bool,
+    #[serde(skip)]
+    pub asin_edited: bool,
+    #[serde(skip)]
+    pub isbn_pending_lookup: bool,
+    #[serde(skip)]
+    pub manual_lookup: bool,
 }
 
 impl Book {
@@ -57,24 +83,42 @@ impl Book {
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
-            .into_owned();
+            .trim_end_matches(".fb2")
+            .to_owned();
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             source,
             title,
             kind: String::new(),
             author: String::new(),
+            series: String::new(),
+            series_index: String::new(),
+            isbn: String::new(),
+            asin: String::new(),
             direction: "rtl".into(),
             compress: true,
+            panel_mode: None,
             pages: 0,
             source_bytes: 0,
             output_bytes: 0,
             output: None,
             cover: None,
+            custom_cover: None,
             status: Status::Inspecting,
             progress: 0.0,
             message: "Reading book details".into(),
+            lookup_pending: false,
+            author_edited: false,
+            series_edited: false,
+            isbn_edited: false,
+            asin_edited: false,
+            isbn_pending_lookup: false,
+            manual_lookup: false,
         }
+    }
+
+    pub fn is_ebok(&self) -> bool {
+        crate::engine::metadata::normalize_asin(&self.asin).is_some()
     }
 
     pub fn editable(&self) -> bool {
@@ -100,12 +144,26 @@ impl Book {
             source: self.source.clone(),
             title: self.title.clone(),
             author: self.author.clone(),
+            series: self.series.clone(),
+            series_index: self.series_index.clone(),
+            isbn: self.isbn.clone(),
+            asin: self.asin.clone(),
+            custom_cover: self.custom_cover.clone(),
             direction: self.direction.clone(),
             compress: self.compress,
             spread_mode: settings.spread_mode,
             crop_margins: settings.crop_margins,
             slice_webtoons: settings.slice_webtoons,
             rainbow_eraser: settings.rainbow_eraser,
+            panel_mode: self.panel_mode.unwrap_or(settings.panel_mode),
+            facing_pages: settings.facing_pages,
+            webtoon_scroll: settings.webtoon_scroll,
+            hdv_tiles: settings.hdv_tiles,
+            thumbnails: settings.thumbnails,
+            auto_contrast: settings.auto_contrast,
+            pdf_reflow: settings.pdf_reflow,
+            auto_generate_covers: settings.auto_generate_covers,
+            typography: settings.typography.clone(),
         }
     }
 }

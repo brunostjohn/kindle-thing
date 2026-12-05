@@ -31,9 +31,29 @@
       <key>CFBundleTypeExtensions</key>
       <array>
         <string>cbz</string>
+        <string>cbr</string>
+        <string>cb7</string>
+        <string>cbt</string>
         <string>epub</string>
+        <string>fb2</string>
+        <string>docx</string>
+        <string>odt</string>
+        <string>md</string>
+        <string>markdown</string>
+        <string>html</string>
+        <string>htm</string>
+        <string>xhtml</string>
+        <string>rtf</string>
+        <string>txt</string>
+        <string>tex</string>
+        <string>org</string>
+        <string>adoc</string>
+        <string>asciidoc</string>
+        <string>pdf</string>
         <string>mobi</string>
         <string>azw3</string>
+        <string>azw</string>
+        <string>prc</string>
         <string>kfx</string>
       </array>
       <key>LSItemContentTypes</key>

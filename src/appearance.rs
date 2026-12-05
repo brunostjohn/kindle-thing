@@ -10,7 +10,11 @@ pub fn resolve_system(system: WindowAppearance) -> ThemeMode {
 
 pub fn setup_menus(cx: &mut App) {
     cx.set_menus([
-        Menu::new("Kindle Thing").items([MenuItem::action("Quit Kindle Thing", crate::Quit)]),
+        Menu::new("Kindle Thing").items([
+            MenuItem::action("Settings…", crate::OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit Kindle Thing", crate::Quit),
+        ]),
         Menu::new("File").items([MenuItem::action("Open Books…", crate::OpenBooks)]),
     ]);
 }

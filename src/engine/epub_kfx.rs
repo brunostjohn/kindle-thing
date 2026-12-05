@@ -1,11 +1,31 @@
 use crate::engine::{
     books::{percent_decode, resolve_zip_relative},
+    dictionary::{compile_dictionary_epub_to_kfx, is_dictionary_epub_opf},
+    epub_rich::{
+        EmbeddedFont, FontFaceSpec, FootnoteRole, LandmarkEntry, LandmarkKind, NavLinkEntry,
+        RichCssProps, RichEpubMetadata, classify_footnote_target, extract_font_face_declarations,
+        infer_start_of_content_doc, is_footnote_ref_link, language_reflow_features,
+        load_embedded_fonts, merge_rich_css, parse_landmarks, parse_nav_list_entries,
+        parse_opf_rich_metadata, parse_page_list, parse_rich_css_declarations, parse_ruby_dom,
+    },
+    fixed_epub::{compile_fixed_layout_epub_to_kfx, is_fixed_layout_epub_opf},
     images::{MediaBlob, MediaSpool, encode_opaque_jpeg_rgb, flatten_to_rgb, is_baseline_jpeg},
     ion::{IonValue, SID_NAME, SID_VERSION, SymbolTable},
     kfx::{
         EntityPayload, KfxContainer, KfxEntity, ValidationSummary, fragment_order,
         make_container_id,
     },
+    kfx_comic::ComicKfxOptions,
+    kfx_extras::{
+        IllustratedTrigger, ListStyleKind, TableMetrics, append_text_flow_ion,
+        build_illustrated_page_templates, gradient_to_ion, illustrated_layout_feature_entry,
+        list_style_from_html_type, list_style_kfx_symbol,
+    },
+    kvg::{
+        KvgDrawing, MathMlBlock, PathBundleBuilder, compile_mathml_dom, compile_svg_dom,
+        kvg_drawing_to_ion, mathml_to_ion,
+    },
+    sidecars::{KindleSidecarBundle, generate_sidecar_bundle},
 };
 use anyhow::{Context, Result, bail};
 use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
@@ -22,6 +42,7 @@ use uuid::Uuid;
 
 const MAX_CONTENT_FRAGMENT_SIZE: usize = 8192;
 const SID_RAW_MEDIA: u32 = 417;
+const SID_RAW_FONT: u32 = 418;
 const SID_ENTITY_MAP: u32 = 419;
 
 // ============================================================================
@@ -46,6 +67,11 @@ struct StyleKey {
     margin_right_pct_x10: i32, // % * 10
     width_pct: i32, // 0 = omit, 100 = 100%
     keep_with_next: bool,
+    colspan: u16,
+    rowspan: u16,
+    first_line_small_caps: bool,
+    is_inline: bool,
+    rich: RichCssProps,
 }
 
 impl StyleKey {
@@ -57,17 +83,32 @@ impl StyleKey {
             && !self.strikethrough
             && self.baseline == 0
             && self.font_size_milli == 0
+            && self.rich.text_color.is_none()
+            && self.rich.bg_color.is_none()
+            && self.rich.font_family_custom.is_none()
+            && self.rich.small_caps.is_none()
+            && self.rich.text_transform_sid.is_none()
+            && self.rich.letterspacing_milli_em.is_none()
+            && self.rich.direction_sid.is_none()
+            && self.rich.bidi_unicode_sid.is_none()
+            && self.rich.text_combine_upright.is_none()
+            && self.rich.text_emphasis_style_sid.is_none()
+            && self.rich.text_shadow.is_none()
+            && self.rich.text_flow.is_empty()
     }
 
     fn to_ion(&self, self_sid: u32) -> IonValue {
         let mut fields = Vec::new();
         let dec_milli = |m: i32| IonValue::dec_from_f64(m as f64 / 1000.0);
+        let dec_pt_x10 = |p: u16| IonValue::dec_from_f64(p as f64 / 10.0);
         let measure = |val: IonValue, unit_sid: u32| {
             IonValue::Struct(vec![(307, val), (306, IonValue::Symbol(unit_sid))])
         };
 
         if self.font_family_mono {
             fields.push((11, IonValue::String("monospace".into())));
+        } else if let Some(ref fam) = self.rich.font_family_custom {
+            fields.push((11, IonValue::String(fam.clone())));
         }
         if self.italic {
             fields.push((12, IonValue::Symbol(382)));
@@ -80,11 +121,33 @@ impl StyleKey {
         if self.font_size_milli > 0 {
             fields.push((16, measure(dec_milli(self.font_size_milli), 505))); // rem
         }
+        if let Some(c) = self.rich.text_color {
+            fields.push((19, IonValue::Int(c as i128)));
+        }
+        if let Some(bg) = self.rich.bg_color {
+            if self.is_inline || (self.font_size_milli == 0 && self.line_height_milli == 0) {
+                fields.push((21, IonValue::Int(bg as i128))); // inline text_background_color
+                if let Some(op) = self.rich.bg_opacity_pct {
+                    fields.push((22, IonValue::dec_from_f64(op as f64 / 100.0)));
+                }
+            } else {
+                fields.push((70, IonValue::Int(bg as i128))); // block fill_color
+                if let Some(op) = self.rich.bg_opacity_pct {
+                    fields.push((72, IonValue::dec_from_f64(op as f64 / 100.0)));
+                }
+            }
+        }
+        if let Some(ref grad) = self.rich.bg_gradient {
+            fields.push((71, gradient_to_ion(grad)));
+        }
         if self.underline {
             fields.push((23, IonValue::Symbol(328)));
         }
         if self.strikethrough {
             fields.push((27, IonValue::Symbol(328)));
+        }
+        if let Some(ls) = self.rich.letterspacing_milli_em {
+            fields.push((32, measure(dec_milli(ls), 308)));
         }
         match self.align {
             1 => fields.push((34, IonValue::Symbol(59))),
@@ -95,6 +158,9 @@ impl StyleKey {
         }
         if let Some(indent) = self.text_indent_milli {
             fields.push((36, measure(dec_milli(indent), 308))); // em
+        }
+        if let Some(tt) = self.rich.text_transform_sid {
+            fields.push((41, IonValue::Symbol(tt)));
         }
         if self.line_height_milli > 0 {
             fields.push((42, measure(dec_milli(self.line_height_milli), 310))); // lh
@@ -128,9 +194,199 @@ impl StyleKey {
                 ),
             ));
         }
+        if let Some([pt, pr, pb, pl]) = self.rich.padding_pt_x10 {
+            if pt > 0 {
+                fields.push((52, measure(dec_pt_x10(pt), 318)));
+            }
+            if pl > 0 {
+                fields.push((53, measure(dec_pt_x10(pl), 318)));
+            }
+            if pb > 0 {
+                fields.push((54, measure(dec_pt_x10(pb), 318)));
+            }
+            if pr > 0 {
+                fields.push((55, measure(dec_pt_x10(pr), 318)));
+            }
+        }
         if self.width_pct > 0 {
             fields.push((56, measure(IonValue::dec_int(self.width_pct as i128), 314)));
         }
+        // Borders ($83/$88/$93 all-sides + per-side $84-$97)
+        if let Some(b) = self.rich.border_all {
+            if let Some(c) = b.color {
+                fields.push((83, IonValue::Int(c as i128)));
+            }
+            if b.style_sid != 0 {
+                fields.push((88, IonValue::Symbol(b.style_sid)));
+            }
+            if b.width_pt_x10 > 0 {
+                fields.push((93, measure(dec_pt_x10(b.width_pt_x10), 318)));
+            }
+        }
+        for (spec_opt, c_sid, s_sid, w_sid) in [
+            (self.rich.border_top, 84u32, 89u32, 94u32),
+            (self.rich.border_left, 85, 90, 95),
+            (self.rich.border_bottom, 86, 91, 96),
+            (self.rich.border_right, 87, 92, 97),
+        ] {
+            if let Some(b) = spec_opt {
+                if let Some(c) = b.color {
+                    fields.push((c_sid, IonValue::Int(c as i128)));
+                }
+                if b.style_sid != 0 {
+                    fields.push((s_sid, IonValue::Symbol(b.style_sid)));
+                }
+                if b.width_pt_x10 > 0 {
+                    fields.push((w_sid, measure(dec_pt_x10(b.width_pt_x10), 318)));
+                }
+            }
+        }
+        if let Some(r) = self.rich.border_radius_pt_x10
+            && r > 0
+        {
+            for sid in [459u32, 460, 461, 462] {
+                fields.push((sid, measure(dec_pt_x10(r), 318)));
+            }
+        }
+        // Drop caps, hyphens, hanging punctuation, ligatures, kerning
+        if let Some(lines) = self.rich.dropcap_lines
+            && lines >= 2
+        {
+            fields.push((125, IonValue::Int(lines as i128)));
+            fields.push((
+                126,
+                IonValue::Int(self.rich.dropcap_chars.unwrap_or(1).max(1) as i128),
+            ));
+        }
+        if let Some(h) = self.rich.hyphens {
+            fields.push((127, IonValue::Symbol(if h { 383 } else { 349 })));
+        }
+        if let Some(hp) = self.rich.hang_punctuation {
+            fields.push((511, IonValue::Bool(hp)));
+        }
+        if let Some(lig) = self.rich.ligatures {
+            fields.push((562, IonValue::Bool(lig)));
+        }
+        if let Some(kern) = self.rich.kerning {
+            fields.push((563, IonValue::Bool(kern)));
+        }
+        // Page breaks & keep-together
+        if let Some(ba) = self.rich.break_after {
+            fields.push((133, IonValue::Symbol(ba)));
+            fields.push((788, IonValue::Symbol(ba)));
+        }
+        if let Some(bb) = self.rich.break_before {
+            fields.push((134, IonValue::Symbol(bb)));
+            fields.push((789, IonValue::Symbol(bb)));
+        }
+        if let Some(bi) = self.rich.break_inside {
+            fields.push((135, IonValue::Symbol(bi)));
+        }
+        if self.rich.keep_lines_together == Some(true) {
+            fields.push((785, IonValue::Bool(true)));
+        }
+        // Floats & clear
+        if let Some(fl) = self.rich.float_sid {
+            fields.push((140, IonValue::Symbol(fl)));
+        }
+        if let Some(cl) = self.rich.clear_sid {
+            fields.push((628, IonValue::Symbol(cl)));
+        }
+        // Table cell spans & alignment
+        if self.colspan > 1 {
+            fields.push((148, IonValue::Int(self.colspan as i128)));
+        }
+        if self.rowspan > 1 {
+            fields.push((149, IonValue::Int(self.rowspan as i128)));
+        }
+        if let Some(va) = self.rich.vertical_align_sid {
+            fields.push((633, IonValue::Symbol(va)));
+        }
+        // Shadows ($496 shadows / $497 text_shadows)
+        if let Some(sh) = self.rich.box_shadow {
+            fields.push((
+                496,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (70, IonValue::Int(sh.color as i128)),
+                    (
+                        499,
+                        measure(
+                            IonValue::dec_from_f64(sh.offset_x_pt_x10 as f64 / 10.0),
+                            318,
+                        ),
+                    ),
+                    (
+                        500,
+                        measure(
+                            IonValue::dec_from_f64(sh.offset_y_pt_x10 as f64 / 10.0),
+                            318,
+                        ),
+                    ),
+                    (501, measure(dec_pt_x10(sh.blur_pt_x10), 318)),
+                ])]),
+            ));
+        }
+        if let Some(sh) = self.rich.text_shadow {
+            fields.push((
+                497,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (70, IonValue::Int(sh.color as i128)),
+                    (
+                        499,
+                        measure(
+                            IonValue::dec_from_f64(sh.offset_x_pt_x10 as f64 / 10.0),
+                            318,
+                        ),
+                    ),
+                    (
+                        500,
+                        measure(
+                            IonValue::dec_from_f64(sh.offset_y_pt_x10 as f64 / 10.0),
+                            318,
+                        ),
+                    ),
+                    (501, measure(dec_pt_x10(sh.blur_pt_x10), 318)),
+                ])]),
+            ));
+        }
+        // Small caps & glyph transform ($583 -> $369 small_caps / $561 all_small_caps)
+        match self.rich.small_caps {
+            Some(1) => fields.push((583, IonValue::Symbol(369))),
+            Some(2) => fields.push((583, IonValue::Symbol(561))),
+            _ => {}
+        }
+        // First-line styling ($622/$623)
+        if self.first_line_small_caps {
+            fields.push((
+                622,
+                IonValue::Struct(vec![(623, IonValue::Int(1)), (583, IonValue::Symbol(369))]),
+            ));
+        }
+        // Writing mode, BiDi, tate-chu-yoko & text emphasis
+        if let Some(wm) = self.rich.writing_mode_sid {
+            fields.push((560, IonValue::Symbol(wm)));
+        }
+        if let Some(bu) = self.rich.bidi_unicode_sid {
+            fields.push((674, IonValue::Symbol(bu)));
+        }
+        if let Some(bd) = self.rich.direction_sid {
+            fields.push((682, IonValue::Symbol(bd)));
+        }
+        if self.rich.text_combine_upright == Some(true) {
+            fields.push((707, IonValue::Symbol(383)));
+        }
+        if let Some(es) = self.rich.text_emphasis_style_sid {
+            fields.push((717, IonValue::Symbol(es)));
+        }
+        if let Some(ec) = self.rich.text_emphasis_color {
+            fields.push((718, IonValue::Int(ec as i128)));
+        }
+        // List style position ($551)
+        if let Some(lp) = self.rich.list_style_position_sid {
+            fields.push((551, IonValue::Symbol(lp)));
+        }
+        // Overlines, white-space, word-break, text-overflow, line-break
+        append_text_flow_ion(&self.rich.text_flow, &mut fields);
         if self.keep_with_next {
             fields.push((761, IonValue::List(vec![IonValue::Symbol(760)])));
         }
@@ -155,6 +411,9 @@ struct CssProps {
     margin_left_pct_x10: Option<i32>,
     margin_right_pct_x10: Option<i32>,
     font_size_milli: Option<i32>,
+    line_height_milli: Option<i32>,
+    first_line_small_caps: bool,
+    rich: RichCssProps,
 }
 
 impl CssProps {
@@ -201,6 +460,13 @@ impl CssProps {
         if other.font_size_milli.is_some() {
             self.font_size_milli = other.font_size_milli;
         }
+        if other.line_height_milli.is_some() {
+            self.line_height_milli = other.line_height_milli;
+        }
+        if other.first_line_small_caps {
+            self.first_line_small_caps = true;
+        }
+        merge_rich_css(&mut self.rich, &other.rich);
     }
 }
 
@@ -260,8 +526,46 @@ impl CssSheet {
             let props = parse_css_declarations(body_str);
             for raw_sel in sel_str.split(',') {
                 let sel = raw_sel.trim();
-                if sel.is_empty() || sel.contains(' ') || sel.contains('>') || sel.contains(':') {
-                    // For descendant selectors like "blockquote p", keep simple tail if plain tag
+                if sel.is_empty() || sel.contains(' ') || sel.contains('>') {
+                    continue;
+                }
+                // Handle ::first-letter drop caps and ::first-line small-caps rules
+                if let Some((base_sel, pseudo)) = sel.split_once(':') {
+                    let pseudo_clean = pseudo.trim_start_matches(':').to_ascii_lowercase();
+                    let base_sel = base_sel.trim();
+                    let mut pseudo_props = CssProps::default();
+                    if pseudo_clean == "first-letter"
+                        && (props.rich.float_sid.is_some()
+                            || props.font_size_milli.is_some_and(|fs| fs >= 1500))
+                    {
+                        pseudo_props.rich.dropcap_lines = Some(3);
+                        pseudo_props.rich.dropcap_chars = Some(1);
+                    } else if pseudo_clean == "first-line" && props.rich.small_caps.is_some() {
+                        pseudo_props.first_line_small_caps = true;
+                    } else {
+                        continue;
+                    }
+                    if let Some(id) = base_sel.strip_prefix('#') {
+                        self.by_id
+                            .entry(id.to_owned())
+                            .or_default()
+                            .merge(&pseudo_props);
+                    } else if let Some(cls) = base_sel.strip_prefix('.') {
+                        self.by_class
+                            .entry(cls.to_owned())
+                            .or_default()
+                            .merge(&pseudo_props);
+                    } else if let Some((tag, cls)) = base_sel.split_once('.') {
+                        self.by_tag_class
+                            .entry((tag.to_ascii_lowercase(), cls.to_owned()))
+                            .or_default()
+                            .merge(&pseudo_props);
+                    } else if !base_sel.is_empty() {
+                        self.by_tag
+                            .entry(base_sel.to_ascii_lowercase())
+                            .or_default()
+                            .merge(&pseudo_props);
+                    }
                     continue;
                 }
                 if let Some(id) = sel.strip_prefix('#') {
@@ -333,7 +637,10 @@ fn strip_css_comments(css: &str) -> String {
 }
 
 fn parse_css_declarations(decl: &str) -> CssProps {
-    let mut props = CssProps::default();
+    let mut props = CssProps {
+        rich: parse_rich_css_declarations(decl),
+        ..Default::default()
+    };
     for item in decl.split(';') {
         let Some((k, v)) = item.split_once(':') else {
             continue;
@@ -470,6 +777,11 @@ fn parse_css_declarations(decl: &str) -> CssProps {
                     props.font_size_milli = Some((em.clamp(0.65, 3.0) * 1000.0).round() as i32);
                 }
             }
+            "line-height" => {
+                if let Some(lh) = parse_css_line_height(&val) {
+                    props.line_height_milli = Some((lh.clamp(0.8, 3.0) * 1000.0).round() as i32);
+                }
+            }
             _ => {}
         }
     }
@@ -520,6 +832,20 @@ fn parse_css_font_size(val: &str) -> Option<f64> {
     }
 }
 
+fn parse_css_line_height(val: &str) -> Option<f64> {
+    let v = val.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("normal") {
+        return None;
+    }
+    if let Some(s) = v.strip_suffix('%') {
+        return s.trim().parse::<f64>().ok().map(|p| p / 100.0);
+    }
+    if let Some(em) = parse_css_em(v) {
+        return (em > 0.0).then_some(em);
+    }
+    v.parse::<f64>().ok().filter(|&n| n.is_finite() && n > 0.0)
+}
+
 // ============================================================================
 // Intermediate Book Model
 // ============================================================================
@@ -530,6 +856,8 @@ struct InlineSpan {
     len: usize,
     style: Option<StyleKey>,
     href: Option<String>,
+    is_note_ref: bool,
+    ruby_text: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -539,12 +867,18 @@ struct TextBlock {
     style: StyleKey,
     heading_level: Option<u8>,
     spans: Vec<InlineSpan>,
+    footnote_role: Option<FootnoteRole>,
+    is_sidebar: bool,
+    is_caption: bool,
 }
 
 #[derive(Clone, Debug)]
 struct TableCellData {
     cell_eid: i64,
     is_header: bool,
+    colspan: u16,
+    rowspan: u16,
+    cell_style: StyleKey,
     block: TextBlock,
 }
 
@@ -568,6 +902,19 @@ enum StoryItem {
         res_name: String,
         alt: String,
         style: StyleKey,
+        pan_zoom: bool,
+    },
+    Kvg {
+        eid: i64,
+        drawing: KvgDrawing,
+        style: StyleKey,
+    },
+    Math {
+        eid: i64,
+        seg_eid: i64,
+        kvg_eid: i64,
+        block: MathMlBlock,
+        style: StyleKey,
     },
     Hr {
         eid: i64,
@@ -577,16 +924,20 @@ enum StoryItem {
         eid: i64,
         ordered: bool,
         depth: usize,
+        list_style_kind: Option<ListStyleKind>,
         style: StyleKey,
         items: Vec<ListItemData>,
     },
     Table {
         eid: i64,
+        caption: Option<Box<TextBlock>>,
+        border_collapse: bool,
+        metrics: TableMetrics,
         header_eid: Option<i64>,
         header_rows: Vec<TableRowData>,
         body_eid: Option<i64>,
         body_rows: Vec<TableRowData>,
-        style: StyleKey,
+        style: Box<StyleKey>,
     },
 }
 
@@ -597,6 +948,7 @@ struct ChapterSection {
     cover_dims: Option<(u32, u32)>,
     items: Vec<StoryItem>,
     used_resources: BTreeSet<String>,
+    illustrated_triggers: Vec<IllustratedTrigger>,
 }
 
 struct ImageAsset {
@@ -625,14 +977,52 @@ struct HeadingEntry {
 // Pure-Rust EPUB → Reflowable KFX Compiler
 // ============================================================================
 
-pub fn compile_epub_to_kfx<F>(
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EpubCompileOverrides<'a> {
+    pub series: Option<&'a str>,
+    pub series_index: Option<&'a str>,
+    pub custom_cover_jpeg: Option<&'a [u8]>,
+    pub auto_generate_cover: bool,
+    pub override_css: Option<&'a str>,
+    pub auto_drop_caps: bool,
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn compile_epub_to_kfx_with_sidecars<F>(
     epub_path: &Path,
     output: &Path,
     title: &str,
     author: &str,
     identity: &str,
+    asin: Option<&str>,
+    progress: F,
+) -> Result<(ValidationSummary, KindleSidecarBundle)>
+where
+    F: FnMut(&str, f32),
+{
+    compile_epub_to_kfx_with_overrides(
+        epub_path,
+        output,
+        title,
+        author,
+        identity,
+        asin,
+        &EpubCompileOverrides::default(),
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_epub_to_kfx_with_overrides<F>(
+    epub_path: &Path,
+    output: &Path,
+    title: &str,
+    author: &str,
+    identity: &str,
+    asin: Option<&str>,
+    overrides: &EpubCompileOverrides<'_>,
     mut progress: F,
-) -> Result<ValidationSummary>
+) -> Result<(ValidationSummary, KindleSidecarBundle)>
 where
     F: FnMut(&str, f32),
 {
@@ -674,6 +1064,44 @@ where
         .with_context(|| format!("Invalid EPUB: missing {opf_path}"))?
         .read_to_string(&mut opf_xml)?;
     let opf_doc = roxmltree::Document::parse(&opf_xml).context("Invalid EPUB OPF")?;
+
+    // Auto-route native Kindle Dictionary EPUBs
+    if is_dictionary_epub_opf(&opf_doc) {
+        drop(archive);
+        let summary = compile_dictionary_epub_to_kfx(
+            epub_path, output, title, author, identity, asin, progress,
+        )?;
+        return Ok((summary, KindleSidecarBundle::default()));
+    }
+
+    // Parse rich OPF metadata (publisher, description, issue_date, illustrator, pronunciations, series, fixed-layout)
+    let mut rich_meta = parse_opf_rich_metadata(&opf_doc);
+    if let Some(s) = overrides.series.map(str::trim).filter(|s| !s.is_empty()) {
+        rich_meta.series_name = Some(s.to_owned());
+    }
+    if let Some(p) = overrides
+        .series_index
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        rich_meta.series_position = Some(p.to_owned());
+    }
+
+    // Auto-route Fixed-Layout / Pre-paginated EPUBs (with Region Magnification, spreads & dual reading orders)
+    if rich_meta.is_fixed_layout || is_fixed_layout_epub_opf(&opf_doc) {
+        drop(archive);
+        let summary = compile_fixed_layout_epub_to_kfx(
+            epub_path,
+            output,
+            title,
+            author,
+            identity,
+            asin,
+            &ComicKfxOptions::default(),
+            progress,
+        )?;
+        return Ok((summary, KindleSidecarBundle::default()));
+    }
 
     // Extract language, cover id, manifest, spine
     let mut language = String::from("en");
@@ -800,7 +1228,6 @@ where
             if let Some(idref) = itemref.attribute("idref")
                 && let Some((path, _, _)) = manifest_by_id.get(idref)
             {
-                // Skip nav document if it's purely the EPUB3 nav file and there are other chapters
                 spine_files.push(path.clone());
             }
         }
@@ -809,20 +1236,57 @@ where
         bail!("Invalid EPUB: spine contains no readable chapters.");
     }
 
-    // Parse TOC (prefer EPUB3 nav.xhtml, fall back to EPUB2 toc.ncx)
-    progress("Reading EPUB metadata and table of contents", 0.08);
+    // Parse TOC, real page numbers (page-list), full landmarks, LOI & LOT
+    progress("Reading metadata, TOC, page list & landmarks", 0.06);
     let toc_entries = parse_toc(&mut archive, nav_href.as_deref(), ncx_href.as_deref());
+    let page_list = parse_page_list(&mut archive, nav_href.as_deref(), ncx_href.as_deref());
+    let landmarks = parse_landmarks(&mut archive, nav_href.as_deref(), &opf_doc, &opf_path);
+    let nav_loi = parse_nav_list_entries(&mut archive, nav_href.as_deref(), "loi");
+    let nav_lot = parse_nav_list_entries(&mut archive, nav_href.as_deref(), "lot");
 
-    // Build sections, images, targets, and headings
+    let mut cover_raw_bytes = if let Some(custom) = overrides.custom_cover_jpeg
+        && !custom.is_empty()
+    {
+        Some(custom.to_vec())
+    } else {
+        cover_zip_path
+            .as_deref()
+            .and_then(|p| read_zip_entry(&mut archive, p))
+    };
+    let mut using_override_cover = overrides.custom_cover_jpeg.is_some_and(|b| !b.is_empty());
+    if cover_raw_bytes.is_none() && overrides.auto_generate_cover {
+        let badge = rich_meta.series_name.as_deref().map(|s| {
+            if let Some(ref pos) = rich_meta.series_position {
+                format!("{s} · #{pos}")
+            } else {
+                s.to_owned()
+            }
+        });
+        if let Ok(generated) =
+            crate::engine::covers::generate_typographic_cover_jpeg(title, author, badge.as_deref())
+        {
+            cover_raw_bytes = Some(generated);
+            using_override_cover = true;
+        }
+    }
+
+    // Build sections, images, targets, headings, KVG paths, fonts, and chapter text
     let mut spool = MediaSpool::new(output.with_extension("media.spool"));
     let mut builder = EpubBuilder::new(&mut archive, &mut spool);
 
     // Optional cover section (c0)
     let mut cover_res_name: Option<String> = None;
     let mut cover_template_eid: Option<i64> = None;
-    if let Some(ref cov_path) = cover_zip_path
-        && let Some((res_name, w, h)) = builder.register_image(cov_path)
-    {
+    let registered_cover = if using_override_cover {
+        cover_raw_bytes
+            .as_deref()
+            .and_then(|raw| builder.register_raw_image("__custom_cover__.jpg", raw.to_vec()))
+    } else {
+        cover_zip_path
+            .as_deref()
+            .and_then(|cov_path| builder.register_image(cov_path))
+    };
+    if let Some((res_name, w, h)) = registered_cover {
         let tpl_eid = builder.alloc_eid();
         let img_eid = builder.alloc_eid();
         let mut used = BTreeSet::new();
@@ -842,8 +1306,10 @@ where
                     line_height_milli: 1000,
                     ..Default::default()
                 },
+                pan_zoom: false,
             }],
             used_resources: used,
+            illustrated_triggers: Vec::new(),
         });
         cover_res_name = Some(res_name);
         cover_template_eid = Some(tpl_eid);
@@ -860,7 +1326,7 @@ where
         {
             progress(
                 &format!("Converting chapter {done} of {total_chapters}"),
-                0.12 + 0.66 * (idx as f32 / total_chapters as f32),
+                0.10 + 0.62 * (idx as f32 / total_chapters as f32),
             );
             last_chapter_report = Instant::now();
         }
@@ -873,9 +1339,20 @@ where
             .read_from(&mut Cursor::new(html.as_bytes()))
             .context("Failed to parse EPUB HTML document")?;
 
-        // Load linked + inline CSS
+        // Load linked + inline CSS and collect @font-face declarations
         let mut sheet = CssSheet::default();
-        collect_css(&dom.document, doc_path, builder.archive, &mut sheet);
+        collect_css(
+            &dom.document,
+            doc_path,
+            builder.archive,
+            &mut sheet,
+            &mut builder.font_specs,
+        );
+        if let Some(extra_css) = overrides.override_css
+            && !extra_css.trim().is_empty()
+        {
+            sheet.parse_css(extra_css);
+        }
 
         // Parse DOM body into StoryItems
         let mut doc_state = DocWalkState {
@@ -884,14 +1361,25 @@ where
             builder: &mut builder,
             items: Vec::new(),
             used_resources: BTreeSet::new(),
+            illustrated_triggers: Vec::new(),
+            pending_illustrated_bg: None,
             first_eid: None,
             pending_ids: Vec::new(),
+            plain_text_buf: String::new(),
+            chapter_heading: None,
+            auto_drop_caps: overrides.auto_drop_caps,
+            just_saw_heading: false,
         };
         walk_dom_blocks(&dom.document, &mut doc_state, BlockContext::default());
 
         let items = doc_state.items;
         let used_resources = doc_state.used_resources;
+        let illustrated_triggers = doc_state.illustrated_triggers;
         let first_eid = doc_state.first_eid;
+        let plain_text = doc_state.plain_text_buf;
+        let ch_title = doc_state
+            .chapter_heading
+            .unwrap_or_else(|| format!("Chapter {done}"));
 
         // Skip duplicate cover-only spine page if we already emitted a dedicated cover section
         if idx == 0
@@ -910,6 +1398,10 @@ where
             continue;
         }
 
+        if !plain_text.trim().is_empty() {
+            builder.chapter_plain_texts.push((ch_title, plain_text));
+        }
+
         let tpl_eid = builder.alloc_eid();
         let target_eid = first_eid.unwrap_or(tpl_eid);
         builder
@@ -918,6 +1410,9 @@ where
             .or_insert(target_eid);
 
         let sec_idx = builder.sections.len();
+        if !illustrated_triggers.is_empty() {
+            builder.has_illustrated_layout = true;
+        }
         builder.sections.push(ChapterSection {
             sec_name: format!("c{sec_idx}"),
             story_name: format!("l{sec_idx}"),
@@ -925,12 +1420,36 @@ where
             cover_dims: None,
             items,
             used_resources,
+            illustrated_triggers,
         });
     }
 
     if builder.sections.is_empty() {
         bail!("This EPUB contains no readable text or images.");
     }
+
+    // Load verified embedded TTF/OTF publisher fonts referenced by @font-face
+    progress("Loading embedded publisher fonts", 0.74);
+    let embedded_fonts = load_embedded_fonts(builder.archive, &builder.font_specs);
+
+    // Compute effective ASIN / CDE matching the KFX container for USB sidecars
+    let id_uuid = Uuid::parse_str(identity).unwrap_or_else(|_| Uuid::new_v4());
+    let synthetic_id = id_uuid.simple().to_string().to_uppercase();
+    let real_asin = asin.and_then(crate::engine::metadata::normalize_asin);
+    let (eff_asin, eff_cde) = match real_asin {
+        Some(real) => (real, "EBOK"),
+        None => (synthetic_id, "PDOC"),
+    };
+
+    // Build Kindle USB sidecars (X-Ray .asc, Word Wise .kll, lockscreen cover thumbnail)
+    progress("Generating X-Ray, Word Wise & cover sidecars", 0.78);
+    let sidecars = generate_sidecar_bundle(
+        "book",
+        &eff_asin,
+        eff_cde,
+        cover_raw_bytes.as_deref(),
+        &builder.chapter_plain_texts,
+    );
 
     let section_count = builder.sections.len();
     progress(
@@ -942,7 +1461,7 @@ where
                 "sections"
             }
         ),
-        0.82,
+        0.84,
     );
 
     // Assemble final CONT v2 KFX container
@@ -950,6 +1469,13 @@ where
     let mut container = build_reflowable_container(
         builder,
         &toc_entries,
+        &page_list,
+        &landmarks,
+        &nav_loi,
+        &nav_lot,
+        &embedded_fonts,
+        &spine_files,
+        &rich_meta,
         cover_res_name.as_deref(),
         cover_template_eid,
         title,
@@ -957,18 +1483,22 @@ where
         &language,
         rtl,
         identity,
+        asin,
     );
 
-    progress("Streaming KFX file to disk", 0.90);
+    progress("Streaming KFX file to disk", 0.91);
     let (expected_len, payload_sha1) = container.write_to_file(output)?;
     drop(container);
     drop(spool);
     progress("Reflowable KFX ready", 1.0);
-    Ok(ValidationSummary {
-        content_hash: payload_sha1,
-        bytes: expected_len,
-        pages: 0,
-    })
+    Ok((
+        ValidationSummary {
+            content_hash: payload_sha1,
+            bytes: expected_len,
+            pages: 0,
+        },
+        sidecars,
+    ))
 }
 
 // ============================================================================
@@ -984,6 +1514,17 @@ struct EpubBuilder<'a> {
     image_by_path: HashMap<String, (String, u32, u32)>,
     targets: HashMap<(String, Option<String>), i64>,
     headings: Vec<HeadingEntry>,
+    path_bundle: PathBundleBuilder,
+    font_specs: Vec<FontFaceSpec>,
+    figure_entries: Vec<(String, i64)>,
+    table_entries: Vec<(String, i64)>,
+    chapter_plain_texts: Vec<(String, String)>,
+    has_vertical_writing: bool,
+    has_horizontal_writing: bool,
+    has_mathml: bool,
+    has_ruby: bool,
+    has_footnotes: bool,
+    has_illustrated_layout: bool,
 }
 
 impl<'a> EpubBuilder<'a> {
@@ -997,6 +1538,17 @@ impl<'a> EpubBuilder<'a> {
             image_by_path: HashMap::new(),
             targets: HashMap::new(),
             headings: Vec::new(),
+            path_bundle: PathBundleBuilder::default(),
+            font_specs: Vec::new(),
+            figure_entries: Vec::new(),
+            table_entries: Vec::new(),
+            chapter_plain_texts: Vec::new(),
+            has_vertical_writing: false,
+            has_horizontal_writing: false,
+            has_mathml: false,
+            has_ruby: false,
+            has_footnotes: false,
+            has_illustrated_layout: false,
         }
     }
 
@@ -1011,6 +1563,13 @@ impl<'a> EpubBuilder<'a> {
             return Some(existing.clone());
         }
         let raw = read_zip_entry(self.archive, zip_path)?;
+        self.register_raw_image(zip_path, raw)
+    }
+
+    fn register_raw_image(&mut self, key: &str, raw: Vec<u8>) -> Option<(String, u32, u32)> {
+        if let Some(existing) = self.image_by_path.get(key) {
+            return Some(existing.clone());
+        }
         if raw.is_empty() {
             return None;
         }
@@ -1056,7 +1615,7 @@ impl<'a> EpubBuilder<'a> {
             blob,
         });
         let info = (res_name, w, h);
-        self.image_by_path.insert(zip_path.to_owned(), info.clone());
+        self.image_by_path.insert(key.to_owned(), info.clone());
         Some(info)
     }
 }
@@ -1103,6 +1662,10 @@ struct BlockContext {
     inherited_align: Option<u8>,
     inherited_italic: bool,
     inherited_bold: bool,
+    footnote_role: Option<FootnoteRole>,
+    in_sidebar: bool,
+    in_figure: bool,
+    dir_sid: Option<u32>,
 }
 
 struct DocWalkState<'a, 'b> {
@@ -1111,14 +1674,28 @@ struct DocWalkState<'a, 'b> {
     builder: &'a mut EpubBuilder<'b>,
     items: Vec<StoryItem>,
     used_resources: BTreeSet<String>,
+    illustrated_triggers: Vec<IllustratedTrigger>,
+    pending_illustrated_bg: Option<(String, u32, u32)>,
     first_eid: Option<i64>,
     pending_ids: Vec<String>,
+    plain_text_buf: String,
+    chapter_heading: Option<String>,
+    auto_drop_caps: bool,
+    just_saw_heading: bool,
 }
 
 impl<'a, 'b> DocWalkState<'a, 'b> {
     fn record_eid(&mut self, eid: i64, local_id: Option<&str>) {
         if self.first_eid.is_none() {
             self.first_eid = Some(eid);
+        }
+        if let Some((res_name, width, height)) = self.pending_illustrated_bg.take() {
+            self.illustrated_triggers.push(IllustratedTrigger {
+                anchor_eid: eid,
+                res_name,
+                width,
+                height,
+            });
         }
         for pid in self.pending_ids.drain(..) {
             self.builder
@@ -1133,6 +1710,19 @@ impl<'a, 'b> DocWalkState<'a, 'b> {
                 .targets
                 .entry((self.doc_path.clone(), Some(id.to_owned())))
                 .or_insert(eid);
+        }
+    }
+
+    fn note_plain_text(&mut self, text: &str, heading_level: Option<u8>) {
+        if heading_level.is_some() && self.chapter_heading.is_none() && !text.trim().is_empty() {
+            self.chapter_heading = Some(text.trim().chars().take(80).collect());
+        }
+        // Keep sidecar text extraction fast & bounded (~120 KB per chapter is plenty for X-Ray/Word Wise)
+        if self.plain_text_buf.len() < 120_000 {
+            if !self.plain_text_buf.is_empty() {
+                self.plain_text_buf.push('\n');
+            }
+            self.plain_text_buf.push_str(text);
         }
     }
 }
@@ -1161,6 +1751,7 @@ fn collect_css(
     doc_path: &str,
     archive: &mut zip::ZipArchive<File>,
     sheet: &mut CssSheet,
+    font_specs: &mut Vec<FontFaceSpec>,
 ) {
     if let Some(tag) = elem_tag(node) {
         if tag == "link" {
@@ -1172,7 +1763,9 @@ fn collect_css(
             {
                 let css_path = resolve_zip_relative(doc_path, &href);
                 if let Some(bytes) = read_zip_entry(archive, &css_path) {
-                    sheet.parse_css(&String::from_utf8_lossy(&bytes));
+                    let css_text = String::from_utf8_lossy(&bytes);
+                    font_specs.extend(extract_font_face_declarations(&css_text, &css_path));
+                    sheet.parse_css(&css_text);
                 }
             }
             return;
@@ -1180,12 +1773,13 @@ fn collect_css(
         if tag == "style" {
             let mut css = String::new();
             collect_plain_text(node, &mut css);
+            font_specs.extend(extract_font_face_declarations(&css, doc_path));
             sheet.parse_css(&css);
             return;
         }
     }
     for child in node.children.borrow().iter() {
-        collect_css(child, doc_path, archive, sheet);
+        collect_css(child, doc_path, archive, sheet, font_specs);
     }
 }
 
@@ -1226,6 +1820,7 @@ fn is_block_tag(tag: &str) -> bool {
             | "table"
             | "figure"
             | "figcaption"
+            | "math"
             | "h1"
             | "h2"
             | "h3"
@@ -1254,6 +1849,8 @@ fn flush_inline_run(
         char_len: 0,
         spans: Vec::new(),
         images: Vec::new(),
+        kvgs: Vec::new(),
+        maths: Vec::new(),
         pending_space_fmt: None,
         preserve_ws: false,
     };
@@ -1280,7 +1877,8 @@ fn flush_inline_run(
     }
     acc.spans.retain(|s| s.len > 0);
     emit_assembled_text_and_images(
-        acc.text, acc.spans, acc.images, state, css, ctx, None, false, id,
+        acc.text, acc.spans, acc.images, acc.kvgs, acc.maths, state, css, ctx, None, false, false,
+        id,
     );
 }
 
@@ -1334,13 +1932,86 @@ fn walk_dom_blocks(node: &Handle, state: &mut DocWalkState<'_, '_>, ctx: BlockCo
 
             let id = elem_attr(node, "id");
             let class_attr = elem_attr(node, "class").unwrap_or_default();
-            let classes: Vec<&str> = class_attr.split_whitespace().collect();
+            let mut classes: Vec<&str> = class_attr.split_whitespace().collect();
+            let auto_lead_candidate = tag == "p"
+                && state.auto_drop_caps
+                && state.just_saw_heading
+                && !ctx.in_blockquote
+                && !ctx.in_figure
+                && !ctx.in_sidebar
+                && ctx.footnote_role.is_none()
+                && ctx.list_depth == 0;
+            if auto_lead_candidate && !classes.contains(&"chapter-lead") {
+                classes.push("chapter-lead");
+            }
             let inline_style = elem_attr(node, "style");
-            let css = state
-                .sheet
-                .resolve(&tag, &classes, id.as_deref(), inline_style.as_deref());
+            let epub_type = elem_attr(node, "epub:type").or_else(|| elem_attr(node, "type"));
+            let role = elem_attr(node, "role");
+            let mut css =
+                state
+                    .sheet
+                    .resolve(&tag, &classes, id.as_deref(), inline_style.as_deref());
             if css.display_none {
                 return;
+            }
+
+            // Inherit HTML dir="rtl" / "ltr"
+            let mut local_ctx = ctx.clone();
+            if let Some(dir) = elem_attr(node, "dir") {
+                let d = dir.trim().to_ascii_lowercase();
+                if d == "rtl" {
+                    local_ctx.dir_sid = Some(375);
+                    css.rich.direction_sid = Some(375);
+                } else if d == "ltr" {
+                    local_ctx.dir_sid = Some(376);
+                    css.rich.direction_sid = Some(376);
+                }
+            }
+
+            // Track writing modes for $585 language / mixed writing features
+            if let Some(wm) = css.rich.writing_mode_sid {
+                if wm == 558 || wm == 559 {
+                    state.builder.has_vertical_writing = true;
+                } else if wm == 557 {
+                    state.builder.has_horizontal_writing = true;
+                }
+            }
+
+            // Check for Illustrated Layout background trigger attribute (`data-kindle-bg="..."`)
+            if let Some(bg_href) = elem_attr(node, "data-kindle-bg")
+                .or_else(|| elem_attr(node, "data-bg-image"))
+                .filter(|s| !s.trim().is_empty())
+            {
+                let resolved = resolve_zip_relative(&state.doc_path, bg_href.trim());
+                if let Some((res_name, w, h)) = state.builder.register_image(&resolved) {
+                    state.used_resources.insert(res_name.clone());
+                    state.pending_illustrated_bg = Some((res_name, w, h));
+                }
+            }
+
+            // Classify sidebar / footnote target containers
+            let is_sidebar_attr = epub_type
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("sidebar"))
+                || role
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("complementary"))
+                || classes
+                    .iter()
+                    .any(|c| c.to_ascii_lowercase().contains("sidebar"));
+            if is_sidebar_attr {
+                local_ctx.in_sidebar = true;
+            } else if local_ctx.footnote_role.is_none()
+                && let Some(fn_role) = classify_footnote_target(
+                    &tag,
+                    epub_type.as_deref(),
+                    role.as_deref(),
+                    &classes,
+                    id.as_deref(),
+                )
+            {
+                local_ctx.footnote_role = Some(fn_role);
+                state.builder.has_footnotes = true;
             }
 
             match tag.as_str() {
@@ -1349,7 +2020,10 @@ fn walk_dom_blocks(node: &Handle, state: &mut DocWalkState<'_, '_>, ctx: BlockCo
                     if let Some(id_val) = id {
                         state.pending_ids.push(id_val);
                     }
-                    let mut child_ctx = ctx.clone();
+                    let mut child_ctx = local_ctx;
+                    if tag == "figure" {
+                        child_ctx.in_figure = true;
+                    }
                     if css.align.is_some() {
                         child_ctx.inherited_align = css.align;
                     }
@@ -1362,10 +2036,11 @@ fn walk_dom_blocks(node: &Handle, state: &mut DocWalkState<'_, '_>, ctx: BlockCo
                     walk_mixed_children(node, state, &css, &child_ctx);
                 }
                 "blockquote" => {
+                    state.just_saw_heading = false;
                     if let Some(id_val) = id {
                         state.pending_ids.push(id_val);
                     }
-                    let mut child_ctx = ctx.clone();
+                    let mut child_ctx = local_ctx;
                     child_ctx.in_blockquote = true;
                     if css.italic == Some(true) {
                         child_ctx.inherited_italic = true;
@@ -1377,13 +2052,79 @@ fn walk_dom_blocks(node: &Handle, state: &mut DocWalkState<'_, '_>, ctx: BlockCo
                 }
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     let level = tag.as_bytes()[1] - b'0';
-                    emit_text_block(node, state, &css, &ctx, Some(level), false, id.as_deref());
+                    let before_len = state.items.len();
+                    emit_text_block(
+                        node,
+                        state,
+                        &css,
+                        &local_ctx,
+                        Some(level),
+                        false,
+                        false,
+                        id.as_deref(),
+                    );
+                    if state.items.len() > before_len {
+                        state.just_saw_heading = level <= 2;
+                    }
                 }
-                "p" | "figcaption" | "dt" | "dd" => {
-                    emit_text_block(node, state, &css, &ctx, None, false, id.as_deref());
+                "figcaption" => {
+                    let prev_img_eid = state.items.last().and_then(|item| match item {
+                        StoryItem::Image { eid, .. } | StoryItem::Kvg { eid, .. } => Some(*eid),
+                        _ => None,
+                    });
+                    let mut cap_text = String::new();
+                    collect_plain_text(node, &mut cap_text);
+                    let clean_cap = collapse_ws(&cap_text);
+                    emit_text_block(
+                        node,
+                        state,
+                        &css,
+                        &local_ctx,
+                        None,
+                        false,
+                        true,
+                        id.as_deref(),
+                    );
+                    if !clean_cap.is_empty() {
+                        let target = prev_img_eid.or_else(|| {
+                            state.items.last().and_then(|i| match i {
+                                StoryItem::Text(tb) => Some(tb.eid),
+                                _ => None,
+                            })
+                        });
+                        if let Some(target_eid) = target {
+                            state.builder.figure_entries.push((clean_cap, target_eid));
+                        }
+                    }
+                }
+                "p" | "dt" | "dd" => {
+                    let before_len = state.items.len();
+                    emit_text_block(
+                        node,
+                        state,
+                        &css,
+                        &local_ctx,
+                        None,
+                        false,
+                        false,
+                        id.as_deref(),
+                    );
+                    if state.items.len() > before_len {
+                        state.just_saw_heading = false;
+                    }
                 }
                 "pre" => {
-                    emit_text_block(node, state, &css, &ctx, None, true, id.as_deref());
+                    state.just_saw_heading = false;
+                    emit_text_block(
+                        node,
+                        state,
+                        &css,
+                        &local_ctx,
+                        None,
+                        true,
+                        false,
+                        id.as_deref(),
+                    );
                 }
                 "hr" => {
                     let eid = state.builder.alloc_eid();
@@ -1393,16 +2134,26 @@ fn walk_dom_blocks(node: &Handle, state: &mut DocWalkState<'_, '_>, ctx: BlockCo
                         style: StyleKey {
                             margin_top_milli: 833,
                             margin_bottom_milli: 833,
+                            rich: css.rich,
                             ..Default::default()
                         },
                     });
                 }
                 "ul" | "ol" => {
                     let ordered = tag == "ol";
+                    let list_style_kind = css.rich.list_style_type.or_else(|| {
+                        if ordered {
+                            elem_attr(node, "type")
+                                .as_deref()
+                                .and_then(list_style_from_html_type)
+                        } else {
+                            None
+                        }
+                    });
                     let list_eid = state.builder.alloc_eid();
                     let mut list_items = Vec::new();
-                    let mut li_ctx = ctx.clone();
-                    li_ctx.list_depth = ctx.list_depth + 1;
+                    let mut li_ctx = local_ctx.clone();
+                    li_ctx.list_depth = local_ctx.list_depth + 1;
                     for child in node.children.borrow().iter() {
                         if elem_tag(child).as_deref() == Some("li") {
                             let li_id = elem_attr(child, "id");
@@ -1427,12 +2178,18 @@ fn walk_dom_blocks(node: &Handle, state: &mut DocWalkState<'_, '_>, ctx: BlockCo
                         state.items.push(StoryItem::List {
                             eid: list_eid,
                             ordered,
-                            depth: ctx.list_depth,
+                            depth: local_ctx.list_depth,
+                            list_style_kind,
                             style: StyleKey {
                                 font_size_milli: 1000,
                                 line_height_milli: 1000,
-                                margin_top_milli: if ctx.list_depth == 0 { 833 } else { 0 },
-                                margin_bottom_milli: if ctx.list_depth == 0 { 833 } else { 0 },
+                                margin_top_milli: if local_ctx.list_depth == 0 { 833 } else { 0 },
+                                margin_bottom_milli: if local_ctx.list_depth == 0 {
+                                    833
+                                } else {
+                                    0
+                                },
+                                rich: css.rich,
                                 ..Default::default()
                             },
                             items: list_items,
@@ -1442,19 +2199,28 @@ fn walk_dom_blocks(node: &Handle, state: &mut DocWalkState<'_, '_>, ctx: BlockCo
                 "img" => {
                     if let Some(src) = elem_attr(node, "src") {
                         let alt = elem_attr(node, "alt").unwrap_or_default();
-                        emit_image(&src, &alt, id.as_deref(), state);
+                        emit_image(&src, &alt, id.as_deref(), &css, state);
                     }
                 }
                 "svg" => {
                     if let Some(href) = find_svg_image_href(node) {
-                        emit_image(&href, "", id.as_deref(), state);
+                        emit_image(&href, "", id.as_deref(), &css, state);
+                    } else if let Some(drawing) =
+                        compile_svg_dom(node, &mut state.builder.path_bundle)
+                    {
+                        emit_kvg_drawing(drawing, id.as_deref(), &css, state);
+                    }
+                }
+                "math" => {
+                    if let Some(block) = compile_mathml_dom(node, &mut state.builder.path_bundle) {
+                        emit_mathml_block(block, id.as_deref(), &css, state);
                     }
                 }
                 "table" => {
-                    emit_table(node, state, id.as_deref());
+                    emit_table(node, state, &css, id.as_deref());
                 }
                 _ => {
-                    walk_mixed_children(node, state, &css, &ctx);
+                    walk_mixed_children(node, state, &css, &local_ctx);
                 }
             }
         }
@@ -1462,30 +2228,141 @@ fn walk_dom_blocks(node: &Handle, state: &mut DocWalkState<'_, '_>, ctx: BlockCo
     }
 }
 
-fn emit_table(node: &Handle, state: &mut DocWalkState<'_, '_>, id: Option<&str>) {
+fn emit_kvg_drawing(
+    drawing: KvgDrawing,
+    id: Option<&str>,
+    css: &CssProps,
+    state: &mut DocWalkState<'_, '_>,
+) {
+    let eid = state.builder.alloc_eid();
+    state.record_eid(eid, id);
+    let style = StyleKey {
+        font_size_milli: 1000,
+        line_height_milli: 1000,
+        margin_top_milli: css.margin_top_milli.unwrap_or(417),
+        margin_bottom_milli: css.margin_bottom_milli.unwrap_or(417),
+        align: css.align.unwrap_or(3),
+        rich: css.rich.clone(),
+        ..Default::default()
+    };
+    state.items.push(StoryItem::Kvg {
+        eid,
+        drawing,
+        style,
+    });
+}
+
+fn emit_mathml_block(
+    block: MathMlBlock,
+    id: Option<&str>,
+    css: &CssProps,
+    state: &mut DocWalkState<'_, '_>,
+) {
+    state.builder.has_mathml = true;
+    let eid = state.builder.alloc_eid();
+    let seg_eid = state.builder.alloc_eid();
+    let kvg_eid = state.builder.alloc_eid();
+    state.record_eid(eid, id);
+    let style = StyleKey {
+        font_size_milli: 1000,
+        line_height_milli: 1000,
+        margin_top_milli: css.margin_top_milli.unwrap_or(417),
+        margin_bottom_milli: css.margin_bottom_milli.unwrap_or(417),
+        align: css.align.unwrap_or(if block.display_block { 3 } else { 0 }),
+        rich: css.rich.clone(),
+        ..Default::default()
+    };
+    state.items.push(StoryItem::Math {
+        eid,
+        seg_eid,
+        kvg_eid,
+        block,
+        style,
+    });
+}
+
+fn emit_table(
+    node: &Handle,
+    state: &mut DocWalkState<'_, '_>,
+    table_css: &CssProps,
+    id: Option<&str>,
+) {
     let mut header_rows = Vec::new();
     let mut body_rows = Vec::new();
+    let mut caption_block: Option<TextBlock> = None;
+    for child in node.children.borrow().iter() {
+        if elem_tag(child).as_deref() == Some("caption") && caption_block.is_none() {
+            let (text, mut spans, _, _, _) = collect_inline(child, state, false);
+            if !text.is_empty() {
+                let mut cap_style = StyleKey {
+                    font_size_milli: 920,
+                    line_height_milli: 1000,
+                    italic: true,
+                    align: 3,
+                    margin_bottom_milli: 300,
+                    ..Default::default()
+                };
+                promote_full_block_span(&mut cap_style, &mut spans, &text);
+                let cap_eid = state.builder.alloc_eid();
+                state.record_eid(cap_eid, elem_attr(child, "id").as_deref());
+                caption_block = Some(TextBlock {
+                    eid: cap_eid,
+                    text,
+                    style: cap_style,
+                    heading_level: None,
+                    spans,
+                    footnote_role: None,
+                    is_sidebar: false,
+                    is_caption: true,
+                });
+            }
+        }
+    }
     collect_table_rows(node, false, state, &mut header_rows, &mut body_rows);
     if header_rows.is_empty() && body_rows.is_empty() {
         return;
     }
+
+    // Compute table complexity metrics ($821-$825)
+    let mut metrics = TableMetrics::default();
+    for row in header_rows.iter().chain(body_rows.iter()) {
+        metrics.row_count += 1;
+        let mut row_cols = 0usize;
+        for cell in &row.cells {
+            metrics.cell_count += 1;
+            row_cols += cell.colspan.max(1) as usize;
+            metrics.char_count += cell.block.text.chars().count();
+        }
+        metrics.col_count = metrics.col_count.max(row_cols);
+    }
+
     let table_eid = state.builder.alloc_eid();
     state.record_eid(table_eid, id);
+    if let Some(ref cap) = caption_block {
+        state
+            .builder
+            .table_entries
+            .push((cap.text.clone(), table_eid));
+    }
     let header_eid = (!header_rows.is_empty()).then(|| state.builder.alloc_eid());
     let body_eid = (!body_rows.is_empty()).then(|| state.builder.alloc_eid());
     state.items.push(StoryItem::Table {
         eid: table_eid,
+        caption: caption_block.map(Box::new),
+        border_collapse: table_css.rich.border_collapse.unwrap_or(false),
+        metrics,
         header_eid,
         header_rows,
         body_eid,
         body_rows,
-        style: StyleKey {
+        style: Box::new(StyleKey {
             font_size_milli: 1000,
             line_height_milli: 1000,
-            margin_top_milli: 833,
-            margin_bottom_milli: 833,
+            margin_top_milli: table_css.margin_top_milli.unwrap_or(833),
+            margin_bottom_milli: table_css.margin_bottom_milli.unwrap_or(833),
+            rich: table_css.rich.clone(),
             ..Default::default()
-        },
+        }),
     });
 }
 
@@ -1518,26 +2395,63 @@ fn collect_table_rows(
                         all_th = false;
                     }
                     let cell_id = elem_attr(cell_node, "id");
-                    let (text, mut spans, _) = collect_inline(cell_node, state, false);
+                    let class_attr = elem_attr(cell_node, "class").unwrap_or_default();
+                    let classes: Vec<&str> = class_attr.split_whitespace().collect();
+                    let inline_style = elem_attr(cell_node, "style");
+                    let cell_css = state.sheet.resolve(
+                        &ctag,
+                        &classes,
+                        cell_id.as_deref(),
+                        inline_style.as_deref(),
+                    );
+                    let colspan = elem_attr(cell_node, "colspan")
+                        .and_then(|s| s.trim().parse::<u16>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 64);
+                    let rowspan = elem_attr(cell_node, "rowspan")
+                        .and_then(|s| s.trim().parse::<u16>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 64);
+
+                    let (text, mut spans, _, _, _) = collect_inline(cell_node, state, false);
                     let mut style = StyleKey {
                         font_size_milli: 1000,
                         line_height_milli: 1000,
                         bold: if is_header { 2 } else { 0 },
+                        align: cell_css.align.unwrap_or(0),
+                        rich: RichCssProps {
+                            text_color: cell_css.rich.text_color,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     };
                     promote_full_block_span(&mut style, &mut spans, &text);
+                    let cell_style = StyleKey {
+                        font_size_milli: 1000,
+                        line_height_milli: 1000,
+                        colspan,
+                        rowspan,
+                        rich: cell_css.rich,
+                        ..Default::default()
+                    };
                     let cell_eid = state.builder.alloc_eid();
                     let text_eid = state.builder.alloc_eid();
                     state.record_eid(text_eid, cell_id.as_deref());
                     cells.push(TableCellData {
                         cell_eid,
                         is_header,
+                        colspan,
+                        rowspan,
+                        cell_style,
                         block: TextBlock {
                             eid: text_eid,
                             text,
                             style,
                             heading_level: None,
                             spans,
+                            footnote_role: None,
+                            is_sidebar: false,
+                            is_caption: false,
                         },
                     });
                 }
@@ -1570,14 +2484,21 @@ fn find_svg_image_href(node: &Handle) -> Option<String> {
     None
 }
 
-fn emit_image(src: &str, alt: &str, id: Option<&str>, state: &mut DocWalkState<'_, '_>) {
+fn emit_image(
+    src: &str,
+    alt: &str,
+    id: Option<&str>,
+    css: &CssProps,
+    state: &mut DocWalkState<'_, '_>,
+) {
     let resolved = resolve_zip_relative(&state.doc_path, src);
-    let Some((res_name, _, _)) = state.builder.register_image(&resolved) else {
+    let Some((res_name, w, h)) = state.builder.register_image(&resolved) else {
         return;
     };
     state.used_resources.insert(res_name.clone());
     let eid = state.builder.alloc_eid();
     state.record_eid(eid, id);
+    let is_floated = css.rich.float_sid.is_some();
     state.items.push(StoryItem::Image {
         eid,
         res_name,
@@ -1585,14 +2506,17 @@ fn emit_image(src: &str, alt: &str, id: Option<&str>, state: &mut DocWalkState<'
         style: StyleKey {
             font_size_milli: 1000,
             line_height_milli: 1000,
-            width_pct: 100,
-            margin_top_milli: 417,
-            margin_bottom_milli: 417,
+            width_pct: if is_floated { 45 } else { 100 },
+            margin_top_milli: css.margin_top_milli.unwrap_or(417),
+            margin_bottom_milli: css.margin_bottom_milli.unwrap_or(417),
+            rich: css.rich.clone(),
             ..Default::default()
         },
+        pan_zoom: w >= 400 || h >= 400,
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_text_block(
     node: &Handle,
     state: &mut DocWalkState<'_, '_>,
@@ -1600,18 +2524,23 @@ fn emit_text_block(
     ctx: &BlockContext,
     heading_level: Option<u8>,
     preserve_ws: bool,
+    is_caption: bool,
     id: Option<&str>,
 ) {
-    let (text, spans, inline_images) = collect_inline(node, state, preserve_ws);
+    let (text, spans, inline_images, inline_kvgs, inline_maths) =
+        collect_inline(node, state, preserve_ws);
     emit_assembled_text_and_images(
         text,
         spans,
         inline_images,
+        inline_kvgs,
+        inline_maths,
         state,
         css,
         ctx,
         heading_level,
         preserve_ws,
+        is_caption,
         id,
     );
 }
@@ -1621,7 +2550,12 @@ fn promote_full_block_span(style: &mut StyleKey, spans: &mut Vec<InlineSpan>, te
         return;
     }
     let sp = &spans[0];
-    if sp.href.is_some() || sp.offset != 0 || sp.len != text.chars().count() {
+    if sp.href.is_some()
+        || sp.is_note_ref
+        || sp.ruby_text.is_some()
+        || sp.offset != 0
+        || sp.len != text.chars().count()
+    {
         return;
     }
     let Some(ref inline) = sp.style else {
@@ -1645,6 +2579,10 @@ fn promote_full_block_span(style: &mut StyleKey, spans: &mut Vec<InlineSpan>, te
     if inline.font_family_mono {
         style.font_family_mono = true;
     }
+    if inline.font_size_milli > 0 {
+        style.font_size_milli = inline.font_size_milli;
+    }
+    merge_rich_css(&mut style.rich, &inline.rich);
     spans.clear();
 }
 
@@ -1652,12 +2590,15 @@ fn promote_full_block_span(style: &mut StyleKey, spans: &mut Vec<InlineSpan>, te
 fn emit_assembled_text_and_images(
     text: String,
     mut spans: Vec<InlineSpan>,
-    inline_images: Vec<(String, String, Option<String>)>,
+    inline_images: Vec<InlineImage>,
+    inline_kvgs: Vec<InlineKvg>,
+    inline_maths: Vec<InlineMath>,
     state: &mut DocWalkState<'_, '_>,
     css: &CssProps,
     ctx: &BlockContext,
     heading_level: Option<u8>,
     preserve_ws: bool,
+    is_caption: bool,
     id: Option<&str>,
 ) {
     let had_text = !text.is_empty();
@@ -1685,6 +2626,11 @@ fn emit_assembled_text_and_images(
             style.font_family_mono = true;
             style.margin_top_milli = 833;
             style.margin_bottom_milli = 833;
+        } else if is_caption {
+            style.italic = true;
+            style.font_size_milli = 900;
+            style.align = 3;
+            style.margin_bottom_milli = 600;
         } else {
             style.margin_bottom_milli = 417;
         }
@@ -1737,12 +2683,23 @@ fn emit_assembled_text_and_images(
         if let Some(fs) = css.font_size_milli {
             style.font_size_milli = fs;
         }
+        if let Some(lh) = css.line_height_milli {
+            style.line_height_milli = lh;
+        }
+        if css.first_line_small_caps {
+            style.first_line_small_caps = true;
+        }
+        merge_rich_css(&mut style.rich, &css.rich);
+        if style.rich.direction_sid.is_none() {
+            style.rich.direction_sid = ctx.dir_sid;
+        }
         if heading_level.is_none() {
             promote_full_block_span(&mut style, &mut spans, &text);
         }
 
         let eid = state.builder.alloc_eid();
         state.record_eid(eid, id);
+        state.note_plain_text(&text, heading_level);
         if let Some(lvl) = heading_level {
             state
                 .builder
@@ -1755,15 +2712,35 @@ fn emit_assembled_text_and_images(
             style,
             heading_level,
             spans,
+            footnote_role: ctx.footnote_role,
+            is_sidebar: ctx.in_sidebar,
+            is_caption,
         }));
     }
 
-    // Emit any images embedded inside this paragraph/div
-    for (src, alt, img_id) in inline_images {
+    // Emit any images, vector SVGs, or MathML formulas embedded inside this paragraph/div/figure
+    for (src, alt, img_id, img_css) in inline_images {
         emit_image(
             &src,
             &alt,
             img_id.as_deref().or(if !had_text { id } else { None }),
+            &img_css,
+            state,
+        );
+    }
+    for (drawing, svg_id, svg_css) in inline_kvgs {
+        emit_kvg_drawing(
+            drawing,
+            svg_id.as_deref().or(if !had_text { id } else { None }),
+            &svg_css,
+            state,
+        );
+    }
+    for (block, math_id, math_css) in inline_maths {
+        emit_mathml_block(
+            block,
+            math_id.as_deref().or(if !had_text { id } else { None }),
+            &math_css,
             state,
         );
     }
@@ -1777,7 +2754,11 @@ struct InlineFormat {
     strike: bool,
     mono: bool,
     baseline: u8,
+    font_size_milli: Option<i32>,
     href: Option<String>,
+    is_note_ref: bool,
+    ruby_text: Option<String>,
+    rich: RichCssProps,
 }
 
 impl InlineFormat {
@@ -1789,24 +2770,37 @@ impl InlineFormat {
             strikethrough: self.strike,
             font_family_mono: self.mono,
             baseline: self.baseline,
+            font_size_milli: self.font_size_milli.unwrap_or(0),
+            is_inline: true,
+            rich: self.rich.clone(),
             ..Default::default()
         };
         if self.baseline != 0 {
-            sk.font_size_milli = 833;
+            sk.font_size_milli = self.font_size_milli.unwrap_or(833);
             sk.line_height_milli = 1000;
         }
         if sk.is_empty_inline() { None } else { Some(sk) }
     }
 }
 
-type InlineImage = (String, String, Option<String>);
-type CollectedInline = (String, Vec<InlineSpan>, Vec<InlineImage>);
+type InlineImage = (String, String, Option<String>, CssProps);
+type InlineKvg = (KvgDrawing, Option<String>, CssProps);
+type InlineMath = (MathMlBlock, Option<String>, CssProps);
+type CollectedInline = (
+    String,
+    Vec<InlineSpan>,
+    Vec<InlineImage>,
+    Vec<InlineKvg>,
+    Vec<InlineMath>,
+);
 
 struct InlineAccum {
     text: String,
     char_len: usize,
     spans: Vec<InlineSpan>,
     images: Vec<InlineImage>,
+    kvgs: Vec<InlineKvg>,
+    maths: Vec<InlineMath>,
     pending_space_fmt: Option<InlineFormat>,
     preserve_ws: bool,
 }
@@ -1814,13 +2808,19 @@ struct InlineAccum {
 impl InlineAccum {
     fn append_span(&mut self, offset: usize, len: usize, fmt: &InlineFormat) {
         let style = fmt.to_style_key();
-        if len == 0 || (style.is_none() && fmt.href.is_none()) {
+        if len == 0 && fmt.ruby_text.is_none() {
             return;
         }
-        if let Some(last) = self.spans.last_mut()
+        if len == 0 || (style.is_none() && fmt.href.is_none() && fmt.ruby_text.is_none()) {
+            return;
+        }
+        if fmt.ruby_text.is_none()
+            && let Some(last) = self.spans.last_mut()
             && last.offset + last.len == offset
             && last.style == style
             && last.href == fmt.href
+            && last.is_note_ref == fmt.is_note_ref
+            && last.ruby_text.is_none()
         {
             last.len += len;
             return;
@@ -1830,6 +2830,8 @@ impl InlineAccum {
             len,
             style,
             href: fmt.href.clone(),
+            is_note_ref: fmt.is_note_ref,
+            ruby_text: fmt.ruby_text.clone(),
         });
     }
 
@@ -1888,7 +2890,7 @@ impl InlineAccum {
 
 fn collect_inline(
     node: &Handle,
-    state: &DocWalkState<'_, '_>,
+    state: &mut DocWalkState<'_, '_>,
     preserve_ws: bool,
 ) -> CollectedInline {
     let mut acc = InlineAccum {
@@ -1896,6 +2898,8 @@ fn collect_inline(
         char_len: 0,
         spans: Vec::new(),
         images: Vec::new(),
+        kvgs: Vec::new(),
+        maths: Vec::new(),
         pending_space_fmt: None,
         preserve_ws,
     };
@@ -1916,12 +2920,12 @@ fn collect_inline(
         }
     }
     acc.spans.retain(|s| s.len > 0);
-    (acc.text, acc.spans, acc.images)
+    (acc.text, acc.spans, acc.images, acc.kvgs, acc.maths)
 }
 
 fn walk_inline(
     node: &Handle,
-    state: &DocWalkState<'_, '_>,
+    state: &mut DocWalkState<'_, '_>,
     fmt: &InlineFormat,
     acc: &mut InlineAccum,
 ) {
@@ -1940,17 +2944,18 @@ fn walk_inline(
                 acc.push_newline();
                 return;
             }
-            if tag == "img" {
-                if let Some(src) = elem_attr(node, "src") {
-                    let alt = elem_attr(node, "alt").unwrap_or_default();
-                    acc.images.push((src, alt, elem_attr(node, "id")));
-                }
-                return;
-            }
-            if tag == "svg" {
-                if let Some(href) = find_svg_image_href(node) {
-                    acc.images
-                        .push((href, String::new(), elem_attr(node, "id")));
+            if tag == "ruby" {
+                let segs = parse_ruby_dom(node);
+                for seg in segs {
+                    if seg.base_text.is_empty() {
+                        continue;
+                    }
+                    let mut rfmt = fmt.clone();
+                    if !seg.ruby_text.is_empty() {
+                        rfmt.ruby_text = Some(seg.ruby_text);
+                        state.builder.has_ruby = true;
+                    }
+                    acc.push_str(&seg.base_text, &rfmt);
                 }
                 return;
             }
@@ -1966,6 +2971,30 @@ fn walk_inline(
                 return;
             }
 
+            if tag == "img" {
+                if let Some(src) = elem_attr(node, "src") {
+                    let alt = elem_attr(node, "alt").unwrap_or_default();
+                    acc.images.push((src, alt, id, css));
+                }
+                return;
+            }
+            if tag == "svg" {
+                if let Some(href) = find_svg_image_href(node) {
+                    acc.images.push((href, String::new(), id, css));
+                } else if let Some(drawing) = compile_svg_dom(node, &mut state.builder.path_bundle)
+                {
+                    acc.kvgs.push((drawing, id, css));
+                }
+                return;
+            }
+            if tag == "math" {
+                if let Some(block) = compile_mathml_dom(node, &mut state.builder.path_bundle) {
+                    state.builder.has_mathml = true;
+                    acc.maths.push((block, id, css));
+                }
+                return;
+            }
+
             let mut next = fmt.clone();
             match tag.as_str() {
                 "em" | "i" | "cite" | "var" | "dfn" => next.italic = true,
@@ -1975,15 +3004,48 @@ fn walk_inline(
                 "sup" => next.baseline = 1,
                 "sub" => next.baseline = 2,
                 "code" | "tt" | "kbd" | "samp" => next.mono = true,
+                "bdi" => next.rich.bidi_unicode_sid = Some(676), // isolate
+                "bdo" => {
+                    next.rich.bidi_unicode_sid = Some(677); // override
+                    if let Some(d) = elem_attr(node, "dir") {
+                        if d.eq_ignore_ascii_case("rtl") {
+                            next.rich.direction_sid = Some(375);
+                        } else if d.eq_ignore_ascii_case("ltr") {
+                            next.rich.direction_sid = Some(376);
+                        }
+                    }
+                }
                 "a" => {
                     if let Some(href) = elem_attr(node, "href") {
                         let trimmed = href.trim();
                         if !trimmed.is_empty() {
+                            let epub_type =
+                                elem_attr(node, "epub:type").or_else(|| elem_attr(node, "type"));
+                            let role = elem_attr(node, "role");
+                            let mut link_txt = String::new();
+                            collect_plain_text(node, &mut link_txt);
+                            if is_footnote_ref_link(
+                                epub_type.as_deref(),
+                                role.as_deref(),
+                                &classes,
+                                &link_txt,
+                                trimmed,
+                            ) {
+                                next.is_note_ref = true;
+                                state.builder.has_footnotes = true;
+                            }
                             next.href = Some(resolve_link_href(&state.doc_path, trimmed));
                         }
                     }
                 }
                 _ => {}
+            }
+            if let Some(d) = elem_attr(node, "dir") {
+                if d.eq_ignore_ascii_case("rtl") {
+                    next.rich.direction_sid = Some(375);
+                } else if d.eq_ignore_ascii_case("ltr") {
+                    next.rich.direction_sid = Some(376);
+                }
             }
             if let Some(it) = css.italic {
                 next.italic = it;
@@ -2003,6 +3065,10 @@ fn walk_inline(
             if let Some(bl) = css.baseline {
                 next.baseline = bl;
             }
+            if let Some(fs) = css.font_size_milli {
+                next.font_size_milli = Some(fs);
+            }
+            merge_rich_css(&mut next.rich, &css.rich);
 
             for child in node.children.borrow().iter() {
                 walk_inline(child, state, &next, acc);
@@ -2206,6 +3272,13 @@ fn read_zip_entry(archive: &mut zip::ZipArchive<File>, path: &str) -> Option<Vec
 fn build_reflowable_container(
     builder: EpubBuilder<'_>,
     toc_entries: &[TocEntry],
+    page_list: &[NavLinkEntry],
+    landmarks: &[LandmarkEntry],
+    nav_loi: &[NavLinkEntry],
+    nav_lot: &[NavLinkEntry],
+    embedded_fonts: &[EmbeddedFont],
+    spine_files: &[String],
+    rich_meta: &RichEpubMetadata,
     cover_res_name: Option<&str>,
     cover_template_eid: Option<i64>,
     title: &str,
@@ -2213,13 +3286,25 @@ fn build_reflowable_container(
     language: &str,
     rtl: bool,
     identity: &str,
+    asin: Option<&str>,
 ) -> KfxContainer {
     let id_uuid = Uuid::parse_str(identity).unwrap_or_else(|_| Uuid::new_v4());
-    let content_id = id_uuid.simple().to_string().to_uppercase();
+    let synthetic_id = id_uuid.simple().to_string().to_uppercase();
+    let real_asin = asin.and_then(crate::engine::metadata::normalize_asin);
+    let (effective_id, cde_content_type) = match real_asin {
+        Some(real) => (real, "EBOK"),
+        None => (synthetic_id, "PDOC"),
+    };
     let container_id = make_container_id(&format!("epub:{identity}"));
 
     let mut symtab = SymbolTable::new();
     let mut entities: Vec<KfxEntity> = Vec::new();
+    let mut next_eid = builder.next_eid;
+    let mut alloc_extra_eid = || -> i64 {
+        let e = next_eid;
+        next_eid += 1;
+        e
+    };
 
     // Style table deduplication
     let mut style_sids: HashMap<StyleKey, u32> = HashMap::new();
@@ -2294,6 +3379,55 @@ fn build_reflowable_container(
         ])
     };
 
+    // Ruby ($756 ruby_content) accumulator
+    let ruby_frag_sid = builder.has_ruby.then(|| symtab.intern("ruby_content_0"));
+    let ruby_text_style_sid = builder.has_ruby.then(|| {
+        intern_style(
+            &mut symtab,
+            &StyleKey {
+                font_size_milli: 500,
+                line_height_milli: 1000,
+                ..Default::default()
+            },
+        )
+    });
+    let mut ruby_entries: Vec<IonValue> = Vec::new();
+
+    // Shared KVG path bundle ($692)
+    let path_bundle_sid = if !builder.path_bundle.is_empty() {
+        let sid = symtab.intern("path_bundle_0");
+        entities.push(KfxEntity {
+            ftype: 692,
+            fid: Some(sid),
+            payload: EntityPayload::Ion(builder.path_bundle.to_ion(sid)),
+        });
+        Some(sid)
+    } else {
+        None
+    };
+
+    // Embedded Publisher Fonts ($262 root-fid + $418 bcRawFont)
+    for font in embedded_fonts {
+        let font_raw_sid = symtab.intern(&font.kfx_location);
+        entities.push(KfxEntity {
+            ftype: 262,
+            fid: None,
+            payload: EntityPayload::Ion(IonValue::Struct(vec![
+                (11, IonValue::String(font.family.clone())),
+                (12, IonValue::Symbol(if font.italic { 382 } else { 350 })),
+                (13, IonValue::Symbol(if font.bold { 362 } else { 350 })),
+                (160, IonValue::Bool(true)),
+                (161, IonValue::Symbol(font.format_sid)),
+                (165, IonValue::String(font.kfx_location.clone())),
+            ])),
+        });
+        entities.push(KfxEntity {
+            ftype: SID_RAW_FONT,
+            fid: Some(font_raw_sid),
+            payload: EntityPayload::Raw(font.bytes.clone()),
+        });
+    }
+
     // Intern image resources & raw blobs (moved without cloning)
     let mut res_sid_map: HashMap<String, u32> = HashMap::new();
     let mut dependencies: Vec<IonValue> = Vec::new();
@@ -2329,8 +3463,11 @@ fn build_reflowable_container(
     let mut pos_map_entries: Vec<IonValue> = Vec::new();
     let mut pid_offsets: Vec<IonValue> = Vec::new();
     let mut location_entries: Vec<IonValue> = Vec::new();
+    let mut semantic_groups: Vec<IonValue> = Vec::new();
+    let mut illustrated_anchor_defs: Vec<(u32, IonValue)> = Vec::new();
     let mut cur_pid: i64 = 0;
     let mut next_loc_pid: i64 = 0;
+    let mut last_content_eid: Option<i64> = None;
 
     for section in &builder.sections {
         let sec_sid = symtab.intern(&section.sec_name);
@@ -2338,9 +3475,10 @@ fn build_reflowable_container(
         let ad_sid = symtab.intern(&format!("{}-ad", section.sec_name));
         section_sids.push(sec_sid);
 
-        // Section page template
-        let template = if let Some((w, h)) = section.cover_dims {
-            IonValue::Struct(vec![
+        // Section page templates ($141): cover, reflowable, or Illustrated Layout conditional overlays
+        let mut extra_tpl_eids: Vec<i64> = Vec::new();
+        let page_templates = if let Some((w, h)) = section.cover_dims {
+            vec![IonValue::Struct(vec![
                 (155, IonValue::Int(section.template_eid as i128)),
                 (176, IonValue::Symbol(story_sid)),
                 (66, IonValue::Int(w as i128)),
@@ -2348,13 +3486,38 @@ fn build_reflowable_container(
                 (156, IonValue::Symbol(326)),
                 (140, IonValue::Symbol(320)),
                 (159, IonValue::Symbol(270)),
-            ])
+            ])]
+        } else if !section.illustrated_triggers.is_empty() {
+            let mut trig_tuples = Vec::new();
+            for trig in &section.illustrated_triggers {
+                if let Some(&res_sid) = res_sid_map.get(&trig.res_name) {
+                    let anc_name = format!("a_il_{}", illustrated_anchor_defs.len());
+                    let anc_sid = symtab.intern(&anc_name);
+                    illustrated_anchor_defs.push((
+                        anc_sid,
+                        IonValue::Struct(vec![
+                            (180, IonValue::Symbol(anc_sid)),
+                            (
+                                183,
+                                IonValue::Struct(vec![(
+                                    155,
+                                    IonValue::Int(trig.anchor_eid as i128),
+                                )]),
+                            ),
+                        ]),
+                    ));
+                    let tpl_eid = alloc_extra_eid();
+                    extra_tpl_eids.push(tpl_eid);
+                    trig_tuples.push((tpl_eid, anc_sid, res_sid, trig.width, trig.height));
+                }
+            }
+            build_illustrated_page_templates(section.template_eid, story_sid, &trig_tuples)
         } else {
-            IonValue::Struct(vec![
+            vec![IonValue::Struct(vec![
                 (155, IonValue::Int(section.template_eid as i128)),
                 (176, IonValue::Symbol(story_sid)),
                 (159, IonValue::Symbol(269)),
-            ])
+            ])]
         };
 
         entities.push(KfxEntity {
@@ -2362,7 +3525,7 @@ fn build_reflowable_container(
             fid: Some(sec_sid),
             payload: EntityPayload::Ion(IonValue::Struct(vec![
                 (174, IonValue::Symbol(sec_sid)),
-                (141, IonValue::List(vec![template])),
+                (141, IonValue::List(page_templates)),
             ])),
         });
         entities.push(KfxEntity {
@@ -2380,7 +3543,7 @@ fn build_reflowable_container(
             ])),
         });
 
-        // Record template PID
+        // Record template PID(s)
         let mut sec_eids = vec![section.template_eid];
         pid_offsets.push(IonValue::Struct(vec![
             (184, IonValue::Int(cur_pid as i128)),
@@ -2394,6 +3557,14 @@ fn build_reflowable_container(
             next_loc_pid = cur_pid + 128;
         }
         cur_pid += 1;
+        for et in extra_tpl_eids {
+            sec_eids.push(et);
+            pid_offsets.push(IonValue::Struct(vec![
+                (184, IonValue::Int(cur_pid as i128)),
+                (185, IonValue::Int(et as i128)),
+            ]));
+            cur_pid += 1;
+        }
 
         // Build storyline content_list ($146)
         let mut story_nodes = Vec::with_capacity(section.items.len());
@@ -2407,6 +3578,10 @@ fn build_reflowable_container(
                         &mut symtab,
                         &mut intern_style,
                         &mut intern_anchor,
+                        ruby_frag_sid,
+                        ruby_text_style_sid,
+                        &mut ruby_entries,
+                        &mut alloc_extra_eid,
                     );
                     let mut fields = vec![
                         (155, IonValue::Int(tb.eid as i128)),
@@ -2415,6 +3590,14 @@ fn build_reflowable_container(
                     if let Some(lvl) = tb.heading_level {
                         fields.push((790, IonValue::Int(lvl as i128)));
                     }
+                    if let Some(fn_role) = tb.footnote_role {
+                        fields.push((615, IonValue::Symbol(fn_role.classification_sid())));
+                        fields.push((183, IonValue::Symbol(455))); // footer
+                    } else if tb.is_sidebar {
+                        fields.push((615, IonValue::Symbol(280))); // sidebar
+                    } else if tb.is_caption {
+                        fields.push((615, IonValue::Symbol(453))); // caption
+                    }
                     fields.push((159, IonValue::Symbol(269)));
                     if !events.is_empty() {
                         fields.push((142, IonValue::List(events)));
@@ -2422,6 +3605,16 @@ fn build_reflowable_container(
                     fields.push((145, content_ref));
                     story_nodes.push(IonValue::Struct(fields));
 
+                    // Accessibility semantic group ($855/$856/$857/$858/$859)
+                    let sem_gid = semantic_groups.len() as i128 + 1;
+                    let sem_type = if tb.heading_level.is_some() { 859 } else { 858 };
+                    semantic_groups.push(IonValue::Struct(vec![
+                        (857, IonValue::Int(sem_gid)),
+                        (159, IonValue::Symbol(sem_type)),
+                        (155, IonValue::Int(tb.eid as i128)),
+                    ]));
+
+                    last_content_eid = Some(tb.eid);
                     sec_eids.push(tb.eid);
                     let char_count = tb.text.chars().count().max(1) as i64;
                     pid_offsets.push(IonValue::Struct(vec![
@@ -2443,6 +3636,7 @@ fn build_reflowable_container(
                     res_name,
                     alt,
                     style,
+                    pan_zoom,
                 } => {
                     let Some(&res_sid) = res_sid_map.get(res_name) else {
                         continue;
@@ -2452,11 +3646,15 @@ fn build_reflowable_container(
                     if !alt.is_empty() {
                         fields.push((584, IonValue::String(alt.clone())));
                     }
+                    if *pan_zoom {
+                        fields.push((684, IonValue::Symbol(441))); // pan_zoom_viewer: enabled
+                    }
                     fields.push((157, IonValue::Symbol(style_sid)));
                     fields.push((159, IonValue::Symbol(271)));
                     fields.push((175, IonValue::Symbol(res_sid)));
                     story_nodes.push(IonValue::Struct(fields));
 
+                    last_content_eid = Some(*eid);
                     sec_eids.push(*eid);
                     pid_offsets.push(IonValue::Struct(vec![
                         (184, IonValue::Int(cur_pid as i128)),
@@ -2470,6 +3668,66 @@ fn build_reflowable_container(
                         next_loc_pid = cur_pid + 128;
                     }
                     cur_pid += 1;
+                }
+                StoryItem::Kvg {
+                    eid,
+                    drawing,
+                    style,
+                } => {
+                    let Some(pb_sid) = path_bundle_sid else {
+                        continue;
+                    };
+                    let style_sid = intern_style(&mut symtab, style);
+                    story_nodes.push(kvg_drawing_to_ion(*eid, drawing, pb_sid, Some(style_sid)));
+                    last_content_eid = Some(*eid);
+                    sec_eids.push(*eid);
+                    pid_offsets.push(IonValue::Struct(vec![
+                        (184, IonValue::Int(cur_pid as i128)),
+                        (185, IonValue::Int(*eid as i128)),
+                    ]));
+                    cur_pid += 1;
+                }
+                StoryItem::Math {
+                    eid,
+                    seg_eid,
+                    kvg_eid,
+                    block,
+                    style,
+                } => {
+                    let Some(pb_sid) = path_bundle_sid else {
+                        continue;
+                    };
+                    let outer_style_sid = intern_style(&mut symtab, style);
+                    let kvg_style_sid = intern_style(
+                        &mut symtab,
+                        &StyleKey {
+                            font_size_milli: 1000,
+                            line_height_milli: 1000,
+                            ..Default::default()
+                        },
+                    );
+                    let alt_ref = intern_content(&mut symtab, block.readable_alt.clone());
+                    let mathml_ref = intern_content(&mut symtab, block.raw_mathml.clone());
+                    story_nodes.push(mathml_to_ion(
+                        *eid,
+                        *seg_eid,
+                        *kvg_eid,
+                        block,
+                        pb_sid,
+                        alt_ref,
+                        mathml_ref,
+                        outer_style_sid,
+                        kvg_style_sid,
+                    ));
+                    last_content_eid = Some(*eid);
+                    for meid in [*eid, *seg_eid, *kvg_eid] {
+                        sec_eids.push(meid);
+                        pid_offsets.push(IonValue::Struct(vec![
+                            (184, IonValue::Int(cur_pid as i128)),
+                            (185, IonValue::Int(meid as i128)),
+                        ]));
+                        cur_pid += 1;
+                    }
                 }
                 StoryItem::Hr { eid, style } => {
                     let style_sid = intern_style(&mut symtab, style);
@@ -2489,6 +3747,7 @@ fn build_reflowable_container(
                     eid,
                     ordered,
                     depth,
+                    list_style_kind,
                     style,
                     items,
                 } => {
@@ -2496,6 +3755,7 @@ fn build_reflowable_container(
                         *eid,
                         *ordered,
                         *depth,
+                        *list_style_kind,
                         style,
                         items,
                         &res_sid_map,
@@ -2503,27 +3763,64 @@ fn build_reflowable_container(
                         &mut intern_style,
                         &mut intern_anchor,
                         &mut intern_content,
+                        ruby_frag_sid,
+                        ruby_text_style_sid,
+                        &mut ruby_entries,
+                        &mut alloc_extra_eid,
                         &mut sec_eids,
                         &mut pid_offsets,
                         &mut cur_pid,
                     );
                     story_nodes.push(list_node);
+                    last_content_eid = Some(*eid);
                 }
                 StoryItem::Table {
                     eid,
+                    caption,
+                    border_collapse,
+                    metrics,
                     header_eid,
                     header_rows,
                     body_eid,
                     body_rows,
                     style,
                 } => {
+                    // Emit table caption ($615: $453 caption) immediately above table if present
+                    if let Some(cap) = caption {
+                        let cap_style_sid = intern_style(&mut symtab, &cap.style);
+                        let cap_ref = intern_content(&mut symtab, cap.text.clone());
+                        let cap_events = build_style_events(
+                            &cap.spans,
+                            &mut symtab,
+                            &mut intern_style,
+                            &mut intern_anchor,
+                            ruby_frag_sid,
+                            ruby_text_style_sid,
+                            &mut ruby_entries,
+                            &mut alloc_extra_eid,
+                        );
+                        let mut cfields = vec![
+                            (155, IonValue::Int(cap.eid as i128)),
+                            (157, IonValue::Symbol(cap_style_sid)),
+                            (615, IonValue::Symbol(453)),
+                            (159, IonValue::Symbol(269)),
+                        ];
+                        if !cap_events.is_empty() {
+                            cfields.push((142, IonValue::List(cap_events)));
+                        }
+                        cfields.push((145, cap_ref));
+                        story_nodes.push(IonValue::Struct(cfields));
+
+                        sec_eids.push(cap.eid);
+                        let char_count = cap.text.chars().count().max(1) as i64;
+                        pid_offsets.push(IonValue::Struct(vec![
+                            (184, IonValue::Int(cur_pid as i128)),
+                            (185, IonValue::Int(cap.eid as i128)),
+                        ]));
+                        cur_pid += char_count;
+                    }
+
                     let table_style_sid = intern_style(&mut symtab, style);
-                    let cell_box_style = StyleKey {
-                        font_size_milli: 1000,
-                        line_height_milli: 1000,
-                        ..Default::default()
-                    };
-                    let cell_box_sid = intern_style(&mut symtab, &cell_box_style);
 
                     sec_eids.push(*eid);
                     pid_offsets.push(IonValue::Struct(vec![
@@ -2559,6 +3856,7 @@ fn build_reflowable_container(
 
                             let mut cell_nodes = Vec::with_capacity(row.cells.len());
                             for cell in &row.cells {
+                                let cell_box_sid = intern_style(&mut symtab, &cell.cell_style);
                                 sec_eids.push(cell.cell_eid);
                                 pid_offsets.push(IonValue::Struct(vec![
                                     (184, IonValue::Int(cur_pid as i128)),
@@ -2577,6 +3875,10 @@ fn build_reflowable_container(
                                         &mut symtab,
                                         &mut intern_style,
                                         &mut intern_anchor,
+                                        ruby_frag_sid,
+                                        ruby_text_style_sid,
+                                        &mut ruby_entries,
+                                        &mut alloc_extra_eid,
                                     );
                                     let mut tfields = vec![
                                         (155, IonValue::Int(cell.block.eid as i128)),
@@ -2597,7 +3899,7 @@ fn build_reflowable_container(
                                     ]));
                                     cur_pid += char_count;
                                 }
-                                let _ = cell.is_header;
+                                let _ = (cell.is_header, cell.colspan, cell.rowspan);
                                 let mut cfields = vec![
                                     (155, IonValue::Int(cell.cell_eid as i128)),
                                     (157, IonValue::Symbol(cell_box_sid)),
@@ -2621,14 +3923,14 @@ fn build_reflowable_container(
                         ]));
                     }
 
-                    story_nodes.push(IonValue::Struct(vec![
+                    let mut tbl_fields = vec![
                         (155, IonValue::Int(*eid as i128)),
                         (
                             629,
                             IonValue::List(vec![IonValue::Symbol(581), IonValue::Symbol(326)]),
                         ),
                         (630, IonValue::Symbol(632)),
-                        (150, IonValue::Bool(false)),
+                        (150, IonValue::Bool(*border_collapse)),
                         (
                             456,
                             IonValue::Struct(vec![
@@ -2643,10 +3945,16 @@ fn build_reflowable_container(
                                 (306, IonValue::Symbol(318)),
                             ]),
                         ),
+                        (821, metrics.to_ion()),
                         (157, IonValue::Symbol(table_style_sid)),
                         (159, IonValue::Symbol(278)),
                         (146, IonValue::List(table_parts)),
-                    ]));
+                    ];
+                    if metrics.is_large_table() {
+                        tbl_fields.push((684, IonValue::Symbol(441)));
+                    }
+                    story_nodes.push(IonValue::Struct(tbl_fields));
+                    last_content_eid = Some(*eid);
                 }
             }
         }
@@ -2701,6 +4009,21 @@ fn build_reflowable_container(
         ]));
     }
 
+    // Emit $756 ruby_content fragment if any ruby annotations were collected
+    let emitted_ruby = !ruby_entries.is_empty();
+    if let Some(rsid) = ruby_frag_sid
+        && emitted_ruby
+    {
+        entities.push(KfxEntity {
+            ftype: 756,
+            fid: Some(rsid),
+            payload: EntityPayload::Ion(IonValue::Struct(vec![
+                (757, IonValue::Symbol(rsid)),
+                (146, IonValue::List(ruby_entries)),
+            ])),
+        });
+    }
+
     // Add $145 content fragments, $157 styles, $266 anchors
     for (sid, strings) in content_frags {
         entities.push(KfxEntity {
@@ -2722,7 +4045,7 @@ fn build_reflowable_container(
             payload: EntityPayload::Ion(ion),
         });
     }
-    for (sid, ion) in anchor_defs {
+    for (sid, ion) in anchor_defs.into_iter().chain(illustrated_anchor_defs) {
         entities.push(KfxEntity {
             ftype: 266,
             fid: Some(sid),
@@ -2730,7 +4053,7 @@ fn build_reflowable_container(
         });
     }
 
-    // Build $389 book_navigation (headings, TOC, landmarks)
+    // Build $389 book_navigation (headings, TOC, page_list, LOI, LOT, full landmarks)
     let mut nav_containers = Vec::new();
 
     if !builder.headings.is_empty() {
@@ -2792,31 +4115,136 @@ fn build_reflowable_container(
         ));
     }
 
-    if let Some(cov_eid) = cover_template_eid {
-        let lm_sid = symtab.intern("nav_landmarks");
-        let cover_unit = IonValue::Annotated(
-            vec![393],
+    // Real Page Numbers ($237 page_list)
+    let page_list_units = build_nav_link_units(page_list, &builder.targets);
+    let page_list_count = page_list_units.len();
+    if !page_list_units.is_empty() {
+        let pl_sid = symtab.intern("nav_page_list");
+        nav_containers.push(IonValue::Annotated(
+            vec![391],
             Box::new(IonValue::Struct(vec![
-                (238, IonValue::Symbol(233)),
-                (
-                    241,
-                    IonValue::Struct(vec![(244, IonValue::String("cover-nav-unit".into()))]),
-                ),
-                (
-                    246,
-                    IonValue::Struct(vec![
-                        (155, IonValue::Int(cov_eid as i128)),
-                        (143, IonValue::Int(0)),
-                    ]),
-                ),
+                (235, IonValue::Symbol(237)),
+                (239, IonValue::Symbol(pl_sid)),
+                (247, IonValue::List(page_list_units)),
             ])),
-        );
+        ));
+    }
+
+    // List of Figures / Illustrations ($400 loi) & List of Tables ($401 lot)
+    // Per KFX $389 spec, $235 nav_type only permits $212/$236/$237/$213/$214/$798;
+    // LOI ($400) and LOT ($401) are emitted as $238 landmark units inside $236 landmarks!
+    let mut loi_units = build_nav_link_units(nav_loi, &builder.targets);
+    if loi_units.is_empty() && !builder.figure_entries.is_empty() {
+        loi_units = builder
+            .figure_entries
+            .iter()
+            .map(|(label, eid)| make_simple_nav_unit(label, *eid))
+            .collect();
+    }
+    let mut lot_units = build_nav_link_units(nav_lot, &builder.targets);
+    if lot_units.is_empty() && !builder.table_entries.is_empty() {
+        lot_units = builder
+            .table_entries
+            .iter()
+            .map(|(label, eid)| make_simple_nav_unit(label, *eid))
+            .collect();
+    }
+
+    // Full Landmarks ($236 landmarks): cover, explicit EPUB3/guide landmarks, LOI/LOT, auto-srl & erl
+    let mut landmark_units: Vec<IonValue> = Vec::new();
+    let mut emitted_landmark_kinds = std::collections::HashSet::new();
+    if let Some(cov_eid) = cover_template_eid {
+        emitted_landmark_kinds.insert(LandmarkKind::Cover);
+        landmark_units.push(make_landmark_unit(233, "cover-nav-unit", cov_eid));
+    }
+    for lm in landmarks {
+        if !emitted_landmark_kinds.insert(lm.kind) {
+            continue;
+        }
+        if let Some(eid) = resolve_target_eid(&builder.targets, &lm.href) {
+            landmark_units.push(make_landmark_unit(lm.kind.kfx_symbol(), &lm.label, eid));
+        }
+    }
+    if !emitted_landmark_kinds.contains(&LandmarkKind::ListOfIllustrations) && !loi_units.is_empty()
+    {
+        let first_eid = builder.figure_entries.first().map(|(_, e)| *e).or_else(|| {
+            nav_loi
+                .first()
+                .and_then(|n| resolve_target_eid(&builder.targets, &n.href))
+        });
+        if let Some(eid) = first_eid {
+            emitted_landmark_kinds.insert(LandmarkKind::ListOfIllustrations);
+            landmark_units.push(IonValue::Annotated(
+                vec![393],
+                Box::new(IonValue::Struct(vec![
+                    (238, IonValue::Symbol(400)),
+                    (
+                        241,
+                        IonValue::Struct(vec![(
+                            244,
+                            IonValue::String("List of Illustrations".into()),
+                        )]),
+                    ),
+                    (
+                        246,
+                        IonValue::Struct(vec![
+                            (155, IonValue::Int(eid as i128)),
+                            (143, IonValue::Int(0)),
+                        ]),
+                    ),
+                    (247, IonValue::List(loi_units)),
+                ])),
+            ));
+        }
+    }
+    if !emitted_landmark_kinds.contains(&LandmarkKind::ListOfTables) && !lot_units.is_empty() {
+        let first_eid = builder.table_entries.first().map(|(_, e)| *e).or_else(|| {
+            nav_lot
+                .first()
+                .and_then(|n| resolve_target_eid(&builder.targets, &n.href))
+        });
+        if let Some(eid) = first_eid {
+            emitted_landmark_kinds.insert(LandmarkKind::ListOfTables);
+            landmark_units.push(IonValue::Annotated(
+                vec![393],
+                Box::new(IonValue::Struct(vec![
+                    (238, IonValue::Symbol(401)),
+                    (
+                        241,
+                        IonValue::Struct(vec![(244, IonValue::String("List of Tables".into()))]),
+                    ),
+                    (
+                        246,
+                        IonValue::Struct(vec![
+                            (155, IonValue::Int(eid as i128)),
+                            (143, IonValue::Int(0)),
+                        ]),
+                    ),
+                    (247, IonValue::List(lot_units)),
+                ])),
+            ));
+        }
+    }
+    if !emitted_landmark_kinds.contains(&LandmarkKind::StartOfContent)
+        && let Some(start_doc) = infer_start_of_content_doc(spine_files)
+        && let Some(eid) = resolve_target_eid(&builder.targets, &start_doc)
+    {
+        emitted_landmark_kinds.insert(LandmarkKind::StartOfContent);
+        landmark_units.push(make_landmark_unit(396, "Start Reading", eid));
+    }
+    if !emitted_landmark_kinds.contains(&LandmarkKind::EndOfContent)
+        && let Some(end_eid) = last_content_eid
+    {
+        landmark_units.push(make_landmark_unit(408, "End of Book", end_eid));
+    }
+    if !landmark_units.is_empty() {
+        let lm_sid = symtab.intern("nav_landmarks");
         nav_containers.push(IonValue::Annotated(
             vec![391],
             Box::new(IonValue::Struct(vec![
                 (235, IonValue::Symbol(236)),
                 (239, IonValue::Symbol(lm_sid)),
-                (247, IonValue::List(vec![cover_unit])),
+                (247, IonValue::List(landmark_units)),
             ])),
         ));
     }
@@ -2834,7 +4262,7 @@ fn build_reflowable_container(
         .sections
         .iter()
         .any(|s| s.items.iter().any(|i| matches!(i, StoryItem::Table { .. })));
-    let feature_entry = |ns: &str, name: &str| {
+    let feature_entry = |ns: &str, name: &str, major: i128| {
         IonValue::Struct(vec![
             (586, IonValue::String(ns.into())),
             (492, IonValue::String(name.into())),
@@ -2842,28 +4270,42 @@ fn build_reflowable_container(
                 589,
                 IonValue::Struct(vec![(
                     SID_VERSION,
-                    IonValue::Struct(vec![(587, IonValue::Int(1)), (588, IonValue::Int(0))]),
+                    IonValue::Struct(vec![(587, IonValue::Int(major)), (588, IonValue::Int(0))]),
                 )]),
             ),
         ])
     };
-    let is_jp_vertical = rtl && language.to_ascii_lowercase().starts_with("ja");
-    let mut features = vec![feature_entry("com.amazon.yjconversion", "reflow-style")];
-    if is_jp_vertical {
+    let is_jp_vertical =
+        (rtl && language.to_ascii_lowercase().starts_with("ja")) || builder.has_vertical_writing;
+    let has_mixed_writing = builder.has_vertical_writing && builder.has_horizontal_writing;
+    let mut features = vec![feature_entry("com.amazon.yjconversion", "reflow-style", 10)];
+    for (feat_name, feat_ver) in
+        language_reflow_features(language, is_jp_vertical, has_mixed_writing)
+    {
         features.push(feature_entry(
             "com.amazon.yjconversion",
-            "jpvertical-reflow-language",
-        ));
-        features.push(feature_entry(
-            "com.amazon.yjconversion",
-            "jp-reflow-language",
+            feat_name,
+            feat_ver,
         ));
     }
     if has_tables {
-        features.push(feature_entry("com.amazon.yjconversion", "yj_table"));
-        features.push(feature_entry("com.amazon.yjconversion", "yj_table_viewer"));
+        features.push(feature_entry("com.amazon.yjconversion", "yj_table", 7));
+        features.push(feature_entry(
+            "com.amazon.yjconversion",
+            "yj_table_viewer",
+            1,
+        ));
     }
-    features.push(feature_entry("SDK.Marker", "CanonicalFormat"));
+    if emitted_ruby {
+        features.push(feature_entry("com.amazon.yjconversion", "yj_ruby", 1));
+    }
+    if builder.has_mathml {
+        features.push(feature_entry("com.amazon.yjconversion", "yj_mathml", 1));
+    }
+    if builder.has_illustrated_layout {
+        features.push(illustrated_layout_feature_entry());
+    }
+    features.push(feature_entry("SDK.Marker", "CanonicalFormat", 1));
     entities.push(KfxEntity {
         ftype: 585,
         fid: None,
@@ -2874,11 +4316,14 @@ fn build_reflowable_container(
     let kv =
         |k: &str, v: IonValue| IonValue::Struct(vec![(492, IonValue::String(k.into())), (307, v)]);
     let mut title_entries = vec![
-        kv("ASIN", IonValue::String(content_id.clone())),
+        kv("ASIN", IonValue::String(effective_id.clone())),
         kv("asset_id", IonValue::String(container_id.clone())),
         kv("book_id", IonValue::String(identity.into())),
-        kv("cde_content_type", IonValue::String("PDOC".into())),
-        kv("content_id", IonValue::String(content_id)),
+        kv(
+            "cde_content_type",
+            IonValue::String(cde_content_type.into()),
+        ),
+        kv("content_id", IonValue::String(effective_id)),
         kv("is_sample", IonValue::Bool(false)),
         kv("language", IonValue::String(language.into())),
         kv("override_kindle_font", IonValue::Bool(false)),
@@ -2890,45 +4335,85 @@ fn build_reflowable_container(
     for name in author.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         title_entries.push(kv("author", IonValue::String(name.into())));
     }
+    if let Some(ref pub_name) = rich_meta.publisher {
+        title_entries.push(kv("publisher", IonValue::String(pub_name.clone())));
+    }
+    if let Some(ref desc) = rich_meta.description {
+        title_entries.push(kv("description", IonValue::String(desc.clone())));
+    }
+    if let Some(ref date) = rich_meta.issue_date {
+        title_entries.push(kv("issue_date", IonValue::String(date.clone())));
+    }
+    if let Some(ref ill) = rich_meta.illustrator {
+        title_entries.push(kv("illustrator", IonValue::String(ill.clone())));
+    }
+    if let Some(ref tp) = rich_meta.title_pronunciation {
+        title_entries.push(kv("title_pronunciation", IonValue::String(tp.clone())));
+    }
+    if let Some(ref ap) = rich_meta.author_pronunciation {
+        title_entries.push(kv("author_pronunciation", IonValue::String(ap.clone())));
+    }
+    if let Some(ref series) = rich_meta.series_name
+        && !series.trim().is_empty()
+    {
+        title_entries.push(kv("series_name", IonValue::String(series.trim().into())));
+    }
+    if let Some(ref pos) = rich_meta.series_position
+        && !pos.trim().is_empty()
+    {
+        title_entries.push(kv("series_position", IonValue::String(pos.trim().into())));
+    }
+
+    let mut capability_entries = Vec::new();
+    if builder.has_illustrated_layout {
+        capability_entries.push(kv("yj_illustrated_layout", IonValue::Int(1)));
+    }
+    let mut categories = vec![
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_audit_metadata".into())),
+            (
+                258,
+                IonValue::List(vec![
+                    kv("file_creator", IonValue::String("Kindle Thing".into())),
+                    kv(
+                        "creator_version",
+                        IonValue::String(env!("CARGO_PKG_VERSION").into()),
+                    ),
+                ]),
+            ),
+        ]),
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_ebook_metadata".into())),
+            (
+                258,
+                IonValue::List(vec![
+                    kv("selection", IonValue::String("enabled".into())),
+                    kv("nested_span", IonValue::String("enabled".into())),
+                ]),
+            ),
+        ]),
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_title_metadata".into())),
+            (258, IonValue::List(title_entries)),
+        ]),
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_capability_metadata".into())),
+            (258, IonValue::List(capability_entries)),
+        ]),
+    ];
+    if page_list_count > 0 {
+        categories.push(IonValue::Struct(vec![
+            (495, IonValue::String("book_navigation".into())),
+            (
+                258,
+                IonValue::List(vec![kv("pages", IonValue::Int(page_list_count as i128))]),
+            ),
+        ]));
+    }
     entities.push(KfxEntity {
         ftype: 490,
         fid: None,
-        payload: EntityPayload::Ion(IonValue::Struct(vec![(
-            491,
-            IonValue::List(vec![
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_audit_metadata".into())),
-                    (
-                        258,
-                        IonValue::List(vec![
-                            kv("file_creator", IonValue::String("Kindle Thing".into())),
-                            kv(
-                                "creator_version",
-                                IonValue::String(env!("CARGO_PKG_VERSION").into()),
-                            ),
-                        ]),
-                    ),
-                ]),
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_ebook_metadata".into())),
-                    (
-                        258,
-                        IonValue::List(vec![
-                            kv("selection", IonValue::String("enabled".into())),
-                            kv("nested_span", IonValue::String("enabled".into())),
-                        ]),
-                    ),
-                ]),
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_title_metadata".into())),
-                    (258, IonValue::List(title_entries)),
-                ]),
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_capability_metadata".into())),
-                    (258, IonValue::List(Vec::new())),
-                ]),
-            ]),
-        )])),
+        payload: EntityPayload::Ion(IonValue::Struct(vec![(491, IonValue::List(categories))])),
     });
 
     // $258 metadata
@@ -2946,32 +4431,39 @@ fn build_reflowable_container(
     } else {
         (557u32, 376u32)
     };
+    let mut doc_data_fields = vec![
+        (112, IonValue::Symbol(383)),
+        (560, IonValue::Symbol(writing_mode_sid)),
+        (
+            16,
+            IonValue::Struct(vec![
+                (307, IonValue::dec_int(1)),
+                (306, IonValue::Symbol(308)),
+            ]),
+        ),
+        (192, IonValue::Symbol(direction_sid)),
+        (436, IonValue::Symbol(441)),
+        (8, IonValue::Int(next_eid as i128)),
+        (
+            42,
+            IonValue::Struct(vec![
+                (307, IonValue::dec_from_f64(1.2)),
+                (306, IonValue::Symbol(308)),
+            ]),
+        ),
+        (477, IonValue::Symbol(56)),
+        (169, reading_order),
+    ];
+    if !semantic_groups.is_empty() {
+        doc_data_fields.push((
+            855,
+            IonValue::Struct(vec![(856, IonValue::List(semantic_groups))]),
+        ));
+    }
     entities.push(KfxEntity {
         ftype: 538,
         fid: None,
-        payload: EntityPayload::Ion(IonValue::Struct(vec![
-            (112, IonValue::Symbol(383)),
-            (560, IonValue::Symbol(writing_mode_sid)),
-            (
-                16,
-                IonValue::Struct(vec![
-                    (307, IonValue::dec_int(1)),
-                    (306, IonValue::Symbol(308)),
-                ]),
-            ),
-            (192, IonValue::Symbol(direction_sid)),
-            (436, IonValue::Symbol(441)),
-            (8, IonValue::Int(builder.next_eid as i128)),
-            (
-                42,
-                IonValue::Struct(vec![
-                    (307, IonValue::dec_from_f64(1.2)),
-                    (306, IonValue::Symbol(308)),
-                ]),
-            ),
-            (477, IonValue::Symbol(56)),
-            (169, reading_order),
-        ])),
+        payload: EntityPayload::Ion(IonValue::Struct(doc_data_fields)),
     });
 
     // $389 book_navigation
@@ -3045,10 +4537,11 @@ fn build_reflowable_container(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn serialize_list_item<FS, FA, FC>(
+fn serialize_list_item<FS, FA, FC, FE>(
     eid: i64,
     ordered: bool,
     depth: usize,
+    list_style_kind: Option<ListStyleKind>,
     style: &StyleKey,
     items: &[ListItemData],
     res_sid_map: &HashMap<String, u32>,
@@ -3056,6 +4549,10 @@ fn serialize_list_item<FS, FA, FC>(
     intern_style: &mut FS,
     intern_anchor: &mut FA,
     intern_content: &mut FC,
+    ruby_frag_sid: Option<u32>,
+    ruby_text_style_sid: Option<u32>,
+    ruby_entries: &mut Vec<IonValue>,
+    alloc_extra_eid: &mut FE,
     sec_eids: &mut Vec<i64>,
     pid_offsets: &mut Vec<IonValue>,
     cur_pid: &mut i64,
@@ -3064,8 +4561,11 @@ where
     FS: FnMut(&mut SymbolTable, &StyleKey) -> u32,
     FA: FnMut(&mut SymbolTable, &str) -> Option<u32>,
     FC: FnMut(&mut SymbolTable, String) -> IonValue,
+    FE: FnMut() -> i64,
 {
-    let list_style_sym = if ordered {
+    let list_style_sym = if let Some(kind) = list_style_kind {
+        list_style_kfx_symbol(kind)
+    } else if ordered {
         343
     } else {
         match depth {
@@ -3088,7 +4588,16 @@ where
             && let StoryItem::Text(tb) = &li.children[0]
         {
             let content_ref = intern_content(symtab, tb.text.clone());
-            let events = build_style_events(&tb.spans, symtab, intern_style, intern_anchor);
+            let events = build_style_events(
+                &tb.spans,
+                symtab,
+                intern_style,
+                intern_anchor,
+                ruby_frag_sid,
+                ruby_text_style_sid,
+                ruby_entries,
+                alloc_extra_eid,
+            );
             let mut fields = vec![
                 (155, IonValue::Int(li.eid as i128)),
                 (159, IonValue::Symbol(277)),
@@ -3122,7 +4631,16 @@ where
             match ch {
                 StoryItem::Text(tb) => {
                     let content_ref = intern_content(symtab, tb.text.clone());
-                    let events = build_style_events(&tb.spans, symtab, intern_style, intern_anchor);
+                    let events = build_style_events(
+                        &tb.spans,
+                        symtab,
+                        intern_style,
+                        intern_anchor,
+                        ruby_frag_sid,
+                        ruby_text_style_sid,
+                        ruby_entries,
+                        alloc_extra_eid,
+                    );
                     let mut fields = vec![
                         (155, IonValue::Int(tb.eid as i128)),
                         (159, IonValue::Symbol(269)),
@@ -3145,6 +4663,7 @@ where
                     eid: nl_eid,
                     ordered: nl_ord,
                     depth: nl_depth,
+                    list_style_kind: nl_kind,
                     style: nl_style,
                     items: nl_items,
                 } => {
@@ -3152,6 +4671,7 @@ where
                         *nl_eid,
                         *nl_ord,
                         *nl_depth,
+                        *nl_kind,
                         nl_style,
                         nl_items,
                         res_sid_map,
@@ -3159,6 +4679,10 @@ where
                         intern_style,
                         intern_anchor,
                         intern_content,
+                        ruby_frag_sid,
+                        ruby_text_style_sid,
+                        ruby_entries,
+                        alloc_extra_eid,
                         sec_eids,
                         pid_offsets,
                         cur_pid,
@@ -3170,12 +4694,16 @@ where
                     res_name,
                     alt,
                     style: img_style,
+                    pan_zoom,
                 } => {
                     if let Some(&res_sid) = res_sid_map.get(res_name) {
                         let sid = intern_style(symtab, img_style);
                         let mut fields = vec![(155, IonValue::Int(*img_eid as i128))];
                         if !alt.is_empty() {
                             fields.push((584, IonValue::String(alt.clone())));
+                        }
+                        if *pan_zoom {
+                            fields.push((684, IonValue::Symbol(441)));
                         }
                         fields.push((157, IonValue::Symbol(sid)));
                         fields.push((159, IonValue::Symbol(271)));
@@ -3212,15 +4740,21 @@ where
     IonValue::Struct(fields)
 }
 
-fn build_style_events<FS, FA>(
+#[allow(clippy::too_many_arguments)]
+fn build_style_events<FS, FA, FE>(
     spans: &[InlineSpan],
     symtab: &mut SymbolTable,
     intern_style: &mut FS,
     intern_anchor: &mut FA,
+    ruby_frag_sid: Option<u32>,
+    ruby_text_style_sid: Option<u32>,
+    ruby_entries: &mut Vec<IonValue>,
+    alloc_extra_eid: &mut FE,
 ) -> Vec<IonValue>
 where
     FS: FnMut(&mut SymbolTable, &StyleKey) -> u32,
     FA: FnMut(&mut SymbolTable, &str) -> Option<u32>,
+    FE: FnMut() -> i64,
 {
     let mut events = Vec::new();
     for sp in spans {
@@ -3235,13 +4769,83 @@ where
         if let Some(ref href) = sp.href
             && let Some(anchor_sid) = intern_anchor(symtab, href)
         {
+            if sp.is_note_ref {
+                fields.push((616, IonValue::Symbol(617))); // yj.display: yj.note
+            }
             fields.push((179, IonValue::Symbol(anchor_sid)));
+        }
+        if let Some(ref ruby_txt) = sp.ruby_text
+            && let (Some(rf_sid), Some(rt_style)) = (ruby_frag_sid, ruby_text_style_sid)
+        {
+            let ruby_id = ruby_entries.len() as i128 + 1;
+            let ruby_eid = alloc_extra_eid();
+            ruby_entries.push(IonValue::Struct(vec![
+                (155, IonValue::Int(ruby_eid as i128)),
+                (157, IonValue::Symbol(rt_style)),
+                (159, IonValue::Symbol(269)),
+                (758, IonValue::Int(ruby_id)),
+                (145, IonValue::String(ruby_txt.clone())),
+            ]));
+            fields.push((757, IonValue::Symbol(rf_sid)));
+            fields.push((758, IonValue::Int(ruby_id)));
         }
         if fields.len() > 2 {
             events.push(IonValue::Struct(fields));
         }
     }
     events
+}
+
+fn make_simple_nav_unit(label: &str, eid: i64) -> IonValue {
+    IonValue::Annotated(
+        vec![393],
+        Box::new(IonValue::Struct(vec![
+            (
+                241,
+                IonValue::Struct(vec![(244, IonValue::String(label.to_owned()))]),
+            ),
+            (
+                246,
+                IonValue::Struct(vec![
+                    (155, IonValue::Int(eid as i128)),
+                    (143, IonValue::Int(0)),
+                ]),
+            ),
+        ])),
+    )
+}
+
+fn make_landmark_unit(landmark_sid: u32, label: &str, eid: i64) -> IonValue {
+    IonValue::Annotated(
+        vec![393],
+        Box::new(IonValue::Struct(vec![
+            (238, IonValue::Symbol(landmark_sid)),
+            (
+                241,
+                IonValue::Struct(vec![(244, IonValue::String(label.to_owned()))]),
+            ),
+            (
+                246,
+                IonValue::Struct(vec![
+                    (155, IonValue::Int(eid as i128)),
+                    (143, IonValue::Int(0)),
+                ]),
+            ),
+        ])),
+    )
+}
+
+fn build_nav_link_units(
+    entries: &[NavLinkEntry],
+    targets: &HashMap<(String, Option<String>), i64>,
+) -> Vec<IonValue> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            let eid = resolve_target_eid(targets, &e.href)?;
+            Some(make_simple_nav_unit(&e.label, eid))
+        })
+        .collect()
 }
 
 fn resolve_target_eid(targets: &HashMap<(String, Option<String>), i64>, href: &str) -> Option<i64> {

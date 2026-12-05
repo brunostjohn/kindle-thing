@@ -208,7 +208,7 @@ pub fn is_cbz(path: &Path) -> bool {
 }
 
 pub fn is_comic_source(path: &Path) -> bool {
-    path.is_dir() || is_cbz(path)
+    path.is_dir() || is_cbz(path) || crate::engine::archives::is_supported_comic_archive(path)
 }
 
 fn is_hidden_zip_path(name: &str) -> bool {
@@ -738,6 +738,10 @@ pub enum ComicPageInputs<'a> {
         archive_path: &'a Path,
         entries: &'a [String],
     },
+    Cbt {
+        archive_path: &'a Path,
+        entries: &'a [String],
+    },
 }
 
 pub fn prepare_comic_into_spool<F>(
@@ -757,7 +761,7 @@ where
                 .map(|p| crate::platform::normalize_rel_path(p.strip_prefix(root).unwrap_or(p)))
                 .collect(),
         ),
-        ComicPageInputs::Cbz { entries, .. } => (
+        ComicPageInputs::Cbz { entries, .. } | ComicPageInputs::Cbt { entries, .. } => (
             entries.len(),
             entries.iter().map(|e| e.replace('\\', "/")).collect(),
         ),
@@ -774,7 +778,7 @@ where
                 .with_context(|| format!("Couldn't read CBZ archive {}", archive_path.display()))?;
             Some(Mutex::new(archive))
         }
-        ComicPageInputs::Folder { .. } => None,
+        ComicPageInputs::Folder { .. } | ComicPageInputs::Cbt { .. } => None,
     };
 
     let read_entry = |idx: usize| -> Result<(PathBuf, Vec<u8>)> {
@@ -797,6 +801,14 @@ where
                     .with_context(|| format!("Couldn't read {name} from CBZ archive"))?;
                 let mut buf = Vec::with_capacity(entry.size().min(64 * 1024 * 1024) as usize);
                 entry.read_to_end(&mut buf)?;
+                Ok((PathBuf::from(name), buf))
+            }
+            ComicPageInputs::Cbt {
+                archive_path,
+                entries,
+            } => {
+                let name = &entries[idx];
+                let buf = crate::engine::archives::read_cbt_entry(archive_path, name)?;
                 Ok((PathBuf::from(name), buf))
             }
         }

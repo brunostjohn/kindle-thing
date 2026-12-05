@@ -28,10 +28,19 @@ sha1 = "0.11"
 sha2 = "0.11"
 hex = "0.4"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+rars = { version = "0.13", default-features = false, features = ["cjk-names"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
 roxmltree = "0.21"
 mtp-rs = "0.41"
 nusb = "0.2"
 gpui-updater-core = "0.4"
+ureq = "3"
+url = "2"
+
+[dev-dependencies]
+rars = { version = "0.13", default-features = false, features = ["write", "cjk-names"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate", "ppmd", "compress"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

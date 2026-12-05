@@ -237,6 +237,17 @@ pub const fn open_keybinding() -> &'static str {
     }
 }
 
+pub const fn settings_keybinding() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "cmd-,"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "ctrl-,"
+    }
+}
+
 pub const fn usb_busy_hint() -> &'static str {
     #[cfg(target_os = "macos")]
     {
@@ -249,6 +260,25 @@ pub const fn usb_busy_hint() -> &'static str {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         "Close your file manager (unmount gvfs-mtp / Calibre) and ensure Kindle udev USB rules are installed, then reconnect."
+    }
+}
+
+/// Open an `https://` URL in the user's default browser.
+pub fn open_url(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("explorer.exe").arg(url).spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
     }
 }
 

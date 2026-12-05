@@ -1,17 +1,44 @@
+pub mod archives;
 pub mod books;
+pub mod calibre;
+pub mod clippings;
+pub mod covers;
 pub mod device;
+pub mod dictionary;
+pub mod doc_formats;
+pub mod doc_tech;
+pub mod doc_text;
+pub mod doc_xml;
+pub mod dual_reading;
 pub mod epub_kfx;
+pub mod epub_rich;
 #[cfg(feature = "fake-ui")]
 pub mod fake;
 pub mod filters;
+pub mod fixed_epub;
 pub mod images;
 pub mod ion;
 pub mod kfx;
+pub mod kfx_comic;
+pub mod kfx_extras;
+pub mod kvg;
+pub mod merger;
+pub mod metadata;
+pub mod mobi_kfx;
+pub mod panels;
+pub mod pdf_kfx;
+pub mod preview;
+pub mod sidecars;
+pub mod typography;
+pub mod web_article;
 
 use anyhow::{Context, Result, bail};
 use async_channel::{Receiver, Sender, unbounded};
-use books::{ConvertJob, InspectedSource, convert, inspect_source};
-use device::{KindleDevice, is_kindle_mtp_device, kindle_device_name, scan_connected_kindles};
+use books::{ConvertJob, InspectedSource, convert, export_book_bundle, inspect_source};
+use device::{
+    KindleDevice, RemoteBookEntry, is_kindle_usb_device, kindle_device_name,
+    scan_connected_kindles, scan_mounted_kindle_volumes, volume_storage_info,
+};
 use futures::{StreamExt as _, future::Either};
 use nusb::hotplug::HotplugEvent;
 use std::{
@@ -36,9 +63,56 @@ pub enum Request {
         id: String,
         source: PathBuf,
     },
+    LookupMetadata {
+        id: String,
+        title: String,
+        author: String,
+        isbn: String,
+        asin: String,
+    },
+    FetchOpenLibraryCover {
+        id: String,
+        isbn: String,
+    },
     Run {
         job: ConvertJob,
         copy: bool,
+    },
+    ExportBook {
+        id: String,
+        output: PathBuf,
+        dest_dir: PathBuf,
+        title: String,
+    },
+    ImportWebArticle {
+        url: String,
+    },
+    MergeBooks {
+        paths: Vec<PathBuf>,
+        title: String,
+        author: String,
+        series: String,
+        volume: String,
+        direction: String,
+        is_comic: bool,
+    },
+    PreviewComicPage {
+        book_id: String,
+        source: PathBuf,
+        request: preview::ComicPreviewRequest,
+    },
+    ListDeviceBooks,
+    DeleteDeviceBook {
+        filename: String,
+    },
+    InstallDeviceFonts {
+        paths: Vec<PathBuf>,
+    },
+    ExtractDeviceClippings {
+        dest_dir: PathBuf,
+    },
+    ScanCalibreLibrary {
+        root: PathBuf,
     },
     Shutdown,
 }
@@ -68,10 +142,23 @@ pub enum Event {
         connected: bool,
         name: String,
         released: bool,
+        free_bytes: Option<u64>,
+        total_bytes: Option<u64>,
     },
     Inspected {
         id: String,
         info: InspectedSource,
+        lookup_started: bool,
+    },
+    MetadataLookedUp {
+        id: String,
+        isbn: Option<String>,
+        asin: Option<String>,
+        author: Option<String>,
+    },
+    CoverFetched {
+        id: String,
+        cover_path: PathBuf,
     },
     Progress {
         id: String,
@@ -88,6 +175,40 @@ pub enum Event {
     Finished {
         id: String,
         copied: bool,
+    },
+    ExportFinished {
+        exported_path: PathBuf,
+    },
+    StagedSourceReady {
+        path: PathBuf,
+        notice: String,
+    },
+    ComicPreviewReady {
+        book_id: String,
+        page_index: usize,
+        total_pages: usize,
+        width: u32,
+        height: u32,
+        panel_count: usize,
+        cropped: bool,
+        preview_path: PathBuf,
+    },
+    DeviceBooksListed {
+        books: Vec<RemoteBookEntry>,
+        free_bytes: Option<u64>,
+        total_bytes: Option<u64>,
+    },
+    DeviceActionDone {
+        message: String,
+    },
+    ClippingsExported {
+        count: usize,
+        book_count: usize,
+        dest_dir: PathBuf,
+    },
+    CalibreLibraryScanned {
+        root: PathBuf,
+        books: Vec<calibre::CalibreBookEntry>,
     },
     Error {
         id: Option<String>,
@@ -185,7 +306,7 @@ fn spawn_usb_watcher(
                     let stop = stop_rx.recv();
                     match futures::future::select(Box::pin(next_evt), Box::pin(stop)).await {
                         Either::Left((Some(HotplugEvent::Connected(info)), _)) => {
-                            if is_kindle_mtp_device(&info) {
+                            if is_kindle_usb_device(&info) {
                                 tracked.insert(info.id(), kindle_device_name(&info));
                                 if notify.send(Request::UsbChanged).is_err() {
                                     break;
@@ -213,13 +334,24 @@ fn emit_usb_state(
     released: bool,
 ) {
     let info = device.info();
-    let detected = !kindles.is_empty() || info.connected;
+    let volumes = scan_mounted_kindle_volumes();
+    let detected = !kindles.is_empty() || !volumes.is_empty() || info.connected;
     let name = if info.connected {
         info.name
+    } else if let Some((_, vol_name)) = volumes.first() {
+        vol_name.clone()
     } else if let Some((_, usb_name)) = kindles.first() {
         usb_name.clone()
     } else {
         "Your Kindle".into()
+    };
+    let (free_bytes, total_bytes) = if info.connected {
+        (info.free_bytes, info.total_bytes)
+    } else if !released && let Some((vol_path, _)) = volumes.first() {
+        let st = volume_storage_info(vol_path);
+        (st.map(|s| s.free_bytes), st.map(|s| s.total_bytes))
+    } else {
+        (None, None)
     };
     emit(
         events,
@@ -228,8 +360,46 @@ fn emit_usb_state(
             connected: info.connected,
             name,
             released,
+            free_bytes,
+            total_bytes,
         },
     );
+}
+
+struct MetadataLookupJob {
+    id: String,
+    title: String,
+    author: String,
+    isbn: String,
+    asin: String,
+}
+
+fn spawn_metadata_lookup_worker(events: Sender<Event>) -> mpsc::Sender<MetadataLookupJob> {
+    let (tx, rx) = mpsc::channel::<MetadataLookupJob>();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-metadata".into())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                #[cfg(not(test))]
+                let found =
+                    metadata::lookup_open_library(&job.title, &job.author, &job.isbn, &job.asin);
+                #[cfg(test)]
+                let found = {
+                    let _ = (&job.title, &job.author, &job.isbn, &job.asin);
+                    metadata::LookupResult::default()
+                };
+                emit(
+                    &events,
+                    Event::MetadataLookedUp {
+                        id: job.id,
+                        isbn: found.isbn,
+                        asin: found.asin,
+                        author: found.author,
+                    },
+                );
+            }
+        });
+    tx
 }
 
 fn run_worker(
@@ -252,6 +422,7 @@ fn run_worker(
     emit_usb_state(&device, &initial_kindles, &events, false);
     let (_stop_tx, stop_rx) = unbounded::<()>();
     spawn_usb_watcher(initial_kindles, notify_tx, stop_rx);
+    let lookup_tx = spawn_metadata_lookup_worker(events.clone());
 
     while let Ok(request) = requests.recv() {
         if matches!(request, Request::Shutdown) {
@@ -265,7 +436,18 @@ fn run_worker(
             #[cfg(feature = "fake-ui")]
             Request::FakeSetPlugged(_) => ("fake_set_plugged", None),
             Request::Inspect { id, .. } => ("inspect", Some(id.clone())),
+            Request::LookupMetadata { id, .. } => ("lookup_metadata", Some(id.clone())),
+            Request::FetchOpenLibraryCover { id, .. } => ("fetch_cover", Some(id.clone())),
             Request::Run { job, .. } => ("run", Some(job.id.clone())),
+            Request::ExportBook { id, .. } => ("export", Some(id.clone())),
+            Request::ImportWebArticle { .. } => ("import_web_article", None),
+            Request::MergeBooks { .. } => ("merge_books", None),
+            Request::PreviewComicPage { .. } => ("preview_comic_page", None),
+            Request::ListDeviceBooks => ("list_device_books", None),
+            Request::DeleteDeviceBook { .. } => ("delete_device_book", None),
+            Request::InstallDeviceFonts { .. } => ("install_device_fonts", None),
+            Request::ExtractDeviceClippings { .. } => ("extract_device_clippings", None),
+            Request::ScanCalibreLibrary { .. } => ("scan_calibre_library", None),
             Request::Shutdown => unreachable!(),
         };
 
@@ -275,7 +457,10 @@ fn run_worker(
             Request::FakeSetPlugged(_) => Ok(()),
             Request::UsbChanged => {
                 let kindles = scan_connected_kindles();
-                if kindles.is_empty() && device.info().connected {
+                let volumes = scan_mounted_kindle_volumes();
+                if device.info().connected
+                    && ((kindles.is_empty() && volumes.is_empty()) || !device.is_session_alive())
+                {
                     let _ = device.disconnect();
                 }
                 emit_usb_state(&device, &kindles, &events, false);
@@ -290,12 +475,14 @@ fn run_worker(
                         connected: info.connected,
                         name: info.name,
                         released: false,
+                        free_bytes: info.free_bytes,
+                        total_bytes: info.total_bytes,
                     },
                 );
                 Ok(())
             }
             Request::Disconnect => {
-                let _ = device.disconnect();
+                let _ = device.eject();
                 let kindles = scan_connected_kindles();
                 emit_usb_state(&device, &kindles, &events, true);
                 Ok(())
@@ -304,7 +491,445 @@ fn run_worker(
                 Uuid::parse_str(&id).context("Invalid book identity.")?;
                 let folder = root.join("books").join(&id);
                 let info = inspect_source(&source, &folder)?;
-                emit(&events, Event::Inspected { id, info });
+                let should_lookup =
+                    !info.title.trim().is_empty() && (info.isbn.is_empty() || info.asin.is_empty());
+                let lookup_job = should_lookup.then(|| MetadataLookupJob {
+                    id: id.clone(),
+                    title: info.title.clone(),
+                    author: info.author.clone(),
+                    isbn: info.isbn.clone(),
+                    asin: info.asin.clone(),
+                });
+                // Emit `Event::Inspected` before dispatching the background lookup so
+                // `Event::MetadataLookedUp` can never overtake `Event::Inspected` on the channel.
+                emit(
+                    &events,
+                    Event::Inspected {
+                        id: id.clone(),
+                        info,
+                        lookup_started: lookup_job.is_some(),
+                    },
+                );
+                if let Some(job) = lookup_job
+                    && lookup_tx.send(job).is_err()
+                {
+                    emit(
+                        &events,
+                        Event::MetadataLookedUp {
+                            id,
+                            isbn: None,
+                            asin: None,
+                            author: None,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Request::LookupMetadata {
+                id,
+                title,
+                author,
+                isbn,
+                asin,
+            } => {
+                if lookup_tx
+                    .send(MetadataLookupJob {
+                        id: id.clone(),
+                        title,
+                        author,
+                        isbn,
+                        asin,
+                    })
+                    .is_err()
+                {
+                    emit(
+                        &events,
+                        Event::MetadataLookedUp {
+                            id,
+                            isbn: None,
+                            asin: None,
+                            author: None,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Request::FetchOpenLibraryCover { id, isbn } => {
+                let events_bg = events.clone();
+                let folder = root.join("books").join(&id);
+                let _ = std::thread::Builder::new()
+                    .name("kindle-thing-cover".into())
+                    .spawn(move || match covers::fetch_open_library_cover_jpeg(&isbn) {
+                        Some(bytes) => {
+                            let _ = fs::create_dir_all(&folder);
+                            let dest = folder.join("fetched-cover.jpg");
+                            if fs::write(&dest, bytes).is_ok() {
+                                emit(
+                                    &events_bg,
+                                    Event::CoverFetched {
+                                        id,
+                                        cover_path: dest,
+                                    },
+                                );
+                            }
+                        }
+                        None => {
+                            emit(
+                                &events_bg,
+                                Event::Error {
+                                    id: None,
+                                    message: format!(
+                                        "No cover image was found on Open Library for ISBN {isbn}."
+                                    ),
+                                },
+                            );
+                        }
+                    });
+                Ok(())
+            }
+            Request::ExportBook {
+                output,
+                dest_dir,
+                title,
+                ..
+            } => {
+                let exported_path = export_book_bundle(&output, &dest_dir, &title)?;
+                emit(&events, Event::ExportFinished { exported_path });
+                Ok(())
+            }
+            Request::ImportWebArticle { url } => {
+                let events_bg = events.clone();
+                let staging_dir = root.join("staged");
+                let _ = std::thread::Builder::new()
+                    .name("kindle-thing-web".into())
+                    .spawn(move || {
+                        let res = (|| -> Result<(PathBuf, String)> {
+                            let book = web_article::fetch_web_article_as_book(&url, |_, _| {})?;
+                            fs::create_dir_all(&staging_dir)?;
+                            let slug: String = book
+                                .title
+                                .chars()
+                                .map(|c| {
+                                    if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect::<String>()
+                                .trim()
+                                .chars()
+                                .take(64)
+                                .collect();
+                            let fname = format!(
+                                "{}-{}.epub",
+                                if slug.is_empty() { "Article" } else { &slug },
+                                &Uuid::new_v4().simple().to_string()[..6]
+                            );
+                            let dest = staging_dir.join(fname);
+                            doc_formats::write_normalized_book_as_epub(&book, &dest, "", "")?;
+                            Ok((dest, format!("Imported web article \"{}\".", book.title)))
+                        })();
+                        match res {
+                            Ok((path, notice)) => {
+                                emit(&events_bg, Event::StagedSourceReady { path, notice });
+                            }
+                            Err(err) => {
+                                emit(
+                                    &events_bg,
+                                    Event::Error {
+                                        id: None,
+                                        message: err.to_string(),
+                                    },
+                                );
+                            }
+                        }
+                    });
+                Ok(())
+            }
+            Request::MergeBooks {
+                paths,
+                title,
+                author,
+                series,
+                volume,
+                direction,
+                is_comic,
+            } => {
+                let events_bg = events.clone();
+                let staging_dir = root.join("staged");
+                let _ = std::thread::Builder::new()
+                    .name("kindle-thing-merge".into())
+                    .spawn(move || {
+                        let res = (|| -> Result<(PathBuf, String)> {
+                            fs::create_dir_all(&staging_dir)?;
+                            let slug: String = title
+                                .chars()
+                                .map(|c| {
+                                    if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect::<String>()
+                                .trim()
+                                .chars()
+                                .take(64)
+                                .collect();
+                            let stem = if slug.is_empty() {
+                                "Merged Volume"
+                            } else {
+                                &slug
+                            };
+                            let uid = &Uuid::new_v4().simple().to_string()[..6];
+                            if is_comic {
+                                let dest = staging_dir.join(format!("{stem}-{uid}.cbz"));
+                                let pages = merger::merge_comic_chapters_to_cbz(
+                                    &paths,
+                                    &dest,
+                                    &title,
+                                    &author,
+                                    (!series.trim().is_empty()).then_some(series.as_str()),
+                                    (!volume.trim().is_empty()).then_some(volume.as_str()),
+                                    &direction,
+                                    |_, _| {},
+                                )?;
+                                Ok((
+                                    dest,
+                                    format!(
+                                        "Merged {} comic chapters ({pages} pages) into \"{}\".",
+                                        paths.len(),
+                                        title
+                                    ),
+                                ))
+                            } else {
+                                let dest = staging_dir.join(format!("{stem}-{uid}.epub"));
+                                let chs = merger::merge_documents_to_epub(
+                                    &paths,
+                                    &dest,
+                                    &title,
+                                    &author,
+                                    |_, _| {},
+                                )?;
+                                Ok((
+                                    dest,
+                                    format!(
+                                        "Merged {} documents ({chs} chapters) into \"{}\".",
+                                        paths.len(),
+                                        title
+                                    ),
+                                ))
+                            }
+                        })();
+                        match res {
+                            Ok((path, notice)) => {
+                                emit(&events_bg, Event::StagedSourceReady { path, notice });
+                            }
+                            Err(err) => {
+                                emit(
+                                    &events_bg,
+                                    Event::Error {
+                                        id: None,
+                                        message: err.to_string(),
+                                    },
+                                );
+                            }
+                        }
+                    });
+                Ok(())
+            }
+            Request::PreviewComicPage {
+                book_id,
+                source,
+                request,
+            } => {
+                let events_bg = events.clone();
+                let preview_dir = root.join("books").join(&book_id);
+                let _ = std::thread::Builder::new()
+                    .name("kindle-thing-preview".into())
+                    .spawn(
+                        move || match preview::render_comic_page_preview(&source, &request) {
+                            Ok(out) => {
+                                let _ = fs::create_dir_all(&preview_dir);
+                                // Use unique filename so GPUI's image cache reloads immediately on page/toggle change
+                                let preview_path = preview_dir.join(format!(
+                                    "preview-{}.jpg",
+                                    &Uuid::new_v4().simple().to_string()[..8]
+                                ));
+                                // Clean up prior preview-*.jpg files in this book folder
+                                if let Ok(rd) = fs::read_dir(&preview_dir) {
+                                    for e in rd.flatten() {
+                                        if e.file_name().to_str().is_some_and(|n| {
+                                            n.starts_with("preview-") && n.ends_with(".jpg")
+                                        }) {
+                                            let _ = fs::remove_file(e.path());
+                                        }
+                                    }
+                                }
+                                if fs::write(&preview_path, &out.preview_jpeg).is_ok() {
+                                    emit(
+                                        &events_bg,
+                                        Event::ComicPreviewReady {
+                                            book_id,
+                                            page_index: out.page_index,
+                                            total_pages: out.total_pages,
+                                            width: out.width,
+                                            height: out.height,
+                                            panel_count: out.panel_count,
+                                            cropped: out.cropped,
+                                            preview_path,
+                                        },
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                emit(
+                                    &events_bg,
+                                    Event::Error {
+                                        id: None,
+                                        message: err.to_string(),
+                                    },
+                                );
+                            }
+                        },
+                    );
+                Ok(())
+            }
+            Request::ListDeviceBooks => {
+                let books = device.list_books()?;
+                let info = device.info();
+                emit(
+                    &events,
+                    Event::Device {
+                        detected: true,
+                        connected: info.connected,
+                        name: info.name,
+                        released: false,
+                        free_bytes: info.free_bytes,
+                        total_bytes: info.total_bytes,
+                    },
+                );
+                emit(
+                    &events,
+                    Event::DeviceBooksListed {
+                        books,
+                        free_bytes: info.free_bytes,
+                        total_bytes: info.total_bytes,
+                    },
+                );
+                Ok(())
+            }
+            Request::DeleteDeviceBook { filename } => {
+                device.delete_book(&filename)?;
+                let books = device.list_books()?;
+                let info = device.info();
+                emit(
+                    &events,
+                    Event::Device {
+                        detected: true,
+                        connected: info.connected,
+                        name: info.name,
+                        released: false,
+                        free_bytes: info.free_bytes,
+                        total_bytes: info.total_bytes,
+                    },
+                );
+                emit(
+                    &events,
+                    Event::DeviceBooksListed {
+                        books,
+                        free_bytes: info.free_bytes,
+                        total_bytes: info.total_bytes,
+                    },
+                );
+                emit(
+                    &events,
+                    Event::DeviceActionDone {
+                        message: format!("Removed \"{filename}\" from your Kindle."),
+                    },
+                );
+                Ok(())
+            }
+            Request::InstallDeviceFonts { paths } => {
+                let count = device.install_fonts(&paths)?;
+                let info = device.info();
+                emit(
+                    &events,
+                    Event::Device {
+                        detected: true,
+                        connected: info.connected,
+                        name: info.name,
+                        released: false,
+                        free_bytes: info.free_bytes,
+                        total_bytes: info.total_bytes,
+                    },
+                );
+                emit(
+                    &events,
+                    Event::DeviceActionDone {
+                        message: if count == 0 {
+                            "No new TTF/OTF fonts were installed (already on Kindle or unsupported).".into()
+                        } else {
+                            format!(
+                                "Installed {count} custom font{} into your Kindle fonts/ folder.",
+                                if count == 1 { "" } else { "s" }
+                            )
+                        },
+                    },
+                );
+                Ok(())
+            }
+            Request::ExtractDeviceClippings { dest_dir } => {
+                let Some(raw) = device.read_clippings_text()? else {
+                    bail!("No My Clippings.txt file was found in your Kindle's documents/ folder.");
+                };
+                let parsed = clippings::parse_clippings(&raw);
+                if parsed.is_empty() {
+                    bail!("My Clippings.txt didn't contain any highlights or notes.");
+                }
+                fs::create_dir_all(&dest_dir)?;
+                let md = clippings::export_clippings_markdown(&parsed);
+                let json = clippings::export_clippings_json(&parsed)?;
+                fs::write(dest_dir.join("kindle-clippings.md"), md)?;
+                fs::write(dest_dir.join("kindle-clippings.json"), json)?;
+                let total_entries: usize = parsed.iter().map(|b| b.entries.len()).sum();
+                emit(
+                    &events,
+                    Event::ClippingsExported {
+                        count: total_entries,
+                        book_count: parsed.len(),
+                        dest_dir,
+                    },
+                );
+                Ok(())
+            }
+            Request::ScanCalibreLibrary { root: lib_root } => {
+                let events_bg = events.clone();
+                let _ = std::thread::Builder::new()
+                    .name("kindle-thing-calibre".into())
+                    .spawn(
+                        move || match calibre::scan_calibre_library(&lib_root, |_, _| {}) {
+                            Ok(books) => {
+                                emit(
+                                    &events_bg,
+                                    Event::CalibreLibraryScanned {
+                                        root: lib_root,
+                                        books,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                emit(
+                                    &events_bg,
+                                    Event::Error {
+                                        id: None,
+                                        message: err.to_string(),
+                                    },
+                                );
+                            }
+                        },
+                    );
                 Ok(())
             }
             Request::Run { job, copy } => {
@@ -384,6 +1009,8 @@ fn run_worker(
                             connected: info.connected,
                             name: info.name,
                             released: false,
+                            free_bytes: info.free_bytes,
+                            total_bytes: info.total_bytes,
                         },
                     );
                     let receipt = {
@@ -1477,13 +2104,19 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                 source: source.clone(),
             })
             .unwrap();
+        let mut saw_lookup = false;
         loop {
             match rx.recv_blocking().unwrap() {
                 Event::Device { .. } => continue,
-                Event::Inspected { id: got_id, info } => {
+                Event::Inspected {
+                    id: got_id,
+                    info,
+                    lookup_started,
+                } => {
                     assert_eq!(got_id, id);
                     assert_eq!(info.kind, "book");
                     assert_eq!(info.title, "A Small Book for Kindle Thing");
+                    assert!(lookup_started);
                     break;
                 }
                 other => panic!("expected Inspected, got {other:?}"),
@@ -1526,6 +2159,10 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                     saw_finished = true;
                     break;
                 }
+                Event::MetadataLookedUp { id: got_id, .. } => {
+                    assert_eq!(got_id, id);
+                    saw_lookup = true;
+                }
                 Event::Progress { .. } | Event::Device { .. } => {}
                 other => panic!("unexpected event: {other:?}"),
             }
@@ -1537,9 +2174,14 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             match rx.recv_blocking().unwrap() {
                 Event::Closed => break,
                 Event::Device { .. } => continue,
+                Event::MetadataLookedUp { id: got_id, .. } => {
+                    assert_eq!(got_id, id);
+                    saw_lookup = true;
+                }
                 other => panic!("expected Closed, got {other:?}"),
             }
         }
+        assert!(saw_lookup, "expected background MetadataLookedUp event");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1637,6 +2279,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             "Author",
             "rtl",
             &identity,
+            None,
             |_, _| {},
         )
         .unwrap();
@@ -1657,6 +2300,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                 "Author",
                 "rtl",
                 &identity,
+                None,
                 |_, _| {},
             )
             .unwrap()
@@ -1899,12 +2543,15 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             source: cbz_path.clone(),
             title: info.title.clone(),
             author: info.author.clone(),
+            isbn: info.isbn.clone(),
+            asin: info.asin.clone(),
             direction: "rtl".into(),
             compress: true,
             spread_mode: SpreadMode::Keep,
             crop_margins: false,
             slice_webtoons: false,
             rainbow_eraser: false,
+            ..ConvertJob::default()
         };
         let keep_res = convert(&keep_job, &root.join("out-keep"), |_, _, _| {}).unwrap();
         assert_eq!(keep_res.pages, 4);
@@ -2240,15 +2887,3493 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             })
             .unwrap();
         match rx.recv_blocking().unwrap() {
-            Event::Inspected { id, info } => {
+            Event::Inspected {
+                id,
+                info,
+                lookup_started,
+            } => {
                 assert_eq!(id, extra_id);
                 assert_eq!(info.kind, "comic");
                 assert!(Path::new(&info.cover).is_file());
+                assert!(lookup_started);
             }
             other => panic!("expected Inspected event, got {other:?}"),
         }
+        match rx.recv_blocking().unwrap() {
+            Event::MetadataLookedUp { id, isbn, asin, .. } => {
+                assert_eq!(id, extra_id);
+                assert_eq!(isbn.as_deref(), Some("9781974709939"));
+                assert_eq!(asin.as_deref(), Some("B08K8X4X52"));
+            }
+            other => panic!("expected MetadataLookedUp event, got {other:?}"),
+        }
 
         drop(engine);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extracts_isbn_and_asin_offline_and_emits_ebok_only_for_valid_kindle_asin() {
+        use crate::engine::kfx::KfxContainer;
+        use image::{DynamicImage, Rgb, RgbImage};
+        use std::io::Write;
+
+        let root = temp_dir("isbn-asin-ebok");
+
+        // 1. EPUB with OPF ISBN + explicit AMAZON ASIN -> inspect extracts both,
+        //    conversion produces EBOK with real Kindle ASIN, and inspecting the resulting KFX reads ASIN back.
+        let epub_with_ids = root.join("with-ids.epub");
+        {
+            let f = fs::File::create(&epub_with_ids).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let deflated = zip::write::SimpleFileOptions::default();
+            z.start_file("mimetype", stored).unwrap();
+            z.write_all(b"application/epub+zip").unwrap();
+            z.start_file("META-INF/container.xml", deflated).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("OEBPS/content.opf", deflated).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf"><dc:identifier id="uid" opf:scheme="ISBN">urn:isbn:978-0-441-17271-9</dc:identifier><dc:identifier opf:scheme="AMAZON">mobi-asin:B00B7NPRY8</dc:identifier><dc:title>Dune</dc:title><dc:creator>Frank Herbert</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#).unwrap();
+            z.start_file("OEBPS/ch1.xhtml", deflated).unwrap();
+            z.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter 1</h1><p>Arrakis.</p></body></html>"#).unwrap();
+            z.finish().unwrap();
+        }
+
+        let inspected = inspect_source(&epub_with_ids, &root.join("inspect-1")).unwrap();
+        assert_eq!(inspected.isbn, "9780441172719");
+        assert_eq!(inspected.asin, "B00B7NPRY8");
+
+        let out_dir = root.join("out-epub");
+        let job_id = Uuid::new_v4().to_string();
+        // First convert with NO ASIN (or a print ISBN-10 in ASIN) -> must fall back to PDOC
+        let pdoc_job = ConvertJob {
+            id: job_id.clone(),
+            source: epub_with_ids.clone(),
+            title: "Dune".into(),
+            author: "Frank Herbert".into(),
+            isbn: "9780441172719".into(),
+            asin: "0441172717".into(), // print ISBN-10 is NOT a Kindle ASIN
+            direction: "ltr".into(),
+            compress: true,
+            ..Default::default()
+        };
+        let pdoc_res = convert(&pdoc_job, &out_dir, |_, _, _| {}).unwrap();
+        let pdoc_kfx = KfxContainer::deserialize(&fs::read(&pdoc_res.output).unwrap()).unwrap();
+        let pdoc_meta = pdoc_kfx.extract_metadata();
+        assert_eq!(pdoc_meta.cde_content_type, "PDOC");
+        assert_eq!(pdoc_meta.asin.len(), 32);
+        // Inspecting a PDOC KFX with synthetic 32-char UUID must NOT treat UUID as Kindle ASIN
+        let pdoc_inspected =
+            inspect_source(Path::new(&pdoc_res.output), &root.join("inspect-pdoc-kfx")).unwrap();
+        assert!(pdoc_inspected.asin.is_empty());
+
+        // Now set real Kindle ASIN on the same job_id -> cache invalidates and produces EBOK!
+        let ebok_job = ConvertJob {
+            asin: "B00B7NPRY8".into(),
+            ..pdoc_job.clone()
+        };
+        let ebok_res = convert(&ebok_job, &out_dir, |_, _, _| {}).unwrap();
+        assert!(
+            !ebok_res.cached,
+            "adding ASIN must invalidate cached PDOC output"
+        );
+        let ebok_kfx = KfxContainer::deserialize(&fs::read(&ebok_res.output).unwrap()).unwrap();
+        let ebok_meta = ebok_kfx.extract_metadata();
+        assert_eq!(ebok_meta.cde_content_type, "EBOK");
+        assert_eq!(ebok_meta.asin, "B00B7NPRY8");
+        let ebok_inspected =
+            inspect_source(Path::new(&ebok_res.output), &root.join("inspect-ebok-kfx")).unwrap();
+        assert_eq!(ebok_inspected.asin, "B00B7NPRY8");
+
+        // 2. EPUB without OPF ISBN falls back to scanning copyright page XHTML
+        let epub_copyright = root.join("copyright-only.epub");
+        {
+            let f = fs::File::create(&epub_copyright).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let deflated = zip::write::SimpleFileOptions::default();
+            z.start_file("mimetype", stored).unwrap();
+            z.write_all(b"application/epub+zip").unwrap();
+            z.start_file("META-INF/container.xml", deflated).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("OEBPS/content.opf", deflated).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">custom-id-123</dc:identifier><dc:title>Project Hail Mary</dc:title><dc:creator>Andy Weir</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="cp" href="copyright.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="cp"/></spine></package>"#).unwrap();
+            z.start_file("OEBPS/copyright.xhtml", deflated).unwrap();
+            z.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Copyright &#169; 2021. eBook ISBN 978-0-593-13520-4.</p></body></html>"#).unwrap();
+            z.finish().unwrap();
+        }
+        let cp_info = inspect_source(&epub_copyright, &root.join("inspect-cp")).unwrap();
+        assert_eq!(cp_info.isbn, "9780593135204");
+        assert!(cp_info.asin.is_empty());
+
+        // 3. CBZ ComicInfo.xml extracts GTIN (ISBN) and Amazon Web URL (ASIN) and converts to EBOK KFX
+        let cbz_path = root.join("comic-ids.cbz");
+        let page_jpg = root.join("p1.jpg");
+        let mut comic_img = RgbImage::new(200, 300);
+        for y in 0..300 {
+            for x in 0..200 {
+                let c = if x < 100 {
+                    Rgb([200, 50, 50])
+                } else {
+                    Rgb([50, 50, 200])
+                };
+                comic_img.put_pixel(x, y, c);
+            }
+        }
+        DynamicImage::ImageRgb8(comic_img).save(&page_jpg).unwrap();
+        let page_bytes = fs::read(&page_jpg).unwrap();
+        {
+            let f = fs::File::create(&cbz_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("001.jpg", opts).unwrap();
+            z.write_all(&page_bytes).unwrap();
+            z.start_file("ComicInfo.xml", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><ComicInfo><Manga>Yes</Manga><Writer>Tatsuki Fujimoto</Writer><GTIN>978-1-9747-0993-9</GTIN><Web>https://www.amazon.com/Chainsaw-Man-Vol-1-ebook/dp/B08K8X4X52/ref=sr_1_1</Web></ComicInfo>"#).unwrap();
+            z.finish().unwrap();
+        }
+        let comic_info = inspect_source(&cbz_path, &root.join("inspect-cbz")).unwrap();
+        assert_eq!(comic_info.isbn, "9781974709939");
+        assert_eq!(comic_info.asin, "B08K8X4X52");
+        let comic_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: cbz_path,
+            title: "Chainsaw Man Vol. 1".into(),
+            author: comic_info.author,
+            isbn: comic_info.isbn,
+            asin: comic_info.asin,
+            direction: comic_info.direction,
+            compress: true,
+            ..Default::default()
+        };
+        let comic_res = convert(&comic_job, &root.join("out-cbz"), |_, _, _| {}).unwrap();
+        let (comic_kfx_meta, _) = KfxContainer::inspect_file(Path::new(&comic_res.output)).unwrap();
+        assert_eq!(comic_kfx_meta.cde_content_type, "EBOK");
+        assert_eq!(comic_kfx_meta.asin, "B08K8X4X52");
+
+        // 4. MOBI EXTH 104 (ISBN) + 113 (ASIN) extraction
+        let mobi_path = root.join("exth-sample.azw3");
+        {
+            let mut exth_recs = Vec::new();
+            let push_rec = |buf: &mut Vec<u8>, rtype: u32, val: &[u8]| {
+                buf.extend_from_slice(&rtype.to_be_bytes());
+                buf.extend_from_slice(&((8 + val.len()) as u32).to_be_bytes());
+                buf.extend_from_slice(val);
+            };
+            push_rec(&mut exth_recs, 100, b"Frank Herbert");
+            push_rec(&mut exth_recs, 104, b"978-0-441-17271-9");
+            push_rec(&mut exth_recs, 113, b"B00B7NPRY8");
+            push_rec(&mut exth_recs, 503, b"Dune");
+
+            let mobi_hdr_len = 232usize;
+            let mut rec0 = vec![0u8; 16 + mobi_hdr_len];
+            rec0[16..20].copy_from_slice(b"MOBI");
+            rec0[20..24].copy_from_slice(&(mobi_hdr_len as u32).to_be_bytes());
+            rec0[128..132].copy_from_slice(&0x40u32.to_be_bytes()); // EXTH flag
+
+            rec0.extend_from_slice(b"EXTH");
+            rec0.extend_from_slice(&((12 + exth_recs.len()) as u32).to_be_bytes());
+            rec0.extend_from_slice(&4u32.to_be_bytes()); // 4 records
+            rec0.extend_from_slice(&exth_recs);
+
+            let mut pdb = vec![0u8; 78 + 8];
+            pdb[0..4].copy_from_slice(b"Dune");
+            pdb[76..78].copy_from_slice(&1u16.to_be_bytes()); // 1 record
+            pdb[78..82].copy_from_slice(&86u32.to_be_bytes()); // rec0 offset
+            pdb.extend_from_slice(&rec0);
+            fs::write(&mobi_path, pdb).unwrap();
+        }
+        let mobi_info = inspect_source(&mobi_path, &root.join("inspect-mobi")).unwrap();
+        assert_eq!(mobi_info.title, "Dune");
+        assert_eq!(mobi_info.author, "Frank Herbert");
+        assert_eq!(mobi_info.isbn, "9780441172719");
+        assert_eq!(mobi_info.asin, "B00B7NPRY8");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn full_featured_reflowable_epub_emits_all_kfx_extensions_and_sidecars() {
+        use crate::engine::{ion::IonValue, kfx::KfxContainer};
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let root = std::env::temp_dir().join(format!("kt-rich-epub-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let epub_path = root.join("kitchen-sink.epub");
+
+        // Build a synthetic JPEG cover + large figure + minimal valid TTF font header
+        let cov_img = RgbImage::from_pixel(600, 900, Rgb([25, 60, 120]));
+        let mut cov_bytes = Vec::new();
+        cov_img
+            .write_to(&mut Cursor::new(&mut cov_bytes), ImageFormat::Jpeg)
+            .unwrap();
+        let fig_img = RgbImage::from_pixel(640, 480, Rgb([180, 140, 80]));
+        let mut fig_bytes = Vec::new();
+        fig_img
+            .write_to(&mut Cursor::new(&mut fig_bytes), ImageFormat::Jpeg)
+            .unwrap();
+        let mut fake_ttf = vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10];
+        fake_ttf.extend_from_slice(&[0u8; 64]);
+
+        {
+            let file = fs::File::create(&epub_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                </container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            zip.write_all(
+                br##"<?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">
+                  <metadata>
+                    <dc:title id="t1">The Grand KFX Atlas</dc:title>
+                    <meta refines="#t1" property="file-as">Grand KFX Atlas, The</meta>
+                    <dc:creator id="a1">Elena Vance</dc:creator>
+                    <meta refines="#a1" property="file-as">Vance, Elena</meta>
+                    <dc:creator id="i1">Sora Takahashi</dc:creator>
+                    <meta refines="#i1" property="role">ill</meta>
+                    <dc:publisher>Kindle Thing Press</dc:publisher>
+                    <dc:description>&lt;p&gt;A &lt;b&gt;comprehensive&lt;/b&gt; KFX test volume.&lt;/p&gt;</dc:description>
+                    <dc:date>2026-05-01</dc:date>
+                    <dc:language>en-US</dc:language>
+                    <dc:identifier id="asin">amazon:B09TEST123</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+                    <item id="css" href="style.css" media-type="text/css"/>
+                    <item id="font0" href="fonts/custom.ttf" media-type="font/ttf"/>
+                    <item id="cov" href="images/cover.jpg" media-type="image/jpeg" properties="cover-image"/>
+                    <item id="fig1" href="images/diagram.jpg" media-type="image/jpeg"/>
+                    <item id="title" href="title.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="title"/>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>"##,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/style.css", opts).unwrap();
+            zip.write_all(
+                br#"
+                @font-face {
+                  font-family: "Atlas Serif";
+                  font-weight: 400;
+                  font-style: normal;
+                  src: url("fonts/custom.ttf");
+                }
+                p.dropcap::first-letter { float: left; font-size: 3em; }
+                p.lead::first-line { font-variant: small-caps; }
+                .callout {
+                  font-family: "Atlas Serif", serif;
+                  color: #112233;
+                  background: linear-gradient(to bottom right, #eef2ff 0%, #c8d8ff 100%);
+                  border: 1.5pt solid #335599;
+                  border-radius: 6pt;
+                  padding: 8pt 10pt;
+                  box-shadow: 2pt 2pt 4pt rgba(0, 0, 0, 0.25);
+                  page-break-inside: avoid;
+                  hyphens: auto;
+                }
+                .fancy { font-variant: small-caps; letter-spacing: 0.08em; text-decoration: overline; white-space: nowrap; word-break: break-all; }
+                .float-fig { float: left; }
+                "#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/nav.xhtml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?>
+                <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+                <body>
+                  <nav epub:type="toc"><ol><li><a href="ch1.xhtml#c1">Chapter One</a></li></ol></nav>
+                  <nav epub:type="page-list"><ol>
+                    <li><a href="ch1.xhtml#p1">1</a></li>
+                    <li><a href="ch1.xhtml#p2">2</a></li>
+                  </ol></nav>
+                  <nav epub:type="landmarks"><ol>
+                    <li><a epub:type="titlepage" href="title.xhtml">Title Page</a></li>
+                    <li><a epub:type="bodymatter" href="ch1.xhtml#c1">Start Reading</a></li>
+                  </ol></nav>
+                </body></html>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/title.xhtml", opts).unwrap();
+            zip.write_all(
+                b"<html><body><h1>The Grand KFX Atlas</h1><p>By Elena Vance</p></body></html>",
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/ch1.xhtml", opts).unwrap();
+            zip.write_all(
+                r##"<?xml version="1.0"?>
+                <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+                <head><link rel="stylesheet" href="style.css"/></head>
+                <body>
+                  <h1 id="c1" data-kindle-bg="images/diagram.jpg">Chapter One</h1>
+                  <p id="p1" class="dropcap lead">In the storm, Kaladin Stormblessed felt a profound melancholy yet remained tenacious<a epub:type="noteref" href="#fn1">1</a>. Later, Kaladin Stormblessed spoke with Dalinar Kholin about <ruby><rb>漢字</rb><rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby> and the ubiquitous storm.</p>
+                  <p id="p2" class="callout">Even Kaladin Stormblessed saw Dalinar Kholin was <span class="fancy">magnanimous</span> and sagacious across Roshar in ephemeral silence. <bdi dir="rtl">سلام</bdi></p>
+                  <aside class="sidebar"><p>Sidebar note about Roshar.</p></aside>
+                  <figure>
+                    <img class="float-fig" src="images/diagram.jpg" alt="Atmospheric chart"/>
+                    <figcaption>Figure 1: Atmospheric Storm Chart</figcaption>
+                  </figure>
+                  <svg viewBox="0 0 100 60" width="100" height="60" aria-label="Triangle Diagram">
+                    <polygon points="10,50 50,10 90,50" fill="#224488" stroke="#000" stroke-width="2"/>
+                  </svg>
+                  <math display="block"><msup><mi>E</mi><mn>2</mn></msup><mo>=</mo><mfrac><mi>a</mi><mi>b</mi></mfrac></math>
+                  <ol type="I"><li>First Roman item</li><li>Second Roman item</li></ol>
+                  <table style="border-collapse: collapse">
+                    <caption>Table 1: Storm Metrics</caption>
+                    <thead><tr><th colspan="2">Summary</th></tr></thead>
+                    <tbody><tr><td>Wind</td><td>120 kt</td></tr></tbody>
+                  </table>
+                  <aside id="fn1" epub:type="footnote"><p>1. A native Kindle popup footnote.</p></aside>
+                </body></html>"##
+                    .as_bytes(),
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/fonts/custom.ttf", opts).unwrap();
+            zip.write_all(&fake_ttf).unwrap();
+            zip.start_file("OEBPS/images/cover.jpg", opts).unwrap();
+            zip.write_all(&cov_bytes).unwrap();
+            zip.start_file("OEBPS/images/diagram.jpg", opts).unwrap();
+            zip.write_all(&fig_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: epub_path,
+            title: "The Grand KFX Atlas".into(),
+            author: "Elena Vance".into(),
+            asin: "B09TEST123".into(),
+            ..Default::default()
+        };
+        let out_dir = root.join("out");
+        let res = convert(&job, &out_dir, |_, _, _| {}).unwrap();
+        let data = fs::read(&res.output).unwrap();
+        let kfx = KfxContainer::deserialize(&data).unwrap();
+
+        // Verify $262 embedded font + $418 raw font
+        assert!(kfx.entities.iter().any(|e| e.ftype == 262));
+        assert!(kfx.entities.iter().any(|e| e.ftype == 418));
+        // Verify $692 path_bundle (for inline SVG KVG + MathML)
+        assert!(kfx.entities.iter().any(|e| e.ftype == 692));
+        // Verify $756 ruby_content
+        assert!(kfx.entities.iter().any(|e| e.ftype == 756));
+        // Verify $585 features: yj_ruby, yj_mathml, yj_table, yj.illustrated_layout
+        let feats_ion = kfx
+            .root_ion(585)
+            .unwrap()
+            .field(590)
+            .unwrap()
+            .as_list()
+            .unwrap();
+        let feat_names: Vec<&str> = feats_ion
+            .iter()
+            .filter_map(|f| f.field(492).and_then(IonValue::as_str))
+            .collect();
+        assert!(feat_names.contains(&"yj_ruby"));
+        assert!(feat_names.contains(&"yj_mathml"));
+        assert!(feat_names.contains(&"yj_table"));
+        assert!(feat_names.contains(&"yj.illustrated_layout"));
+        // Verify $490 rich metadata & book_navigation.pages
+        let cats = kfx
+            .root_ion(490)
+            .unwrap()
+            .field(491)
+            .unwrap()
+            .as_list()
+            .unwrap();
+        let title_cat = cats
+            .iter()
+            .find(|c| c.field(495).and_then(IonValue::as_str) == Some("kindle_title_metadata"))
+            .unwrap();
+        let title_entries = title_cat.field(258).unwrap().as_list().unwrap();
+        let meta_val = |key: &str| {
+            title_entries
+                .iter()
+                .find(|e| e.field(492).and_then(IonValue::as_str) == Some(key))
+                .and_then(|e| e.field(307).and_then(IonValue::as_str))
+        };
+        assert_eq!(meta_val("publisher"), Some("Kindle Thing Press"));
+        assert_eq!(meta_val("illustrator"), Some("Sora Takahashi"));
+        assert_eq!(meta_val("issue_date"), Some("2026-05-01"));
+        assert_eq!(
+            meta_val("title_pronunciation"),
+            Some("Grand KFX Atlas, The")
+        );
+        assert_eq!(meta_val("author_pronunciation"), Some("Vance, Elena"));
+        assert_eq!(meta_val("cde_content_type"), Some("EBOK"));
+        assert!(
+            cats.iter()
+                .any(|c| { c.field(495).and_then(IonValue::as_str) == Some("book_navigation") })
+        );
+        // Verify $389 nav containers include page_list ($237) and landmarks ($236 with $400 loi & $401 lot)
+        let nav_orders = kfx.root_ion(389).unwrap().as_list().unwrap();
+        let nav_list = nav_orders[0].field(392).unwrap().as_list().unwrap();
+        let nav_types: Vec<u32> = nav_list
+            .iter()
+            .filter_map(|nc| {
+                let inner = match nc {
+                    IonValue::Annotated(_, b) => b.as_ref(),
+                    o => o,
+                };
+                inner.field(235).and_then(IonValue::as_symbol)
+            })
+            .collect();
+        assert!(nav_types.contains(&237), "missing $237 page_list");
+        assert!(nav_types.contains(&236), "missing $236 landmarks");
+        let landmarks_nc = nav_list
+            .iter()
+            .map(|nc| match nc {
+                IonValue::Annotated(_, b) => b.as_ref(),
+                o => o,
+            })
+            .find(|nc| nc.field(235).and_then(IonValue::as_symbol) == Some(236))
+            .unwrap();
+        let lm_kinds: Vec<u32> = landmarks_nc
+            .field(247)
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .filter_map(|u| {
+                let inner = match u {
+                    IonValue::Annotated(_, b) => b.as_ref(),
+                    o => o,
+                };
+                inner.field(238).and_then(IonValue::as_symbol)
+            })
+            .collect();
+        assert!(lm_kinds.contains(&400), "missing $400 loi landmark");
+        assert!(lm_kinds.contains(&401), "missing $401 lot landmark");
+        // Verify $538 accessibility semantic_groups ($855/$856)
+        assert!(kfx.root_ion(538).unwrap().field(855).is_some());
+
+        // Deep Ion audit of storylines ($259), styles ($157), sections ($260), and full KFX spec invariants
+        assert_kfx_spec_invariants(&kfx);
+        let stories: Vec<&IonValue> = kfx
+            .entities
+            .iter()
+            .filter(|e| e.ftype == 259)
+            .filter_map(|e| match &e.payload {
+                crate::engine::kfx::EntityPayload::Ion(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        let styles: Vec<&IonValue> = kfx
+            .entities
+            .iter()
+            .filter(|e| e.ftype == 157)
+            .filter_map(|e| match &e.payload {
+                crate::engine::kfx::EntityPayload::Ion(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        let sections: Vec<&IonValue> = kfx
+            .entities
+            .iter()
+            .filter(|e| e.ftype == 260)
+            .filter_map(|e| match &e.payload {
+                crate::engine::kfx::EntityPayload::Ion(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+
+        // Storyline assertions: popup noteref ($616:$617), footnote target ($615:$281 + $183:$455),
+        // sidebar ($615:$280), caption ($615:$453), ruby ($757/$758), KVG ($159:$272),
+        // MathML ($615:$688 & $615:$689), pan-zoom ($684:$441), upper-roman list ($100:$345), table metadata ($821)
+        assert!(
+            stories.iter().any(|s| ion_has_field_sym(s, 616, 617)),
+            "missing $616:$617 footnote popup ref"
+        );
+        assert!(
+            stories
+                .iter()
+                .any(|s| ion_has_field_sym(s, 615, 281) && ion_has_field_sym(s, 183, 455)),
+            "missing $615:$281 + $183:$455 footnote target"
+        );
+        assert!(
+            stories.iter().any(|s| ion_has_field_sym(s, 615, 280)),
+            "missing $615:$280 sidebar"
+        );
+        assert!(
+            stories.iter().any(|s| ion_has_field_sym(s, 615, 453)),
+            "missing $615:$453 caption"
+        );
+        assert!(
+            stories
+                .iter()
+                .any(|s| ion_has_field(s, 757) && ion_has_field(s, 758)),
+            "missing $757/$758 ruby reference in storyline"
+        );
+        let ruby_entity = kfx
+            .entities
+            .iter()
+            .find(|e| e.ftype == 756)
+            .and_then(|e| match &e.payload {
+                crate::engine::kfx::EntityPayload::Ion(v) => Some(v),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            ion_contains_string(ruby_entity, "かんじ"),
+            "ruby_content $756 missing furigana text かんじ"
+        );
+        assert!(
+            stories.iter().any(|s| ion_has_field_sym(s, 159, 272)),
+            "missing $159:$272 KVG vector graphic in storyline"
+        );
+        assert!(
+            stories
+                .iter()
+                .any(|s| ion_has_field_sym(s, 615, 688) && ion_has_field_sym(s, 615, 689)),
+            "missing $615:$688/$689 MathML in storyline"
+        );
+        assert!(
+            stories.iter().any(|s| ion_has_field_sym(s, 684, 441)),
+            "missing $684:$441 pan_zoom_viewer"
+        );
+        assert!(
+            stories.iter().any(|s| ion_has_field_sym(s, 100, 345)),
+            "missing $100:$345 upper-roman list style"
+        );
+        assert!(
+            stories.iter().any(|s| ion_has_field(s, 821)),
+            "missing $821 table_metadata"
+        );
+
+        // Style assertions: drop cap ($125/$126), first-line small caps ($622/$623), gradient ($71),
+        // rounded borders ($459-$462), shadow ($496), colspan ($148:2), float ($140:$59),
+        // overline ($554), nowrap ($716:$715), word-break ($569:$570), bidi isolate ($674:$676)
+        assert!(
+            styles
+                .iter()
+                .any(|s| ion_has_field(s, 125) && ion_has_field(s, 126)),
+            "missing $125/$126 drop cap style"
+        );
+        assert!(
+            styles
+                .iter()
+                .any(|s| ion_has_field(s, 622) && ion_has_field(s, 623)),
+            "missing $622/$623 first-line small caps style"
+        );
+        assert!(
+            styles.iter().any(|s| ion_has_field(s, 71)),
+            "missing $71 fill_gradient style"
+        );
+        assert!(
+            styles
+                .iter()
+                .any(|s| (459..=462).all(|sid| ion_has_field(s, sid))),
+            "missing $459-$462 border-radius styles"
+        );
+        assert!(
+            styles.iter().any(|s| ion_has_field(s, 496)),
+            "missing $496 box-shadow style"
+        );
+        assert!(
+            styles
+                .iter()
+                .any(|s| s.field(148).and_then(IonValue::as_i64) == Some(2)),
+            "missing $148 colspan=2 style"
+        );
+        assert!(
+            styles.iter().any(|s| ion_has_field_sym(s, 140, 59)),
+            "missing $140:$59 float-left style"
+        );
+        assert!(
+            styles.iter().any(|s| ion_has_field_sym(s, 554, 328)),
+            "missing $554 overline style"
+        );
+        assert!(
+            styles.iter().any(|s| ion_has_field_sym(s, 716, 715)),
+            "missing $716:$715 white-space nowrap style"
+        );
+        assert!(
+            styles.iter().any(|s| ion_has_field_sym(s, 569, 570)),
+            "missing $569:$570 word-break break-all style"
+        );
+        assert!(
+            styles.iter().any(|s| ion_has_field_sym(s, 674, 676)),
+            "missing $674:$676 bidi isolate style"
+        );
+        // Illustrated Layout conditional page template ($171) in $260 section
+        assert!(
+            sections.iter().any(|s| ion_has_field(s, 171)),
+            "missing $171 Illustrated Layout conditional template in $260 section"
+        );
+
+        // Verify generated sidecars (lockscreen cover thumbnail + X-Ray .asc + Word Wise .kll)
+        let sidecars_dir = out_dir.join("sidecars");
+        assert!(
+            sidecars_dir
+                .join("thumbnail_B09TEST123_EBOK_portrait.jpg")
+                .is_file()
+        );
+        assert!(sidecars_dir.join("XRAY.entities.B09TEST123.asc").is_file());
+        assert!(
+            sidecars_dir
+                .join("LanguageLayer.en.B09TEST123.kll")
+                .is_file()
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn converts_cbt_tar_archive_with_rich_comic_info_and_pdf_print_replica() {
+        use crate::engine::{ion::IonValue, kfx::KfxContainer};
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let root = std::env::temp_dir().join(format!("kt-cbt-pdf-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Build a .cbt (TAR) comic archive with rich ComicInfo.xml + 3 pages
+        let cbt_path = root.join("sample-manga.cbt");
+        let make_tar_entry = |name: &str, data: &[u8], out: &mut Vec<u8>| {
+            let mut hdr = [0u8; 512];
+            hdr[..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..107].copy_from_slice(b"0000644");
+            let sz = format!("{:011o}", data.len());
+            hdr[124..135].copy_from_slice(sz.as_bytes());
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            hdr[148..156].fill(b' ');
+            let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+            let cs = format!("{cksum:06o}\0 ");
+            hdr[148..156].copy_from_slice(cs.as_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            out.resize(out.len() + pad, 0);
+        };
+        let mut tar_bytes = Vec::new();
+        let comic_xml = br#"<?xml version="1.0"?>
+            <ComicInfo>
+              <Series>Blade of Dawn</Series>
+              <Number>03</Number>
+              <Writer>Kenji Sato</Writer>
+              <Penciller>Aoi Mori</Penciller>
+              <Publisher>Shonen Test</Publisher>
+              <Summary>Epic samurai adventure.</Summary>
+              <Year>2025</Year><Month>4</Month><Day>12</Day>
+              <Manga>YesAndRightToLeft</Manga>
+              <LanguageISO>ja</LanguageISO>
+            </ComicInfo>"#;
+        make_tar_entry("ComicInfo.xml", comic_xml, &mut tar_bytes);
+        for p in 1..=3u8 {
+            let img = RgbImage::from_pixel(600, 900, Rgb([230, 220 - p * 20, 210]));
+            let mut jpg = Vec::new();
+            img.write_to(&mut Cursor::new(&mut jpg), ImageFormat::Jpeg)
+                .unwrap();
+            make_tar_entry(&format!("00{p}.jpg"), &jpg, &mut tar_bytes);
+        }
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+        fs::write(&cbt_path, &tar_bytes).unwrap();
+
+        let info = inspect_source(&cbt_path, &root.join("insp-cbt")).unwrap();
+        assert_eq!(info.kind, "comic");
+        assert_eq!(info.title, "sample-manga");
+        assert_eq!(info.author, "Kenji Sato");
+        assert_eq!(info.direction, "rtl");
+        assert_eq!(info.pages, 3);
+
+        let cbt_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: cbt_path,
+            title: info.title,
+            author: info.author,
+            direction: "rtl".into(),
+            facing_pages: true,
+            thumbnails: true,
+            auto_contrast: true,
+            ..Default::default()
+        };
+        let cbt_res = convert(&cbt_job, &root.join("out-cbt"), |_, _, _| {}).unwrap();
+        assert_eq!(cbt_res.pages, 3);
+        let cbt_kfx = KfxContainer::deserialize(&fs::read(&cbt_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&cbt_kfx);
+        let cats = cbt_kfx
+            .root_ion(490)
+            .unwrap()
+            .field(491)
+            .unwrap()
+            .as_list()
+            .unwrap();
+        let title_cat = cats
+            .iter()
+            .find(|c| c.field(495).and_then(IonValue::as_str) == Some("kindle_title_metadata"))
+            .unwrap();
+        let entries = title_cat.field(258).unwrap().as_list().unwrap();
+        assert!(entries.iter().any(|e| {
+            e.field(492).and_then(IonValue::as_str) == Some("publisher")
+                && e.field(307).and_then(IonValue::as_str) == Some("Shonen Test")
+        }));
+        assert!(entries.iter().any(|e| {
+            e.field(492).and_then(IonValue::as_str) == Some("issue_date")
+                && e.field(307).and_then(IonValue::as_str) == Some("2025-04-12")
+        }));
+
+        // 2. Build a minimal PDF and convert through books::inspect_source + books::convert
+        let pdf_path = root.join("manual.pdf");
+        let pdf_bytes = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\n\
+4 0 obj << /Title (Field Guide) /Author (Ada Lovelace) >> endobj\n\
+trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
+        fs::write(&pdf_path, pdf_bytes).unwrap();
+        let pdf_info = inspect_source(&pdf_path, &root.join("insp-pdf")).unwrap();
+        assert_eq!(pdf_info.title, "Field Guide");
+        assert_eq!(pdf_info.author, "Ada Lovelace");
+        assert_eq!(pdf_info.pages, 1);
+
+        let pdf_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: pdf_path,
+            title: pdf_info.title,
+            author: pdf_info.author,
+            ..Default::default()
+        };
+        let pdf_res = convert(&pdf_job, &root.join("out-pdf"), |_, _, _| {}).unwrap();
+        assert_eq!(pdf_res.pages, 1);
+        let pdf_kfx = KfxContainer::deserialize(&fs::read(&pdf_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&pdf_kfx);
+        let pdf_feats = pdf_kfx
+            .root_ion(585)
+            .unwrap()
+            .field(590)
+            .unwrap()
+            .as_list()
+            .unwrap();
+        assert!(pdf_feats.iter().any(|f| {
+            f.field(492).and_then(IonValue::as_str) == Some("yj_pdf_backed_fixed_layout")
+        }));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // ---- Pure-Rust KFX structural spec self-auditor (mirrors kfxlib invariants) ----
+
+    fn ion_has_field(val: &crate::engine::ion::IonValue, sid: u32) -> bool {
+        use crate::engine::ion::IonValue;
+        match val {
+            IonValue::Struct(fields) => fields
+                .iter()
+                .any(|(k, v)| *k == sid || ion_has_field(v, sid)),
+            IonValue::List(items) | IonValue::SExp(items) => {
+                items.iter().any(|v| ion_has_field(v, sid))
+            }
+            IonValue::Annotated(_, inner) => ion_has_field(inner, sid),
+            _ => false,
+        }
+    }
+
+    fn ion_has_field_sym(val: &crate::engine::ion::IonValue, sid: u32, target_sym: u32) -> bool {
+        use crate::engine::ion::IonValue;
+        match val {
+            IonValue::Struct(fields) => fields.iter().any(|(k, v)| {
+                (*k == sid && v.as_symbol() == Some(target_sym))
+                    || ion_has_field_sym(v, sid, target_sym)
+            }),
+            IonValue::List(items) | IonValue::SExp(items) => {
+                items.iter().any(|v| ion_has_field_sym(v, sid, target_sym))
+            }
+            IonValue::Annotated(_, inner) => ion_has_field_sym(inner, sid, target_sym),
+            _ => false,
+        }
+    }
+
+    fn ion_contains_string(val: &crate::engine::ion::IonValue, needle: &str) -> bool {
+        use crate::engine::ion::IonValue;
+        match val {
+            IonValue::String(s) => s.contains(needle),
+            IonValue::Struct(fields) => fields.iter().any(|(_, v)| ion_contains_string(v, needle)),
+            IonValue::List(items) | IonValue::SExp(items) => {
+                items.iter().any(|v| ion_contains_string(v, needle))
+            }
+            IonValue::Annotated(_, inner) => ion_contains_string(inner, needle),
+            _ => false,
+        }
+    }
+
+    fn collect_field_symbols(
+        val: &crate::engine::ion::IonValue,
+        sid: u32,
+        out: &mut std::collections::BTreeSet<u32>,
+    ) {
+        use crate::engine::ion::IonValue;
+        match val {
+            IonValue::Struct(fields) => {
+                for (k, v) in fields {
+                    if *k == sid
+                        && let Some(sym) = v.as_symbol()
+                    {
+                        out.insert(sym);
+                    }
+                    collect_field_symbols(v, sid, out);
+                }
+            }
+            IonValue::List(items) | IonValue::SExp(items) => {
+                for item in items {
+                    collect_field_symbols(item, sid, out);
+                }
+            }
+            IonValue::Annotated(_, inner) => collect_field_symbols(inner, sid, out),
+            _ => {}
+        }
+    }
+
+    fn assert_kfx_spec_invariants(kfx: &crate::engine::kfx::KfxContainer) {
+        use crate::engine::{ion::IonValue, kfx::EntityPayload};
+        use std::collections::{BTreeSet, HashSet};
+
+        // 1. Required root fragments must be present
+        for req_ftype in [585u32, 490, 258, 538, 389, 264, 265, 419] {
+            assert!(
+                kfx.root_ion(req_ftype).is_some(),
+                "KFX container missing required root entity ${req_ftype}"
+            );
+        }
+
+        // 2. $550 location_map must be omitted for Print Replica PDF and present for all other books
+        let feats_list = kfx
+            .root_ion(585)
+            .unwrap()
+            .field(590)
+            .and_then(IonValue::as_list)
+            .expect("$585 missing $590 features list");
+        let is_pdf_replica = feats_list
+            .iter()
+            .any(|f| f.field(492).and_then(IonValue::as_str) == Some("yj_pdf_backed_fixed_layout"));
+        assert_eq!(
+            kfx.root_ion(550).is_some(),
+            !is_pdf_replica,
+            "$550 location_map presence mismatch (is_pdf_replica={is_pdf_replica})"
+        );
+
+        // 3. $593 format_capabilities must declare kfxgen.textBlock v1 iff any $145 content entity exists
+        let has_content_145 = kfx.entities.iter().any(|e| e.ftype == 145);
+        let has_textblock_cap = kfx.format_capabilities.as_list().is_some_and(|caps| {
+            caps.iter().any(|c| {
+                c.field(492).and_then(IonValue::as_str) == Some("kfxgen.textBlock")
+                    && c.field(5).and_then(IonValue::as_i64) == Some(1)
+            })
+        });
+        assert_eq!(
+            has_textblock_cap, has_content_145,
+            "kfxgen.textBlock capability ({has_textblock_cap}) must match presence of $145 content entities ({has_content_145})"
+        );
+
+        // 4. Index sections, storylines, resources, fonts, raw media, raw fonts
+        let mut sections_set = HashSet::new();
+        let mut storylines_set = HashSet::new();
+        let mut resources_set = HashSet::new();
+        let mut raw_media_set = HashSet::new();
+        let mut raw_fonts_set = HashSet::new();
+
+        for ent in &kfx.entities {
+            match ent.ftype {
+                260 => {
+                    if let Some(fid) = ent.fid {
+                        sections_set.insert(fid);
+                    }
+                }
+                259 => {
+                    if let Some(fid) = ent.fid {
+                        storylines_set.insert(fid);
+                    }
+                }
+                164 => {
+                    if let Some(fid) = ent.fid {
+                        resources_set.insert(fid);
+                    }
+                }
+                417 => {
+                    if let Some(fid) = ent.fid {
+                        let non_empty = match &ent.payload {
+                            EntityPayload::Raw(b) => !b.is_empty(),
+                            EntityPayload::RawBlob(b) => !b.is_empty(),
+                            EntityPayload::Ion(_) => false,
+                        };
+                        assert!(non_empty, "empty $417 raw media entity fid={fid}");
+                        raw_media_set.insert(fid);
+                    }
+                }
+                418 => {
+                    if let Some(fid) = ent.fid {
+                        let non_empty = match &ent.payload {
+                            EntityPayload::Raw(b) => !b.is_empty(),
+                            EntityPayload::RawBlob(b) => !b.is_empty(),
+                            EntityPayload::Ion(_) => false,
+                        };
+                        assert!(non_empty, "empty $418 raw font entity fid={fid}");
+                        raw_fonts_set.insert(fid);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 5. Every $260 section references at most 1 distinct $259 storyline across its $141 templates
+        for ent in kfx.entities.iter().filter(|e| e.ftype == 260) {
+            let EntityPayload::Ion(val) = &ent.payload else {
+                panic!("$260 section must be Ion");
+            };
+            let templates = val
+                .field(141)
+                .and_then(IonValue::as_list)
+                .expect("$260 section missing $141 page_templates");
+            assert!(!templates.is_empty(), "$260 section has empty $141");
+            let mut story_refs = BTreeSet::new();
+            for tpl in templates {
+                collect_field_symbols(tpl, 176, &mut story_refs);
+            }
+            assert!(
+                story_refs.len() <= 1,
+                "$260 section {:?} references multiple storylines: {story_refs:?}",
+                ent.fid
+            );
+            for story_sid in story_refs {
+                assert!(
+                    storylines_set.contains(&story_sid),
+                    "$260 section references missing $259 storyline sid={story_sid}"
+                );
+            }
+        }
+
+        // 6. Every $164 external_resource ($165, $636 tiles, $214 thumb) and $262 font resolves cleanly
+        for ent in kfx.entities.iter().filter(|e| e.ftype == 164) {
+            let EntityPayload::Ion(val) = &ent.payload else {
+                panic!("$164 resource must be Ion");
+            };
+            if let Some(loc) = val.field(165).and_then(IonValue::as_str) {
+                let raw_sid = kfx
+                    .symtab
+                    .lookup(loc)
+                    .unwrap_or_else(|| panic!("$164 location '{loc}' missing from symtab"));
+                assert!(
+                    raw_media_set.contains(&raw_sid),
+                    "$164 location '{loc}' missing $417 raw media entity"
+                );
+            }
+            if let Some(rows) = val.field(636).and_then(IonValue::as_list) {
+                assert!(!rows.is_empty(), "$164 $636 yj.tiles must not be empty");
+                for row in rows {
+                    let cols = row.as_list().expect("$636 row must be list");
+                    for cell in cols {
+                        let loc = cell.as_str().expect("$636 tile ref must be string");
+                        let raw_sid = kfx
+                            .symtab
+                            .lookup(loc)
+                            .unwrap_or_else(|| panic!("$636 tile '{loc}' missing from symtab"));
+                        assert!(
+                            raw_media_set.contains(&raw_sid),
+                            "$636 tile '{loc}' missing $417 raw media entity"
+                        );
+                    }
+                }
+            }
+            if let Some(thumb) = val.field(214) {
+                let inner = match thumb {
+                    IonValue::Annotated(_, b) => b.as_ref(),
+                    o => o,
+                };
+                let t_sid = inner
+                    .as_symbol()
+                    .expect("$214 thumbnail reference must be a symbol");
+                assert!(
+                    resources_set.contains(&t_sid),
+                    "$214 thumbnail sid={t_sid} missing $164 resource"
+                );
+            }
+        }
+        for ent in kfx.entities.iter().filter(|e| e.ftype == 262) {
+            let EntityPayload::Ion(val) = &ent.payload else {
+                panic!("$262 font must be Ion");
+            };
+            let loc = val
+                .field(165)
+                .and_then(IonValue::as_str)
+                .expect("$262 font missing $165 location");
+            let raw_sid = kfx
+                .symtab
+                .lookup(loc)
+                .unwrap_or_else(|| panic!("$262 font location '{loc}' missing from symtab"));
+            assert!(
+                raw_fonts_set.contains(&raw_sid),
+                "$262 font location '{loc}' missing $418 raw font entity"
+            );
+        }
+
+        // 7. Reading orders ($538.$169) <-> $264 position_map <-> $265 position_id_map <-> $389 book_navigation
+        let reading_orders = kfx
+            .root_ion(538)
+            .unwrap()
+            .field(169)
+            .and_then(IonValue::as_list)
+            .expect("$538 missing $169 reading_orders");
+        assert!(!reading_orders.is_empty(), "$169 reading_orders is empty");
+
+        let mut expected_sec_order: Vec<u32> = Vec::new();
+        let mut expected_order_names: Vec<u32> = Vec::new();
+        for ro in reading_orders {
+            let ro_name = ro
+                .field(178)
+                .and_then(IonValue::as_symbol)
+                .expect("reading order missing $178 name");
+            expected_order_names.push(ro_name);
+            let secs = ro
+                .field(170)
+                .and_then(IonValue::as_list)
+                .expect("reading order missing $170 sections");
+            assert!(!secs.is_empty(), "reading order {ro_name} has 0 sections");
+            for s in secs {
+                let sec_sid = s.as_symbol().expect("section entry must be symbol");
+                assert!(
+                    sections_set.contains(&sec_sid),
+                    "$169 references missing $260 section sid={sec_sid}"
+                );
+                expected_sec_order.push(sec_sid);
+            }
+        }
+
+        let pos_map = kfx
+            .root_ion(264)
+            .unwrap()
+            .as_list()
+            .expect("$264 position_map must be list");
+        let pos_map_secs: Vec<u32> = pos_map
+            .iter()
+            .map(|e| {
+                e.field(174)
+                    .and_then(IonValue::as_symbol)
+                    .expect("$264 entry missing $174 section_name")
+            })
+            .collect();
+        assert_eq!(
+            pos_map_secs, expected_sec_order,
+            "$264 position_map section sequence must match $169 reading_orders exactly"
+        );
+
+        let mut all_pos_eids = HashSet::new();
+        for entry in pos_map {
+            let eids = entry
+                .field(181)
+                .and_then(IonValue::as_list)
+                .expect("$264 entry missing $181 contains list");
+            for item in eids {
+                let eid = item
+                    .as_i64()
+                    .or_else(|| item.field(155).and_then(IonValue::as_i64))
+                    .expect("$264 $181 element must have EID");
+                assert!(
+                    all_pos_eids.insert(eid),
+                    "duplicate EID {eid} in $264 position_map"
+                );
+            }
+        }
+
+        let pid_map = kfx
+            .root_ion(265)
+            .unwrap()
+            .as_list()
+            .expect("$265 position_id_map must be list");
+        assert!(
+            pid_map.len() >= 2,
+            "$265 position_id_map must have at least 1 entry + sentinel"
+        );
+        let mut prev_pid: Option<i64> = None;
+        for (idx, row) in pid_map.iter().enumerate() {
+            let pid = row
+                .field(184)
+                .and_then(IonValue::as_i64)
+                .expect("$265 missing $184 pid");
+            let eid = row
+                .field(185)
+                .and_then(IonValue::as_i64)
+                .expect("$265 missing $185 eid");
+            if let Some(prev) = prev_pid {
+                assert!(
+                    pid > prev,
+                    "$265 PIDs must be strictly increasing ({prev} -> {pid})"
+                );
+            } else {
+                assert_eq!(pid, 0, "$265 must start at PID 0");
+            }
+            prev_pid = Some(pid);
+            if idx + 1 == pid_map.len() {
+                assert_eq!(eid, 0, "$265 final sentinel must have EID 0");
+            } else {
+                assert!(
+                    all_pos_eids.contains(&eid),
+                    "$265 references EID {eid} missing from $264 position_map"
+                );
+            }
+        }
+
+        // 8. $389 book_navigation covers every reading order and uses only valid nav_type symbols
+        let nav_orders = kfx
+            .root_ion(389)
+            .unwrap()
+            .as_list()
+            .expect("$389 book_navigation must be list");
+        let nav_order_names: Vec<u32> = nav_orders
+            .iter()
+            .filter_map(|o| o.field(178).and_then(IonValue::as_symbol))
+            .collect();
+        for ro_name in expected_order_names {
+            assert!(
+                nav_order_names.contains(&ro_name),
+                "$389 book_navigation missing reading order ${ro_name}"
+            );
+        }
+        const VALID_NAV_TYPES: &[u32] = &[212, 236, 237, 213, 214, 798];
+        for nav_order in nav_orders {
+            if let Some(containers) = nav_order.field(392).and_then(IonValue::as_list) {
+                for nc in containers {
+                    let inner = match nc {
+                        IonValue::Annotated(_, b) => b.as_ref(),
+                        o => o,
+                    };
+                    let ntype = inner
+                        .field(235)
+                        .and_then(IonValue::as_symbol)
+                        .expect("nav container missing $235 nav_type");
+                    assert!(
+                        VALID_NAV_TYPES.contains(&ntype),
+                        "invalid top-level $235 nav_type: ${ntype}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn japanese_vertical_mixed_writing_and_arabic_rtl_epubs_compile_cleanly() {
+        use crate::engine::{ion::IonValue, kfx::KfxContainer};
+        use std::io::Write as _;
+
+        let root = temp_dir("cjk-rtl-epub");
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+
+        // 1. Japanese vertical + mixed horizontal writing + tate-chu-yoko + emphasis dots + ruby
+        let ja_epub = root.join("japanese-vertical.epub");
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&ja_epub).unwrap());
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            )
+            .unwrap();
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            zip.write_all(
+                r#"<?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">
+                  <metadata>
+                    <dc:title>縦書きの物語</dc:title>
+                    <dc:creator>夏目漱石</dc:creator>
+                    <dc:language>ja</dc:language>
+                  </metadata>
+                  <manifest>
+                    <item id="css" href="style.css" media-type="text/css"/>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine page-progression-direction="rtl">
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+            zip.start_file("OEBPS/style.css", opts).unwrap();
+            zip.write_all(
+                br#"
+                body { writing-mode: vertical-rl; }
+                .horiz { writing-mode: horizontal-tb; }
+                .tcy { text-combine-upright: all; }
+                .emph { text-emphasis-style: filled sesame; }
+                "#,
+            )
+            .unwrap();
+            zip.start_file("OEBPS/ch1.xhtml", opts).unwrap();
+            zip.write_all(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><link rel="stylesheet" href="style.css"/></head>
+                <body>
+                  <p><ruby><rb>東京</rb><rt>とうきょう</rt></ruby>の<span class="tcy">24</span>時間は<span class="emph">静か</span>だった。</p>
+                  <p class="horiz">Horizontal English footnote inside vertical Japanese book.</p>
+                </body></html>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+
+        let ja_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: ja_epub,
+            title: "縦書きの物語".into(),
+            author: "夏目漱石".into(),
+            ..Default::default()
+        };
+        let ja_res = convert(&ja_job, &root.join("out-ja"), |_, _, _| {}).unwrap();
+        let ja_kfx = KfxContainer::deserialize(&fs::read(&ja_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&ja_kfx);
+
+        let ja_feats: Vec<&str> = ja_kfx
+            .root_ion(585)
+            .unwrap()
+            .field(590)
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f.field(492).and_then(IonValue::as_str))
+            .collect();
+        assert!(
+            ja_feats.contains(&"jp-reflow-language"),
+            "feats={ja_feats:?}"
+        );
+        assert!(
+            ja_feats.contains(&"jpvertical-reflow-language"),
+            "feats={ja_feats:?}"
+        );
+        assert!(
+            ja_feats.contains(&"yj_mixed_writing_mode"),
+            "feats={ja_feats:?}"
+        );
+        assert!(ja_feats.contains(&"yj_ruby"), "feats={ja_feats:?}");
+        assert_eq!(
+            ja_kfx
+                .root_ion(538)
+                .unwrap()
+                .field(560)
+                .and_then(IonValue::as_symbol),
+            Some(559),
+            "Japanese vertical book should have $560: $559 (vertical_rl)"
+        );
+        assert_eq!(
+            ja_kfx
+                .root_ion(538)
+                .unwrap()
+                .field(192)
+                .and_then(IonValue::as_symbol),
+            Some(376),
+            "Japanese vertical book inline progression should be $192: $376 (ltr)"
+        );
+        let ja_styles: Vec<&IonValue> = ja_kfx
+            .entities
+            .iter()
+            .filter(|e| e.ftype == 157)
+            .filter_map(|e| match &e.payload {
+                crate::engine::kfx::EntityPayload::Ion(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            ja_styles.iter().any(|s| ion_has_field(s, 560)),
+            "missing $560 writing_mode in Japanese vertical styles"
+        );
+        assert!(
+            ja_styles.iter().any(|s| ion_has_field_sym(s, 707, 383)),
+            "missing $707:$383 tate-chu-yoko in Japanese styles"
+        );
+        assert!(
+            ja_styles.iter().any(|s| ion_has_field(s, 717)),
+            "missing $717 text-emphasis-style in Japanese styles"
+        );
+
+        // 2. Arabic RTL EPUB
+        let ar_epub = root.join("arabic-rtl.epub");
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&ar_epub).unwrap());
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            )
+            .unwrap();
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            zip.write_all(
+                r#"<?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">
+                  <metadata>
+                    <dc:title>رحلة في الصحراء</dc:title>
+                    <dc:creator>كاتب تجريبي</dc:creator>
+                    <dc:language>ar</dc:language>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine page-progression-direction="rtl">
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+            zip.start_file("OEBPS/ch1.xhtml", opts).unwrap();
+            zip.write_all(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                <html xmlns="http://www.w3.org/1999/xhtml" dir="rtl" lang="ar">
+                <body><h1>الفصل الأول</h1><p dir="rtl">مرحبا بالعالم في هذا الكتاب الرقمي.</p></body></html>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+
+        let ar_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: ar_epub,
+            title: "رحلة في الصحراء".into(),
+            author: "كاتب تجريبي".into(),
+            ..Default::default()
+        };
+        let ar_res = convert(&ar_job, &root.join("out-ar"), |_, _, _| {}).unwrap();
+        let ar_kfx = KfxContainer::deserialize(&fs::read(&ar_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&ar_kfx);
+
+        let ar_feats: Vec<&str> = ar_kfx
+            .root_ion(585)
+            .unwrap()
+            .field(590)
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f.field(492).and_then(IonValue::as_str))
+            .collect();
+        assert!(
+            ar_feats.contains(&"ar-reflow-language"),
+            "feats={ar_feats:?}"
+        );
+        assert_eq!(
+            ar_kfx
+                .root_ion(538)
+                .unwrap()
+                .field(192)
+                .and_then(IonValue::as_symbol),
+            Some(375),
+            "Arabic RTL book should have $192: $375 (rtl)"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn auto_routes_fixed_layout_epub_dictionary_epub_and_palmdoc_mobi_through_books_convert() {
+        use crate::engine::{images::encode_opaque_jpeg_rgb, ion::IonValue, kfx::KfxContainer};
+        use image::{Rgb, RgbImage};
+        use std::io::Write as _;
+
+        let root = temp_dir("auto-route");
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let page_jpg =
+            encode_opaque_jpeg_rgb(&RgbImage::from_pixel(600, 800, Rgb([210, 225, 240])), 85)
+                .unwrap();
+
+        // 1. Fixed-Layout EPUB (pre-paginated + Region Magnification)
+        let fxl_epub = root.join("fxl.epub");
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&fxl_epub).unwrap());
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            )
+            .unwrap();
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">
+                  <metadata>
+                    <dc:title>Fixed Layout Kids Book</dc:title>
+                    <dc:creator>Visual Artist</dc:creator>
+                    <dc:language>en</dc:language>
+                    <meta property="rendition:layout">pre-paginated</meta>
+                    <meta name="RegionMagnification" content="true"/>
+                  </metadata>
+                  <manifest>
+                    <item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="img1" href="img1.jpg" media-type="image/jpeg"/>
+                  </manifest>
+                  <spine><itemref idref="p1"/></spine>
+                </package>"#,
+            )
+            .unwrap();
+            zip.start_file("OEBPS/p1.xhtml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><meta name="viewport" content="width=600, height=800"/></head>
+                <body>
+                  <img src="img1.jpg" width="600" height="800"/>
+                  <a class="app-amzn-magnify" data-app-amzn-magnify='{"targetId":"pop1","sourceId":"pop1","ordinal":1}' style="left:50px;top:50px;width:240px;height:120px;"></a>
+                  <div id="pop1" style="left:50px;top:50px;width:240px;height:120px;">Hello, zoomed world!</div>
+                </body></html>"#,
+            )
+            .unwrap();
+            zip.start_file("OEBPS/img1.jpg", opts).unwrap();
+            zip.write_all(&page_jpg).unwrap();
+            zip.finish().unwrap();
+        }
+        let fxl_info = inspect_source(&fxl_epub, &root.join("insp-fxl")).unwrap();
+        let fxl_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: fxl_epub,
+            title: fxl_info.title,
+            author: fxl_info.author,
+            ..Default::default()
+        };
+        let mut fxl_prog = Vec::new();
+        let fxl_res = convert(&fxl_job, &root.join("out-fxl"), |_, _, p| fxl_prog.push(p)).unwrap();
+        assert!(fxl_res.output.ends_with("book.kfx"));
+        assert!((fxl_prog.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-5);
+        for w in fxl_prog.windows(2) {
+            assert!(w[1] >= w[0], "FXL progress moved backward: {w:?}");
+        }
+        let fxl_kfx = KfxContainer::deserialize(&fs::read(&fxl_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&fxl_kfx);
+        let fxl_feats: Vec<&str> = fxl_kfx
+            .root_ion(585)
+            .unwrap()
+            .field(590)
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f.field(492).and_then(IonValue::as_str))
+            .collect();
+        assert!(
+            fxl_feats.iter().any(|f| f.contains("fixed_layout")),
+            "expected fixed layout feature, got {fxl_feats:?}"
+        );
+
+        // 2. Kindle Dictionary EPUB (<DictionaryInLanguage> + <idx:entry>)
+        let dict_epub = root.join("lexicon.epub");
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&dict_epub).unwrap());
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            )
+            .unwrap();
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">
+                  <metadata>
+                    <dc:title>Mini Pocket Lexicon</dc:title>
+                    <dc:creator>Lexicographer</dc:creator>
+                    <dc:language>en</dc:language>
+                    <x-metadata>
+                      <DictionaryInLanguage>en</DictionaryInLanguage>
+                      <DictionaryOutLanguage>en</DictionaryOutLanguage>
+                    </x-metadata>
+                  </metadata>
+                  <manifest>
+                    <item id="d1" href="entries.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="d1"/></spine>
+                </package>"#,
+            )
+            .unwrap();
+            zip.start_file("OEBPS/entries.xhtml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?>
+                <html xmlns="http://www.w3.org/1999/xhtml" xmlns:idx="www.mobipocket.com">
+                <body>
+                  <idx:entry>
+                    <idx:orth value="luminescent">luminescent
+                      <idx:infl><idx:iform value="luminescence"/></idx:infl>
+                    </idx:orth>
+                    <p>Emitting light not caused by heat.</p>
+                  </idx:entry>
+                  <idx:entry>
+                    <idx:orth value="zephyr">zephyr
+                      <idx:infl><idx:iform value="zephyrs"/></idx:infl>
+                    </idx:orth>
+                    <p>A soft, gentle breeze.</p>
+                  </idx:entry>
+                </body></html>"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let dict_info = inspect_source(&dict_epub, &root.join("insp-dict")).unwrap();
+        let dict_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: dict_epub,
+            title: dict_info.title,
+            author: dict_info.author,
+            ..Default::default()
+        };
+        let mut dict_prog = Vec::new();
+        let dict_res = convert(&dict_job, &root.join("out-dict"), |_, _, p| {
+            dict_prog.push(p)
+        })
+        .unwrap();
+        assert!(dict_res.output.ends_with("book.kfx"));
+        assert!((dict_prog.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-5);
+        for w in dict_prog.windows(2) {
+            assert!(w[1] >= w[0], "Dict progress moved backward: {w:?}");
+        }
+        let dict_kfx = KfxContainer::deserialize(&fs::read(&dict_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&dict_kfx);
+        assert!(dict_kfx.entities.iter().any(|e| e.ftype == 597));
+        assert!(dict_kfx.entities.iter().any(|e| e.ftype == 266));
+        let dict_feats: Vec<&str> = dict_kfx
+            .root_ion(585)
+            .unwrap()
+            .field(590)
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f.field(492).and_then(IonValue::as_str))
+            .collect();
+        assert!(
+            dict_feats.contains(&"yj_dictionary"),
+            "feats={dict_feats:?}"
+        );
+
+        // 3. PalmDOC-compressed MOBI with real HTML + embedded JPEG compiles all the way to book.kfx
+        let mobi_path = root.join("palmdoc-novel.mobi");
+        {
+            let html = "<html><body><h1>Chapter 1</h1><p>Beneath the waves.</p><img recindex=\"00001\"/><mbp:pagebreak/><h1>Chapter 2</h1><p>The coral reef.</p></body></html>";
+            let mut compressed = Vec::new();
+            for chunk in html.as_bytes().chunks(8) {
+                compressed.push(chunk.len() as u8);
+                compressed.extend_from_slice(chunk);
+            }
+            let mut exth_body = Vec::new();
+            let mut push_exth = |rtype: u32, val: &[u8]| {
+                exth_body.extend_from_slice(&rtype.to_be_bytes());
+                exth_body.extend_from_slice(&((8 + val.len()) as u32).to_be_bytes());
+                exth_body.extend_from_slice(val);
+            };
+            push_exth(100, b"Jules Verne");
+            push_exth(201, &0u32.to_be_bytes());
+            push_exth(503, b"Nautilus Journal");
+            let mut exth = Vec::new();
+            exth.extend_from_slice(b"EXTH");
+            exth.extend_from_slice(&((12 + exth_body.len()) as u32).to_be_bytes());
+            exth.extend_from_slice(&3u32.to_be_bytes());
+            exth.extend_from_slice(&exth_body);
+
+            let mut rec0 = vec![0u8; 16 + 232];
+            rec0[0..2].copy_from_slice(&2u16.to_be_bytes()); // PalmDOC
+            rec0[4..8].copy_from_slice(&(html.len() as u32).to_be_bytes());
+            rec0[8..10].copy_from_slice(&1u16.to_be_bytes());
+            rec0[10..12].copy_from_slice(&4096u16.to_be_bytes());
+            rec0[16..20].copy_from_slice(b"MOBI");
+            rec0[20..24].copy_from_slice(&232u32.to_be_bytes());
+            rec0[28..32].copy_from_slice(&65001u32.to_be_bytes());
+            rec0[108..112].copy_from_slice(&2u32.to_be_bytes());
+            rec0[128..132].copy_from_slice(&0x40u32.to_be_bytes());
+            rec0.extend_from_slice(&exth);
+
+            let records: [&[u8]; 3] = [&rec0, &compressed, &page_jpg];
+            let mut pdb = vec![0u8; 78 + records.len() * 8];
+            pdb[0..10].copy_from_slice(b"Nautilus\0\0");
+            pdb[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+            let mut off = pdb.len() as u32;
+            for (i, rec) in records.iter().enumerate() {
+                let b = 78 + i * 8;
+                pdb[b..b + 4].copy_from_slice(&off.to_be_bytes());
+                off += rec.len() as u32;
+            }
+            for rec in records {
+                pdb.extend_from_slice(rec);
+            }
+            fs::write(&mobi_path, &pdb).unwrap();
+        }
+        let mobi_info = inspect_source(&mobi_path, &root.join("insp-mobi")).unwrap();
+        assert_eq!(mobi_info.title, "Nautilus Journal");
+        assert_eq!(mobi_info.author, "Jules Verne");
+        let mobi_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: mobi_path,
+            title: mobi_info.title,
+            author: mobi_info.author,
+            ..Default::default()
+        };
+        let mut mobi_prog = Vec::new();
+        let mobi_res = convert(&mobi_job, &root.join("out-mobi"), |_, _, p| {
+            mobi_prog.push(p)
+        })
+        .unwrap();
+        assert!(
+            mobi_res.output.ends_with("book.kfx"),
+            "PalmDOC MOBI should compile to native KFX, got {}",
+            mobi_res.output
+        );
+        assert!((mobi_prog.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-5);
+        for w in mobi_prog.windows(2) {
+            assert!(w[1] >= w[0], "MOBI->KFX progress moved backward: {w:?}");
+        }
+        let mobi_kfx = KfxContainer::deserialize(&fs::read(&mobi_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&mobi_kfx);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mtp_copy_uploads_lockscreen_thumbnail_and_sdr_xray_wordwise_sidecars() {
+        #[derive(Default)]
+        struct SidecarMtpState {
+            has_system_folder: bool,
+            next_handle: u64,
+            subfolders: HashMap<(u64, String), u64>,
+            files: HashMap<(u64, String), (u64, Vec<u8>)>,
+            puts: usize,
+        }
+
+        struct SidecarMtpSession {
+            state: Arc<Mutex<SidecarMtpState>>,
+        }
+
+        impl DeviceSession for SidecarMtpSession {
+            fn ensure_kindle_thing_folder(&mut self) -> Result<u64> {
+                Ok(42)
+            }
+            fn ensure_subfolder(&mut self, parent: u64, name: &str) -> Result<Option<u64>> {
+                let mut st = self.state.lock().unwrap();
+                if let Some(&h) = st.subfolders.get(&(parent, name.to_owned())) {
+                    return Ok(Some(h));
+                }
+                st.next_handle += 1;
+                let h = 1000 + st.next_handle;
+                st.subfolders.insert((parent, name.to_owned()), h);
+                Ok(Some(h))
+            }
+            fn ensure_system_thumbnails_folder(&mut self) -> Result<Option<u64>> {
+                let st = self.state.lock().unwrap();
+                if st.has_system_folder {
+                    Ok(Some(99))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn find_file(&mut self, folder: u64, filename: &str) -> Result<Option<u64>> {
+                Ok(self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .files
+                    .get(&(folder, filename.to_owned()))
+                    .map(|(h, _)| *h))
+            }
+            fn put_file(
+                &mut self,
+                folder: u64,
+                filename: &str,
+                source: &Path,
+                size: u64,
+                on_progress: &mut (dyn FnMut(u64, u64) + Send),
+            ) -> Result<u64> {
+                let mut st = self.state.lock().unwrap();
+                st.puts += 1;
+                st.next_handle += 1;
+                let h = 5000 + st.next_handle;
+                let data = fs::read(source)?;
+                on_progress(size, size.max(1));
+                st.files.insert((folder, filename.to_owned()), (h, data));
+                Ok(h)
+            }
+            fn get_file_size(&mut self, handle: u64) -> Result<u64> {
+                let st = self.state.lock().unwrap();
+                let (_, data) = st
+                    .files
+                    .values()
+                    .find(|(h, _)| *h == handle)
+                    .ok_or_else(|| anyhow::anyhow!("missing handle"))?;
+                Ok(data.len() as u64)
+            }
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = temp_dir("mtp-sidecars");
+        let kfx_path = root.join("book.kfx");
+        let payload = b"synthetic-kfx-main-book-payload";
+        fs::write(&kfx_path, payload).unwrap();
+
+        let sidecars_dir = root.join("sidecars");
+        fs::create_dir_all(&sidecars_dir).unwrap();
+        fs::write(
+            sidecars_dir.join("thumbnail_B09TEST123_EBOK_portrait.jpg"),
+            b"JPEG_THUMB",
+        )
+        .unwrap();
+        fs::write(
+            sidecars_dir.join("XRAY.entities.B09TEST123.asc"),
+            b"SQLITE_XRAY",
+        )
+        .unwrap();
+        fs::write(
+            sidecars_dir.join("LanguageLayer.en.B09TEST123.kll"),
+            b"SQLITE_WORDWISE",
+        )
+        .unwrap();
+        fs::write(sidecars_dir.join("ignored.tmp"), b"SHOULD_NOT_UPLOAD").unwrap();
+
+        let hash = "abcdef0123456789abcdef0123456789abcdef01";
+        let size = payload.len() as u64;
+
+        // 1. With system/thumbnails present: uploads main KFX + lockscreen thumb + .sdr X-Ray + Word Wise
+        let state = Arc::new(Mutex::new(SidecarMtpState {
+            has_system_folder: true,
+            ..Default::default()
+        }));
+        let mut dev = KindleDevice::with_session(
+            Box::new(SidecarMtpSession {
+                state: Arc::clone(&state),
+            }),
+            "Kindle Paperwhite",
+        );
+        let mut prog = Vec::new();
+        dev.copy(&kfx_path, hash, size, "Atlas Book", |_, _, p| prog.push(p))
+            .unwrap();
+        for w in prog.windows(2) {
+            assert!(w[1] >= w[0], "MTP sidecar progress moved backward: {w:?}");
+        }
+        assert!((prog.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-5);
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.puts, 4, "expected main book + 3 sidecars uploaded");
+            assert!(
+                st.files
+                    .contains_key(&(42, "Atlas Book-abcdef0123456789.kfx".into()))
+            );
+            assert!(
+                st.files
+                    .contains_key(&(99, "thumbnail_B09TEST123_EBOK_portrait.jpg".into()))
+            );
+            let sdr_handle = *st
+                .subfolders
+                .get(&(42, "Atlas Book-abcdef0123456789.sdr".into()))
+                .expect("missing .sdr subfolder");
+            assert!(
+                st.files
+                    .contains_key(&(sdr_handle, "XRAY.entities.B09TEST123.asc".into()))
+            );
+            assert!(
+                st.files
+                    .contains_key(&(sdr_handle, "LanguageLayer.en.B09TEST123.kll".into()))
+            );
+            assert!(!st.files.keys().any(|(_, n)| n == "ignored.tmp"));
+        }
+
+        // Repeat copy deduplicates both main book AND every sidecar
+        dev.copy(&kfx_path, hash, size, "Atlas Book", |_, _, _| {})
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().puts,
+            4,
+            "repeat MTP copy must deduplicate main KFX and all sidecars"
+        );
+
+        // 2. Without system/thumbnails folder: succeeds cleanly and still uploads main KFX + .sdr sidecars
+        let state_no_sys = Arc::new(Mutex::new(SidecarMtpState {
+            has_system_folder: false,
+            ..Default::default()
+        }));
+        let mut dev2 = KindleDevice::with_session(
+            Box::new(SidecarMtpSession {
+                state: Arc::clone(&state_no_sys),
+            }),
+            "Kindle Scribe",
+        );
+        dev2.copy(&kfx_path, hash, size, "Atlas Book", |_, _, _| {})
+            .unwrap();
+        assert_eq!(
+            state_no_sys.lock().unwrap().puts,
+            3,
+            "without system/ folder should upload main book + 2 .sdr sidecars cleanly"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn new_comic_settings_each_bust_conversion_cache() {
+        use crate::engine::kfx::KfxContainer;
+        use crate::settings::ComicPanelMode;
+        use std::collections::HashSet;
+
+        let root = temp_dir("comic-cache-bust");
+        let comic = root.join("comic");
+        copy_dir(&fixtures_dir().join("comic-pages"), &comic);
+        let out_dir = root.join("out");
+
+        let base = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: comic,
+            title: "Cache Bust Manga".into(),
+            author: "Tester".into(),
+            direction: "rtl".into(),
+            compress: true,
+            ..Default::default()
+        };
+
+        let first = convert(&base, &out_dir, |_, _, _| {}).unwrap();
+        assert!(!first.cached);
+        let repeat = convert(&base, &out_dir, |_, _, _| {}).unwrap();
+        assert!(repeat.cached);
+        assert_eq!(repeat.fingerprint, first.fingerprint);
+
+        let mut seen_fps = HashSet::new();
+        seen_fps.insert(first.fingerprint.clone());
+
+        type JobMutator = fn(&mut ConvertJob);
+        let variants: [(&str, JobMutator); 7] = [
+            ("panel_mode=GuidedView", |j| {
+                j.panel_mode = ComicPanelMode::GuidedView
+            }),
+            ("panel_mode=Off", |j| j.panel_mode = ComicPanelMode::Off),
+            ("facing_pages=true", |j| j.facing_pages = true),
+            ("webtoon_scroll=true", |j| j.webtoon_scroll = true),
+            ("hdv_tiles=true", |j| j.hdv_tiles = true),
+            ("thumbnails=true", |j| j.thumbnails = true),
+            ("auto_contrast=true", |j| j.auto_contrast = true),
+        ];
+
+        for (label, mutate) in variants {
+            let mut job = base.clone();
+            mutate(&mut job);
+            let res = convert(&job, &out_dir, |_, _, _| {}).unwrap();
+            assert!(
+                !res.cached,
+                "changing {label} failed to bust conversion cache!"
+            );
+            assert!(
+                seen_fps.insert(res.fingerprint.clone()),
+                "changing {label} produced duplicate fingerprint!"
+            );
+            let kfx = KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
+            assert_kfx_spec_invariants(&kfx);
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn converts_native_cbr_rar5_and_cb7_lzma2_and_misnamed_archives_to_validated_kfx() {
+        use crate::engine::{ion::IonValue, kfx::KfxContainer};
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::{Cursor, Write as _};
+
+        let root = temp_dir("native-cbr-cb7");
+        let make_page = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let img = RgbImage::from_pixel(600, 900, Rgb([r, g, b]));
+            let mut jpg = Vec::new();
+            img.write_to(&mut Cursor::new(&mut jpg), ImageFormat::Jpeg)
+                .unwrap();
+            jpg
+        };
+        let p1 = make_page(230, 190, 180);
+        let p2 = make_page(180, 220, 190);
+        let p3 = make_page(180, 195, 230);
+
+        // 1. Real solid RAR5 .cbr with ComicInfo.xml -> inspect_source + convert -> KFX
+        let cbr_path = root.join("vagabond-vol1.cbr");
+        {
+            let xml = br#"<?xml version="1.0"?>
+                <ComicInfo>
+                  <Writer>Takehiko Inoue</Writer>
+                  <Publisher>Kodansha</Publisher>
+                  <Manga>YesAndRightToLeft</Manga>
+                </ComicInfo>"#;
+            let mut b = rars::Builder::new(rars::ArchiveVersion::Rar50)
+                .compression_level(Some(3))
+                .solid(true);
+            b.add_bytes(b"ComicInfo.xml".to_vec(), xml.to_vec(), None, None)
+                .unwrap();
+            b.add_bytes(b"ch1/001.jpg".to_vec(), p1.clone(), None, None)
+                .unwrap();
+            b.add_bytes(b"ch1/002.jpg".to_vec(), p2.clone(), None, None)
+                .unwrap();
+            b.add_bytes(b"ch1/003.jpg".to_vec(), p3.clone(), None, None)
+                .unwrap();
+            b.write_to_path(&cbr_path, None).unwrap();
+        }
+
+        let cbr_info = inspect_source(&cbr_path, &root.join("insp-cbr")).unwrap();
+        assert_eq!(cbr_info.kind, "comic");
+        assert_eq!(cbr_info.author, "Takehiko Inoue");
+        assert_eq!(cbr_info.direction, "rtl");
+        assert_eq!(cbr_info.pages, 3);
+        assert!(Path::new(&cbr_info.cover).is_file());
+
+        let cbr_out = root.join("out-cbr");
+        let cbr_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: cbr_path.clone(),
+            title: cbr_info.title,
+            author: cbr_info.author,
+            direction: cbr_info.direction,
+            facing_pages: true,
+            thumbnails: true,
+            ..Default::default()
+        };
+        let mut cbr_prog = Vec::new();
+        let cbr_res = convert(&cbr_job, &cbr_out, |_, msg, p| {
+            cbr_prog.push((msg.to_owned(), p));
+        })
+        .unwrap();
+        assert_eq!(cbr_res.pages, 3);
+        assert!(
+            cbr_prog.iter().any(|(m, _)| m.contains("Unpacking")),
+            "expected unpacking progress for .cbr, got {cbr_prog:?}"
+        );
+        for w in cbr_prog.windows(2) {
+            assert!(w[1].1 >= w[0].1, ".cbr progress moved backward: {w:?}");
+        }
+        assert!((cbr_prog.last().unwrap().1 - 1.0).abs() < 1e-5);
+        // No leftover temp extract-* folder
+        assert!(
+            !fs::read_dir(&cbr_out)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("extract-"))
+        );
+        let cbr_kfx = KfxContainer::deserialize(&fs::read(&cbr_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&cbr_kfx);
+        let cats = cbr_kfx
+            .root_ion(490)
+            .unwrap()
+            .field(491)
+            .unwrap()
+            .as_list()
+            .unwrap();
+        let title_entries = cats
+            .iter()
+            .find(|c| c.field(495).and_then(IonValue::as_str) == Some("kindle_title_metadata"))
+            .unwrap()
+            .field(258)
+            .unwrap()
+            .as_list()
+            .unwrap();
+        assert!(title_entries.iter().any(|e| {
+            e.field(492).and_then(IonValue::as_str) == Some("publisher")
+                && e.field(307).and_then(IonValue::as_str) == Some("Kodansha")
+        }));
+
+        // 2. Real LZMA2 .cb7 with ComicInfo.xml -> inspect_source + convert -> KFX
+        let cb7_path = root.join("hellboy-issue1.cb7");
+        {
+            let xml = br#"<?xml version="1.0"?>
+                <ComicInfo>
+                  <Writer>Mike Mignola</Writer>
+                  <Publisher>Dark Horse</Publisher>
+                  <Manga>No</Manga>
+                </ComicInfo>"#;
+            let mut sz = sevenz_rust2::ArchiveWriter::create(&cb7_path).unwrap();
+            sz.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("ComicInfo.xml"),
+                Some(Cursor::new(&xml[..])),
+            )
+            .unwrap();
+            sz.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("001.jpg"),
+                Some(Cursor::new(&p1)),
+            )
+            .unwrap();
+            sz.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("002.jpg"),
+                Some(Cursor::new(&p2)),
+            )
+            .unwrap();
+            sz.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("003.jpg"),
+                Some(Cursor::new(&p3)),
+            )
+            .unwrap();
+            sz.finish().unwrap();
+        }
+
+        let cb7_info = inspect_source(&cb7_path, &root.join("insp-cb7")).unwrap();
+        assert_eq!(cb7_info.kind, "comic");
+        assert_eq!(cb7_info.author, "Mike Mignola");
+        assert_eq!(cb7_info.direction, "ltr");
+        assert_eq!(cb7_info.pages, 3);
+        assert!(Path::new(&cb7_info.cover).is_file());
+
+        let cb7_out = root.join("out-cb7");
+        let cb7_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: cb7_path,
+            title: cb7_info.title,
+            author: cb7_info.author,
+            direction: cb7_info.direction,
+            ..Default::default()
+        };
+        let mut cb7_prog = Vec::new();
+        let cb7_res = convert(&cb7_job, &cb7_out, |_, _, p| cb7_prog.push(p)).unwrap();
+        assert_eq!(cb7_res.pages, 3);
+        for w in cb7_prog.windows(2) {
+            assert!(w[1] >= w[0], ".cb7 progress moved backward: {w:?}");
+        }
+        assert!((cb7_prog.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-5);
+        assert!(
+            !fs::read_dir(&cb7_out)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("extract-"))
+        );
+        let cb7_kfx = KfxContainer::deserialize(&fs::read(&cb7_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&cb7_kfx);
+
+        // 3. Misnamed archives: RAR5 file renamed .cbz AND ZIP file renamed .cbr both convert cleanly
+        let rar_as_cbz = root.join("misnamed-rar.cbz");
+        fs::copy(&cbr_path, &rar_as_cbz).unwrap();
+        let mis1_info = inspect_source(&rar_as_cbz, &root.join("insp-mis1")).unwrap();
+        assert_eq!(mis1_info.pages, 3);
+        let mis1_res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: rar_as_cbz,
+                title: mis1_info.title,
+                author: mis1_info.author,
+                direction: mis1_info.direction,
+                ..Default::default()
+            },
+            &root.join("out-mis1"),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(mis1_res.pages, 3);
+        assert_kfx_spec_invariants(
+            &KfxContainer::deserialize(&fs::read(&mis1_res.output).unwrap()).unwrap(),
+        );
+
+        let zip_as_cbr = root.join("misnamed-zip.cbr");
+        {
+            let mut zw = zip::ZipWriter::new(fs::File::create(&zip_as_cbr).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("001.jpg", opts).unwrap();
+            zw.write_all(&p1).unwrap();
+            zw.start_file("002.jpg", opts).unwrap();
+            zw.write_all(&p2).unwrap();
+            zw.finish().unwrap();
+        }
+        let mis2_info = inspect_source(&zip_as_cbr, &root.join("insp-mis2")).unwrap();
+        assert_eq!(mis2_info.pages, 2);
+        let mis2_res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: zip_as_cbr,
+                title: mis2_info.title,
+                author: mis2_info.author,
+                direction: "ltr".into(),
+                ..Default::default()
+            },
+            &root.join("out-mis2"),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(mis2_res.pages, 2);
+        assert_kfx_spec_invariants(
+            &KfxContainer::deserialize(&fs::read(&mis2_res.output).unwrap()).unwrap(),
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn converts_fb2_docx_odt_markdown_html_rtf_txt_and_azw_to_full_featured_kfx_with_sidecars() {
+        use crate::engine::{images::encode_opaque_jpeg_rgb, ion::IonValue, kfx::KfxContainer};
+        use image::{Rgb, RgbImage};
+        use std::io::Write as _;
+
+        let root = temp_dir("all-doc-formats");
+        let jpg_bytes =
+            encode_opaque_jpeg_rgb(&RgbImage::from_pixel(300, 450, Rgb([45, 95, 165])), 85)
+                .unwrap();
+
+        let b64_encode = |data: &[u8]| -> String {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+            for chunk in data.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TBL[((n >> 18) & 63) as usize] as char);
+                out.push(TBL[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TBL[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TBL[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        let jpg_b64 = b64_encode(&jpg_bytes);
+
+        let rich_prose = "In the storm, Kaladin Stormblessed felt a profound melancholy yet remained tenacious. Later, Kaladin Stormblessed spoke with Dalinar Kholin about the ubiquitous threat. Even Kaladin Stormblessed saw Dalinar Kholin was magnanimous and sagacious across Roshar in ephemeral silence.";
+        let zip_opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        fn kfx_stories(kfx: &KfxContainer) -> Vec<&IonValue> {
+            kfx.entities
+                .iter()
+                .filter(|e| e.ftype == 259)
+                .filter_map(|e| match &e.payload {
+                    crate::engine::kfx::EntityPayload::Ion(v) => Some(v),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn kfx_styles(kfx: &KfxContainer) -> Vec<&IonValue> {
+            kfx.entities
+                .iter()
+                .filter(|e| e.ftype == 157)
+                .filter_map(|e| match &e.payload {
+                    crate::engine::kfx::EntityPayload::Ion(v) => Some(v),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn kfx_feat_names(kfx: &KfxContainer) -> Vec<&str> {
+            kfx.root_ion(585)
+                .unwrap()
+                .field(590)
+                .unwrap()
+                .as_list()
+                .unwrap()
+                .iter()
+                .filter_map(|f| f.field(492).and_then(IonValue::as_str))
+                .collect()
+        }
+
+        // 1. FictionBook 2.0 (.fb2 AND .fb2.zip) -> popup footnotes, cover, table, X-Ray, Word Wise
+        let fb2_xml = format!(
+            r##"<?xml version="1.0" encoding="UTF-8"?>
+            <FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+              <description>
+                <title-info>
+                  <author><first-name>Fyodor</first-name><last-name>Dostoevsky</last-name></author>
+                  <book-title>Storm Chronicle FB2</book-title>
+                  <lang>en</lang>
+                  <coverpage><image l:href="#cov.jpg"/></coverpage>
+                </title-info>
+                <publish-info>
+                  <publisher>FB2 Press</publisher>
+                  <isbn>9780765326355</isbn>
+                </publish-info>
+              </description>
+              <body>
+                <section>
+                  <title><p>Chapter One</p></title>
+                  <epigraph><p>An opening epigraph.</p></epigraph>
+                  <p>{rich_prose}<a l:href="#n1" type="note">[1]</a></p>
+                  <table><tr><th>Metric</th><th>Value</th></tr><tr><td>Wind</td><td>90 kt</td></tr></table>
+                </section>
+              </body>
+              <body name="notes">
+                <section id="n1"><p>Native FB2 popup footnote body.</p></section>
+              </body>
+              <binary id="cov.jpg" content-type="image/jpeg">{jpg_b64}</binary>
+            </FictionBook>"##
+        );
+        let fb2_path = root.join("chronicle.fb2");
+        fs::write(&fb2_path, fb2_xml.as_bytes()).unwrap();
+        let fb2_zip_path = root.join("chronicle.fb2.zip");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&fb2_zip_path).unwrap());
+            z.start_file("chronicle.fb2", zip_opts).unwrap();
+            z.write_all(fb2_xml.as_bytes()).unwrap();
+            z.finish().unwrap();
+        }
+        for (label, path) in [("fb2", &fb2_path), ("fb2zip", &fb2_zip_path)] {
+            let info = inspect_source(path, &root.join(format!("insp-{label}"))).unwrap();
+            assert_eq!(info.title, "Storm Chronicle FB2");
+            assert_eq!(info.author, "Fyodor Dostoevsky");
+            assert_eq!(info.isbn, "9780765326355");
+            assert!(Path::new(&info.cover).is_file());
+            let out = root.join(format!("out-{label}"));
+            let res = convert(
+                &ConvertJob {
+                    id: Uuid::new_v4().to_string(),
+                    source: path.clone(),
+                    title: info.title,
+                    author: info.author,
+                    asin: "B09FB2TEST".into(),
+                    ..Default::default()
+                },
+                &out,
+                |_, _, _| {},
+            )
+            .unwrap();
+            let kfx = KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
+            assert_kfx_spec_invariants(&kfx);
+            let stories = kfx_stories(&kfx);
+            assert!(
+                stories.iter().any(|s| ion_has_field_sym(s, 616, 617)),
+                "{label} missing popup noteref"
+            );
+            assert!(
+                stories.iter().any(|s| ion_has_field_sym(s, 615, 281)),
+                "{label} missing footnote target"
+            );
+            assert!(
+                stories.iter().any(|s| ion_has_field(s, 821)),
+                "{label} missing table metadata"
+            );
+            assert!(
+                out.join("sidecars/thumbnail_B09FB2TEST_EBOK_portrait.jpg")
+                    .is_file()
+            );
+            assert!(out.join("sidecars/XRAY.entities.B09FB2TEST.asc").is_file());
+            assert!(
+                out.join("sidecars/LanguageLayer.en.B09FB2TEST.kll")
+                    .is_file()
+            );
+        }
+
+        // 2. Microsoft Word (.docx) -> headings, lists, colspan table, image, popup footnote, sidecars
+        let docx_path = root.join("manuscript.docx");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&docx_path).unwrap());
+            z.start_file("docProps/core.xml", zip_opts).unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+                <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">
+                  <dc:title>DOCX Manuscript</dc:title>
+                  <dc:creator>Ada Vance</dc:creator>
+                </cp:coreProperties>"#,
+            )
+            .unwrap();
+            z.start_file("word/_rels/document.xml.rels", zip_opts)
+                .unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/cover.jpg"/>
+                </Relationships>"#,
+            )
+            .unwrap();
+            z.start_file("word/footnotes.xml", zip_opts).unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+                <w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:footnote w:id="1"><w:p><w:r><w:t>Word native popup footnote.</w:t></w:r></w:p></w:footnote>
+                </w:footnotes>"#,
+            )
+            .unwrap();
+            z.start_file("word/document.xml", zip_opts).unwrap();
+            let doc_xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                  <w:body>
+                    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter One</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>{rich_prose}</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>
+                    <w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>
+                    <w:tbl>
+                      <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Merged Header</w:t></w:r></w:p></w:tc></w:tr>
+                      <w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr>
+                    </w:tbl>
+                  </w:body>
+                </w:document>"#
+            );
+            z.write_all(doc_xml.as_bytes()).unwrap();
+            z.start_file("word/media/cover.jpg", zip_opts).unwrap();
+            z.write_all(&jpg_bytes).unwrap();
+            z.finish().unwrap();
+        }
+        let docx_info = inspect_source(&docx_path, &root.join("insp-docx")).unwrap();
+        assert_eq!(docx_info.title, "DOCX Manuscript");
+        assert_eq!(docx_info.author, "Ada Vance");
+        assert!(Path::new(&docx_info.cover).is_file());
+        let docx_out = root.join("out-docx");
+        let docx_res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: docx_path,
+                title: docx_info.title,
+                author: docx_info.author,
+                asin: "B09DOCXTST".into(),
+                ..Default::default()
+            },
+            &docx_out,
+            |_, _, _| {},
+        )
+        .unwrap();
+        let docx_kfx = KfxContainer::deserialize(&fs::read(&docx_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&docx_kfx);
+        assert!(
+            kfx_stories(&docx_kfx)
+                .iter()
+                .any(|s| ion_has_field_sym(s, 616, 617))
+        );
+        assert!(
+            kfx_stories(&docx_kfx)
+                .iter()
+                .any(|s| ion_has_field_sym(s, 615, 281))
+        );
+        assert!(
+            kfx_styles(&docx_kfx)
+                .iter()
+                .any(|s| s.field(148).and_then(IonValue::as_i64) == Some(2))
+        );
+        assert!(
+            docx_out
+                .join("sidecars/XRAY.entities.B09DOCXTST.asc")
+                .is_file()
+        );
+        assert!(
+            docx_out
+                .join("sidecars/LanguageLayer.en.B09DOCXTST.kll")
+                .is_file()
+        );
+
+        // 3. OpenDocument Text (.odt) -> popup footnote, colspan table, image
+        let odt_path = root.join("essay.odt");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&odt_path).unwrap());
+            z.start_file("meta.xml", zip_opts).unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+                <office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+                  <office:meta><dc:title>ODT Essay</dc:title><dc:creator>Linus Reader</dc:creator></office:meta>
+                </office:document-meta>"#,
+            )
+            .unwrap();
+            z.start_file("content.xml", zip_opts).unwrap();
+            let odt_xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink">
+                  <office:body><office:text>
+                    <text:h text:outline-level="1">Part One</text:h>
+                    <text:p>{rich_prose}<text:note text:id="ftn1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>ODT popup footnote.</text:p></text:note-body></text:note></text:p>
+                    <text:p><draw:frame><draw:image xlink:href="Pictures/fig.jpg"/></draw:frame></text:p>
+                    <table:table>
+                      <table:table-row><table:table-cell table:number-columns-spanned="2"><text:p>Span</text:p></table:table-cell></table:table-row>
+                      <table:table-row><table:table-cell><text:p>1</text:p></table:table-cell><table:table-cell><text:p>2</text:p></table:table-cell></table:table-row>
+                    </table:table>
+                  </office:text></office:body>
+                </office:document-content>"#
+            );
+            z.write_all(odt_xml.as_bytes()).unwrap();
+            z.start_file("Pictures/fig.jpg", zip_opts).unwrap();
+            z.write_all(&jpg_bytes).unwrap();
+            z.finish().unwrap();
+        }
+        let odt_info = inspect_source(&odt_path, &root.join("insp-odt")).unwrap();
+        assert_eq!(odt_info.title, "ODT Essay");
+        assert_eq!(odt_info.author, "Linus Reader");
+        let odt_res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: odt_path,
+                title: odt_info.title,
+                author: odt_info.author,
+                ..Default::default()
+            },
+            &root.join("out-odt"),
+            |_, _, _| {},
+        )
+        .unwrap();
+        let odt_kfx = KfxContainer::deserialize(&fs::read(&odt_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&odt_kfx);
+        assert!(
+            kfx_stories(&odt_kfx)
+                .iter()
+                .any(|s| ion_has_field_sym(s, 616, 617))
+        );
+        assert!(
+            kfx_styles(&odt_kfx)
+                .iter()
+                .any(|s| s.field(148).and_then(IonValue::as_i64) == Some(2))
+        );
+
+        // 4. Markdown (.md) -> YAML frontmatter, MathML $$...$$, GFM table, popup footnote, cover, sidecars
+        let md_dir = root.join("md-src");
+        fs::create_dir_all(&md_dir).unwrap();
+        fs::write(md_dir.join("cover.jpg"), &jpg_bytes).unwrap();
+        let md_path = md_dir.join("notes.md");
+        fs::write(
+            &md_path,
+            format!(
+                "---\ntitle: Markdown Physics\nauthor: Richard Guide\npublisher: MD Press\ncover: cover.jpg\n---\n\n# Chapter 1\n\n{rich_prose}[^1]\n\n$$E^2 = \\frac{{a}}{{b}}$$\n\n| Var | Meaning |\n| --- | --- |\n| E | Energy |\n\n[^1]: Native Markdown popup footnote.\n"
+            ),
+        )
+        .unwrap();
+        let md_info = inspect_source(&md_path, &root.join("insp-md")).unwrap();
+        assert_eq!(md_info.title, "Markdown Physics");
+        assert_eq!(md_info.author, "Richard Guide");
+        assert!(Path::new(&md_info.cover).is_file());
+        let md_out = root.join("out-md");
+        let md_res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: md_path,
+                title: md_info.title,
+                author: md_info.author,
+                asin: "B09MDTEST1".into(),
+                ..Default::default()
+            },
+            &md_out,
+            |_, _, _| {},
+        )
+        .unwrap();
+        let md_kfx = KfxContainer::deserialize(&fs::read(&md_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&md_kfx);
+        assert!(kfx_feat_names(&md_kfx).contains(&"yj_mathml"));
+        assert!(
+            kfx_stories(&md_kfx)
+                .iter()
+                .any(|s| ion_has_field_sym(s, 616, 617))
+        );
+        assert!(kfx_stories(&md_kfx).iter().any(|s| ion_has_field(s, 821)));
+        assert!(
+            md_out
+                .join("sidecars/thumbnail_B09MDTEST1_EBOK_portrait.jpg")
+                .is_file()
+        );
+        assert!(
+            md_out
+                .join("sidecars/XRAY.entities.B09MDTEST1.asc")
+                .is_file()
+        );
+        assert!(
+            md_out
+                .join("sidecars/LanguageLayer.en.B09MDTEST1.kll")
+                .is_file()
+        );
+
+        // 5. HTML (.html) -> inline SVG (KVG), MathML, Ruby, data-URI image, popup footnote
+        let html_path = root.join("article.html");
+        fs::write(
+            &html_path,
+            format!(
+                r##"<!DOCTYPE html>
+                <html lang="en" xmlns:epub="http://www.idpf.org/2007/ops">
+                <head><title>Rich Web Article</title><meta name="author" content="Web Author"/></head>
+                <body>
+                  <h1>Introduction</h1>
+                  <p>{rich_prose} <ruby><rb>漢字</rb><rt>かんじ</rt></ruby><a epub:type="noteref" href="#hfn1">1</a></p>
+                  <img src="data:image/jpeg;base64,{jpg_b64}" alt="Cover"/>
+                  <svg viewBox="0 0 100 50" width="100" height="50"><rect x="5" y="5" width="90" height="40" fill="#224488"/></svg>
+                  <math display="block"><mfrac><mi>x</mi><mi>y</mi></mfrac></math>
+                  <aside id="hfn1" epub:type="footnote"><p>HTML popup note.</p></aside>
+                </body></html>"##
+            ),
+        )
+        .unwrap();
+        let html_info = inspect_source(&html_path, &root.join("insp-html")).unwrap();
+        assert_eq!(html_info.title, "Rich Web Article");
+        assert_eq!(html_info.author, "Web Author");
+        let html_res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: html_path,
+                title: html_info.title,
+                author: html_info.author,
+                ..Default::default()
+            },
+            &root.join("out-html"),
+            |_, _, _| {},
+        )
+        .unwrap();
+        let html_kfx = KfxContainer::deserialize(&fs::read(&html_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&html_kfx);
+        assert!(kfx_feat_names(&html_kfx).contains(&"yj_ruby"));
+        assert!(kfx_feat_names(&html_kfx).contains(&"yj_mathml"));
+        assert!(
+            kfx_stories(&html_kfx)
+                .iter()
+                .any(|s| ion_has_field_sym(s, 159, 272))
+        );
+        assert!(
+            kfx_stories(&html_kfx)
+                .iter()
+                .any(|s| ion_has_field_sym(s, 616, 617))
+        );
+
+        // 6. RTF (.rtf) -> \info metadata, \scaps, \footnote popup, \pict\jpegblip image
+        let hex_jpg: String = jpg_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let rtf_path = root.join("draft.rtf");
+        fs::write(
+            &rtf_path,
+            format!(
+                r#"{{\rtf1\ansi\deff0{{\info{{\title RTF Novel}}{{\author Clara Quill}}}}\fs36\b Chapter 1\b0\fs24\par {rich_prose}{{\*\footnote RTF popup note.}}\par {{\scaps Small Caps Text}}\par {{\pict\jpegblip {hex_jpg}}}\par }}"#
+            ),
+        )
+        .unwrap();
+        let rtf_info = inspect_source(&rtf_path, &root.join("insp-rtf")).unwrap();
+        assert_eq!(rtf_info.title, "RTF Novel");
+        assert_eq!(rtf_info.author, "Clara Quill");
+        let rtf_res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: rtf_path,
+                title: rtf_info.title,
+                author: rtf_info.author,
+                ..Default::default()
+            },
+            &root.join("out-rtf"),
+            |_, _, _| {},
+        )
+        .unwrap();
+        let rtf_kfx = KfxContainer::deserialize(&fs::read(&rtf_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&rtf_kfx);
+        assert!(
+            kfx_stories(&rtf_kfx)
+                .iter()
+                .any(|s| ion_has_field_sym(s, 616, 617))
+        );
+        assert!(rtf_kfx.entities.iter().any(|e| e.ftype == 164));
+
+        // 7. Plain Text (.txt) -> Gutenberg header, chapter detection, drop caps, X-Ray + Word Wise
+        let txt_path = root.join("gutenberg.txt");
+        fs::write(
+            &txt_path,
+            format!(
+                "Title: Plain Text Odyssey\nAuthor: Homer Classic\nLanguage: English\n\n*** START OF THE PROJECT GUTENBERG EBOOK ***\n\nCHAPTER 1\n\n{rich_prose}\n\n***\n\nSecond scene paragraph.\n\nCHAPTER 2\n\nThe journey continued across the wide sea.\n\n*** END OF THE PROJECT GUTENBERG EBOOK ***\n"
+            ),
+        )
+        .unwrap();
+        let txt_info = inspect_source(&txt_path, &root.join("insp-txt")).unwrap();
+        assert_eq!(txt_info.title, "Plain Text Odyssey");
+        assert_eq!(txt_info.author, "Homer Classic");
+        let txt_out = root.join("out-txt");
+        let txt_res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: txt_path,
+                title: txt_info.title,
+                author: txt_info.author,
+                asin: "B09TXTTST1".into(),
+                ..Default::default()
+            },
+            &txt_out,
+            |_, _, _| {},
+        )
+        .unwrap();
+        let txt_kfx = KfxContainer::deserialize(&fs::read(&txt_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&txt_kfx);
+        assert!(kfx_styles(&txt_kfx).iter().any(|s| ion_has_field(s, 125)));
+        assert!(
+            txt_out
+                .join("sidecars/XRAY.entities.B09TXTTST1.asc")
+                .is_file()
+        );
+        assert!(
+            txt_out
+                .join("sidecars/LanguageLayer.en.B09TXTTST1.kll")
+                .is_file()
+        );
+
+        // 8. AZW/MOBI sidecar parity -> book.kfx + X-Ray + Word Wise + Lockscreen Cover
+        let azw_path = root.join("voyage.azw");
+        {
+            let html = format!(
+                "<html><body><h1>Chapter 1</h1><p>{rich_prose}</p><img recindex=\"00001\"/></body></html>"
+            );
+            let mut compressed = Vec::new();
+            for chunk in html.as_bytes().chunks(8) {
+                compressed.push(chunk.len() as u8);
+                compressed.extend_from_slice(chunk);
+            }
+            let mut exth_body = Vec::new();
+            let mut push_exth = |rtype: u32, val: &[u8]| {
+                exth_body.extend_from_slice(&rtype.to_be_bytes());
+                exth_body.extend_from_slice(&((8 + val.len()) as u32).to_be_bytes());
+                exth_body.extend_from_slice(val);
+            };
+            push_exth(100, b"Jules Verne");
+            push_exth(201, &0u32.to_be_bytes());
+            push_exth(503, b"AZW Sidecar Test");
+            let mut exth = Vec::new();
+            exth.extend_from_slice(b"EXTH");
+            exth.extend_from_slice(&((12 + exth_body.len()) as u32).to_be_bytes());
+            exth.extend_from_slice(&3u32.to_be_bytes());
+            exth.extend_from_slice(&exth_body);
+            let mut rec0 = vec![0u8; 16 + 232];
+            rec0[0..2].copy_from_slice(&2u16.to_be_bytes());
+            rec0[4..8].copy_from_slice(&(html.len() as u32).to_be_bytes());
+            rec0[8..10].copy_from_slice(&1u16.to_be_bytes());
+            rec0[10..12].copy_from_slice(&4096u16.to_be_bytes());
+            rec0[16..20].copy_from_slice(b"MOBI");
+            rec0[20..24].copy_from_slice(&232u32.to_be_bytes());
+            rec0[28..32].copy_from_slice(&65001u32.to_be_bytes());
+            rec0[108..112].copy_from_slice(&2u32.to_be_bytes());
+            rec0[128..132].copy_from_slice(&0x40u32.to_be_bytes());
+            rec0.extend_from_slice(&exth);
+            let records: [&[u8]; 3] = [&rec0, &compressed, &jpg_bytes];
+            let mut pdb = vec![0u8; 78 + records.len() * 8];
+            pdb[0..8].copy_from_slice(b"AZWTest\0");
+            pdb[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+            let mut off = pdb.len() as u32;
+            for (i, rec) in records.iter().enumerate() {
+                let b = 78 + i * 8;
+                pdb[b..b + 4].copy_from_slice(&off.to_be_bytes());
+                off += rec.len() as u32;
+            }
+            for rec in records {
+                pdb.extend_from_slice(rec);
+            }
+            fs::write(&azw_path, &pdb).unwrap();
+        }
+        let azw_out = root.join("out-azw");
+        let azw_res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: azw_path,
+                title: "AZW Sidecar Test".into(),
+                author: "Jules Verne".into(),
+                asin: "B09AZWTST1".into(),
+                ..Default::default()
+            },
+            &azw_out,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert!(azw_res.output.ends_with("book.kfx"));
+        assert_kfx_spec_invariants(
+            &KfxContainer::deserialize(&fs::read(&azw_res.output).unwrap()).unwrap(),
+        );
+        assert!(
+            azw_out
+                .join("sidecars/thumbnail_B09AZWTST1_EBOK_portrait.jpg")
+                .is_file()
+        );
+        assert!(
+            azw_out
+                .join("sidecars/XRAY.entities.B09AZWTST1.asc")
+                .is_file()
+        );
+        assert!(
+            azw_out
+                .join("sidecars/LanguageLayer.en.B09AZWTST1.kll")
+                .is_file()
+        );
+
+        // 8. LaTeX (.tex), Org-mode (.org), AsciiDoc (.adoc) -> MathML, popup footnotes, tables, auto-covers, X-Ray, Word Wise
+        let tex_path = root.join("relativity.tex");
+        fs::write(
+            &tex_path,
+            format!(
+                "\\documentclass{{book}}\n\\title{{Relativity Notes}}\n\\author{{Albert Einstein}}\n\\begin{{document}}\n\\chapter{{Spacetime}}\n{rich_prose} Energy satisfies $E = mc^2$\\footnote{{Mass-energy equivalence.}}.\n\\begin{{equation}}\n\\frac{{dx}}{{dt}} = v\n\\end{{equation}}\n\\begin{{tabular}}{{ll}}\nTerm & Value \\\\\nSpeed & c \\\\\n\\end{{tabular}}\n\\end{{document}}\n"
+            ),
+        )
+        .unwrap();
+        let org_path = root.join("handbook.org");
+        fs::write(
+            &org_path,
+            format!(
+                "#+TITLE: Systems Notes\n#+AUTHOR: Ada Lovelace\n#+SERIES: Engineering\n#+VOLUME: 2\n\n* Architecture\n{rich_prose} *Important* idea[fn:o1] with $\\alpha + \\beta$.\n\n| Layer | Role |\n|-------+------|\n| Core  | KFX  |\n\n[fn:o1] Org mode popup footnote.\n"
+            ),
+        )
+        .unwrap();
+        let adoc_path = root.join("compilers.adoc");
+        fs::write(
+            &adoc_path,
+            format!(
+                "= Compiler Craft\nGrace Hopper\n:series: Systems Craft\n:volume: 1\n\n== Scanners\n\n{rich_prose} Uses *finite* automatafootnote:[Deterministic transitions.] and stem:[\\frac{{1}}{{n}}].\n\nNOTE: Keep parsers streaming.\n\n|===\n| Stage | Output\n| Lexer | Tokens\n|===\n"
+            ),
+        )
+        .unwrap();
+
+        for (label, path, expected_title, asin_code) in [
+            ("tex", tex_path, "Relativity Notes", "B09TEXTST1"),
+            ("org", org_path, "Systems Notes", "B09ORGTST1"),
+            ("adoc", adoc_path, "Compiler Craft", "B09ADOCTST"),
+        ] {
+            let info = inspect_source(&path, &root.join(format!("insp-{label}"))).unwrap();
+            assert_eq!(info.title, expected_title, "{label} title");
+            assert!(
+                !info.cover.is_empty(),
+                "{label} should auto-generate preview cover"
+            );
+            let out_dir = root.join(format!("out-{label}"));
+            let res = convert(
+                &ConvertJob {
+                    id: Uuid::new_v4().to_string(),
+                    source: path,
+                    title: info.title,
+                    author: info.author,
+                    series: info.series,
+                    series_index: info.series_index,
+                    asin: asin_code.into(),
+                    auto_generate_covers: true,
+                    ..Default::default()
+                },
+                &out_dir,
+                |_, _, _| {},
+            )
+            .unwrap();
+            let kfx = KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
+            assert_kfx_spec_invariants(&kfx);
+            assert!(
+                kfx_stories(&kfx)
+                    .iter()
+                    .any(|s| ion_has_field_sym(s, 616, 617)),
+                "{label} must emit popup footnote trigger"
+            );
+            assert!(
+                kfx_stories(&kfx).iter().any(|s| ion_has_field(s, 821)),
+                "{label} must emit KVG MathML"
+            );
+            assert!(
+                kfx_feat_names(&kfx).contains(&"yj_table"),
+                "{label} must declare yj_table"
+            );
+            assert!(
+                out_dir
+                    .join(format!("sidecars/thumbnail_{asin_code}_EBOK_portrait.jpg"))
+                    .is_file(),
+                "{label} must emit auto-generated lockscreen cover thumbnail"
+            );
+            assert!(
+                out_dir
+                    .join(format!("sidecars/XRAY.entities.{asin_code}.asc"))
+                    .is_file(),
+                "{label} must emit X-Ray sidecar"
+            );
+            assert!(
+                out_dir
+                    .join(format!("sidecars/LanguageLayer.en.{asin_code}.kll"))
+                    .is_file(),
+                "{label} must emit Word Wise sidecar"
+            );
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn converts_pdf_reflow_with_flate_stream_outlines_and_embedded_cover() {
+        use crate::engine::kfx::KfxContainer;
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write as _;
+
+        let root = temp_dir("pdf-reflow");
+        let pdf_path = root.join("paper.pdf");
+
+        let cover_img = image::RgbImage::from_pixel(120, 180, image::Rgb([35, 85, 145]));
+        let cover_jpg = crate::engine::images::encode_opaque_jpeg_rgb(&cover_img, 85).unwrap();
+
+        let stream_text = b"BT /F1 12 Tf 72 720 Td (Kaladin Stormblessed walked across Roshar in melancholy yet remained tenacious.) Tj 0 -30 Td (Later, Kaladin Stormblessed met Dalinar Kholin about the ubiquitous storm and ephemeral silence.) Tj 0 -30 Td (Even Kaladin Stormblessed knew Dalinar Kholin was magnanimous and sagacious.) Tj ET";
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(stream_text).unwrap();
+        let flate_stream = encoder.finish().unwrap();
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        pdf.extend_from_slice(
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >> endobj\n",
+        );
+        pdf.extend_from_slice(
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >> endobj\n",
+        );
+        pdf.extend_from_slice(
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >> endobj\n",
+        );
+        pdf.extend_from_slice(
+            format!(
+                "4 0 obj << /Filter /FlateDecode /Length {} >> stream\n",
+                flate_stream.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&flate_stream);
+        pdf.extend_from_slice(b"\nendstream endobj\n");
+        pdf.extend_from_slice(
+            format!(
+                "5 0 obj << /Type /XObject /Subtype /Image /Width 120 /Height 180 /Filter /DCTDecode /Length {} >> stream\n",
+                cover_jpg.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&cover_jpg);
+        pdf.extend_from_slice(b"\nendstream endobj\n");
+        pdf.extend_from_slice(
+            b"6 0 obj << /Title (Stormlight Paper) /Author (Brandon Sanderson) >> endobj\n",
+        );
+        pdf.extend_from_slice(b"8 0 obj << /Type /Outlines /First 9 0 R >> endobj\n");
+        pdf.extend_from_slice(b"9 0 obj << /Title (Chapter One) /Dest [3 0 R /Fit] >> endobj\n");
+        pdf.extend_from_slice(b"trailer << /Root 1 0 R /Info 6 0 R >>\n%%EOF\n");
+        fs::write(&pdf_path, &pdf).unwrap();
+
+        // Inspect should extract embedded JPEG cover from Page 1
+        let info = inspect_source(&pdf_path, &root.join("insp")).unwrap();
+        assert_eq!(info.title, "Stormlight Paper");
+        assert!(!info.cover.is_empty());
+        assert!(Path::new(&info.cover).is_file());
+
+        // Reflow mode should compile /FlateDecode text into Enhanced-Typesetting Reflowable KFX + sidecars
+        let reflow_out = root.join("out-reflow");
+        let res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: pdf_path.clone(),
+                title: info.title.clone(),
+                author: info.author.clone(),
+                asin: "B09PDFRFL1".into(),
+                pdf_reflow: true,
+                auto_generate_covers: true,
+                ..Default::default()
+            },
+            &reflow_out,
+            |_, _, _| {},
+        )
+        .unwrap();
+        let kfx = KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&kfx);
+        assert!(
+            reflow_out
+                .join("sidecars/XRAY.entities.B09PDFRFL1.asc")
+                .is_file()
+        );
+        assert!(
+            reflow_out
+                .join("sidecars/LanguageLayer.en.B09PDFRFL1.kll")
+                .is_file()
+        );
+
+        // Print Replica mode (pdf_reflow: false) should ALSO emit lockscreen cover thumbnail sidecar
+        let pr_out = root.join("out-pr");
+        let pr_res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: pdf_path,
+                title: info.title,
+                author: info.author,
+                asin: "B09PDFPR01".into(),
+                pdf_reflow: false,
+                auto_generate_covers: true,
+                ..Default::default()
+            },
+            &pr_out,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert!(Path::new(&pr_res.output).is_file());
+        assert!(
+            pr_out
+                .join("sidecars/thumbnail_B09PDFPR01_EBOK_portrait.jpg")
+                .is_file()
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn emits_series_metadata_custom_cover_and_exports_kfx_sidecar_bundle() {
+        use crate::engine::{ion::IonValue, kfx::KfxContainer};
+        let root = temp_dir("series-export");
+        let md_path = root.join("way_of_kings.md");
+        fs::write(
+            &md_path,
+            "# Prelude\n\nIn the storm, Kaladin Stormblessed felt melancholy yet remained tenacious. Later, Kaladin Stormblessed spoke with Dalinar Kholin about the ubiquitous storm and ephemeral silence. Even Kaladin Stormblessed saw Dalinar Kholin was magnanimous and sagacious across Roshar.\n",
+        )
+        .unwrap();
+
+        let custom_cov_path = root.join("my_cover.jpg");
+        let cov_img = image::RgbImage::from_pixel(300, 450, image::Rgb([180, 45, 55]));
+        fs::write(
+            &custom_cov_path,
+            crate::engine::images::encode_opaque_jpeg_rgb(&cov_img, 85).unwrap(),
+        )
+        .unwrap();
+
+        let book_out = root.join("out-book");
+        let res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: md_path,
+                title: "The Way of Kings".into(),
+                author: "Brandon Sanderson".into(),
+                series: "The Stormlight Archive".into(),
+                series_index: "1".into(),
+                asin: "B09SERIEST".into(),
+                custom_cover: Some(custom_cov_path.clone()),
+                auto_generate_covers: true,
+                ..Default::default()
+            },
+            &book_out,
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        let kfx = KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&kfx);
+
+        // Verify series_name & series_position in $490 book_metadata
+        let meta = kfx.root_ion(490).expect("$490 metadata must exist");
+        let mut found_series = None;
+        let mut found_pos = None;
+        if let Some(cats) = meta.field(491).and_then(IonValue::as_list) {
+            for cat in cats {
+                if let Some(entries) = cat.field(258).and_then(IonValue::as_list) {
+                    for entry in entries {
+                        let k = entry.field(492).and_then(IonValue::as_str);
+                        let v = entry.field(307).and_then(IonValue::as_str);
+                        if k == Some("series_name") {
+                            found_series = v.map(str::to_owned);
+                        } else if k == Some("series_position") {
+                            found_pos = v.map(str::to_owned);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(found_series.as_deref(), Some("The Stormlight Archive"));
+        assert_eq!(found_pos.as_deref(), Some("1"));
+
+        // Verify export_book_bundle exports KFX + .sdr (X-Ray + Word Wise) + lockscreen thumbnail
+        let export_dir = root.join("exported");
+        let exported =
+            export_book_bundle(Path::new(&res.output), &export_dir, "The Way of Kings").unwrap();
+        assert!(exported.is_file());
+        assert!(
+            export_dir
+                .join("The Way of Kings.sdr/XRAY.entities.B09SERIEST.asc")
+                .is_file()
+        );
+        assert!(
+            export_dir
+                .join("The Way of Kings.sdr/LanguageLayer.en.B09SERIEST.kll")
+                .is_file()
+        );
+        assert!(
+            export_dir
+                .join("thumbnail_B09SERIEST_EBOK_portrait.jpg")
+                .is_file()
+        );
+
+        // Verify Series metadata on Comic KFX too
+        let comic_dir = root.join("sample-comic");
+        fs::create_dir_all(&comic_dir).unwrap();
+        let page_img = image::RgbImage::from_pixel(400, 600, image::Rgb([240, 240, 240]));
+        fs::write(
+            comic_dir.join("001.jpg"),
+            crate::engine::images::encode_opaque_jpeg_rgb(&page_img, 85).unwrap(),
+        )
+        .unwrap();
+        let comic_out = root.join("out-comic");
+        let comic_res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: comic_dir,
+                title: "Akira Vol. 1".into(),
+                author: "Katsuhiro Otomo".into(),
+                series: "Akira".into(),
+                series_index: "1".into(),
+                direction: "rtl".into(),
+                custom_cover: Some(custom_cov_path),
+                ..Default::default()
+            },
+            &comic_out,
+            |_, _, _| {},
+        )
+        .unwrap();
+        let comic_kfx = KfxContainer::deserialize(&fs::read(&comic_res.output).unwrap()).unwrap();
+        let comic_meta = comic_kfx.root_ion(490).unwrap();
+        let mut comic_series = None;
+        if let Some(cats) = comic_meta.field(491).and_then(IonValue::as_list) {
+            for cat in cats {
+                if let Some(entries) = cat.field(258).and_then(IonValue::as_list) {
+                    for entry in entries {
+                        if entry.field(492).and_then(IonValue::as_str) == Some("series_name") {
+                            comic_series = entry
+                                .field(307)
+                                .and_then(IonValue::as_str)
+                                .map(str::to_owned);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(comic_series.as_deref(), Some("Akira"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn device_manager_lists_deletes_installs_fonts_and_extracts_clippings() {
+        #[derive(Default)]
+        struct MgrState {
+            next_handle: u64,
+            // folder_handle -> Vec<(handle, name, size, is_dir)>
+            folders: HashMap<u64, Vec<(u64, String, u64, bool)>>,
+            root_folders: HashMap<String, u64>,
+            deleted: Vec<u64>,
+            clippings_bytes: Option<Vec<u8>>,
+        }
+        struct MgrSession(Arc<Mutex<MgrState>>);
+        impl DeviceSession for MgrSession {
+            fn ensure_kindle_thing_folder(&mut self) -> Result<u64> {
+                Ok(10)
+            }
+            fn ensure_root_folder(&mut self, name: &str) -> Result<Option<u64>> {
+                let mut st = self.0.lock().unwrap();
+                if let Some(&h) = st.root_folders.get(name) {
+                    return Ok(Some(h));
+                }
+                st.next_handle += 1;
+                let h = st.next_handle;
+                st.root_folders.insert(name.to_owned(), h);
+                st.folders.entry(h).or_default();
+                Ok(Some(h))
+            }
+            fn storage_info(&mut self) -> Result<Option<device::KindleStorageSummary>> {
+                Ok(Some(device::KindleStorageSummary {
+                    free_bytes: 12_000_000_000,
+                    total_bytes: 16_000_000_000,
+                }))
+            }
+            fn list_folder_entries(
+                &mut self,
+                folder: u64,
+            ) -> Result<Vec<(u64, String, u64, bool)>> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .folders
+                    .get(&folder)
+                    .cloned()
+                    .unwrap_or_default())
+            }
+            fn delete_object(&mut self, handle: u64) -> Result<()> {
+                let mut st = self.0.lock().unwrap();
+                st.deleted.push(handle);
+                for list in st.folders.values_mut() {
+                    list.retain(|(h, _, _, _)| *h != handle);
+                }
+                Ok(())
+            }
+            fn download_documents_file(&mut self, filename: &str) -> Result<Option<Vec<u8>>> {
+                if filename == "My Clippings.txt" {
+                    Ok(self.0.lock().unwrap().clippings_bytes.clone())
+                } else {
+                    Ok(None)
+                }
+            }
+            fn find_file(&mut self, folder: u64, filename: &str) -> Result<Option<u64>> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .folders
+                    .get(&folder)
+                    .and_then(|entries| {
+                        entries
+                            .iter()
+                            .find(|(_, n, _, _)| n == filename)
+                            .map(|(h, _, _, _)| *h)
+                    }))
+            }
+            fn put_file(
+                &mut self,
+                folder: u64,
+                filename: &str,
+                _source: &Path,
+                size: u64,
+                _on_progress: &mut (dyn FnMut(u64, u64) + Send),
+            ) -> Result<u64> {
+                let mut st = self.0.lock().unwrap();
+                st.next_handle += 1;
+                let h = st.next_handle;
+                st.folders
+                    .entry(folder)
+                    .or_default()
+                    .push((h, filename.to_owned(), size, false));
+                Ok(h)
+            }
+            fn get_file_size(&mut self, _handle: u64) -> Result<u64> {
+                Ok(0)
+            }
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = temp_dir("dev-mgr");
+        let state = Arc::new(Mutex::new(MgrState {
+            next_handle: 100,
+            folders: HashMap::from([
+                (
+                    10,
+                    vec![
+                        (20, "Dune-abc.kfx".into(), 2_500_000, false),
+                        (21, "Dune-abc.sdr".into(), 0, true),
+                        (22, "Akira-def.kfx".into(), 50_000_000, false),
+                    ],
+                ),
+                (21, vec![(30, "XRAY.entities.B001.asc".into(), 4096, false)]),
+            ]),
+            root_folders: HashMap::new(),
+            deleted: Vec::new(),
+            clippings_bytes: Some(
+                b"Dune (Frank Herbert)\r\n- Your Highlight on page 12 | location 180-185 | Added on Friday, May 1, 2026 9:00:00 AM\r\n\r\nFear is the mind-killer.\r\n==========\r\n"
+                    .to_vec(),
+            ),
+        }));
+
+        let mut dev =
+            KindleDevice::with_session(Box::new(MgrSession(state.clone())), "Mock Kindle");
+
+        // 1. Storage + List
+        let storage = dev.refresh_storage().unwrap().unwrap();
+        assert_eq!(storage.free_bytes, 12_000_000_000);
+        let books = dev.list_books().unwrap();
+        assert_eq!(books.len(), 2);
+
+        // 2. Delete book + verify matching .sdr folder AND its child X-Ray file were deleted
+        dev.delete_book("Dune-abc.kfx").unwrap();
+        let books_after = dev.list_books().unwrap();
+        assert_eq!(books_after.len(), 1);
+        assert_eq!(books_after[0].filename, "Akira-def.kfx");
+        let deleted = state.lock().unwrap().deleted.clone();
+        assert!(deleted.contains(&20) && deleted.contains(&21) && deleted.contains(&30));
+
+        // 3. Install fonts: valid TTF + valid OTF accepted, corrupt file rejected, duplicate skipped
+        let ttf = root.join("Bookerly.ttf");
+        let otf = root.join("Literata.otf");
+        let bad = root.join("Fake.ttf");
+        fs::write(&ttf, b"\x00\x01\x00\x00dummyttf").unwrap();
+        fs::write(&otf, b"OTTOdummyotf").unwrap();
+        fs::write(&bad, b"NOTAFONT").unwrap();
+        let installed = dev.install_fonts(&[ttf.clone(), otf, bad]).unwrap();
+        assert_eq!(installed, 2);
+        let reinstalled = dev.install_fonts(&[ttf]).unwrap();
+        assert_eq!(reinstalled, 0);
+
+        // 4. Read My Clippings.txt & export Markdown + JSON
+        let raw_clip = dev.read_clippings_text().unwrap().unwrap();
+        let parsed = clippings::parse_clippings(&raw_clip);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "Dune");
+        let md = clippings::export_clippings_markdown(&parsed);
+        assert!(md.contains("Fear is the mind-killer."));
+        let json = clippings::export_clippings_json(&parsed).unwrap();
+        assert!(json.contains("Frank Herbert"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn typography_presets_and_custom_css_compile_into_kfx_and_bust_cache() {
+        use super::kfx::{EntityPayload, KfxContainer};
+        let root = temp_dir("typography-kfx");
+        let md_path = root.join("chapter.md");
+        fs::write(
+            &md_path,
+            "# Chapter One\n\n\
+             Once upon a time in Arrakis, Paul Atreides walked across the endless golden desert.\n\n\
+             The sand stretched beyond the horizon with remarkable stillness.\n\n\
+             > Fear is the mind-killer.\n\n\
+             Use `cargo test --locked` to check every invariant:\n\n\
+             ```rust\nfn main() { println!(\"hello\"); }\n```\n",
+        )
+        .unwrap();
+
+        let out_dir = root.join("out");
+        let job_id = Uuid::new_v4().to_string();
+
+        // 1. Novel preset: line-height 1.5, text-indent 1.2em, auto drop-caps on chapter opener
+        let novel_job = ConvertJob {
+            id: job_id.clone(),
+            source: md_path.clone(),
+            title: "Typography Novel".into(),
+            author: "Frank Herbert".into(),
+            direction: "ltr".into(),
+            typography: typography::TypographyConfig::from_preset(typography::ReadingPreset::Novel),
+            ..Default::default()
+        };
+        let res_novel = convert(&novel_job, &out_dir, |_, _, _| {}).unwrap();
+        assert!(!res_novel.cached);
+        let kfx_novel = KfxContainer::deserialize(&fs::read(&res_novel.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&kfx_novel);
+
+        let mut has_lh_150 = false;
+        let mut has_indent_120 = false;
+        let mut has_dropcap = false;
+        for ent in &kfx_novel.entities {
+            if ent.ftype == 157
+                && let EntityPayload::Ion(val) = &ent.payload
+            {
+                if let Some(lh) = val.field(42).and_then(|m| m.field(307))
+                    && format!("{lh:?}").contains("15")
+                {
+                    has_lh_150 = true;
+                }
+                if let Some(ind) = val.field(36).and_then(|m| m.field(307))
+                    && format!("{ind:?}").contains("12")
+                {
+                    has_indent_120 = true;
+                }
+                if val.field(125).is_some() && val.field(126).is_some() {
+                    has_dropcap = true;
+                }
+            }
+        }
+        assert!(
+            has_lh_150,
+            "Novel preset must emit line-height 1.5 into KFX $157"
+        );
+        assert!(
+            has_indent_120,
+            "Novel preset must emit text-indent 1.2em into KFX $157"
+        );
+        assert!(
+            has_dropcap,
+            "Novel preset must emit auto drop caps ($125/$126) on chapter opener"
+        );
+
+        // 2. Identical typography hits the cache
+        let res_novel_cached = convert(&novel_job, &out_dir, |_, _, _| {}).unwrap();
+        assert!(res_novel_cached.cached);
+
+        // 3. Accessible preset + custom CSS busts the cache and emits letter-spacing ($32) & 1.75x lh
+        let mut acc_typo =
+            typography::TypographyConfig::from_preset(typography::ReadingPreset::Accessible);
+        acc_typo.custom_css = "blockquote { font-style: italic; }".into();
+        let acc_job = ConvertJob {
+            typography: acc_typo,
+            ..novel_job
+        };
+        let res_acc = convert(&acc_job, &out_dir, |_, _, _| {}).unwrap();
+        assert!(
+            !res_acc.cached,
+            "Changing typography config must bust the KFX cache"
+        );
+        let kfx_acc = KfxContainer::deserialize(&fs::read(&res_acc.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&kfx_acc);
+        let has_letter_spacing = kfx_acc.entities.iter().any(|e| {
+            e.ftype == 157 && matches!(&e.payload, EntityPayload::Ion(v) if v.field(32).is_some())
+        });
+        assert!(
+            has_letter_spacing,
+            "Accessible preset must emit letter-spacing ($32) into KFX $157"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn calibre_folder_and_sibling_sidecar_flow_into_kfx_and_lockscreen_cover() {
+        use super::kfx::KfxContainer;
+        let root = temp_dir("calibre-e2e");
+        let lib_root = root.join("Calibre Library");
+        let book_dir = lib_root.join("Brandon Sanderson").join("Mistborn (42)");
+        fs::create_dir_all(&book_dir).unwrap();
+        fs::write(lib_root.join("metadata.db"), b"SQLite format 3\0").unwrap();
+
+        let md_file = book_dir.join("Mistborn.md");
+        fs::write(
+            &md_file,
+            "# Prologue\n\n\
+             Ash fell from the sky over Luthadel as Kelsier watched the mists swirl around Kelsier.\n\n\
+             Vin stepped out into the evening air beside Kelsier and gazed toward the Keep.\n",
+        )
+        .unwrap();
+
+        let cov_img = image::RgbImage::from_pixel(300, 450, image::Rgb([40, 60, 120]));
+        let cov_bytes = crate::engine::images::encode_opaque_jpeg_rgb(&cov_img, 88).unwrap();
+        fs::write(book_dir.join("cover.jpg"), &cov_bytes).unwrap();
+
+        fs::write(
+            book_dir.join("metadata.opf"),
+            r##"<?xml version='1.0' encoding='utf-8'?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uuid_id" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>The Final Empire</dc:title>
+    <dc:creator opf:role="aut">Brandon Sanderson</dc:creator>
+    <dc:identifier opf:scheme="ISBN">9780765311788</dc:identifier>
+    <dc:identifier opf:scheme="AMAZON">B002GYI9C4</dc:identifier>
+    <dc:subject>Fantasy</dc:subject>
+    <dc:subject>Epic</dc:subject>
+    <meta name="calibre:series" content="Mistborn"/>
+    <meta name="calibre:series_index" content="1"/>
+    <meta name="calibre:rating" content="10"/>
+  </metadata>
+</package>"##,
+        )
+        .unwrap();
+
+        assert!(calibre::is_calibre_library_root(&lib_root));
+        assert!(calibre::is_calibre_book_folder(&book_dir));
+
+        let scanned = calibre::scan_calibre_library(&lib_root, |_, _| {}).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].title, "The Final Empire");
+        assert_eq!(scanned[0].rating, Some(5));
+        assert_eq!(
+            calibre::search_calibre_books(&scanned, "mistborn sanderson").len(),
+            1
+        );
+
+        // 1. Inspecting the Calibre book folder directly yields rich OPF metadata + cover.jpg
+        let folder_inspect = inspect_source(&book_dir, &root.join("insp-folder")).unwrap();
+        assert_eq!(folder_inspect.kind, "book");
+        assert_eq!(folder_inspect.title, "The Final Empire");
+        assert_eq!(folder_inspect.author, "Brandon Sanderson");
+        assert_eq!(folder_inspect.series, "Mistborn");
+        assert_eq!(folder_inspect.series_index, "1");
+        assert_eq!(folder_inspect.isbn, "9780765311788");
+        assert_eq!(folder_inspect.asin, "B002GYI9C4");
+        assert!(folder_inspect.custom_cover.is_some());
+
+        // 2. Inspecting the single .md file inside the Calibre folder enriches from sibling OPF
+        let file_inspect = inspect_source(&md_file, &root.join("insp-file")).unwrap();
+        assert_eq!(file_inspect.author, "Brandon Sanderson");
+        assert_eq!(file_inspect.series, "Mistborn");
+        assert_eq!(file_inspect.asin, "B002GYI9C4");
+        assert!(file_inspect.custom_cover.is_some());
+
+        // 3. Converting the Calibre book folder directly produces valid KFX + lockscreen cover sidecar
+        let conv_dir = root.join("out-calibre");
+        let res = convert(
+            &ConvertJob {
+                id: Uuid::new_v4().to_string(),
+                source: book_dir,
+                title: folder_inspect.title,
+                author: folder_inspect.author,
+                series: folder_inspect.series,
+                series_index: folder_inspect.series_index,
+                isbn: folder_inspect.isbn,
+                asin: folder_inspect.asin,
+                custom_cover: folder_inspect.custom_cover,
+                direction: "ltr".into(),
+                ..Default::default()
+            },
+            &conv_dir,
+            |_, _, _| {},
+        )
+        .unwrap();
+        let kfx = KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&kfx);
+        assert!(
+            conv_dir
+                .join("sidecars/thumbnail_B002GYI9C4_EBOK_portrait.jpg")
+                .is_file()
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn usb_mass_storage_kindle_session_copy_list_delete_fonts_and_clippings() {
+        let root = temp_dir("ums-kindle");
+        let vol = root.join("Kindle");
+        fs::create_dir_all(vol.join("documents")).unwrap();
+        fs::create_dir_all(vol.join("system/thumbnails")).unwrap();
+        fs::write(
+            vol.join("system/version.txt"),
+            "Kindle 5.19.2 (467076 040)\n",
+        )
+        .unwrap();
+        fs::write(
+            vol.join("documents/My Clippings.txt"),
+            "Dune (Frank Herbert)\r\n- Your Highlight on page 12 | location 180-185 | Added on Friday, May 1, 2026 9:00:00 AM\r\n\r\nThe spice must flow.\r\n==========\r\n",
+        )
+        .unwrap();
+
+        assert!(device::is_kindle_volume_dir(&vol));
+        assert!(!device::is_kindle_volume_dir(&root));
+
+        let session = device::UsbMassStorageSession::open(vol.clone()).unwrap();
+        let mut dev = KindleDevice::with_session(Box::new(session), "Kindle");
+
+        // Prepare a converted book + sidecars to copy onto the volume
+        let local_book_dir = root.join("local-book");
+        fs::create_dir_all(local_book_dir.join("sidecars")).unwrap();
+        let kfx_src = local_book_dir.join("book.kfx");
+        let kfx_payload = b"CONTfake-kfx-payload-for-mass-storage-test";
+        fs::write(&kfx_src, kfx_payload).unwrap();
+        fs::write(
+            local_book_dir.join("sidecars/thumbnail_B00TESTUMS_EBOK_portrait.jpg"),
+            b"\xff\xd8\xff\xe0dummyjpg",
+        )
+        .unwrap();
+        fs::write(
+            local_book_dir.join("sidecars/XRAY.entities.B00TESTUMS.asc"),
+            b"SQLite format 3\0",
+        )
+        .unwrap();
+
+        let receipt = dev
+            .copy(
+                &kfx_src,
+                "abcdef1234567890abcdef",
+                kfx_payload.len() as u64,
+                "Paperwhite Test",
+                |_, _, _| {},
+            )
+            .unwrap();
+        assert_eq!(receipt.bytes, kfx_payload.len() as u64);
+
+        let copied_kfx = vol.join("documents/Kindle Thing/Paperwhite Test-abcdef1234567890.kfx");
+        let copied_sdr = vol
+            .join("documents/Kindle Thing/Paperwhite Test-abcdef1234567890.sdr/XRAY.entities.B00TESTUMS.asc");
+        let copied_thumb = vol.join("system/thumbnails/thumbnail_B00TESTUMS_EBOK_portrait.jpg");
+        assert!(copied_kfx.is_file());
+        assert!(copied_sdr.is_file());
+        assert!(copied_thumb.is_file());
+
+        // List books
+        let listed = dev.list_books().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].filename, "Paperwhite Test-abcdef1234567890.kfx");
+        assert_eq!(listed[0].size, kfx_payload.len() as u64);
+
+        // Install fonts
+        let ttf = root.join("Literata.ttf");
+        let invalid = root.join("Bad.ttf");
+        fs::write(&ttf, b"\x00\x01\x00\x00dummyttf").unwrap();
+        fs::write(&invalid, b"NOPE").unwrap();
+        assert_eq!(dev.install_fonts(&[ttf, invalid]).unwrap(), 1);
+        assert!(vol.join("fonts/Literata.ttf").is_file());
+
+        // Read clippings
+        let clip_text = dev.read_clippings_text().unwrap().unwrap();
+        assert!(clip_text.contains("The spice must flow."));
+
+        // Delete book removes both .kfx and .sdr folder
+        dev.delete_book("Paperwhite Test-abcdef1234567890.kfx")
+            .unwrap();
+        assert!(!copied_kfx.exists());
+        assert!(!copied_sdr.exists());
+        assert!(dev.list_books().unwrap().is_empty());
+
         let _ = fs::remove_dir_all(root);
     }
 }

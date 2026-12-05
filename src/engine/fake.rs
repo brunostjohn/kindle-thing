@@ -5,7 +5,7 @@ use crate::{
         images::{is_comic_source, save_cover_thumbnail_from_bytes},
     },
     model::{Book, Status},
-    settings::SpreadMode,
+    settings::{ComicPanelMode, SpreadMode},
 };
 use async_channel::Sender;
 use image::{DynamicImage, Rgb, RgbImage};
@@ -111,12 +111,19 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
         fake_meta_key(
             "Bakemonogatari Vol. 1",
             "Nisio Isin",
+            "B01N25I983",
             "ltr",
             true,
             SpreadMode::Keep,
             true,
             true,
             true,
+            ComicPanelMode::VirtualPanels,
+            true,
+            false,
+            true,
+            true,
+            false,
         ),
     );
 
@@ -130,12 +137,19 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
         fake_meta_key(
             "Project Hail Mary",
             "Andy Weir",
+            "B08FHBV4ZX",
             "ltr",
             true,
             SpreadMode::Keep,
             true,
             true,
             true,
+            ComicPanelMode::VirtualPanels,
+            true,
+            false,
+            true,
+            true,
+            false,
         ),
     );
 
@@ -146,16 +160,29 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             kind: "comic".into(),
             title: "Akira Vol. 1".into(),
             author: "Katsuhiro Otomo".into(),
+            series: "Akira".into(),
+            series_index: "1".into(),
+            isbn: "9781935429005".into(),
+            asin: String::new(),
             direction: "rtl".into(),
             compress: true,
+            panel_mode: None,
             pages: 364,
             source_bytes: 192_937_984,
             output_bytes: 0,
             output: None,
             cover: c0,
+            custom_cover: None,
             status: Status::Queued,
             progress: 0.0,
             message: "Ready when you are".into(),
+            lookup_pending: false,
+            author_edited: false,
+            series_edited: false,
+            isbn_edited: false,
+            asin_edited: false,
+            isbn_pending_lookup: false,
+            manual_lookup: false,
         },
         Book {
             id: Uuid::new_v4().to_string(),
@@ -163,16 +190,29 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             kind: "book".into(),
             title: "Dune".into(),
             author: "Frank Herbert".into(),
+            series: "Dune Chronicles".into(),
+            series_index: "1".into(),
+            isbn: "9780441172719".into(),
+            asin: "B00B7NPRY8".into(),
             direction: "ltr".into(),
             compress: true,
+            panel_mode: None,
             pages: 0,
             source_bytes: 4_404_019,
             output_bytes: 0,
             output: None,
             cover: c1,
+            custom_cover: None,
             status: Status::Queued,
             progress: 0.0,
             message: "Ready when you are".into(),
+            lookup_pending: false,
+            author_edited: false,
+            series_edited: false,
+            isbn_edited: false,
+            asin_edited: false,
+            isbn_pending_lookup: false,
+            manual_lookup: false,
         },
         Book {
             id: ready_id,
@@ -180,16 +220,29 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             kind: "book".into(),
             title: "Bakemonogatari Vol. 1".into(),
             author: "Nisio Isin".into(),
+            series: "Monogatari".into(),
+            series_index: "1".into(),
+            isbn: "9781942993889".into(),
+            asin: "B01N25I983".into(),
             direction: "ltr".into(),
             compress: true,
+            panel_mode: None,
             pages: 0,
             source_bytes: 2_306_867,
             output_bytes: 1_887_436,
             output: Some(ready_out),
             cover: c2,
+            custom_cover: None,
             status: Status::Ready,
             progress: 1.0,
             message: "Converted and ready. Plug in your Kindle to copy.".into(),
+            lookup_pending: false,
+            author_edited: false,
+            series_edited: false,
+            isbn_edited: false,
+            asin_edited: false,
+            isbn_pending_lookup: false,
+            manual_lookup: false,
         },
         Book {
             id: Uuid::new_v4().to_string(),
@@ -197,18 +250,31 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             kind: "book".into(),
             title: "DRM Sample Book".into(),
             author: "Test Publisher".into(),
+            series: String::new(),
+            series_index: String::new(),
+            isbn: String::new(),
+            asin: String::new(),
             direction: "ltr".into(),
             compress: true,
+            panel_mode: None,
             pages: 0,
             source_bytes: 1_450_000,
             output_bytes: 0,
             output: None,
             cover: c3,
+            custom_cover: None,
             status: Status::Failed,
             progress: 0.0,
             message:
                 "DRM-protected books are not supported. (Rename without \"DRM\" to test retry.)"
                     .into(),
+            lookup_pending: false,
+            author_edited: false,
+            series_edited: false,
+            isbn_edited: false,
+            asin_edited: false,
+            isbn_pending_lookup: false,
+            manual_lookup: false,
         },
         Book {
             id: done_id,
@@ -216,16 +282,29 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             kind: "book".into(),
             title: "Project Hail Mary".into(),
             author: "Andy Weir".into(),
+            series: String::new(),
+            series_index: String::new(),
+            isbn: "9780593135204".into(),
+            asin: "B08FHBV4ZX".into(),
             direction: "ltr".into(),
             compress: true,
+            panel_mode: None,
             pages: 0,
             source_bytes: 2_936_012,
             output_bytes: 2_333_955,
             output: Some(done_out),
             cover: c4,
+            custom_cover: None,
             status: Status::Complete,
             progress: 1.0,
             message: "Copied to Kindle".into(),
+            lookup_pending: false,
+            author_edited: false,
+            series_edited: false,
+            isbn_edited: false,
+            asin_edited: false,
+            isbn_pending_lookup: false,
+            manual_lookup: false,
         },
     ]
 }
@@ -266,20 +345,60 @@ pub fn create_extra_sample_source(root: &Path, seq: usize) -> PathBuf {
     path
 }
 
+fn fake_lookup_ids(
+    title: &str,
+    existing_isbn: &str,
+    existing_asin: &str,
+) -> (Option<String>, Option<String>) {
+    let lower = title.to_ascii_lowercase();
+    let (sample_isbn, sample_asin) = if lower.contains("three-body") {
+        (Some("9780765382030"), Some("B00IQO403K"))
+    } else if lower.contains("piranesi") {
+        (Some("9781635575637"), Some("B084697B2T"))
+    } else if lower.contains("chainsaw man") {
+        (Some("9781974709939"), Some("B08K8X4X52"))
+    } else if lower.contains("saga") {
+        (Some("9781607066019"), Some("B015XE4620"))
+    } else if lower.contains("dune") {
+        (Some("9780441172719"), Some("B00B7NPRY8"))
+    } else {
+        (Some("9780143127741"), None)
+    };
+    let isbn = if existing_isbn.trim().is_empty() {
+        sample_isbn.map(str::to_owned)
+    } else {
+        None
+    };
+    let asin = if existing_asin.trim().is_empty() {
+        sample_asin.map(str::to_owned)
+    } else {
+        None
+    };
+    (isbn, asin)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fake_meta_key(
     title: &str,
     author: &str,
+    asin: &str,
     direction: &str,
     compress: bool,
     spread_mode: SpreadMode,
     crop_margins: bool,
     slice_webtoons: bool,
     rainbow_eraser: bool,
+    panel_mode: ComicPanelMode,
+    facing_pages: bool,
+    webtoon_scroll: bool,
+    hdv_tiles: bool,
+    thumbnails: bool,
+    auto_contrast: bool,
 ) -> String {
     format!(
-        "{title}\n{author}\n{direction}\n{compress}\n{}\n{crop_margins}\n{slice_webtoons}\n{rainbow_eraser}",
-        spread_mode.as_str()
+        "{title}\n{author}\n{asin}\n{direction}\n{compress}\n{}\n{crop_margins}\n{slice_webtoons}\n{rainbow_eraser}\n{}\n{facing_pages}\n{webtoon_scroll}\n{hdv_tiles}\n{thumbnails}\n{auto_contrast}",
+        spread_mode.as_str(),
+        panel_mode.as_str()
     )
 }
 
@@ -328,6 +447,8 @@ fn sleep_or_shutdown(
                                 "Your Kindle".into()
                             },
                             released: false,
+                            free_bytes: (*connected).then_some(11_400_000_000),
+                            total_bytes: (*connected).then_some(14_500_000_000),
                         },
                     );
                 }
@@ -344,6 +465,19 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
     let mut cover_seq = 1usize;
     let mut backlog: VecDeque<Request> = VecDeque::new();
 
+    let mut fake_device_books = vec![
+        crate::engine::device::RemoteBookEntry {
+            handle: 101,
+            filename: "Project Hail Mary-9a8b7c6d.kfx".into(),
+            size: 2_333_955,
+        },
+        crate::engine::device::RemoteBookEntry {
+            handle: 102,
+            filename: "Akira Vol. 1-4f3e2d1c.kfx".into(),
+            size: 72_351_744,
+        },
+    ];
+
     emit(&events, Event::Hello);
     emit(
         &events,
@@ -352,6 +486,8 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
             connected,
             name: FAKE_DEVICE_NAME.into(),
             released: false,
+            free_bytes: None,
+            total_bytes: None,
         },
     );
 
@@ -382,6 +518,8 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             "Your Kindle".into()
                         },
                         released: false,
+                        free_bytes: connected.then_some(11_400_000_000),
+                        total_bytes: connected.then_some(14_500_000_000),
                     },
                 );
             }
@@ -395,6 +533,8 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             connected: false,
                             name: "Your Kindle".into(),
                             released: false,
+                            free_bytes: None,
+                            total_bytes: None,
                         },
                     );
                     emit(
@@ -415,6 +555,8 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                         connected: true,
                         name: FAKE_DEVICE_NAME.into(),
                         released: false,
+                        free_bytes: Some(11_400_000_000),
+                        total_bytes: Some(14_500_000_000),
                     },
                 );
             }
@@ -432,6 +574,8 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             "Your Kindle".into()
                         },
                         released: true,
+                        free_bytes: None,
+                        total_bytes: None,
                     },
                 );
             }
@@ -494,13 +638,352 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                         } else {
                             "Sample Author".into()
                         },
+                        series: String::new(),
+                        series_index: String::new(),
+                        isbn: String::new(),
+                        asin: String::new(),
                         direction: direction.into(),
                         pages: if is_comic { 196 } else { 0 },
                         source_bytes: if is_comic { 128_450_560 } else { 3_460_300 },
                         cover,
+                        custom_cover: None,
                     }
                 };
-                emit(&events, Event::Inspected { id, info });
+                let should_lookup =
+                    !info.title.trim().is_empty() && (info.isbn.is_empty() || info.asin.is_empty());
+                let lookup_id = id.clone();
+                let lookup_title = info.title.clone();
+                let lookup_isbn = info.isbn.clone();
+                let lookup_asin = info.asin.clone();
+                emit(
+                    &events,
+                    Event::Inspected {
+                        id,
+                        info,
+                        lookup_started: should_lookup,
+                    },
+                );
+                if should_lookup {
+                    let events_bg = events.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(320));
+                        let (isbn, asin) =
+                            fake_lookup_ids(&lookup_title, &lookup_isbn, &lookup_asin);
+                        emit(
+                            &events_bg,
+                            Event::MetadataLookedUp {
+                                id: lookup_id,
+                                isbn,
+                                asin,
+                                author: None,
+                            },
+                        );
+                    });
+                }
+            }
+            Request::LookupMetadata {
+                id,
+                title,
+                isbn,
+                asin,
+                ..
+            } => {
+                let events_bg = events.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(320));
+                    let (found_isbn, found_asin) = fake_lookup_ids(&title, &isbn, &asin);
+                    emit(
+                        &events_bg,
+                        Event::MetadataLookedUp {
+                            id,
+                            isbn: found_isbn,
+                            asin: found_asin,
+                            author: None,
+                        },
+                    );
+                });
+            }
+            Request::FetchOpenLibraryCover { id, .. } => {
+                let folder = root.join("books").join(&id);
+                let _ = fs::create_dir_all(&folder);
+                let dest = folder.join("fetched-cover.jpg");
+                if let Some(p) = generate_fake_cover(&dest, cover_seq) {
+                    cover_seq += 1;
+                    emit(&events, Event::CoverFetched { id, cover_path: p });
+                }
+            }
+            Request::ExportBook {
+                output,
+                dest_dir,
+                title,
+                ..
+            } => match crate::engine::books::export_book_bundle(&output, &dest_dir, &title) {
+                Ok(exported_path) => emit(&events, Event::ExportFinished { exported_path }),
+                Err(err) => emit(
+                    &events,
+                    Event::Error {
+                        id: None,
+                        message: err.to_string(),
+                    },
+                ),
+            },
+            Request::ImportWebArticle { url } => {
+                let path = create_extra_sample_source(&root, cover_seq);
+                cover_seq += 1;
+                emit(
+                    &events,
+                    Event::StagedSourceReady {
+                        path,
+                        notice: format!("Imported sample web article from {url}"),
+                    },
+                );
+            }
+            Request::MergeBooks { title, paths, .. } => {
+                let path = create_extra_sample_source(&root, cover_seq);
+                cover_seq += 1;
+                emit(
+                    &events,
+                    Event::StagedSourceReady {
+                        path,
+                        notice: format!("Merged {} items into \"{title}\"", paths.len()),
+                    },
+                );
+            }
+            Request::PreviewComicPage {
+                book_id,
+                source,
+                request,
+            } => {
+                let folder = root.join("books").join(&book_id);
+                let _ = fs::create_dir_all(&folder);
+                let preview_path = folder.join(format!(
+                    "preview-{}.jpg",
+                    &Uuid::new_v4().simple().to_string()[..8]
+                ));
+                if !is_fake_source(&root, &source)
+                    && let Ok(out) =
+                        crate::engine::preview::render_comic_page_preview(&source, &request)
+                    && fs::write(&preview_path, &out.preview_jpeg).is_ok()
+                {
+                    emit(
+                        &events,
+                        Event::ComicPreviewReady {
+                            book_id,
+                            page_index: out.page_index,
+                            total_pages: out.total_pages,
+                            width: out.width,
+                            height: out.height,
+                            panel_count: out.panel_count,
+                            cropped: out.cropped,
+                            preview_path,
+                        },
+                    );
+                } else if let Some(p) = generate_fake_cover(&preview_path, request.page_index) {
+                    emit(
+                        &events,
+                        Event::ComicPreviewReady {
+                            book_id,
+                            page_index: request.page_index,
+                            total_pages: 24,
+                            width: 1200,
+                            height: 1800,
+                            panel_count: if request.panel_mode == ComicPanelMode::Off {
+                                0
+                            } else {
+                                4
+                            },
+                            cropped: request.apply_filters && request.crop_margins,
+                            preview_path: p,
+                        },
+                    );
+                }
+            }
+            Request::ListDeviceBooks => {
+                if !detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                connected = true;
+                emit(
+                    &events,
+                    Event::Device {
+                        detected: true,
+                        connected: true,
+                        name: FAKE_DEVICE_NAME.into(),
+                        released: false,
+                        free_bytes: Some(11_400_000_000),
+                        total_bytes: Some(14_500_000_000),
+                    },
+                );
+                emit(
+                    &events,
+                    Event::DeviceBooksListed {
+                        books: fake_device_books.clone(),
+                        free_bytes: Some(11_400_000_000),
+                        total_bytes: Some(14_500_000_000),
+                    },
+                );
+            }
+            Request::DeleteDeviceBook { filename } => {
+                fake_device_books.retain(|b| b.filename != filename);
+                emit(
+                    &events,
+                    Event::DeviceBooksListed {
+                        books: fake_device_books.clone(),
+                        free_bytes: Some(11_470_000_000),
+                        total_bytes: Some(14_500_000_000),
+                    },
+                );
+                emit(
+                    &events,
+                    Event::DeviceActionDone {
+                        message: format!("Removed \"{filename}\" from Kindle (Fake)."),
+                    },
+                );
+            }
+            Request::InstallDeviceFonts { paths } => {
+                emit(
+                    &events,
+                    Event::DeviceActionDone {
+                        message: format!(
+                            "Installed {} font{} into Kindle (Fake) fonts/.",
+                            paths.len(),
+                            if paths.len() == 1 { "" } else { "s" }
+                        ),
+                    },
+                );
+            }
+            Request::ExtractDeviceClippings { dest_dir } => {
+                let _ = fs::create_dir_all(&dest_dir);
+                let _ = fs::write(
+                    dest_dir.join("kindle-clippings.md"),
+                    "# Kindle Highlights & Notes\n\n## Dune — Frank Herbert\n\n> Fear is the mind-killer.\n",
+                );
+                let _ = fs::write(dest_dir.join("kindle-clippings.json"), "[]");
+                emit(
+                    &events,
+                    Event::ClippingsExported {
+                        count: 1,
+                        book_count: 1,
+                        dest_dir,
+                    },
+                );
+            }
+            Request::ScanCalibreLibrary { root: lib_root } => {
+                let books = if super::calibre::is_calibre_library_root(&lib_root)
+                    && let Ok(real_books) =
+                        super::calibre::scan_calibre_library(&lib_root, |_, _| {})
+                    && !real_books.is_empty()
+                {
+                    real_books
+                } else {
+                    let sources_dir = root.join("fake-calibre");
+                    let _ = fs::create_dir_all(&sources_dir);
+                    let covers_dir = root.join("fake-covers");
+                    let _ = fs::create_dir_all(&covers_dir);
+                    let mk = |idx: usize,
+                              title: &str,
+                              author: &str,
+                              series: Option<&str>,
+                              si: Option<&str>,
+                              isbn: Option<&str>,
+                              asin: Option<&str>,
+                              tags: &[&str],
+                              rating: Option<u8>,
+                              fmt: &str| {
+                        let book_dir = sources_dir.join(format!("book-{idx}"));
+                        let _ = fs::create_dir_all(&book_dir);
+                        let file = book_dir.join(format!("{title}.{fmt}"));
+                        if !file.exists() {
+                            let _ = fs::write(&file, format!("fake-calibre:{title}"));
+                        }
+                        let cov = generate_fake_cover(
+                            &covers_dir.join(format!("calibre-{idx}.png")),
+                            idx + 2,
+                        );
+                        super::calibre::CalibreBookEntry {
+                            book_dir,
+                            primary_file: file.clone(),
+                            primary_format: fmt.into(),
+                            available_formats: vec![(fmt.into(), file)],
+                            title: title.into(),
+                            authors: vec![author.into()],
+                            series: series.map(str::to_owned),
+                            series_index: si.map(str::to_owned),
+                            isbn: isbn.map(str::to_owned),
+                            asin: asin.map(str::to_owned),
+                            tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+                            rating,
+                            publisher: Some("Fake Press".into()),
+                            description: None,
+                            language: Some("en".into()),
+                            cover_path: cov,
+                        }
+                    };
+                    vec![
+                        mk(
+                            1,
+                            "Dune Messiah",
+                            "Frank Herbert",
+                            Some("Dune Chronicles"),
+                            Some("2"),
+                            Some("9780593098233"),
+                            Some("B0011UGNDG"),
+                            &["Science Fiction", "Classic"],
+                            Some(5),
+                            "epub",
+                        ),
+                        mk(
+                            2,
+                            "Children of Dune",
+                            "Frank Herbert",
+                            Some("Dune Chronicles"),
+                            Some("3"),
+                            Some("9780593098240"),
+                            Some("B0011UGNE0"),
+                            &["Science Fiction"],
+                            Some(4),
+                            "epub",
+                        ),
+                        mk(
+                            3,
+                            "Piranesi",
+                            "Susanna Clarke",
+                            None,
+                            None,
+                            Some("9781635575637"),
+                            Some("B08466489D"),
+                            &["Fantasy", "Mystery"],
+                            Some(5),
+                            "epub",
+                        ),
+                        mk(
+                            4,
+                            "Designing Data-Intensive Applications",
+                            "Martin Kleppmann",
+                            None,
+                            None,
+                            Some("9781449373320"),
+                            Some("B06XPJML5D"),
+                            &["Technical", "Distributed Systems"],
+                            Some(5),
+                            "epub",
+                        ),
+                    ]
+                };
+                emit(
+                    &events,
+                    Event::CalibreLibraryScanned {
+                        root: lib_root,
+                        books,
+                    },
+                );
             }
             Request::Run { job, copy } => {
                 let id = job.id.clone();
@@ -522,15 +1005,26 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                 let _ = fs::create_dir_all(&folder);
                 let output = folder.join("book.kfx");
                 let meta_path = folder.join(".fake-meta");
-                let meta_key = fake_meta_key(
-                    &job.title,
-                    &job.author,
-                    &job.direction,
-                    job.compress,
-                    job.spread_mode,
-                    job.crop_margins,
-                    job.slice_webtoons,
-                    job.rainbow_eraser,
+                let meta_key = format!(
+                    "{}|{}",
+                    fake_meta_key(
+                        &job.title,
+                        &job.author,
+                        &job.asin,
+                        &job.direction,
+                        job.compress,
+                        job.spread_mode,
+                        job.crop_margins,
+                        job.slice_webtoons,
+                        job.rainbow_eraser,
+                        job.panel_mode,
+                        job.facing_pages,
+                        job.webtoon_scroll,
+                        job.hdv_tiles,
+                        job.thumbnails,
+                        job.auto_contrast,
+                    ),
+                    job.typography.fingerprint()
                 );
                 let cached = output.is_file()
                     && fs::read_to_string(&meta_path)
@@ -695,6 +1189,8 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             connected: true,
                             name: FAKE_DEVICE_NAME.into(),
                             released: false,
+                            free_bytes: Some(11_400_000_000),
+                            total_bytes: Some(14_500_000_000),
                         },
                     );
                 }
