@@ -8,9 +8,9 @@ on:
         type: string
         default: build
       cache_prefix:
-        description: Prefix for Rust cargo cache keys
+        description: Shared prefix for Rust cargo cache keys
         type: string
-        default: ci
+        default: rust
       retention_days:
         description: Artifact retention in days
         type: number
@@ -106,7 +106,15 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ inputs.cache_prefix }}-${{ matrix.os }}-${{ matrix.arch }}
+          shared-key: ${{ inputs.cache_prefix }}-${{ matrix.os }}-${{ matrix.arch }}
+          cache-on-failure: true
+
+      - name: Cache appimagetool
+        if: matrix.os == 'linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/appimagetool
+          key: appimagetool-${{ matrix.arch }}-v1
 
       - name: Run test suite
         if: matrix.run_tests
@@ -352,7 +360,7 @@ jobs:
 
           desktop-file-validate "$appdir/com.kindlething.KindleThing.desktop"
 
-          tool_cache="$PWD/target/tools"
+          tool_cache="$HOME/.cache/appimagetool"
           mkdir -p "$tool_cache"
           appimagetool_bin="$tool_cache/appimagetool-${appimage_arch}.AppImage"
           if [[ ! -x "$appimagetool_bin" ]]; then

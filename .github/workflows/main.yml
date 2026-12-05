@@ -13,12 +13,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  lint:
+    name: Lint & Format
+    uses: ./.github/workflows/lint.yml
+
   build:
     name: Build & Test
     uses: ./.github/workflows/build.yml
     with:
       artifact_prefix: main
-      cache_prefix: main
+      cache_prefix: rust
       retention_days: 30
 
   bundle:

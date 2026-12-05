@@ -12,82 +12,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust-lint:
-    name: Rust Format & Clippy
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_TERM_COLOR: always
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Linux system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libfontconfig1-dev \
-            libfreetype-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libxcb1-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxcb-render0-dev \
-            libx11-dev \
-            libwayland-dev \
-            libvulkan-dev
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy (default)
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Run Clippy (fake-ui)
-        run: cargo clippy --locked --all-targets --features fake-ui -- -D warnings
-
-  landing-lint:
-    name: Landing Format, Lint & Typecheck
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: landing
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 12
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Check formatting and lints (Biome)
-        run: pnpm check
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Build landing site
-        run: pnpm build
+  lint:
+    name: Lint & Format
+    uses: ./.github/workflows/lint.yml
 
   build:
     name: Build & Test
     uses: ./.github/workflows/build.yml
     with:
       artifact_prefix: pr-${{ github.event.pull_request.number }}
-      cache_prefix: pr
+      cache_prefix: rust
       retention_days: 7
 
   summary:
