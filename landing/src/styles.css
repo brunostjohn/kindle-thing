@@ -870,7 +870,7 @@ code {
 .peek__details {
   padding: 15px 16px 16px;
   display: grid;
-  grid-template-columns: 108px minmax(0, 1fr);
+  grid-template-columns: 124px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
