@@ -59,6 +59,11 @@ all = { level = "warn", priority = -1 }
 debug = 0
 incremental = true
 
+# Optimize framework/layout/image crates (gpui, taffy, gpui-kit, image, resvg) in dev builds
+# so `cargo run --features fake-ui` runs at full 120fps while local edits recompile incrementally.
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release]
 codegen-units = 1
 debug = false

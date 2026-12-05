@@ -177,7 +177,7 @@ impl KindleThing {
                 if status_changed {
                     self.invalidate_book_caches();
                 }
-                self.sync_book_window(false, cx);
+                self.sync_book_window_for(Some(&id), false, cx);
             }
             Event::Converted {
                 id,

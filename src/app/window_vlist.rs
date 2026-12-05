@@ -31,6 +31,7 @@ impl StickyScrollHandle {
 
 type RenderItemsFn =
     Box<dyn for<'a> Fn(Range<usize>, &'a mut Window, &'a mut App) -> Vec<AnyElement>>;
+type RenderBlockFn = Box<dyn for<'a> Fn(usize, &'a mut Window, &'a mut App) -> AnyElement>;
 
 struct StickyFade {
     color: Hsla,
@@ -38,9 +39,18 @@ struct StickyFade {
     inset_x: Pixels,
 }
 
-/// Full-window vertical virtualizer with dynamic `before`/`after` sections, a CSS-style
-/// `position: sticky` header bar (scoped to the virtualized list section), and exact
-/// auto-measured row heights (zero hardcoded pixel guesses and zero clipped corners).
+struct BeforeBlocks {
+    layout_key: u64,
+    count: usize,
+    gap: Pixels,
+    margin_bottom: Pixels,
+    render: RenderBlockFn,
+}
+
+/// Full-window vertical virtualizer with lazy viewport-culled `before` blocks, a CSS-style
+/// `position: sticky` header bar (scoped to the virtualized list section), and cached
+/// auto-measured row & block heights (zero hardcoded pixel guesses and zero per-frame
+/// redundant measurement).
 ///
 /// The scroll surface fills the entire pane (including horizontal margins outside `max_width`)
 /// so trackpad/wheel scrolling works anywhere in the window, while `before`, `sticky`,
@@ -54,6 +64,7 @@ pub struct StickyVirtualPage {
     pad_top: Pixels,
     pad_bottom: Pixels,
     before: Option<AnyElement>,
+    before_blocks: Option<BeforeBlocks>,
     sticky: Option<AnyElement>,
     sticky_fade: Option<StickyFade>,
     after: Option<AnyElement>,
@@ -96,6 +107,7 @@ where
         pad_top: px(20.),
         pad_bottom: px(24.),
         before: None,
+        before_blocks: None,
         sticky: None,
         sticky_fade: None,
         after: None,
@@ -125,8 +137,40 @@ impl StickyVirtualPage {
         self
     }
 
+    #[allow(dead_code)]
     pub fn before(mut self, el: impl IntoElement) -> Self {
         self.before = Some(el.into_any_element());
+        self
+    }
+
+    /// Lazy viewport-culled vertical stack of header/section blocks rendered above `sticky`.
+    /// Block heights are measured once per `(col_w, rem_size, layout_key)` and cached; off-screen
+    /// blocks are skipped entirely during render, layout, prepaint, and paint.
+    pub fn before_blocks<R, V>(
+        mut self,
+        view: Entity<V>,
+        layout_key: u64,
+        count: usize,
+        gap: Pixels,
+        margin_bottom: Pixels,
+        render_fn: impl 'static + Fn(&mut V, usize, &mut Window, &mut Context<V>) -> R,
+    ) -> Self
+    where
+        R: IntoElement,
+        V: Render,
+    {
+        let render = move |ix: usize, window: &mut Window, cx: &mut App| {
+            view.update(cx, |this, cx| {
+                render_fn(this, ix, window, cx).into_any_element()
+            })
+        };
+        self.before_blocks = Some(BeforeBlocks {
+            layout_key,
+            count,
+            gap,
+            margin_bottom,
+            render: Box::new(render),
+        });
         self
     }
 
@@ -161,9 +205,11 @@ impl IntoElement for StickyVirtualPage {
 }
 
 pub struct StickyVirtualFrameState {
-    before: Option<AnyElement>,
+    before: Vec<AnyElement>,
+    before_mask: ContentMask<Pixels>,
     items: Vec<AnyElement>,
     after: Option<AnyElement>,
+    list_mask: ContentMask<Pixels>,
     sticky: Option<AnyElement>,
     fade_overlay: Option<(Bounds<Pixels>, Hsla)>,
 }
@@ -179,13 +225,13 @@ struct MixedLayoutCache {
 }
 
 impl MixedLayoutCache {
-    fn ensure(&mut self, kinds: &Rc<Vec<u8>>, normal_h: Pixels, tall_h: Pixels) {
+    fn ensure(&mut self, kinds: &Rc<Vec<u8>>, normal_h: Pixels, tall_h: Pixels) -> bool {
         if Rc::ptr_eq(&self.kinds, kinds)
             && self.normal_h == normal_h
             && self.tall_h == tall_h
             && self.origins.len() == kinds.len()
         {
-            return;
+            return false;
         }
         let mut origins = Vec::with_capacity(kinds.len());
         let mut sizes = Vec::with_capacity(kinds.len());
@@ -202,7 +248,24 @@ impl MixedLayoutCache {
         self.origins = origins.into();
         self.sizes = sizes.into();
         self.total_h = y;
+        true
     }
+}
+
+#[derive(Default, Clone)]
+struct StickyVirtualCache {
+    col_w: Pixels,
+    rem_size: Pixels,
+    normal_h: Option<Pixels>,
+    tall_h: Option<Pixels>,
+    before_layout_key: u64,
+    before_gap: Pixels,
+    before_margin_bottom: Pixels,
+    before_origins: Rc<[Pixels]>,
+    before_heights: Rc<[Pixels]>,
+    before_total_h: Pixels,
+    before_valid: bool,
+    mixed: MixedLayoutCache,
 }
 
 /// Compute CSS `position: sticky; top: 0` viewport Y offset for a header scoped between
@@ -213,6 +276,17 @@ pub(crate) fn compute_sticky_y(
     sticky_h: Pixels,
 ) -> Pixels {
     natural_vp_y.max(px(0.)).min(section_bottom_vp_y - sticky_h)
+}
+
+/// Returns true if a block spanning `[top, top + height]` intersects the viewport `[0, vp_h]`
+/// (with `overscan` px margin above and below).
+pub(crate) fn block_is_visible(
+    top: Pixels,
+    height: Pixels,
+    vp_h: Pixels,
+    overscan: Pixels,
+) -> bool {
+    top + height > -overscan && top < vp_h + overscan
 }
 
 /// O(1) visible range calculation for uniform-height rows with 1-row overscan on each side.
@@ -292,9 +366,15 @@ impl Element for StickyVirtualPage {
         (
             layout_id,
             StickyVirtualFrameState {
-                before: None,
+                before: Vec::new(),
+                before_mask: ContentMask {
+                    bounds: Bounds::default(),
+                },
                 items: Vec::new(),
                 after: None,
+                list_mask: ContentMask {
+                    bounds: Bounds::default(),
+                },
                 sticky: None,
                 fade_overlay: None,
             },
@@ -314,12 +394,69 @@ impl Element for StickyVirtualPage {
             .max(px(0.))
             .min(self.max_width);
         let col_x = bounds.origin.x + (bounds.size.width - col_w) * 0.5;
+        let rem_size = window.rem_size();
         let available_col = size(AvailableSpace::Definite(col_w), AvailableSpace::MinContent);
+        let state_id = global_id.unwrap();
 
-        let mut before = self.before.take();
-        let before_h = match before.as_mut() {
-            Some(el) => el.layout_as_root(available_col, window, cx).height,
-            None => px(0.),
+        let mut cache =
+            window.with_element_state(state_id, |state: Option<StickyVirtualCache>, _| {
+                let c = state.unwrap_or_default();
+                (c.clone(), c)
+            });
+        let mut cache_dirty = false;
+        if cache.col_w != col_w || cache.rem_size != rem_size {
+            cache.col_w = col_w;
+            cache.rem_size = rem_size;
+            cache.normal_h = None;
+            cache.tall_h = None;
+            cache.before_valid = false;
+            cache_dirty = true;
+        }
+
+        // Measure lazy `before_blocks` ONCE per `(col_w, rem_size, layout_key)` and retain any
+        // freshly measured elements so visible blocks are never rendered twice on that frame.
+        let mut premeasured_blocks: Vec<Option<AnyElement>> = Vec::new();
+        let mut before_single = self.before.take();
+        let before_h = if let Some(ref blocks) = self.before_blocks {
+            let needs_measure = !cache.before_valid
+                || cache.before_heights.len() != blocks.count
+                || cache.before_layout_key != blocks.layout_key
+                || cache.before_gap != blocks.gap
+                || cache.before_margin_bottom != blocks.margin_bottom;
+            if needs_measure {
+                let mut origins = Vec::with_capacity(blocks.count);
+                let mut heights = Vec::with_capacity(blocks.count);
+                premeasured_blocks.reserve(blocks.count);
+                let mut y = px(0.);
+                for ix in 0..blocks.count {
+                    let mut el = (blocks.render)(ix, window, cx);
+                    let h = el.layout_as_root(available_col, window, cx).height;
+                    origins.push(y);
+                    heights.push(h);
+                    premeasured_blocks.push(Some(el));
+                    y += h;
+                    if ix + 1 < blocks.count {
+                        y += blocks.gap;
+                    }
+                }
+                if blocks.count > 0 {
+                    y += blocks.margin_bottom;
+                }
+                cache.before_origins = origins.into();
+                cache.before_heights = heights.into();
+                cache.before_total_h = y;
+                cache.before_layout_key = blocks.layout_key;
+                cache.before_gap = blocks.gap;
+                cache.before_margin_bottom = blocks.margin_bottom;
+                cache.before_valid = true;
+                cache_dirty = true;
+            }
+            cache.before_total_h
+        } else {
+            match before_single.as_mut() {
+                Some(el) => el.layout_as_root(available_col, window, cx).height,
+                None => px(0.),
+            }
         };
 
         let mut sticky = self.sticky.take();
@@ -338,22 +475,42 @@ impl Element for StickyVirtualPage {
         let first_normal = self.item_kinds.iter().position(|&k| k == 0);
         let first_tall = self.item_kinds.iter().position(|&k| k == 1);
 
+        let mut premeasured_normal: Option<(usize, AnyElement)> = None;
         let normal_h = if let Some(ix) = first_normal {
-            (self.render_items)(ix..ix + 1, window, cx)
+            if let Some(h) = cache.normal_h {
+                h
+            } else if let Some(mut el) = (self.render_items)(ix..ix + 1, window, cx)
                 .into_iter()
                 .next()
-                .map(|mut el| el.layout_as_root(available_col, window, cx).height)
-                .unwrap_or(px(0.))
+            {
+                let h = el.layout_as_root(available_col, window, cx).height;
+                cache.normal_h = Some(h);
+                cache_dirty = true;
+                premeasured_normal = Some((ix, el));
+                h
+            } else {
+                px(0.)
+            }
         } else {
             px(0.)
         };
 
+        let mut premeasured_tall: Option<(usize, AnyElement)> = None;
         let tall_h = if let Some(ix) = first_tall {
-            (self.render_items)(ix..ix + 1, window, cx)
+            if let Some(h) = cache.tall_h {
+                h
+            } else if let Some(mut el) = (self.render_items)(ix..ix + 1, window, cx)
                 .into_iter()
                 .next()
-                .map(|mut el| el.layout_as_root(available_col, window, cx).height)
-                .unwrap_or(normal_h)
+            {
+                let h = el.layout_as_root(available_col, window, cx).height;
+                cache.tall_h = Some(h);
+                cache_dirty = true;
+                premeasured_tall = Some((ix, el));
+                h
+            } else {
+                normal_h
+            }
         } else {
             normal_h
         };
@@ -366,23 +523,24 @@ impl Element for StickyVirtualPage {
             None
         };
 
-        let mixed_cache = if uniform_h.is_none() && item_count > 0 {
-            Some(window.with_element_state(
-                global_id.unwrap(),
-                |state: Option<MixedLayoutCache>, _| {
-                    let mut cache = state.unwrap_or_default();
-                    cache.ensure(&self.item_kinds, normal_h, tall_h);
-                    (cache.clone(), cache)
-                },
-            ))
-        } else {
-            None
-        };
+        if uniform_h.is_none()
+            && item_count > 0
+            && cache.mixed.ensure(&self.item_kinds, normal_h, tall_h)
+        {
+            cache_dirty = true;
+        }
+
+        if cache_dirty {
+            let next_cache = cache.clone();
+            window.with_element_state(state_id, |_: Option<StickyVirtualCache>, _| {
+                ((), next_cache)
+            });
+        }
 
         let list_total_h = if let Some(h) = uniform_h {
             h * (item_count as f32)
-        } else if let Some(ref cache) = mixed_cache {
-            cache.total_h
+        } else if item_count > 0 {
+            cache.mixed.total_h
         } else {
             px(0.)
         };
@@ -412,34 +570,86 @@ impl Element for StickyVirtualPage {
             content_size,
             window,
             cx,
-            |_style, _, hitbox, window, cx| {
-                let y_before = self.pad_top + scroll_offset.y;
-                let y_sticky_natural = self.pad_top + before_h + scroll_offset.y;
-                let y_list_start = self.pad_top + before_h + sticky_h + scroll_offset.y;
-                let y_after = self.pad_top + before_h + sticky_h + list_total_h + scroll_offset.y;
+            |_style, gpui_scroll_offset, hitbox, window, cx| {
+                let vp_h = bounds.size.height;
+                let block_overscan = px(32.);
+                let scroll_y = gpui_scroll_offset.y;
+                let y_before = self.pad_top + scroll_y;
+                let y_sticky_natural = self.pad_top + before_h + scroll_y;
+                let y_list_start = self.pad_top + before_h + sticky_h + scroll_y;
+                let y_after = self.pad_top + before_h + sticky_h + list_total_h + scroll_y;
                 let y_sticky = compute_sticky_y(y_sticky_natural, y_after, sticky_h);
 
                 let content_mask = ContentMask { bounds };
-                window.with_content_mask(Some(content_mask), |window| {
-                    if let Some(mut el) = before {
-                        el.prepaint_at(point(col_x, bounds.origin.y + y_before), window, cx);
-                        layout.before = Some(el);
-                    }
+                let (before_mask, list_mask) = if sticky.is_some() {
+                    let sticky_top =
+                        (bounds.origin.y + y_sticky).clamp(bounds.origin.y, bounds.bottom());
+                    let sticky_bottom = (bounds.origin.y + y_sticky + sticky_h)
+                        .clamp(bounds.origin.y, bounds.bottom());
+                    (
+                        ContentMask {
+                            bounds: Bounds::from_corners(
+                                bounds.origin,
+                                point(bounds.right(), sticky_top),
+                            ),
+                        },
+                        ContentMask {
+                            bounds: Bounds::from_corners(
+                                point(bounds.origin.x, sticky_bottom),
+                                bounds.bottom_right(),
+                            ),
+                        },
+                    )
+                } else {
+                    (content_mask, content_mask)
+                };
+                layout.before_mask = before_mask;
+                layout.list_mask = list_mask;
 
+                // Clip `before` above the sticky bar and `items`/`after` below it so rows
+                // scrolled behind the sticky bar never capture clicks/hovers or bleed visually,
+                // WITHOUT needing `.occlude()` (which blocks scroll wheel over the sticky bar).
+                window.with_content_mask(Some(before_mask), |window| {
+                    if let Some(ref blocks) = self.before_blocks {
+                        for ix in 0..blocks.count {
+                            let b_top = y_before + cache.before_origins[ix];
+                            let b_h = cache.before_heights[ix];
+                            if !block_is_visible(b_top, b_h, vp_h, block_overscan) {
+                                continue;
+                            }
+                            let mut el = if let Some(slot) = premeasured_blocks.get_mut(ix)
+                                && let Some(measured) = slot.take()
+                            {
+                                measured
+                            } else {
+                                let mut built = (blocks.render)(ix, window, cx);
+                                built.layout_as_root(available_col, window, cx);
+                                built
+                            };
+                            el.prepaint_at(point(col_x, bounds.origin.y + b_top), window, cx);
+                            layout.before.push(el);
+                        }
+                    } else if let Some(mut el) = before_single
+                        && block_is_visible(y_before, before_h, vp_h, block_overscan)
+                    {
+                        el.prepaint_at(point(col_x, bounds.origin.y + y_before), window, cx);
+                        layout.before.push(el);
+                    }
+                });
+
+                window.with_content_mask(Some(list_mask), |window| {
                     if item_count > 0 {
                         let list_vp_start = px(0.) - y_list_start;
-                        let list_vp_end = bounds.size.height - y_list_start;
+                        let list_vp_end = vp_h - y_list_start;
                         let visible_range = if let Some(h) = uniform_h {
                             uniform_visible_range(item_count, h, list_vp_start, list_vp_end)
-                        } else if let Some(ref cache) = mixed_cache {
+                        } else {
                             mixed_visible_range(
-                                &cache.origins,
-                                &cache.sizes,
+                                &cache.mixed.origins,
+                                &cache.mixed.sizes,
                                 list_vp_start,
                                 list_vp_end,
                             )
-                        } else {
-                            0..0
                         };
 
                         if !visible_range.is_empty() {
@@ -447,12 +657,23 @@ impl Element for StickyVirtualPage {
                             for (mut item, ix) in rendered.into_iter().zip(visible_range) {
                                 let item_y = if let Some(h) = uniform_h {
                                     h * (ix as f32)
-                                } else if let Some(ref cache) = mixed_cache {
-                                    cache.origins[ix]
                                 } else {
-                                    px(0.)
+                                    cache.mixed.origins[ix]
                                 };
-                                item.layout_as_root(available_col, window, cx);
+                                let mut item = if premeasured_normal
+                                    .as_ref()
+                                    .is_some_and(|(m_ix, _)| *m_ix == ix)
+                                {
+                                    premeasured_normal.take().unwrap().1
+                                } else if premeasured_tall
+                                    .as_ref()
+                                    .is_some_and(|(m_ix, _)| *m_ix == ix)
+                                {
+                                    premeasured_tall.take().unwrap().1
+                                } else {
+                                    item.layout_as_root(available_col, window, cx);
+                                    item
+                                };
                                 item.prepaint_at(
                                     point(col_x, bounds.origin.y + y_list_start + item_y),
                                     window,
@@ -463,11 +684,15 @@ impl Element for StickyVirtualPage {
                         }
                     }
 
-                    if let Some(mut el) = after {
+                    if let Some(mut el) = after
+                        && block_is_visible(y_after, after_h, vp_h, block_overscan)
+                    {
                         el.prepaint_at(point(col_x, bounds.origin.y + y_after), window, cx);
                         layout.after = Some(el);
                     }
+                });
 
+                window.with_content_mask(Some(content_mask), |window| {
                     // Prepaint sticky bar LAST so its hitboxes win over rows scrolled behind it.
                     if let Some(mut el) = sticky {
                         el.prepaint_at(point(col_x, bounds.origin.y + y_sticky), window, cx);
@@ -516,15 +741,19 @@ impl Element for StickyVirtualPage {
             window,
             cx,
             |_, window, cx| {
-                if let Some(el) = &mut layout.before {
-                    el.paint(window, cx);
-                }
-                for item in &mut layout.items {
-                    item.paint(window, cx);
-                }
-                if let Some(el) = &mut layout.after {
-                    el.paint(window, cx);
-                }
+                window.with_content_mask(Some(layout.before_mask), |window| {
+                    for el in &mut layout.before {
+                        el.paint(window, cx);
+                    }
+                });
+                window.with_content_mask(Some(layout.list_mask), |window| {
+                    for item in &mut layout.items {
+                        item.paint(window, cx);
+                    }
+                    if let Some(el) = &mut layout.after {
+                        el.paint(window, cx);
+                    }
+                });
                 // Paint sticky bar LAST so it always renders cleanly above scrolling rows,
                 // followed by the smooth fade-out gradient right beneath it.
                 if let Some(el) = &mut layout.sticky {
@@ -550,7 +779,7 @@ impl Element for StickyVirtualPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_sticky_y, mixed_visible_range, uniform_visible_range};
+    use super::{block_is_visible, compute_sticky_y, mixed_visible_range, uniform_visible_range};
     use gpui_kit::px;
 
     #[test]
@@ -583,5 +812,19 @@ mod tests {
             mixed_visible_range(&origins, &sizes, px(150.), px(350.)),
             0..5
         );
+    }
+
+    #[test]
+    fn before_blocks_cull_completely_offscreen_sections() {
+        let vp_h = px(700.);
+        let overscan = px(32.);
+        // Completely above viewport
+        assert!(!block_is_visible(px(-400.), px(300.), vp_h, overscan));
+        // Just inside top overscan
+        assert!(block_is_visible(px(-310.), px(300.), vp_h, overscan));
+        // Inside viewport
+        assert!(block_is_visible(px(100.), px(200.), vp_h, overscan));
+        // Completely below viewport
+        assert!(!block_is_visible(px(750.), px(200.), vp_h, overscan));
     }
 }

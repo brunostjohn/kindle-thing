@@ -18,7 +18,7 @@ use crate::{
 #[cfg(not(feature = "fake-ui"))]
 use crate::{model::restore_books, platform::InstanceIpcGuard};
 use book_window::{BookDetailsSnapshot, BookDetailsWindow};
-use components::CachedTitleBarView;
+use components::{CachedSettingsHeaderView, CachedTitleBarView};
 use cover_cache::CoverThumbCache;
 use gpui_kit::{
     component::{
@@ -129,10 +129,15 @@ pub struct KindleThing {
     queued_sources: HashSet<PathBuf>,
     queued_count: usize,
     completed_count: usize,
+    eligible_for_batch: bool,
+    needs_conversion: bool,
+    mergeable_comics: usize,
+    mergeable_docs: usize,
     cover_cache: CoverThumbCache,
     pending_inspects: VecDeque<(String, PathBuf)>,
     in_flight_inspects: HashSet<String>,
     title_bar_view: Entity<CachedTitleBarView>,
+    settings_header_view: Entity<CachedSettingsHeaderView>,
     notice: Option<String>,
     active: Option<String>,
     pending: VecDeque<String>,
@@ -144,6 +149,7 @@ pub struct KindleThing {
     url_bar_open: bool,
     url_importing: bool,
     book_window: Option<(AnyWindowHandle, Entity<BookDetailsWindow>)>,
+    book_window_id: Option<String>,
     preset_window: Option<(AnyWindowHandle, Entity<PresetEditorWindow>)>,
     preview_window: Option<(AnyWindowHandle, Entity<ComicPreviewWindow>)>,
     focus: FocusHandle,
@@ -214,7 +220,8 @@ impl KindleThing {
         let preset_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search presets…"));
         let title_bar_parent = cx.entity().downgrade();
-        let title_bar_view = cx.new(|_| CachedTitleBarView::new(title_bar_parent));
+        let title_bar_view = cx.new(|_| CachedTitleBarView::new(title_bar_parent.clone()));
+        let settings_header_view = cx.new(|_| CachedSettingsHeaderView::new(title_bar_parent));
         let mut subscriptions = Vec::new();
         subscriptions.push(
             cx.subscribe_in(&url_input, window, |this, _, event, window, cx| {
@@ -283,6 +290,7 @@ impl KindleThing {
             let _ = theme_weak.update(cx, |this, cx| {
                 appearance::apply_system(window, cx);
                 this.title_bar_view.update(cx, |_, cx| cx.notify());
+                this.settings_header_view.update(cx, |_, cx| cx.notify());
                 cx.notify();
             });
         }));
@@ -341,10 +349,15 @@ impl KindleThing {
             queued_sources: HashSet::new(),
             queued_count: 0,
             completed_count: 0,
+            eligible_for_batch: false,
+            needs_conversion: false,
+            mergeable_comics: 0,
+            mergeable_docs: 0,
             cover_cache: CoverThumbCache::new(),
             pending_inspects: VecDeque::new(),
             in_flight_inspects: HashSet::new(),
             title_bar_view,
+            settings_header_view,
             notice: notice.or(settings_notice),
             active: None,
             pending: VecDeque::new(),
@@ -356,6 +369,7 @@ impl KindleThing {
             url_bar_open: false,
             url_importing: false,
             book_window: None,
+            book_window_id: None,
             preset_window: None,
             preview_window: None,
             focus,
@@ -448,6 +462,7 @@ impl KindleThing {
         } else {
             self.cover_cache.clear(cx);
             let book_win = self.book_window.take();
+            self.book_window_id = None;
             let preset_win = self.preset_window.take();
             let preview_win = self.preview_window.take();
             if book_win.is_some() || preset_win.is_some() || preview_win.is_some() {
@@ -521,14 +536,38 @@ impl KindleThing {
         self.queued_sources.clear();
         self.queued_sources.reserve(self.books.len());
         let mut completed = 0usize;
+        let mut eligible = false;
+        let mut needs_conv = false;
+        let mut mergeable_comics = 0usize;
+        let mut mergeable_docs = 0usize;
         for book in &self.books {
             self.queued_sources.insert(book.source.clone());
             if book.status == Status::Complete {
                 completed += 1;
+                continue;
+            }
+            if !book.kind.is_empty() {
+                if matches!(book.status, Status::Queued | Status::Ready | Status::Failed) {
+                    eligible = true;
+                }
+                if matches!(book.status, Status::Queued | Status::Failed) {
+                    needs_conv = true;
+                }
+                if book.kind == "comic" {
+                    mergeable_comics += 1;
+                } else if book.kind == "book"
+                    && crate::engine::doc_formats::detect_doc_format(&book.source).is_some()
+                {
+                    mergeable_docs += 1;
+                }
             }
         }
         self.completed_count = completed;
         self.queued_count = self.books.len() - completed;
+        self.eligible_for_batch = eligible;
+        self.needs_conversion = needs_conv;
+        self.mergeable_comics = mergeable_comics;
+        self.mergeable_docs = mergeable_docs;
     }
 
     pub(super) fn invalidate_device_cache(&mut self) {
@@ -826,9 +865,13 @@ impl KindleThing {
                     window.activate_window();
                 });
                 if reused.is_ok() {
+                    let _ = this.update(cx, |app, _| app.book_window_id = Some(id));
                     return;
                 }
-                let _ = this.update(cx, |app, _| app.book_window = None);
+                let _ = this.update(cx, |app, _| {
+                    app.book_window = None;
+                    app.book_window_id = None;
+                });
             }
 
             let parent = this.clone();
@@ -856,7 +899,10 @@ impl KindleThing {
                 )
             });
             let _ = this.update(cx, |app, cx| match opened {
-                Ok(handle) => app.book_window = Some(handle),
+                Ok(handle) => {
+                    app.book_window = Some(handle);
+                    app.book_window_id = Some(id);
+                }
                 Err(err) => {
                     app.notice = Some(format!("Couldn't open book details window: {err}"));
                     cx.notify();
@@ -867,7 +913,21 @@ impl KindleThing {
     }
 
     pub(super) fn sync_book_window(&mut self, sync_inputs: bool, cx: &mut Context<Self>) {
+        self.sync_book_window_for(None, sync_inputs, cx);
+    }
+
+    pub(super) fn sync_book_window_for(
+        &mut self,
+        only_book_id: Option<&str>,
+        sync_inputs: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.book_window.is_none() {
+            return;
+        }
+        if let Some(target_id) = only_book_id
+            && self.book_window_id.as_deref() != Some(target_id)
+        {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -888,7 +948,10 @@ impl KindleThing {
                 })
                 .is_err()
             {
-                let _ = this.update(cx, |app, _| app.book_window = None);
+                let _ = this.update(cx, |app, _| {
+                    app.book_window = None;
+                    app.book_window_id = None;
+                });
             }
         })
         .detach();

@@ -1,11 +1,9 @@
 use super::KindleThing;
-use super::components::decode_render_image_from_path;
+use super::components::{CachedWindowTitleBar, decode_render_image_from_path};
 use crate::appearance;
 use gpui_kit::{
     assets::IconName as I,
-    component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, TitleBar, button::Button, switch::Switch,
-    },
+    component::{ActiveTheme as _, Disableable as _, Sizable as _, button::Button, switch::Switch},
     prelude::FluentBuilder,
     *,
 };
@@ -14,13 +12,14 @@ use std::{path::PathBuf, sync::Arc};
 pub struct ComicPreviewWindow {
     parent: WeakEntity<KindleThing>,
     pub book_id: String,
-    book_title: String,
     page_index: usize,
     total_pages: usize,
     apply_filters: bool,
     show_panel_boxes: bool,
     loading: bool,
+    decode_gen: u64,
     preview_image: Option<Arc<RenderImage>>,
+    title_bar_view: Entity<CachedWindowTitleBar>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -37,23 +36,27 @@ impl ComicPreviewWindow {
         appearance::apply_system(window, cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let title_bar_view =
+            cx.new(|_| CachedWindowTitleBar::new(format!("{book_title} · Preview"), None));
         let weak = cx.entity().downgrade();
         let sub = window.observe_window_appearance(move |window, cx| {
-            let _ = weak.update(cx, |_, cx| {
+            let _ = weak.update(cx, |this, cx| {
                 appearance::apply_system(window, cx);
+                this.title_bar_view.update(cx, |_, cx| cx.notify());
                 cx.notify();
             });
         });
         Self {
             parent,
             book_id,
-            book_title,
             page_index: 0,
             total_pages: total_pages.max(1),
             apply_filters: true,
             show_panel_boxes: true,
             loading: true,
+            decode_gen: 0,
             preview_image: None,
+            title_bar_view,
             focus,
             _subscriptions: vec![sub],
         }
@@ -68,10 +71,13 @@ impl ComicPreviewWindow {
     ) -> (usize, bool, bool) {
         let changed = self.book_id != book_id;
         self.book_id = book_id;
-        self.book_title = book_title;
+        self.title_bar_view.update(cx, |bar, cx| {
+            bar.set_title(format!("{book_title} · Preview"), cx)
+        });
         self.total_pages = total_pages.max(1);
         if changed {
             self.page_index = 0;
+            self.decode_gen = self.decode_gen.wrapping_add(1);
             if let Some(prev) = self.preview_image.take() {
                 cx.drop_image(prev, None);
             }
@@ -96,13 +102,30 @@ impl ComicPreviewWindow {
         }
         self.page_index = page_index;
         self.total_pages = total_pages.max(1);
-        self.loading = false;
-        if let Some(next_image) = decode_render_image_from_path(&preview_path)
-            && let Some(prev) = self.preview_image.replace(next_image)
-        {
-            cx.drop_image(prev, None);
-        }
-        cx.notify();
+        self.decode_gen = self.decode_gen.wrapping_add(1);
+        let generation = self.decode_gen;
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move { decode_render_image_from_path(&preview_path) })
+                .await;
+            let _ = this.update(cx, |win, cx| {
+                if win.decode_gen != generation {
+                    if let Some(img) = decoded {
+                        cx.drop_image(img, None);
+                    }
+                    return;
+                }
+                win.loading = false;
+                if let Some(next_image) = decoded
+                    && let Some(prev) = win.preview_image.replace(next_image)
+                {
+                    cx.drop_image(prev, None);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_loading_failed(&mut self, cx: &mut Context<Self>) {
@@ -146,7 +169,6 @@ impl Render for ComicPreviewWindow {
         let page_index = self.page_index;
         let apply_filters = self.apply_filters;
         let show_panels = self.show_panel_boxes;
-        let title_text = format!("{} · Preview", self.book_title);
 
         div()
             .id("comic-preview-window")
@@ -179,17 +201,9 @@ impl Render for ComicPreviewWindow {
                 }
             }))
             .child(
-                TitleBar::new()
-                    .bg(colors.background)
-                    .border_color(colors.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.muted_foreground)
-                            .truncate()
-                            .child(title_text),
-                    ),
+                self.title_bar_view
+                    .clone()
+                    .cached(CachedWindowTitleBar::cache_style()),
             )
             .child(
                 div()
@@ -199,7 +213,6 @@ impl Render for ComicPreviewWindow {
                     .border_b_1()
                     .border_color(colors.border)
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_3()

@@ -1,7 +1,8 @@
 use super::{
     KindleThing,
     components::{
-        CachedTypographyPreviewView, MutedText, SegmentedGroup, SettingRow, rgb_to_render_image,
+        CachedTypographyPreviewView, CachedWindowTitleBar, MutedText, SegmentedGroup, SettingRow,
+        rgb_to_render_image,
     },
 };
 use crate::{
@@ -12,7 +13,7 @@ use crate::{
 use gpui_kit::{
     assets::IconName as I,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, TitleBar,
+        ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
         switch::Switch,
@@ -20,6 +21,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+use std::{rc::Rc, time::Duration};
 
 pub struct PresetEditorWindow {
     parent: WeakEntity<KindleThing>,
@@ -33,11 +35,27 @@ pub struct PresetEditorWindow {
     dirty: bool,
     discarding: bool,
     saved_once: bool,
+    preview_gen: u64,
+    last_window_title: String,
+    title_bar_view: Entity<CachedWindowTitleBar>,
     name_input: Entity<InputState>,
     css_editor: Entity<EditorState>,
     preview_view: Entity<CachedTypographyPreviewView>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+fn format_preset_title(raw_name: &str, is_new: bool) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        if is_new {
+            "New preset".to_owned()
+        } else {
+            "Edit preset".to_owned()
+        }
+    } else {
+        format!("{trimmed} · Preset")
+    }
 }
 
 impl PresetEditorWindow {
@@ -58,6 +76,19 @@ impl PresetEditorWindow {
                 TypographyConfig::default(),
             ),
         };
+        let initial_title = format_preset_title(&initial_name, is_new);
+        let weak_close_bar = cx.entity().downgrade();
+        let title_bar_view = cx.new(|_| {
+            CachedWindowTitleBar::new(
+                initial_title.clone(),
+                Some(Rc::new(move |window, cx| {
+                    let _ = weak_close_bar.update(cx, |this, cx| {
+                        this.auto_save_on_close(cx);
+                    });
+                    window.remove_window();
+                })),
+            )
+        });
 
         let name_input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder("e.g. Classic Novel");
@@ -78,12 +109,7 @@ impl PresetEditorWindow {
             state
         });
 
-        let preview_view = cx.new(|cx| {
-            let mut v = CachedTypographyPreviewView::new();
-            let img = rgb_to_render_image(&config.render_live_preview_rgb());
-            v.set_image(Some(img), cx);
-            v
-        });
+        let preview_view = cx.new(|_| CachedTypographyPreviewView::new());
 
         let mut subscriptions = Vec::new();
         subscriptions.push(
@@ -93,9 +119,7 @@ impl PresetEditorWindow {
                 }
                 if matches!(event, InputEvent::Change) {
                     this.dirty = true;
-                    let title = this.window_title(cx);
-                    window.set_window_title(&title);
-                    cx.notify();
+                    this.sync_window_title(window, cx);
                 }
             }),
         );
@@ -107,10 +131,14 @@ impl PresetEditorWindow {
                 if matches!(event, InputEvent::Change | InputEvent::Blur) {
                     let raw = this.css_editor.read(cx).value().to_string();
                     if this.config.custom_css != raw {
+                        let was_noop = this.config.is_noop();
                         this.config.custom_css = raw;
                         this.dirty = true;
-                        this.refresh_preview(cx);
-                        cx.notify();
+                        let debounce = matches!(event, InputEvent::Change);
+                        this.schedule_preview_render(debounce, cx);
+                        if was_noop != this.config.is_noop() {
+                            cx.notify();
+                        }
                     }
                 }
             }),
@@ -120,6 +148,7 @@ impl PresetEditorWindow {
         subscriptions.push(window.observe_window_appearance(move |window, cx| {
             let _ = weak_theme.update(cx, |this, cx| {
                 appearance::apply_system(window, cx);
+                this.title_bar_view.update(cx, |_, cx| cx.notify());
                 this.preview_view.update(cx, |_, cx| cx.notify());
                 cx.notify();
             });
@@ -140,7 +169,7 @@ impl PresetEditorWindow {
             focus.focus(window, cx);
         }
 
-        Self {
+        let mut win = Self {
             parent,
             preset_id,
             is_new,
@@ -150,12 +179,17 @@ impl PresetEditorWindow {
             dirty: false,
             discarding: false,
             saved_once: false,
+            preview_gen: 0,
+            last_window_title: initial_title,
+            title_bar_view,
             name_input,
             css_editor,
             preview_view,
             focus,
             _subscriptions: subscriptions,
-        }
+        };
+        win.schedule_preview_render(false, cx);
+        win
     }
 
     pub fn load_preset(
@@ -191,9 +225,8 @@ impl PresetEditorWindow {
         self.css_editor
             .update(cx, |editor, cx| editor.set_value(css, window, cx));
         self.syncing_inputs = false;
-        self.refresh_preview(cx);
-        let title = self.window_title(cx);
-        window.set_window_title(&title);
+        self.schedule_preview_render(false, cx);
+        self.sync_window_title(window, cx);
         if self.is_new {
             self.name_input
                 .update(cx, |input, cx| input.focus(window, cx));
@@ -201,24 +234,51 @@ impl PresetEditorWindow {
         cx.notify();
     }
 
-    fn window_title(&self, cx: &App) -> String {
+    fn sync_window_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw_name = self.name_input.read(cx).value();
-        let trimmed = raw_name.trim();
-        if trimmed.is_empty() {
-            if self.is_new {
-                "New preset".to_owned()
-            } else {
-                "Edit preset".to_owned()
-            }
-        } else {
-            format!("{trimmed} · Preset")
+        let next = format_preset_title(&raw_name, self.is_new);
+        if self.last_window_title != next {
+            self.last_window_title = next.clone();
+            self.title_bar_view
+                .update(cx, |bar, cx| bar.set_title(next.clone(), cx));
+            window.set_window_title(&next);
         }
     }
 
-    fn refresh_preview(&self, cx: &mut Context<Self>) {
-        let img = rgb_to_render_image(&self.config.render_live_preview_rgb());
-        self.preview_view
-            .update(cx, |view, cx| view.set_image(Some(img), cx));
+    fn schedule_preview_render(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let generation = self.preview_gen;
+        let cfg = self.config.clone();
+        cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+                let still_current = this
+                    .read_with(cx, |win, _| win.preview_gen == generation)
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+            }
+            let image = cx
+                .background_executor()
+                .spawn(async move { rgb_to_render_image(&cfg.render_live_preview_rgb()) })
+                .await;
+            let _ = this.update(cx, |win, cx| {
+                if win.preview_gen != generation {
+                    cx.drop_image(image, None);
+                    return;
+                }
+                win.preview_view
+                    .update(cx, |view, cx| view.set_image(Some(image), cx));
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        self.schedule_preview_render(false, cx);
     }
 
     fn resolved_name(&self, cx: &App) -> String {
@@ -368,7 +428,6 @@ impl Render for PresetEditorWindow {
         let colors = cx.theme().colors;
         let cfg = &self.config;
         let active_preset = cfg.preset;
-        let title_text = self.window_title(cx);
 
         type PillAction = Box<dyn Fn(&mut PresetEditorWindow, &mut Context<PresetEditorWindow>)>;
         let pill = |id: &'static str, label: &'static str, selected: bool, on_click: PillAction| {
@@ -539,21 +598,9 @@ impl Render for PresetEditorWindow {
                 }
             }))
             .child(
-                TitleBar::new()
-                    .bg(colors.background)
-                    .border_color(colors.border)
-                    .on_close_window(cx.listener(|this, _, window, cx| {
-                        this.auto_save_on_close(cx);
-                        window.remove_window();
-                    }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.muted_foreground)
-                            .truncate()
-                            .child(title_text),
-                    ),
+                self.title_bar_view
+                    .clone()
+                    .cached(CachedWindowTitleBar::cache_style()),
             )
             .child(
                 div()
@@ -564,14 +611,13 @@ impl Render for PresetEditorWindow {
                     .border_color(colors.border)
                     .bg(colors.background)
                     .flex()
-                    .flex_wrap()
                     .items_start()
                     .justify_between()
                     .gap_5()
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(280.))
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_3p5()
@@ -602,7 +648,7 @@ impl Render for PresetEditorWindow {
                                             .text_color(colors.muted_foreground)
                                             .child("Starting template"),
                                     )
-                                    .child(SegmentedGroup::new(template_pills))
+                                    .child(SegmentedGroup::new(template_pills).wrap())
                                     .child(MutedText::new(active_preset.description())),
                             ),
                     )
@@ -646,7 +692,7 @@ impl Render for PresetEditorWindow {
                             .child(SettingRow::new(
                                 "Line height",
                                 "Vertical spacing between lines of body text",
-                                SegmentedGroup::new(lh_pills),
+                                SegmentedGroup::new(lh_pills).wrap(),
                             ))
                             .child(SettingRow::new(
                                 "Paragraph alignment",

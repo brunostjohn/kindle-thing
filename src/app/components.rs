@@ -1,12 +1,16 @@
 use super::KindleThing;
 use gpui_kit::{
     assets::IconName,
-    component::{ActiveTheme as _, Icon, TITLE_BAR_HEIGHT, TitleBar},
+    component::{
+        ActiveTheme as _, Icon, TITLE_BAR_HEIGHT, TitleBar,
+        button::{Button, ButtonVariants as _},
+    },
     prelude::FluentBuilder,
     *,
 };
 use std::{
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -33,6 +37,30 @@ pub fn decode_render_image_from_path(path: &Path) -> Option<Arc<RenderImage>> {
         .with_guessed_format()
         .ok()?;
     let mut rgba = reader.decode().ok()?.into_rgba8();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+}
+
+/// Decode and downscale an image file on disk into a bounded-resolution BGRA `RenderImage`
+/// so covers never upload multi-megapixel textures for small UI frames.
+pub fn decode_downscaled_render_image(
+    path: &Path,
+    max_w: u32,
+    max_h: u32,
+) -> Option<Arc<RenderImage>> {
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let decoded = reader.decode().ok()?;
+    let resized = if decoded.width() > max_w || decoded.height() > max_h {
+        decoded.resize(max_w, max_h, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let mut rgba = resized.into_rgba8();
     for pixel in rgba.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
@@ -79,6 +107,7 @@ impl SectionCard {
 impl RenderOnce for SectionCard {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         div()
+            .w_full()
             .flex()
             .flex_col()
             .gap_2()
@@ -132,14 +161,13 @@ impl RenderOnce for SettingRow {
                 el.border_b_1().border_color(colors.border)
             })
             .flex()
-            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_4()
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(200.))
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -159,6 +187,7 @@ impl RenderOnce for SettingRow {
 #[derive(IntoElement)]
 pub struct SegmentedGroup {
     items: Vec<AnyElement>,
+    wrap: bool,
 }
 
 impl SegmentedGroup {
@@ -168,7 +197,13 @@ impl SegmentedGroup {
                 .into_iter()
                 .map(IntoElement::into_any_element)
                 .collect(),
+            wrap: false,
         }
+    }
+
+    pub fn wrap(mut self) -> Self {
+        self.wrap = true;
+        self
     }
 }
 
@@ -181,7 +216,7 @@ impl RenderOnce for SegmentedGroup {
                 .rounded(cx.theme().radius)
                 .bg(cx.theme().muted)
                 .flex()
-                .flex_wrap()
+                .when(self.wrap, |el| el.flex_wrap())
                 .items_center()
                 .gap_1()
                 .children(self.items),
@@ -424,21 +459,175 @@ impl Render for CachedTypographyPreviewView {
     }
 }
 
+pub type WindowCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Cached secondary-window title bar entity so scrolling, hovering, and typing skip
+/// re-rendering window chrome unless the title or theme actually changes.
+pub struct CachedWindowTitleBar {
+    title: SharedString,
+    on_close: Option<WindowCloseCallback>,
+}
+
+impl CachedWindowTitleBar {
+    pub fn new(title: impl Into<SharedString>, on_close: Option<WindowCloseCallback>) -> Self {
+        Self {
+            title: title.into(),
+            on_close,
+        }
+    }
+
+    pub fn set_title(&mut self, next: impl Into<SharedString>, cx: &mut Context<Self>) -> bool {
+        let next = next.into();
+        if self.title != next {
+            self.title = next;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cache_style() -> StyleRefinement {
+        CachedTitleBarView::cache_style()
+    }
+}
+
+impl Render for CachedWindowTitleBar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
+        let bar = TitleBar::new()
+            .bg(colors.background)
+            .border_color(colors.border)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.muted_foreground)
+                    .truncate()
+                    .child(self.title.clone()),
+            );
+        if let Some(on_close) = self.on_close.clone() {
+            bar.on_close_window(move |_, window, cx| on_close(window, cx))
+        } else {
+            bar
+        }
+    }
+}
+
+/// Cached 56px Settings header bar so scrolling through Settings never rebuilds it.
+pub struct CachedSettingsHeaderView {
+    parent: WeakEntity<KindleThing>,
+}
+
+impl CachedSettingsHeaderView {
+    pub fn new(parent: WeakEntity<KindleThing>) -> Self {
+        Self { parent }
+    }
+
+    pub fn cache_style() -> StyleRefinement {
+        let mut s = StyleRefinement::default();
+        s.size.width = Some(relative(1.0).into());
+        s.size.height = Some(px(56.).into());
+        s.flex_shrink = Some(0.0);
+        s
+    }
+}
+
+impl Render for CachedSettingsHeaderView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
+        let weak = self.parent.clone();
+        div()
+            .size_full()
+            .px_6()
+            .border_b_1()
+            .border_color(colors.border)
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(860.))
+                    .mx_auto()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Button::new("settings-back")
+                            .ghost()
+                            .icon(IconName::ArrowLeft)
+                            .tooltip("Back")
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |this, cx| this.close_settings(cx));
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    ),
+            )
+    }
+}
+
 /// Cached book details cover art entity (100 × 140 px).
-/// Re-renders ONLY when the selected book or its cover changes, not while typing metadata fields.
+/// Decodes & downscales off-thread into a bounded `200×280` `Arc<RenderImage>` once per
+/// cover path so scrolling never samples giant raw images or re-hashes disk paths.
 pub struct CachedBookCoverView {
     cover_path: Option<PathBuf>,
+    image: Option<Arc<RenderImage>>,
+    load_gen: u64,
 }
 
 impl CachedBookCoverView {
     pub fn new() -> Self {
-        Self { cover_path: None }
+        Self {
+            cover_path: None,
+            image: None,
+            load_gen: 0,
+        }
     }
 
     pub fn set_cover(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
-        if self.cover_path != path {
-            self.cover_path = path;
+        if self.cover_path == path {
+            return;
+        }
+        self.cover_path = path.clone();
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let generation = self.load_gen;
+        let Some(path) = path else {
+            if let Some(prev) = self.image.take() {
+                cx.drop_image(prev, None);
+            }
             cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move { decode_downscaled_render_image(&path, 200, 280) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.load_gen != generation {
+                    if let Some(img) = decoded {
+                        cx.drop_image(img, None);
+                    }
+                    return;
+                }
+                if let Some(prev) = std::mem::replace(&mut view.image, decoded) {
+                    cx.drop_image(prev, None);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear(&mut self, cx: &mut App) {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        if let Some(prev) = self.image.take() {
+            cx.drop_image(prev, None);
         }
     }
 
@@ -459,9 +648,9 @@ impl Render for CachedBookCoverView {
             .rounded_md()
             .overflow_hidden()
             .bg(colors.muted)
-            .when_some(self.cover_path.clone(), |view, path| {
+            .when_some(self.image.clone(), |view, image| {
                 view.child(
-                    img(path)
+                    img(image)
                         .size_full()
                         .rounded_md()
                         .object_fit(ObjectFit::Contain),

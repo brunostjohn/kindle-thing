@@ -163,23 +163,5 @@ impl CoverThumbCache {
 }
 
 fn decode_cover_thumbnail(path: &Path) -> Option<Arc<RenderImage>> {
-    let reader = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?;
-    let decoded = reader.decode().ok()?;
-    let resized = if decoded.width() > THUMB_MAX_W || decoded.height() > THUMB_MAX_H {
-        decoded.resize(
-            THUMB_MAX_W,
-            THUMB_MAX_H,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        decoded
-    };
-    let mut rgba = resized.into_rgba8();
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+    super::components::decode_downscaled_render_image(path, THUMB_MAX_W, THUMB_MAX_H)
 }

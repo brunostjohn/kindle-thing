@@ -2,7 +2,8 @@ use super::{
     KindleThing,
     actions::{AssignBookPresetAction, OpenNewPresetAction},
     components::{
-        CachedBookCoverView, MutedText, ProgressMeter, SectionCard, SegmentedGroup, SettingRow,
+        CachedBookCoverView, CachedWindowTitleBar, MutedText, ProgressMeter, SectionCard,
+        SegmentedGroup, SettingRow,
     },
 };
 use crate::{
@@ -13,7 +14,7 @@ use crate::{
 use gpui_kit::{
     assets::IconName as I,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         native_menu::NativeMenu,
@@ -22,7 +23,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, rc::Rc, time::Duration};
 
 fn truncate_message(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
@@ -50,6 +51,9 @@ pub struct BookDetailsWindow {
     snapshot: BookDetailsSnapshot,
     syncing_inputs: bool,
     metadata_dirty: bool,
+    save_gen: u64,
+    last_window_title: String,
+    title_bar_view: Entity<CachedWindowTitleBar>,
     title_input: Entity<InputState>,
     author_input: Entity<InputState>,
     series_input: Entity<InputState>,
@@ -61,6 +65,14 @@ pub struct BookDetailsWindow {
     _subscriptions: Vec<Subscription>,
 }
 
+fn resolved_book_title(title: &str) -> String {
+    if title.trim().is_empty() {
+        "Book details".to_owned()
+    } else {
+        title.to_owned()
+    }
+}
+
 impl BookDetailsWindow {
     pub fn new(
         parent: WeakEntity<KindleThing>,
@@ -70,6 +82,20 @@ impl BookDetailsWindow {
     ) -> Self {
         appearance::apply_system(window, cx);
         let book = &snapshot.book;
+        let initial_title = resolved_book_title(&book.title);
+        let weak_close_bar = cx.entity().downgrade();
+        let title_bar_view = cx.new(|_| {
+            CachedWindowTitleBar::new(
+                initial_title.clone(),
+                Some(Rc::new(move |window, cx| {
+                    let _ = weak_close_bar.update(cx, |this, cx| {
+                        this.flush_on_close(window, cx);
+                        this.cover_view.update(cx, |v, cx| v.clear(cx));
+                    });
+                    window.remove_window();
+                })),
+            )
+        });
 
         let title_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("Book title");
@@ -137,6 +163,7 @@ impl BookDetailsWindow {
         subscriptions.push(window.observe_window_appearance(move |window, cx| {
             let _ = weak_theme.update(cx, |this, cx| {
                 appearance::apply_system(window, cx);
+                this.title_bar_view.update(cx, |_, cx| cx.notify());
                 this.cover_view.update(cx, |_, cx| cx.notify());
                 cx.notify();
             });
@@ -146,6 +173,7 @@ impl BookDetailsWindow {
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_close.update(cx, |this, cx| {
                 this.flush_on_close(window, cx);
+                this.cover_view.update(cx, |v, cx| v.clear(cx));
             });
             true
         });
@@ -159,6 +187,9 @@ impl BookDetailsWindow {
             snapshot,
             syncing_inputs: false,
             metadata_dirty: false,
+            save_gen: 0,
+            last_window_title: initial_title,
+            title_bar_view,
             title_input,
             author_input,
             series_input,
@@ -168,6 +199,16 @@ impl BookDetailsWindow {
             cover_view,
             focus,
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn sync_window_title(&mut self, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let resolved = resolved_book_title(title);
+        if self.last_window_title != resolved {
+            self.last_window_title = resolved.clone();
+            self.title_bar_view
+                .update(cx, |bar, cx| bar.set_title(resolved.clone(), cx));
+            window.set_window_title(&resolved);
         }
     }
 
@@ -185,7 +226,7 @@ impl BookDetailsWindow {
         self.snapshot = snapshot;
         let book = self.snapshot.book.clone();
         self.sync_fields_from_book(&book, window, cx);
-        window.set_window_title(&book.title);
+        self.sync_window_title(&book.title, window, cx);
         cx.notify();
     }
 
@@ -198,6 +239,7 @@ impl BookDetailsWindow {
     ) {
         let Some(snapshot) = snapshot else {
             self.metadata_dirty = false;
+            self.cover_view.update(cx, |v, cx| v.clear(cx));
             window.remove_window();
             return;
         };
@@ -208,7 +250,7 @@ impl BookDetailsWindow {
         if sync_inputs {
             self.sync_fields_from_book(&book, window, cx);
         }
-        window.set_window_title(&book.title);
+        self.sync_window_title(&book.title, window, cx);
         cx.notify();
     }
 
@@ -294,6 +336,9 @@ impl BookDetailsWindow {
             self.syncing_inputs = false;
         }
 
+        let prev_has_isbn = !self.snapshot.book.isbn.trim().is_empty();
+        let prev_is_ebok = self.snapshot.book.is_ebok();
+
         // Keep local snapshot fields up to date immediately so derived UI
         // (EBOK badge, Fetch cover button, Amazon link) updates without reading parent.
         self.snapshot.book.title = title.clone();
@@ -303,37 +348,83 @@ impl BookDetailsWindow {
         self.snapshot.book.isbn = isbn.clone();
         self.snapshot.book.asin = asin.clone();
 
-        let book_id = self.book_id.clone();
-        let _ = self.parent.update(cx, |app, cx| {
-            app.apply_book_metadata_edit(
-                &book_id,
-                title.clone(),
-                author,
-                series,
-                series_index,
-                isbn,
-                asin,
-                persist_now,
-                cx,
-            );
-        });
-        if !title.trim().is_empty() {
-            window.set_window_title(&title);
+        let next_has_isbn = !self.snapshot.book.isbn.trim().is_empty();
+        let next_is_ebok = self.snapshot.book.is_ebok();
+
+        self.sync_window_title(&title, window, cx);
+        self.save_gen = self.save_gen.wrapping_add(1);
+        let save_gen = self.save_gen;
+
+        if persist_now {
+            let book_id = self.book_id.clone();
+            let _ = self.parent.update(cx, |app, cx| {
+                app.apply_book_metadata_edit(
+                    &book_id,
+                    title,
+                    author,
+                    series,
+                    series_index,
+                    isbn,
+                    asin,
+                    true,
+                    cx,
+                );
+            });
+            self.metadata_dirty = false;
+            cx.notify();
+        } else {
+            self.metadata_dirty = true;
+            // Debounce syncing to parent KindleThing while typing so keystrokes stay
+            // locked at 120fps without redrawing both windows on every character.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let _ = this.update(cx, |win, cx| {
+                    if win.save_gen != save_gen || !win.metadata_dirty {
+                        return;
+                    }
+                    let book = &win.snapshot.book;
+                    let book_id = win.book_id.clone();
+                    let title = book.title.clone();
+                    let author = book.author.clone();
+                    let series = book.series.clone();
+                    let series_index = book.series_index.clone();
+                    let isbn = book.isbn.clone();
+                    let asin = book.asin.clone();
+                    let _ = win.parent.update(cx, |app, cx| {
+                        app.apply_book_metadata_edit(
+                            &book_id,
+                            title,
+                            author,
+                            series,
+                            series_index,
+                            isbn,
+                            asin,
+                            false,
+                            cx,
+                        );
+                    });
+                });
+            })
+            .detach();
+            // Only re-render BookDetailsWindow itself when derived controls change;
+            // InputState already paints typed characters on its own entity.
+            if prev_has_isbn != next_has_isbn || prev_is_ebok != next_is_ebok {
+                cx.notify();
+            }
         }
-        self.metadata_dirty = !persist_now;
-        cx.notify();
     }
 
     fn show_preset_menu(
         &self,
         position: Point<Pixels>,
-        current_preset_id: Option<String>,
-        presets: Vec<SavedTypographyPreset>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.focus.focus(window, cx);
         let book_id = self.book_id.clone();
+        let current_preset_id = self.snapshot.book.typography_preset_id.as_deref();
         let mut menu = NativeMenu::new().menu_with_check(
             "None (Publisher defaults)",
             current_preset_id.is_none(),
@@ -342,16 +433,16 @@ impl BookDetailsWindow {
                 preset_id: None,
             }),
         );
-        if !presets.is_empty() {
+        if !self.snapshot.presets.is_empty() {
             menu = menu.separator();
-            for preset in presets {
-                let checked = current_preset_id.as_deref() == Some(preset.id.as_str());
+            for preset in &self.snapshot.presets {
+                let checked = current_preset_id == Some(preset.id.as_str());
                 menu = menu.menu_with_check(
-                    preset.name,
+                    preset.name.clone(),
                     checked,
                     Box::new(AssignBookPresetAction {
                         book_id: book_id.clone(),
-                        preset_id: Some(preset.id),
+                        preset_id: Some(preset.id.clone()),
                     }),
                 );
             }
@@ -370,14 +461,12 @@ impl BookDetailsWindow {
 impl Render for BookDetailsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let BookDetailsSnapshot {
-            book,
-            is_active,
-            any_active,
-            engine_ready,
-            default_panel_mode,
-            presets,
-        } = self.snapshot.clone();
+        let snap = &self.snapshot;
+        let book = &snap.book;
+        let is_active = snap.is_active;
+        let any_active = snap.any_active;
+        let engine_ready = snap.engine_ready;
+        let default_panel_mode = snap.default_panel_mode;
 
         let editable = book.editable() && !is_active;
         let book_id = book.id.clone();
@@ -385,13 +474,10 @@ impl Render for BookDetailsWindow {
         let comic = book.kind == "comic";
         let is_ebok = book.is_ebok();
         let lookup_pending = book.lookup_pending;
-        let amazon_url =
-            crate::engine::metadata::amazon_search_url(&book.title, &book.author, &book.isbn);
         let assigned_preset = book
             .typography_preset_id
             .as_deref()
-            .and_then(|pid| presets.iter().find(|p| p.id == pid))
-            .cloned();
+            .and_then(|pid| snap.presets.iter().find(|p| p.id == pid));
 
         let field_label = |text: &'static str| {
             div()
@@ -430,16 +516,10 @@ impl Render for BookDetailsWindow {
                 .child(label)
         };
 
-        let title_bar_text = if book.title.trim().is_empty() {
-            "Book details".to_owned()
-        } else {
-            book.title.clone()
-        };
-
         let id_retry = book_id.clone();
         let id_requeue = book_id.clone();
         let id_remove = book_id.clone();
-        let src_for_reveal = source.clone();
+        let src_for_reveal = source;
 
         let status_summary = if book.output_bytes > 0 {
             format!(
@@ -462,6 +542,7 @@ impl Render for BookDetailsWindow {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key.as_str() == "escape" {
                     this.flush_on_close(window, cx);
+                    this.cover_view.update(cx, |v, cx| v.clear(cx));
                     window.remove_window();
                 }
             }))
@@ -483,21 +564,9 @@ impl Render for BookDetailsWindow {
                 });
             }))
             .child(
-                TitleBar::new()
-                    .bg(colors.background)
-                    .border_color(colors.border)
-                    .on_close_window(cx.listener(|this, _, window, cx| {
-                        this.flush_on_close(window, cx);
-                        window.remove_window();
-                    }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.muted_foreground)
-                            .truncate()
-                            .child(title_bar_text),
-                    ),
+                self.title_bar_view
+                    .clone()
+                    .cached(CachedWindowTitleBar::cache_style()),
             )
             .child(
                 div()
@@ -1000,9 +1069,15 @@ impl Render for BookDetailsWindow {
                                                                 .small()
                                                                 .label("Find on Amazon")
                                                                 .on_click(cx.listener(
-                                                                    move |_, _, _, _| {
+                                                                    |this, _, _, _| {
+                                                                        let b = &this.snapshot.book;
+                                                                        let url = crate::engine::metadata::amazon_search_url(
+                                                                            &b.title,
+                                                                            &b.author,
+                                                                            &b.isbn,
+                                                                        );
                                                                         crate::platform::open_url(
-                                                                            &amazon_url,
+                                                                            &url,
                                                                         );
                                                                     },
                                                                 )),
@@ -1012,20 +1087,16 @@ impl Render for BookDetailsWindow {
                                     ),
                             ))
                             .when(!comic, |body| {
-                                let current_preset_id = book.typography_preset_id.clone();
-                                let presets_menu = presets.clone();
                                 let preset_label = assigned_preset
-                                    .as_ref()
                                     .map(|p| p.name.clone())
                                     .unwrap_or_else(|| "None (Publisher defaults)".to_owned());
                                 let preset_summary = assigned_preset
-                                    .as_ref()
                                     .map(SavedTypographyPreset::summary)
                                     .unwrap_or_else(|| {
                                         "Preserves the book's original stylesheet unchanged."
                                             .to_owned()
                                     });
-                                let edit_preset_id = assigned_preset.as_ref().map(|p| p.id.clone());
+                                let edit_preset_id = assigned_preset.map(|p| p.id.clone());
                                 let book_id_for_new = book_id.clone();
                                 body.child(SectionCard::new(
                                     "Reading preset",
@@ -1066,15 +1137,12 @@ impl Render for BookDetailsWindow {
                                                             .on_mouse_down(
                                                                 MouseButton::Left,
                                                                 cx.listener(
-                                                                    move |this,
-                                                                          ev: &MouseDownEvent,
-                                                                          window,
-                                                                          cx| {
+                                                                    |this,
+                                                                     ev: &MouseDownEvent,
+                                                                     window,
+                                                                     cx| {
                                                                         this.show_preset_menu(
                                                                             ev.position,
-                                                                            current_preset_id
-                                                                                .clone(),
-                                                                            presets_menu.clone(),
                                                                             window,
                                                                             cx,
                                                                         );
@@ -1353,7 +1421,6 @@ impl Render for BookDetailsWindow {
                     .border_t_1()
                     .border_color(colors.border)
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_3()
@@ -1386,8 +1453,8 @@ impl Render for BookDetailsWindow {
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
                             .items_center()
+                            .flex_shrink_0()
                             .gap_1p5()
                             .when_some(book.output.clone(), |row, output: PathBuf| {
                                 let export_id = book.id.clone();
