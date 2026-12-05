@@ -131,7 +131,7 @@ code {
 
 .hero__lead {
   margin: 14px 0 0;
-  max-width: 56ch;
+  max-width: 54ch;
   font-size: 17px;
   line-height: 1.55;
   color: var(--muted);

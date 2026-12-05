@@ -102,9 +102,8 @@ function HomePage() {
             <h1>Kindle Thing</h1>
 
             <p className="hero__lead">
-              Convert e-books, PDFs, documents, web articles, comics, and manga
-              to Kindle KFX and manage your Kindle over USB without juggling
-              Calibre, KCC, and Kindle Previewer.
+              Drag and drop e-books, comics, and manga straight onto your Kindle
+              without juggling Calibre, KCC, and Kindle Previewer.
             </p>
 
             <div className="hero__cta">
