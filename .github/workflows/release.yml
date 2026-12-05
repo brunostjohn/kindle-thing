@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
@@ -53,6 +53,10 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: read
+      issues: read
     steps:
       - uses: actions/checkout@v4
 
@@ -125,7 +129,7 @@ jobs:
 
       - name: Create or update GitHub Release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
@@ -152,12 +156,23 @@ jobs:
             gh release upload "$TAG" "${primary_assets[@]}" --clobber
             gh release upload "$TAG" "${sidecar_assets[@]}" --clobber
           else
-            gh release create "$TAG" "${primary_assets[@]}" \
+            if ! gh release create "$TAG" "${primary_assets[@]}" \
               --draft \
               --target "$GITHUB_SHA" \
               --title "Kindle Thing $TAG" \
               --generate-notes \
-              "${extra_args[@]}"
+              "${extra_args[@]}"; then
+              echo "gh release create failed; checking API permission headers..." >&2
+              if ! gh release view "$TAG" >/dev/null 2>&1; then
+                GH_DEBUG=api gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+                  -f "tag_name=${TAG}" \
+                  -f "name=Kindle Thing ${TAG}" \
+                  -F draft=true \
+                  -F generate_release_notes=true 2>&1 \
+                  | grep -iE '(HTTP/|x-accepted-github-permissions|x-github-|message|status)' >&2 || true
+              fi
+              exit 1
+            fi
             gh release upload "$TAG" "${sidecar_assets[@]}" --clobber
             gh release edit "$TAG" --draft=false
           fi
