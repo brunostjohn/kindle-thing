@@ -4,6 +4,7 @@ dist/
 .tanstack/
 .vinxi/
 .nitro/
+.vercel/
 .taste-skill/
 shots/
 .DS_Store
