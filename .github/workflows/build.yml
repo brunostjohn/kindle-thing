@@ -130,7 +130,7 @@ jobs:
 
       - name: Package macOS disk image
         if: matrix.os == 'macos'
-        shell: zsh
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
