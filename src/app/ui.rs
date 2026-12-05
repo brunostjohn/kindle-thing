@@ -285,18 +285,16 @@ impl KindleThing {
                                     .ghost()
                                     .icon(I::FolderOpen)
                                     .tooltip("Output folder")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.open_output_folder()
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, _, _| this.open_output_folder()),
+                                    ),
                             )
                             .child(
                                 Button::new("open-settings")
                                     .ghost()
                                     .icon(I::Settings)
                                     .tooltip("Settings")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_settings(cx)
-                                    })),
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                             ),
                     ),
             )
@@ -324,8 +322,9 @@ impl KindleThing {
                     el.bg(colors.background).text_color(colors.foreground)
                 })
                 .when(!active, |el| {
-                    el.text_color(colors.muted_foreground)
-                        .when(!busy, |el| el.hover(move |s| s.text_color(colors.foreground)))
+                    el.text_color(colors.muted_foreground).when(!busy, |el| {
+                        el.hover(move |s| s.text_color(colors.foreground))
+                    })
                 })
                 .when(!busy, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| this.set_spread_mode(mode, cx)))
@@ -333,43 +332,39 @@ impl KindleThing {
                 .child(label)
         };
 
-        let toggle_row = |id: &'static str,
-                          title: &'static str,
-                          description: &'static str,
-                          enabled: bool,
-                          last: bool,
-                          on_toggle: fn(&mut KindleThing, &mut Context<Self>)| {
-            div()
-                .p_4()
-                .when(!last, |el| el.border_b_1().border_color(colors.border))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(title),
-                        )
-                        .child(muted(description, cx)),
-                )
-                .child(
-                    Switch::new(id)
-                        .checked(enabled)
-                        .disabled(busy)
-                        .color(colors.primary)
-                        .accessibility_label(title)
-                        .on_change(cx.listener(move |this, _, _, cx| on_toggle(this, cx))),
-                )
-        };
+        let toggle_row =
+            |id: &'static str,
+             title: &'static str,
+             description: &'static str,
+             enabled: bool,
+             last: bool,
+             on_toggle: fn(&mut KindleThing, &mut Context<Self>)| {
+                div()
+                    .p_4()
+                    .when(!last, |el| el.border_b_1().border_color(colors.border))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(muted(description, cx)),
+                    )
+                    .child(
+                        Switch::new(id)
+                            .checked(enabled)
+                            .disabled(busy)
+                            .color(colors.primary)
+                            .accessibility_label(title)
+                            .on_change(cx.listener(move |this, _, _, cx| on_toggle(this, cx))),
+                    )
+            };
 
         div()
             .flex_1()
@@ -398,9 +393,9 @@ impl KindleThing {
                                     .ghost()
                                     .icon(I::ArrowLeft)
                                     .tooltip("Back")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_settings(cx)
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.close_settings(cx)),
+                                    ),
                             )
                             .child(
                                 div()
@@ -765,9 +760,9 @@ impl KindleThing {
                                         "Plug in Kindle"
                                     })
                                     .disabled(!self.engine_ready())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.fake_toggle_usb(cx)
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.fake_toggle_usb(cx)),
+                                    ),
                             )
                             .child(
                                 Button::new("fake-add-sample")
@@ -836,60 +831,56 @@ impl KindleThing {
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .when_some(self.batch_progress(), |view, (done, total, overall)| {
-                                let pct = (overall * 100.0).round() as u32;
-                                view.child(
-                                    div()
-                                        .w_full()
-                                        .max_w(px(360.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(colors.muted_foreground)
-                                                        .child(format!(
-                                                            "{done} of {total} completed"
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(colors.foreground)
-                                                        .child(format!("{pct}%")),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(px(5.))
-                                                .w_full()
-                                                .rounded_full()
-                                                .bg(colors.border)
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .h_full()
-                                                        .w(relative(overall))
-                                                        .rounded_full()
-                                                        .bg(colors.foreground),
-                                                ),
-                                        ),
-                                )
-                            }),
-                    )
+                    .child(div().flex_1().min_w_0().when_some(
+                        self.batch_progress(),
+                        |view, (done, total, overall)| {
+                            let pct = (overall * 100.0).round() as u32;
+                            view.child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(360.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(colors.muted_foreground)
+                                                    .child(format!("{done} of {total} completed")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(colors.foreground)
+                                                    .child(format!("{pct}%")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(5.))
+                                            .w_full()
+                                            .rounded_full()
+                                            .bg(colors.border)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(overall))
+                                                    .rounded_full()
+                                                    .bg(colors.foreground),
+                                            ),
+                                    ),
+                            )
+                        },
+                    ))
                     .child(
                         div()
                             .flex()
@@ -928,9 +919,9 @@ impl KindleThing {
                                     .icon(I::ArrowRight)
                                     .label("Convert & copy")
                                     .disabled(!eligible || !self.engine_ready())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_batch(true, cx)
-                                    }))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.start_batch(true, cx)),
+                                    )
                             }),
                     ),
             )
@@ -951,7 +942,8 @@ impl KindleThing {
             .find(|b| &b.id == active_id)
             .map(|b| b.progress.clamp(0.0, 1.0))
             .unwrap_or(0.0);
-        let overall = ((self.batch_completed as f32 + active_frac) / (total as f32)).clamp(0.0, 1.0);
+        let overall =
+            ((self.batch_completed as f32 + active_frac) / (total as f32)).clamp(0.0, 1.0);
         Some((self.batch_completed, total, overall))
     }
 
@@ -1240,15 +1232,14 @@ impl KindleThing {
                                 cx,
                             ))
                             .child({
-                                let status_line = if book.status == Status::Failed
-                                    && !book.message.is_empty()
-                                {
-                                    book.message.clone()
-                                } else if book.status.active() && !book.message.is_empty() {
-                                    format!("{} · {}", book.status.label(), book.message)
-                                } else {
-                                    book.status.label().to_owned()
-                                };
+                                let status_line =
+                                    if book.status == Status::Failed && !book.message.is_empty() {
+                                        book.message.clone()
+                                    } else if book.status.active() && !book.message.is_empty() {
+                                        format!("{} · {}", book.status.label(), book.message)
+                                    } else {
+                                        book.status.label().to_owned()
+                                    };
                                 div()
                                     .text_xs()
                                     .text_color(color)

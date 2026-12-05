@@ -33,6 +33,12 @@ mtp-rs = "0.41"
 nusb = "0.2"
 gpui-updater-core = "0.4"
 
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
 [profile.dev]
 debug = 0
 incremental = true

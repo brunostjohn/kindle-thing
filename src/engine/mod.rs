@@ -32,8 +32,14 @@ pub enum Request {
     UsbChanged,
     #[cfg(feature = "fake-ui")]
     FakeSetPlugged(bool),
-    Inspect { id: String, source: PathBuf },
-    Run { job: ConvertJob, copy: bool },
+    Inspect {
+        id: String,
+        source: PathBuf,
+    },
+    Run {
+        job: ConvertJob,
+        copy: bool,
+    },
     Shutdown,
 }
 
@@ -200,7 +206,12 @@ fn spawn_usb_watcher(
         });
 }
 
-fn emit_usb_state(device: &KindleDevice, kindles: &[(nusb::DeviceId, String)], events: &Sender<Event>, released: bool) {
+fn emit_usb_state(
+    device: &KindleDevice,
+    kindles: &[(nusb::DeviceId, String)],
+    events: &Sender<Event>,
+    released: bool,
+) {
     let info = device.info();
     let detected = !kindles.is_empty() || info.connected;
     let name = if info.connected {
@@ -307,7 +318,11 @@ fn run_worker(
                     let mut emit_convert = move |stage: &str, message: &str, fraction: f32| {
                         let (out_stage, out_msg, scaled) = if copy {
                             if stage == "ready" && message.starts_with("Using already converted") {
-                                (Stage::Copying, "Using converted book · preparing copy…", 0.03)
+                                (
+                                    Stage::Copying,
+                                    "Using converted book · preparing copy…",
+                                    0.03,
+                                )
                             } else {
                                 (
                                     Stage::from_label(stage),
@@ -529,7 +544,10 @@ mod tests {
         assert!(!pages[1].color);
         let out_total: u64 = pages.iter().map(|p| p.bytes).sum();
         let src_total: u64 = pages.iter().map(|p| p.source_bytes).sum();
-        assert!(out_total < src_total, "expected compression: {out_total} < {src_total}");
+        assert!(
+            out_total < src_total,
+            "expected compression: {out_total} < {src_total}"
+        );
         let after: Vec<Vec<u8>> = paths.iter().map(|p| fs::read(p).unwrap()).collect();
         assert_eq!(before, after);
         for page in &pages {
@@ -573,9 +591,11 @@ mod tests {
                 ..Default::default()
             };
             let res = convert(&job, &root.join("output"), |_, _, _| {}).unwrap();
-            let verify_pages = prepare_pages(&image_paths(&comic).unwrap(), true, |_, _| {}).unwrap();
+            let verify_pages =
+                prepare_pages(&image_paths(&comic).unwrap(), true, |_, _| {}).unwrap();
             assert!(
-                validate_comic(Path::new(&res.output), &verify_pages, &job.title, direction).is_ok()
+                validate_comic(Path::new(&res.output), &verify_pages, &job.title, direction)
+                    .is_ok()
             );
 
             let wrong_dir = if direction == "rtl" { "ltr" } else { "rtl" };
@@ -640,7 +660,10 @@ mod tests {
         let comic_clone = comic.clone();
         let err = convert(&job, &mid_dir, move |_, message, _| {
             if message.starts_with("Building the comic") {
-                let _ = fs::copy(comic_clone.join("page-2.jpg"), comic_clone.join("page-4.jpg"));
+                let _ = fs::copy(
+                    comic_clone.join("page-2.jpg"),
+                    comic_clone.join("page-4.jpg"),
+                );
             }
         })
         .unwrap_err()
@@ -683,7 +706,8 @@ mod tests {
         };
         let res = convert(&job, &root.join("out"), |_, _, _| {}).unwrap();
         assert!(res.validated);
-        let kfx = crate::engine::kfx::KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
+        let kfx =
+            crate::engine::kfx::KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
         let meta = kfx.extract_metadata();
         assert_eq!(meta.title, "Custom Title for Kindle");
         assert_eq!(meta.authors, vec!["Author One", "Author Two"]);
@@ -716,7 +740,10 @@ mod tests {
                 scan.put_pixel(x, y, Rgb([130, 129, 131]));
             }
         }
-        assert!(is_bw_page(&scan), "slightly tinted B&W scan should classify as B&W");
+        assert!(
+            is_bw_page(&scan),
+            "slightly tinted B&W scan should classify as B&W"
+        );
 
         let mut luma: Vec<u8> = scan.pixels().map(|p| p.0[0]).collect();
         assert!(auto_level_bw(&mut luma));
@@ -724,7 +751,10 @@ mod tests {
         assert_eq!(luma[20 * 200 + 20], 0);
         assert_eq!(luma[0], 255);
         let mid = luma[110 * 200 + 50];
-        assert!((100..=150).contains(&mid), "midtone unexpectedly shifted to {mid}");
+        assert!(
+            (100..=150).contains(&mid),
+            "midtone unexpectedly shifted to {mid}"
+        );
 
         // 2. Page with a small red accent (~1% of pixels) MUST remain color!
         let mut accented = scan.clone();
@@ -733,7 +763,10 @@ mod tests {
                 accented.put_pixel(x, y, Rgb([220, 30, 30]));
             }
         }
-        assert!(!is_bw_page(&accented), "page with small red accent must stay color");
+        assert!(
+            !is_bw_page(&accented),
+            "page with small red accent must stay color"
+        );
     }
 
     #[test]
@@ -764,7 +797,8 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             z.start_file("OEBPS/ch2.xhtml", deflated).unwrap();
             z.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head><body><h2>Chapter Two</h2><p id="n1">Back to <a href="ch1.xhtml#top">top</a>.</p></body></html>"#).unwrap();
             z.start_file("OEBPS/cover.jpg", deflated).unwrap();
-            z.write_all(&fs::read(fixtures_dir().join("comic-pages/page-1.jpg")).unwrap()).unwrap();
+            z.write_all(&fs::read(fixtures_dir().join("comic-pages/page-1.jpg")).unwrap())
+                .unwrap();
             z.finish().unwrap();
         }
 
@@ -844,14 +878,13 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         // Verify all text strings & emoji/mixed-div style events
         let mut texts = Vec::new();
         for ent in &kfx.entities {
-            if ent.ftype == 145 {
-                if let EntityPayload::Ion(v) = &ent.payload {
-                    if let Some(list) = v.field(146).and_then(IonValue::as_list) {
-                        for item in list {
-                            if let Some(s) = item.as_str() {
-                                texts.push(s.to_owned());
-                            }
-                        }
+            if ent.ftype == 145
+                && let EntityPayload::Ion(v) = &ent.payload
+                && let Some(list) = v.field(146).and_then(IonValue::as_list)
+            {
+                for item in list {
+                    if let Some(s) = item.as_str() {
+                        texts.push(s.to_owned());
                     }
                 }
             }
@@ -908,10 +941,10 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         let mut tables = 0;
         let mut style_events = Vec::new();
         for ent in &kfx.entities {
-            if ent.ftype == 259 {
-                if let EntityPayload::Ion(v) = &ent.payload {
-                    walk_story_counts(v, &mut lists, &mut tables, &mut style_events);
-                }
+            if ent.ftype == 259
+                && let EntityPayload::Ion(v) = &ent.payload
+            {
+                walk_story_counts(v, &mut lists, &mut tables, &mut style_events);
             }
         }
         assert_eq!(lists, 2, "nested <ul> must produce 2 $276 list nodes");
@@ -1042,12 +1075,20 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         let p4_luma = p4.to_luma8();
         let p4_min = p4_luma.as_raw().iter().copied().min().unwrap();
         let p4_max = p4_luma.as_raw().iter().copied().max().unwrap();
-        assert!(p4_min >= 10 && p4_max <= 140, "night scene was crushed: ({p4_min}, {p4_max})");
+        assert!(
+            p4_min >= 10 && p4_max <= 140,
+            "night scene was crushed: ({p4_min}, {p4_max})"
+        );
 
         // Test compress=false preserves original JPEGs byte-for-byte
         let mut passthrough_job = job.clone();
         passthrough_job.compress = false;
-        let pt_res = convert(&passthrough_job, &root.join("out-passthrough"), |_, _, _| {}).unwrap();
+        let pt_res = convert(
+            &passthrough_job,
+            &root.join("out-passthrough"),
+            |_, _, _| {},
+        )
+        .unwrap();
         let pt_kfx = KfxContainer::deserialize(&fs::read(&pt_res.output).unwrap()).unwrap();
         let pt_raw: Vec<&[u8]> = pt_kfx
             .entities
@@ -1122,7 +1163,9 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         // Verify DRM-encrypted MOBI is rejected
         pdb[86 + 12..86 + 14].copy_from_slice(&2u16.to_be_bytes());
         fs::write(&mobi_path, &pdb).unwrap();
-        let err = inspect_source(&mobi_path, &root.join("drm")).unwrap_err().to_string();
+        let err = inspect_source(&mobi_path, &root.join("drm"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("DRM"), "unexpected error: {err}");
 
         let _ = fs::remove_dir_all(root);
@@ -1149,7 +1192,13 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             Ok(42)
         }
         fn find_file(&mut self, _folder: u64, filename: &str) -> Result<Option<u64>> {
-            Ok(self.state.lock().unwrap().files.get(filename).map(|(h, _)| *h))
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .files
+                .get(filename)
+                .map(|(h, _)| *h))
         }
         fn put_file(
             &mut self,
@@ -1222,7 +1271,11 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             copy_updates.len() >= 4,
             "expected granular copy progress updates, got {copy_updates:?}"
         );
-        assert!(copy_updates.iter().any(|(s, m, _)| s == "copying" && m.contains("Copying to Kindle")));
+        assert!(
+            copy_updates
+                .iter()
+                .any(|(s, m, _)| s == "copying" && m.contains("Copying to Kindle"))
+        );
         for win in copy_updates.windows(2) {
             assert!(
                 win[1].2 >= win[0].2,
@@ -1333,9 +1386,21 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             comic_events.len() >= 8,
             "expected granular comic progress updates, got {comic_events:?}"
         );
-        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Scanning original")));
-        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Preparing page")));
-        assert!(comic_events.iter().any(|(_, m, _)| m.contains("Building the comic")));
+        assert!(
+            comic_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Scanning original"))
+        );
+        assert!(
+            comic_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Preparing page"))
+        );
+        assert!(
+            comic_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Building the comic"))
+        );
         for win in comic_events.windows(2) {
             assert!(
                 win[1].2 >= win[0].2,
@@ -1369,8 +1434,16 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             epub_events.len() >= 6,
             "expected granular epub progress updates, got {epub_events:?}"
         );
-        assert!(epub_events.iter().any(|(_, m, _)| m.contains("Converting chapter")));
-        assert!(epub_events.iter().any(|(_, m, _)| m.contains("Assembling reflowable KFX")));
+        assert!(
+            epub_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Converting chapter"))
+        );
+        assert!(
+            epub_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Assembling reflowable KFX"))
+        );
         for win in epub_events.windows(2) {
             assert!(
                 win[1].2 >= win[0].2,
@@ -1447,10 +1520,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                     assert!(bytes > 0);
                     saw_converted = true;
                 }
-                Event::Finished {
-                    id: got_id,
-                    copied,
-                } => {
+                Event::Finished { id: got_id, copied } => {
                     assert_eq!(got_id, id);
                     assert!(!copied);
                     saw_finished = true;
@@ -1489,11 +1559,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                 art.put_pixel(
                     x,
                     y,
-                    Rgb([
-                        ((x * 255) / 299) as u8,
-                        ((y * 255) / 449) as u8,
-                        210,
-                    ]),
+                    Rgb([((x * 255) / 299) as u8, ((y * 255) / 449) as u8, 210]),
                 );
             }
         }
@@ -1754,9 +1820,11 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         assert_eq!(info.direction, "rtl");
 
         // 9. Ordinary English EPUB -> LTR
-        let epub_info =
-            inspect_source(&fixtures_dir().join("ordinary-book.epub"), &root.join("out-9"))
-                .unwrap();
+        let epub_info = inspect_source(
+            &fixtures_dir().join("ordinary-book.epub"),
+            &root.join("out-9"),
+        )
+        .unwrap();
         assert_eq!(epub_info.direction, "ltr");
 
         let _ = fs::remove_dir_all(root);
@@ -1795,8 +1863,10 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             let mut zip = zip::ZipWriter::new(file);
             let opts = zip::write::SimpleFileOptions::default();
             zip.start_file("Vol1/ComicInfo.xml", opts).unwrap();
-            zip.write_all(b"<ComicInfo><Manga>Yes</Manga><Writer>Test Mangaka</Writer></ComicInfo>")
-                .unwrap();
+            zip.write_all(
+                b"<ComicInfo><Manga>Yes</Manga><Writer>Test Mangaka</Writer></ComicInfo>",
+            )
+            .unwrap();
             zip.start_file("Vol1/000-cover.jpg", opts).unwrap();
             zip.write_all(&encode_page(200, 300, [200, 50, 50], [50, 50, 200]))
                 .unwrap();
@@ -1852,23 +1922,24 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                     if let Some(IonValue::List(containers)) = order.field(392) {
                         for cont in containers {
                             let cont = unwrap_ann(cont);
-                            if cont.field(235).and_then(IonValue::as_symbol) == Some(212) {
-                                if let Some(IonValue::List(units)) = cont.field(247) {
-                                    for unit in units {
-                                        let unit = unwrap_ann(unit);
-                                        let label = unit
-                                            .field(241)
-                                            .and_then(|r| r.field(244))
-                                            .and_then(IonValue::as_str)
-                                            .unwrap()
-                                            .to_owned();
-                                        let eid = unit
-                                            .field(246)
-                                            .and_then(|t| t.field(155))
-                                            .and_then(IonValue::as_i64)
-                                            .unwrap() as i128;
-                                        out.push((label, eid));
-                                    }
+                            if cont.field(235).and_then(IonValue::as_symbol) == Some(212)
+                                && let Some(IonValue::List(units)) = cont.field(247)
+                            {
+                                for unit in units {
+                                    let unit = unwrap_ann(unit);
+                                    let label = unit
+                                        .field(241)
+                                        .and_then(|r| r.field(244))
+                                        .and_then(IonValue::as_str)
+                                        .unwrap()
+                                        .to_owned();
+                                    let eid = unit
+                                        .field(246)
+                                        .and_then(|t| t.field(155))
+                                        .and_then(IonValue::as_i64)
+                                        .unwrap()
+                                        as i128;
+                                    out.push((label, eid));
                                 }
                             }
                         }
@@ -1910,8 +1981,14 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         let half_2 = image::load_from_memory(raw_pages[3]).unwrap().to_rgb8();
         let p1 = half_1.get_pixel(100, 100).0;
         let p2 = half_2.get_pixel(100, 100).0;
-        assert!(p1[2] > p1[0] + 100, "RTL split first half should be blue (right half), got {p1:?}");
-        assert!(p2[0] > p2[2] + 100, "RTL split second half should be red (left half), got {p2:?}");
+        assert!(
+            p1[2] > p1[0] + 100,
+            "RTL split first half should be blue (right half), got {p1:?}"
+        );
+        assert!(
+            p2[0] > p2[2] + 100,
+            "RTL split second half should be red (left half), got {p2:?}"
+        );
 
         let _ = fs::remove_dir_all(root);
     }
@@ -1934,8 +2011,16 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         }
         let (cropped, did_crop) = crop_page_margins(bordered);
         assert!(did_crop);
-        assert!(cropped.width() <= 310 && cropped.width() >= 300, "width={}", cropped.width());
-        assert!(cropped.height() <= 390 && cropped.height() >= 380, "height={}", cropped.height());
+        assert!(
+            cropped.width() <= 310 && cropped.width() >= 300,
+            "width={}",
+            cropped.width()
+        );
+        assert!(
+            cropped.height() <= 390 && cropped.height() >= 380,
+            "height={}",
+            cropped.height()
+        );
 
         // Mostly-blank page is protected by 40% area guard
         let mut minimal = RgbImage::from_pixel(400, 500, Rgb([255, 255, 255]));
@@ -1964,17 +2049,34 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         }
         let (slices, sliced) = slice_webtoon_strip(strip);
         assert!(sliced);
-        assert_eq!(slices.len(), 3, "expected 3 panel slices, got {}", slices.len());
+        assert_eq!(
+            slices.len(),
+            3,
+            "expected 3 panel slices, got {}",
+            slices.len()
+        );
         let total_h: u32 = slices.iter().map(|s| s.height()).sum();
         assert_eq!(total_h, 900);
         // First cut should land inside the 280..310 gutter
-        assert!((280..=310).contains(&slices[0].height()), "first cut at {}", slices[0].height());
+        assert!(
+            (280..=310).contains(&slices[0].height()),
+            "first cut at {}",
+            slices[0].height()
+        );
 
         // 3. Spread rotation swaps width and height; LTR split orders left before right
         let mut spread = RgbImage::new(400, 200);
         for y in 0..200 {
             for x in 0..400 {
-                spread.put_pixel(x, y, if x < 200 { Rgb([200, 20, 20]) } else { Rgb([20, 20, 200]) });
+                spread.put_pixel(
+                    x,
+                    y,
+                    if x < 200 {
+                        Rgb([200, 20, 20])
+                    } else {
+                        Rgb([20, 20, 200])
+                    },
+                );
             }
         }
         let (rotated, did_rot) = apply_spread_mode(spread.clone(), SpreadMode::Rotate, "ltr");
@@ -2030,8 +2132,14 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             }
         }
         erase_rainbow_rgb(&mut horiz);
-        assert!(horiz.get_pixel(192, 64).0[0] < 25, "horizontal ink bar should stay crisp");
-        assert!(horiz.get_pixel(192, 20).0[0] > 235, "white paper should stay clean");
+        assert!(
+            horiz.get_pixel(192, 64).0[0] < 25,
+            "horizontal ink bar should stay crisp"
+        );
+        assert!(
+            horiz.get_pixel(192, 20).0[0] > 235,
+            "white paper should stay clean"
+        );
     }
 
     #[cfg(feature = "fake-ui")]

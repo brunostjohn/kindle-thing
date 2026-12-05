@@ -1,11 +1,11 @@
 use gpui_updater_core::CancelToken;
-#[cfg(not(feature = "fake-ui"))]
-use gpui_updater_core::{Ownership, OwnershipHints, current_install_root, install};
 #[cfg(any(not(feature = "fake-ui"), test))]
 use gpui_updater_core::{
     BundleVersion, CodeSigning, EngineConfig, Error, ErrorKind, GitHubSource, UpdateEngine,
     Verification, Version, VersionBinding,
 };
+#[cfg(not(feature = "fake-ui"))]
+use gpui_updater_core::{Ownership, OwnershipHints, current_install_root, install};
 use std::path::PathBuf;
 use std::time::Duration;
 #[cfg(not(feature = "fake-ui"))]
@@ -99,11 +99,7 @@ pub fn spawn_update(
 }
 
 #[cfg(not(feature = "fake-ui"))]
-fn run_update(
-    download_dir: PathBuf,
-    cancel: CancelToken,
-    tx: &async_channel::Sender<UpdateEvent>,
-) {
+fn run_update(download_dir: PathBuf, cancel: CancelToken, tx: &async_channel::Sender<UpdateEvent>) {
     if let Some((label, command)) = detect_external_ownership() {
         let _ = tx.send_blocking(UpdateEvent::ManagedExternally { label, command });
         return;
@@ -220,8 +216,9 @@ fn run_update(
 #[cfg(not(feature = "fake-ui"))]
 fn detect_external_ownership() -> Option<(String, Option<String>)> {
     let hints = OwnershipHints::new().explanation(option_env!("KINDLE_THING_UPDATE_EXPLANATION"));
-    let owner =
-        current_install_root().map_or(Ownership::SelfUpdate, |root| install::ownership(&root, &hints));
+    let owner = current_install_root().map_or(Ownership::SelfUpdate, |root| {
+        install::ownership(&root, &hints)
+    });
     if owner.is_self_update() {
         None
     } else {
@@ -247,13 +244,13 @@ fn check_platform_install_target() -> Result<(), String> {
 
 #[cfg(any(not(feature = "fake-ui"), test))]
 fn update_repo() -> (&'static str, &'static str) {
-    if let Some(slug) = option_env!("KINDLE_THING_UPDATE_REPO") {
-        if let Some((owner, repo)) = slug.trim().split_once('/') {
-            let owner = owner.trim();
-            let repo = repo.trim();
-            if !owner.is_empty() && !repo.is_empty() {
-                return (owner, repo);
-            }
+    if let Some(slug) = option_env!("KINDLE_THING_UPDATE_REPO")
+        && let Some((owner, repo)) = slug.trim().split_once('/')
+    {
+        let owner = owner.trim();
+        let repo = repo.trim();
+        if !owner.is_empty() && !repo.is_empty() {
+            return (owner, repo);
         }
     }
     (DEFAULT_REPO_OWNER, DEFAULT_REPO_NAME)

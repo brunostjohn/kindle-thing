@@ -71,7 +71,8 @@ mod tests {
 
     #[test]
     fn defaults_and_round_trip_persistence() {
-        let root = std::env::temp_dir().join(format!("kindle-thing-settings-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("kindle-thing-settings-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
 
         let defaults = Settings::load(&root).unwrap();

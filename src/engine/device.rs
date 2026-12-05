@@ -404,7 +404,8 @@ impl KindleDevice {
             let upload_started = Instant::now();
             let mut upload_cb = |done: u64, total: u64| {
                 let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-                let msg = format_transfer_progress("Copying to Kindle", done, total, upload_started);
+                let msg =
+                    format_transfer_progress("Copying to Kindle", done, total, upload_started);
                 progress("copying", &msg, 0.08 + 0.90 * frac);
             };
             let remote_handle =

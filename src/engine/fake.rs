@@ -23,12 +23,12 @@ use uuid::Uuid;
 const FAKE_DEVICE_NAME: &str = "Kindle (Fake)";
 
 const PALETTES: &[([u8; 3], [u8; 3], [u8; 3])] = &[
-    ([220, 38, 38], [245, 158, 11], [24, 24, 27]),    // crimson -> gold
+    ([220, 38, 38], [245, 158, 11], [24, 24, 27]), // crimson -> gold
     ([14, 165, 233], [99, 102, 241], [250, 204, 21]), // sky -> indigo
-    ([16, 185, 129], [6, 182, 212], [244, 63, 94]),   // emerald -> cyan
+    ([16, 185, 129], [6, 182, 212], [244, 63, 94]), // emerald -> cyan
     ([168, 85, 247], [236, 72, 153], [253, 224, 71]), // violet -> pink
-    ([249, 115, 22], [234, 88, 12], [15, 23, 42]),    // sunset orange
-    ([20, 184, 166], [37, 99, 235], [251, 146, 60]),  // teal -> cobalt
+    ([249, 115, 22], [234, 88, 12], [15, 23, 42]), // sunset orange
+    ([20, 184, 166], [37, 99, 235], [251, 146, 60]), // teal -> cobalt
 ];
 
 fn generate_fake_cover(dest: &Path, palette_idx: usize) -> Option<PathBuf> {
@@ -206,7 +206,9 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             cover: c3,
             status: Status::Failed,
             progress: 0.0,
-            message: "DRM-protected books are not supported. (Rename without \"DRM\" to test retry.)".into(),
+            message:
+                "DRM-protected books are not supported. (Rename without \"DRM\" to test retry.)"
+                    .into(),
         },
         Book {
             id: done_id,
@@ -336,11 +338,7 @@ fn sleep_or_shutdown(
     false
 }
 
-pub fn run_fake_worker(
-    root: PathBuf,
-    requests: mpsc::Receiver<Request>,
-    events: Sender<Event>,
-) {
+pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events: Sender<Event>) {
     let mut detected = true;
     let mut connected = false;
     let mut cover_seq = 1usize;
@@ -481,7 +479,11 @@ pub fn run_fake_worker(
                         "ltr"
                     };
                     InspectedSource {
-                        kind: if is_comic { "comic".into() } else { "book".into() },
+                        kind: if is_comic {
+                            "comic".into()
+                        } else {
+                            "book".into()
+                        },
                         title,
                         author: if is_comic {
                             if is_ltr_comic {
@@ -536,7 +538,11 @@ pub fn run_fake_worker(
                         .unwrap_or(false);
 
                 let fake_bytes: u64 = if is_comic {
-                    if job.compress { 72_351_744 } else { 192_937_984 }
+                    if job.compress {
+                        72_351_744
+                    } else {
+                        192_937_984
+                    }
                 } else {
                     2_411_724
                 };

@@ -32,19 +32,19 @@ const SID_ENTITY_MAP: u32 = 419;
 struct StyleKey {
     font_family_mono: bool,
     italic: bool,
-    bold: u8,              // 0 = none, 1 = heading ($361), 2 = strong ($362)
+    bold: u8, // 0 = none, 1 = heading ($361), 2 = strong ($362)
     underline: bool,
     strikethrough: bool,
-    baseline: u8,          // 0 = none, 1 = super ($370), 2 = sub ($371)
-    align: u8,             // 0 = none, 1 = left ($59), 2 = right ($61), 3 = center ($320), 4 = justify ($321)
-    font_size_milli: i32,  // rem * 1000 (0 = omit, 1000 = 1.0rem)
-    line_height_milli: i32,// lh * 1000 (0 = omit, 1000 = 1.0lh)
+    baseline: u8,                   // 0 = none, 1 = super ($370), 2 = sub ($371)
+    align: u8, // 0 = none, 1 = left ($59), 2 = right ($61), 3 = center ($320), 4 = justify ($321)
+    font_size_milli: i32, // rem * 1000 (0 = omit, 1000 = 1.0rem)
+    line_height_milli: i32, // lh * 1000 (0 = omit, 1000 = 1.0lh)
     text_indent_milli: Option<i32>, // em * 1000
-    margin_top_milli: i32,    // lh * 1000
+    margin_top_milli: i32, // lh * 1000
     margin_bottom_milli: i32, // lh * 1000
     margin_left_pct_x10: i32, // % * 10
-    margin_right_pct_x10: i32,// % * 10
-    width_pct: i32,        // 0 = omit, 100 = 100%
+    margin_right_pct_x10: i32, // % * 10
+    width_pct: i32, // 0 = omit, 100 = 100%
     keep_with_next: bool,
 }
 
@@ -286,7 +286,13 @@ impl CssSheet {
         }
     }
 
-    fn resolve(&self, tag: &str, classes: &[&str], id: Option<&str>, inline_style: Option<&str>) -> CssProps {
+    fn resolve(
+        &self,
+        tag: &str,
+        classes: &[&str],
+        id: Option<&str>,
+        inline_style: Option<&str>,
+    ) -> CssProps {
         let mut out = CssProps::default();
         if let Some(p) = self.by_tag.get(tag) {
             out.merge(p);
@@ -299,10 +305,10 @@ impl CssSheet {
                 out.merge(p);
             }
         }
-        if let Some(id) = id {
-            if let Some(p) = self.by_id.get(id) {
-                out.merge(p);
-            }
+        if let Some(id) = id
+            && let Some(p) = self.by_id.get(id)
+        {
+            out.merge(p);
         }
         if let Some(inline) = inline_style {
             out.merge(&parse_css_declarations(inline));
@@ -333,7 +339,12 @@ fn parse_css_declarations(decl: &str) -> CssProps {
             continue;
         };
         let key = k.trim().to_ascii_lowercase();
-        let val = v.split("!important").next().unwrap_or(v).trim().to_ascii_lowercase();
+        let val = v
+            .split("!important")
+            .next()
+            .unwrap_or(v)
+            .trim()
+            .to_ascii_lowercase();
         match key.as_str() {
             "display" => {
                 if val == "none" {
@@ -359,7 +370,10 @@ fn parse_css_declarations(decl: &str) -> CssProps {
             "font-weight" => {
                 if val == "bold" || val == "bolder" || val.parse::<u32>().is_ok_and(|n| n >= 600) {
                     props.bold = Some(true);
-                } else if val == "normal" || val == "lighter" || val.parse::<u32>().is_ok_and(|n| n < 600) {
+                } else if val == "normal"
+                    || val == "lighter"
+                    || val.parse::<u32>().is_ok_and(|n| n < 600)
+                {
                     props.bold = Some(false);
                 }
             }
@@ -432,16 +446,20 @@ fn parse_css_declarations(decl: &str) -> CssProps {
                     }
                     4 => {
                         if let Some(em) = parse_css_em(parts[0]) {
-                            props.margin_top_milli = Some((em.clamp(0.0, 5.0) * 1000.0).round() as i32);
+                            props.margin_top_milli =
+                                Some((em.clamp(0.0, 5.0) * 1000.0).round() as i32);
                         }
                         if let Some(pct) = parse_css_horizontal_pct(parts[1]) {
-                            props.margin_right_pct_x10 = Some((pct.clamp(0.0, 25.0) * 10.0).round() as i32);
+                            props.margin_right_pct_x10 =
+                                Some((pct.clamp(0.0, 25.0) * 10.0).round() as i32);
                         }
                         if let Some(em) = parse_css_em(parts[2]) {
-                            props.margin_bottom_milli = Some((em.clamp(0.0, 5.0) * 1000.0).round() as i32);
+                            props.margin_bottom_milli =
+                                Some((em.clamp(0.0, 5.0) * 1000.0).round() as i32);
                         }
                         if let Some(pct) = parse_css_horizontal_pct(parts[3]) {
-                            props.margin_left_pct_x10 = Some((pct.clamp(0.0, 25.0) * 10.0).round() as i32);
+                            props.margin_left_pct_x10 =
+                                Some((pct.clamp(0.0, 25.0) * 10.0).round() as i32);
                         }
                     }
                     _ => {}
@@ -732,33 +750,31 @@ where
             manifest_by_id.insert(id, (resolved, media_type, props));
         }
     }
-    if cover_zip_path.is_none() && cover_doc_path.is_none() {
-        if let Some(guide) = opf_doc
+    if cover_zip_path.is_none()
+        && cover_doc_path.is_none()
+        && let Some(guide) = opf_doc
             .descendants()
             .find(|n| n.tag_name().name() == "guide")
+    {
+        for reference in guide
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "reference")
         {
-            for reference in guide
-                .children()
-                .filter(|n| n.is_element() && n.tag_name().name() == "reference")
+            if reference
+                .attribute("type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("cover"))
+                && let Some(href) = reference.attribute("href").filter(|s| !s.is_empty())
             {
-                if reference
-                    .attribute("type")
-                    .is_some_and(|t| t.eq_ignore_ascii_case("cover"))
-                {
-                    if let Some(href) = reference.attribute("href").filter(|s| !s.is_empty()) {
-                        cover_doc_path = Some(resolve_zip_relative(&opf_path, href));
-                        break;
-                    }
-                }
+                cover_doc_path = Some(resolve_zip_relative(&opf_path, href));
+                break;
             }
         }
     }
-    if cover_zip_path.is_none() {
-        if let Some(ref doc_path) = cover_doc_path {
-            if let Some(img_path) = extract_first_image_from_xhtml(&mut archive, doc_path) {
-                cover_zip_path = Some(img_path);
-            }
-        }
+    if cover_zip_path.is_none()
+        && let Some(ref doc_path) = cover_doc_path
+        && let Some(img_path) = extract_first_image_from_xhtml(&mut archive, doc_path)
+    {
+        cover_zip_path = Some(img_path);
     }
     let cover_zip_path = cover_zip_path.or(fallback_cover_path);
 
@@ -771,22 +787,21 @@ where
         if spine.attribute("page-progression-direction") == Some("rtl") {
             rtl = true;
         }
-        if ncx_href.is_none() {
-            if let Some(toc_id) = spine.attribute("toc") {
-                if let Some((path, _, _)) = manifest_by_id.get(toc_id) {
-                    ncx_href = Some(path.clone());
-                }
-            }
+        if ncx_href.is_none()
+            && let Some(toc_id) = spine.attribute("toc")
+            && let Some((path, _, _)) = manifest_by_id.get(toc_id)
+        {
+            ncx_href = Some(path.clone());
         }
         for itemref in spine
             .children()
             .filter(|n| n.is_element() && n.tag_name().name() == "itemref")
         {
-            if let Some(idref) = itemref.attribute("idref") {
-                if let Some((path, _, _)) = manifest_by_id.get(idref) {
-                    // Skip nav document if it's purely the EPUB3 nav file and there are other chapters
-                    spine_files.push(path.clone());
-                }
+            if let Some(idref) = itemref.attribute("idref")
+                && let Some((path, _, _)) = manifest_by_id.get(idref)
+            {
+                // Skip nav document if it's purely the EPUB3 nav file and there are other chapters
+                spine_files.push(path.clone());
             }
         }
     }
@@ -805,33 +820,33 @@ where
     // Optional cover section (c0)
     let mut cover_res_name: Option<String> = None;
     let mut cover_template_eid: Option<i64> = None;
-    if let Some(ref cov_path) = cover_zip_path {
-        if let Some((res_name, w, h)) = builder.register_image(cov_path) {
-            let tpl_eid = builder.alloc_eid();
-            let img_eid = builder.alloc_eid();
-            let mut used = BTreeSet::new();
-            used.insert(res_name.clone());
-            let sec_idx = builder.sections.len();
-            builder.sections.push(ChapterSection {
-                sec_name: format!("c{sec_idx}"),
-                story_name: format!("l{sec_idx}"),
-                template_eid: tpl_eid,
-                cover_dims: Some((w, h)),
-                items: vec![StoryItem::Image {
-                    eid: img_eid,
-                    res_name: res_name.clone(),
-                    alt: String::new(),
-                    style: StyleKey {
-                        font_size_milli: 1000,
-                        line_height_milli: 1000,
-                        ..Default::default()
-                    },
-                }],
-                used_resources: used,
-            });
-            cover_res_name = Some(res_name);
-            cover_template_eid = Some(tpl_eid);
-        }
+    if let Some(ref cov_path) = cover_zip_path
+        && let Some((res_name, w, h)) = builder.register_image(cov_path)
+    {
+        let tpl_eid = builder.alloc_eid();
+        let img_eid = builder.alloc_eid();
+        let mut used = BTreeSet::new();
+        used.insert(res_name.clone());
+        let sec_idx = builder.sections.len();
+        builder.sections.push(ChapterSection {
+            sec_name: format!("c{sec_idx}"),
+            story_name: format!("l{sec_idx}"),
+            template_eid: tpl_eid,
+            cover_dims: Some((w, h)),
+            items: vec![StoryItem::Image {
+                eid: img_eid,
+                res_name: res_name.clone(),
+                alt: String::new(),
+                style: StyleKey {
+                    font_size_milli: 1000,
+                    line_height_milli: 1000,
+                    ..Default::default()
+                },
+            }],
+            used_resources: used,
+        });
+        cover_res_name = Some(res_name);
+        cover_template_eid = Some(tpl_eid);
     }
 
     // Parse each spine XHTML/HTML document into a KFX section
@@ -839,7 +854,10 @@ where
     let mut last_chapter_report = Instant::now() - Duration::from_secs(1);
     for (idx, doc_path) in spine_files.iter().enumerate() {
         let done = idx + 1;
-        if done == 1 || done == total_chapters || last_chapter_report.elapsed() >= Duration::from_millis(50) {
+        if done == 1
+            || done == total_chapters
+            || last_chapter_report.elapsed() >= Duration::from_millis(50)
+        {
             progress(
                 &format!("Converting chapter {done} of {total_chapters}"),
                 0.12 + 0.66 * (idx as f32 / total_chapters as f32),
@@ -876,15 +894,16 @@ where
         let first_eid = doc_state.first_eid;
 
         // Skip duplicate cover-only spine page if we already emitted a dedicated cover section
-        if idx == 0 && cover_res_name.is_some() && items.len() == 1 {
-            if let StoryItem::Image { res_name, .. } = &items[0] {
-                if Some(res_name.as_str()) == cover_res_name.as_deref() {
-                    if let Some(cov_eid) = cover_template_eid {
-                        builder.targets.insert((doc_path.clone(), None), cov_eid);
-                    }
-                    continue;
-                }
+        if idx == 0
+            && cover_res_name.is_some()
+            && items.len() == 1
+            && let StoryItem::Image { res_name, .. } = &items[0]
+            && Some(res_name.as_str()) == cover_res_name.as_deref()
+        {
+            if let Some(cov_eid) = cover_template_eid {
+                builder.targets.insert((doc_path.clone(), None), cov_eid);
             }
+            continue;
         }
 
         if items.is_empty() {
@@ -917,7 +936,11 @@ where
     progress(
         &format!(
             "Assembling reflowable KFX ({section_count} {})",
-            if section_count == 1 { "section" } else { "sections" }
+            if section_count == 1 {
+                "section"
+            } else {
+                "sections"
+            }
         ),
         0.82,
     );
@@ -1054,13 +1077,12 @@ fn extract_first_image_from_xhtml(
                 if let Some(src) = elem_attr(node, "src").filter(|s| !s.trim().is_empty()) {
                     return Some(src);
                 }
-            } else if tag == "image" {
-                if let Some(href) = elem_attr(node, "href")
+            } else if tag == "image"
+                && let Some(href) = elem_attr(node, "href")
                     .or_else(|| elem_attr(node, "xlink:href"))
                     .filter(|s| !s.trim().is_empty())
-                {
-                    return Some(href);
-                }
+            {
+                return Some(href);
             }
         }
         for child in node.children.borrow().iter() {
@@ -1104,13 +1126,13 @@ impl<'a, 'b> DocWalkState<'a, 'b> {
                 .entry((self.doc_path.clone(), Some(pid)))
                 .or_insert(eid);
         }
-        if let Some(id) = local_id {
-            if !id.is_empty() {
-                self.builder
-                    .targets
-                    .entry((self.doc_path.clone(), Some(id.to_owned())))
-                    .or_insert(eid);
-            }
+        if let Some(id) = local_id
+            && !id.is_empty()
+        {
+            self.builder
+                .targets
+                .entry((self.doc_path.clone(), Some(id.to_owned())))
+                .or_insert(eid);
         }
     }
 }
@@ -1142,13 +1164,15 @@ fn collect_css(
 ) {
     if let Some(tag) = elem_tag(node) {
         if tag == "link" {
-            let rel = elem_attr(node, "rel").unwrap_or_default().to_ascii_lowercase();
-            if rel.contains("stylesheet") {
-                if let Some(href) = elem_attr(node, "href") {
-                    let css_path = resolve_zip_relative(doc_path, &href);
-                    if let Some(bytes) = read_zip_entry(archive, &css_path) {
-                        sheet.parse_css(&String::from_utf8_lossy(&bytes));
-                    }
+            let rel = elem_attr(node, "rel")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if rel.contains("stylesheet")
+                && let Some(href) = elem_attr(node, "href")
+            {
+                let css_path = resolve_zip_relative(doc_path, &href);
+                if let Some(bytes) = read_zip_entry(archive, &css_path) {
+                    sheet.parse_css(&String::from_utf8_lossy(&bytes));
                 }
             }
             return;
@@ -1235,10 +1259,10 @@ fn flush_inline_run(
     };
     for n in nodes {
         // Record empty anchor/span IDs encountered in inline runs onto the flushed block
-        if let Some(nid) = elem_attr(n, "id") {
-            if !nid.is_empty() {
-                state.pending_ids.push(nid);
-            }
+        if let Some(nid) = elem_attr(n, "id")
+            && !nid.is_empty()
+        {
+            state.pending_ids.push(nid);
         }
         walk_inline(n, state, &InlineFormat::default(), &mut acc);
     }
@@ -1255,7 +1279,9 @@ fn flush_inline_run(
         }
     }
     acc.spans.retain(|s| s.len > 0);
-    emit_assembled_text_and_images(acc.text, acc.spans, acc.images, state, css, ctx, None, false, id);
+    emit_assembled_text_and_images(
+        acc.text, acc.spans, acc.images, state, css, ctx, None, false, id,
+    );
 }
 
 fn walk_mixed_children(
@@ -1274,10 +1300,13 @@ fn walk_mixed_children(
             walk_dom_blocks(child, state, ctx.clone());
         } else {
             // Skip metadata/script/style elements inside containers
-            if let Some(t) = elem_tag(child) {
-                if matches!(t.as_str(), "head" | "script" | "style" | "title" | "meta" | "link" | "noscript") {
-                    continue;
-                }
+            if let Some(t) = elem_tag(child)
+                && matches!(
+                    t.as_str(),
+                    "head" | "script" | "style" | "title" | "meta" | "link" | "noscript"
+                )
+            {
+                continue;
             }
             inline_buf.push(child.clone());
         }
@@ -1386,7 +1415,10 @@ fn walk_dom_blocks(node: &Handle, state: &mut DocWalkState<'_, '_>, ctx: BlockCo
                             let children = std::mem::replace(&mut state.items, saved_items);
                             if !children.is_empty() {
                                 state.record_eid(li_eid, li_id.as_deref());
-                                list_items.push(ListItemData { eid: li_eid, children });
+                                list_items.push(ListItemData {
+                                    eid: li_eid,
+                                    children,
+                                });
                             }
                         }
                     }
@@ -1525,10 +1557,10 @@ fn collect_table_rows(
 }
 
 fn find_svg_image_href(node: &Handle) -> Option<String> {
-    if elem_tag(node).as_deref() == Some("image") {
-        if let Some(href) = elem_attr(node, "href").or_else(|| elem_attr(node, "xlink:href")) {
-            return Some(href);
-        }
+    if elem_tag(node).as_deref() == Some("image")
+        && let Some(href) = elem_attr(node, "href").or_else(|| elem_attr(node, "xlink:href"))
+    {
+        return Some(href);
     }
     for child in node.children.borrow().iter() {
         if let Some(found) = find_svg_image_href(child) {
@@ -1712,7 +1744,10 @@ fn emit_assembled_text_and_images(
         let eid = state.builder.alloc_eid();
         state.record_eid(eid, id);
         if let Some(lvl) = heading_level {
-            state.builder.headings.push(HeadingEntry { level: lvl, eid });
+            state
+                .builder
+                .headings
+                .push(HeadingEntry { level: lvl, eid });
         }
         state.items.push(StoryItem::Text(TextBlock {
             eid,
@@ -1725,7 +1760,12 @@ fn emit_assembled_text_and_images(
 
     // Emit any images embedded inside this paragraph/div
     for (src, alt, img_id) in inline_images {
-        emit_image(&src, &alt, img_id.as_deref().or(if !had_text { id } else { None }), state);
+        emit_image(
+            &src,
+            &alt,
+            img_id.as_deref().or(if !had_text { id } else { None }),
+            state,
+        );
     }
 }
 
@@ -1742,30 +1782,31 @@ struct InlineFormat {
 
 impl InlineFormat {
     fn to_style_key(&self) -> Option<StyleKey> {
-        let mut sk = StyleKey::default();
-        sk.italic = self.italic;
-        sk.bold = if self.bold { 2 } else { 0 };
-        sk.underline = self.underline;
-        sk.strikethrough = self.strike;
-        sk.font_family_mono = self.mono;
-        sk.baseline = self.baseline;
+        let mut sk = StyleKey {
+            italic: self.italic,
+            bold: if self.bold { 2 } else { 0 },
+            underline: self.underline,
+            strikethrough: self.strike,
+            font_family_mono: self.mono,
+            baseline: self.baseline,
+            ..Default::default()
+        };
         if self.baseline != 0 {
             sk.font_size_milli = 833;
             sk.line_height_milli = 1000;
         }
-        if sk.is_empty_inline() {
-            None
-        } else {
-            Some(sk)
-        }
+        if sk.is_empty_inline() { None } else { Some(sk) }
     }
 }
+
+type InlineImage = (String, String, Option<String>);
+type CollectedInline = (String, Vec<InlineSpan>, Vec<InlineImage>);
 
 struct InlineAccum {
     text: String,
     char_len: usize,
     spans: Vec<InlineSpan>,
-    images: Vec<(String, String, Option<String>)>,
+    images: Vec<InlineImage>,
     pending_space_fmt: Option<InlineFormat>,
     preserve_ws: bool,
 }
@@ -1776,11 +1817,13 @@ impl InlineAccum {
         if len == 0 || (style.is_none() && fmt.href.is_none()) {
             return;
         }
-        if let Some(last) = self.spans.last_mut() {
-            if last.offset + last.len == offset && last.style == style && last.href == fmt.href {
-                last.len += len;
-                return;
-            }
+        if let Some(last) = self.spans.last_mut()
+            && last.offset + last.len == offset
+            && last.style == style
+            && last.href == fmt.href
+        {
+            last.len += len;
+            return;
         }
         self.spans.push(InlineSpan {
             offset,
@@ -1809,7 +1852,10 @@ impl InlineAccum {
                 if let Some(s) = run_start.take() {
                     self.append_span(s, self.char_len - s, fmt);
                 }
-                if self.char_len > 0 && !self.text.ends_with('\n') && self.pending_space_fmt.is_none() {
+                if self.char_len > 0
+                    && !self.text.ends_with('\n')
+                    && self.pending_space_fmt.is_none()
+                {
                     self.pending_space_fmt = Some(fmt.clone());
                 }
             } else {
@@ -1844,7 +1890,7 @@ fn collect_inline(
     node: &Handle,
     state: &DocWalkState<'_, '_>,
     preserve_ws: bool,
-) -> (String, Vec<InlineSpan>, Vec<(String, String, Option<String>)>) {
+) -> CollectedInline {
     let mut acc = InlineAccum {
         text: String::new(),
         char_len: 0,
@@ -1903,7 +1949,8 @@ fn walk_inline(
             }
             if tag == "svg" {
                 if let Some(href) = find_svg_image_href(node) {
-                    acc.images.push((href, String::new(), elem_attr(node, "id")));
+                    acc.images
+                        .push((href, String::new(), elem_attr(node, "id")));
                 }
                 return;
             }
@@ -1966,10 +2013,7 @@ fn walk_inline(
 }
 
 fn resolve_link_href(doc_path: &str, href: &str) -> String {
-    if href.starts_with("http://")
-        || href.starts_with("https://")
-        || href.starts_with("mailto:")
-    {
+    if href.starts_with("http://") || href.starts_with("https://") || href.starts_with("mailto:") {
         return href.to_owned();
     }
     if let Some(frag) = href.strip_prefix('#') {
@@ -1999,20 +2043,20 @@ fn parse_toc(
     nav_path: Option<&str>,
     ncx_path: Option<&str>,
 ) -> Vec<TocEntry> {
-    if let Some(path) = nav_path {
-        if let Some(bytes) = read_zip_entry(archive, path) {
-            let entries = parse_nav_xhtml(&bytes, path);
-            if !entries.is_empty() {
-                return entries;
-            }
+    if let Some(path) = nav_path
+        && let Some(bytes) = read_zip_entry(archive, path)
+    {
+        let entries = parse_nav_xhtml(&bytes, path);
+        if !entries.is_empty() {
+            return entries;
         }
     }
-    if let Some(path) = ncx_path {
-        if let Some(bytes) = read_zip_entry(archive, path) {
-            let entries = parse_toc_ncx(&bytes, path);
-            if !entries.is_empty() {
-                return entries;
-            }
+    if let Some(path) = ncx_path
+        && let Some(bytes) = read_zip_entry(archive, path)
+    {
+        let entries = parse_toc_ncx(&bytes, path);
+        if !entries.is_empty() {
+            return entries;
         }
     }
     Vec::new()
@@ -2098,10 +2142,7 @@ fn parse_toc_ncx(bytes: &[u8], ncx_path: &str) -> Vec<TocEntry> {
     let Ok(doc) = roxmltree::Document::parse(&xml) else {
         return Vec::new();
     };
-    let Some(nav_map) = doc
-        .descendants()
-        .find(|n| n.tag_name().name() == "navMap")
-    else {
+    let Some(nav_map) = doc.descendants().find(|n| n.tag_name().name() == "navMap") else {
         return Vec::new();
     };
     nav_map
@@ -2143,16 +2184,16 @@ fn parse_ncx_point(node: roxmltree::Node<'_, '_>, ncx_path: &str) -> Option<TocE
 fn read_zip_entry(archive: &mut zip::ZipArchive<File>, path: &str) -> Option<Vec<u8>> {
     let decoded = percent_decode(path);
     let mut buf = Vec::new();
-    if let Ok(mut f) = archive.by_name(path) {
-        if f.read_to_end(&mut buf).is_ok() {
-            return Some(buf);
-        }
+    if let Ok(mut f) = archive.by_name(path)
+        && f.read_to_end(&mut buf).is_ok()
+    {
+        return Some(buf);
     }
     buf.clear();
-    if let Ok(mut f) = archive.by_name(&decoded) {
-        if f.read_to_end(&mut buf).is_ok() {
-            return Some(buf);
-        }
+    if let Ok(mut f) = archive.by_name(&decoded)
+        && f.read_to_end(&mut buf).is_ok()
+    {
+        return Some(buf);
     }
     None
 }
@@ -2219,7 +2260,10 @@ fn build_reflowable_container(
             let sid = symtab.intern(&name);
             let val = IonValue::Struct(vec![
                 (180, IonValue::Symbol(sid)),
-                (183, IonValue::Struct(vec![(155, IonValue::Int(target_eid as i128))])),
+                (
+                    183,
+                    IonValue::Struct(vec![(155, IonValue::Int(target_eid as i128))]),
+                ),
             ]);
             (sid, val)
         };
@@ -2524,7 +2568,8 @@ fn build_reflowable_container(
 
                                 let mut inner_nodes = Vec::new();
                                 if !cell.block.text.is_empty() {
-                                    let txt_style_sid = intern_style(&mut symtab, &cell.block.style);
+                                    let txt_style_sid =
+                                        intern_style(&mut symtab, &cell.block.style);
                                     let content_ref =
                                         intern_content(&mut symtab, cell.block.text.clone());
                                     let events = build_style_events(
@@ -2578,7 +2623,10 @@ fn build_reflowable_container(
 
                     story_nodes.push(IonValue::Struct(vec![
                         (155, IonValue::Int(*eid as i128)),
-                        (629, IonValue::List(vec![IonValue::Symbol(581), IonValue::Symbol(326)])),
+                        (
+                            629,
+                            IonValue::List(vec![IonValue::Symbol(581), IonValue::Symbol(326)]),
+                        ),
                         (630, IonValue::Symbol(632)),
                         (150, IonValue::Bool(false)),
                         (
@@ -2615,7 +2663,12 @@ fn build_reflowable_container(
         pos_map_entries.push(IonValue::Struct(vec![
             (
                 181,
-                IonValue::List(sec_eids.into_iter().map(|e| IonValue::Int(e as i128)).collect()),
+                IonValue::List(
+                    sec_eids
+                        .into_iter()
+                        .map(|e| IonValue::Int(e as i128))
+                        .collect(),
+                ),
             ),
             (174, IonValue::Symbol(sec_sid)),
         ]));
@@ -2639,13 +2692,13 @@ fn build_reflowable_container(
         (185, IonValue::Int(0)),
     ]));
 
-    if location_entries.is_empty() {
-        if let Some(first_sec) = builder.sections.first() {
-            location_entries.push(IonValue::Struct(vec![
-                (155, IonValue::Int(first_sec.template_eid as i128)),
-                (143, IonValue::Int(0)),
-            ]));
-        }
+    if location_entries.is_empty()
+        && let Some(first_sec) = builder.sections.first()
+    {
+        location_entries.push(IonValue::Struct(vec![
+            (155, IonValue::Int(first_sec.template_eid as i128)),
+            (143, IonValue::Int(0)),
+        ]));
     }
 
     // Add $145 content fragments, $157 styles, $266 anchors
@@ -2700,7 +2753,10 @@ fn build_reflowable_container(
                         (238, IonValue::Symbol(landmark_sid)),
                         (
                             241,
-                            IonValue::Struct(vec![(244, IonValue::String("heading-nav-unit".into()))]),
+                            IonValue::Struct(vec![(
+                                244,
+                                IonValue::String("heading-nav-unit".into()),
+                            )]),
                         ),
                         (
                             246,
@@ -2794,8 +2850,14 @@ fn build_reflowable_container(
     let is_jp_vertical = rtl && language.to_ascii_lowercase().starts_with("ja");
     let mut features = vec![feature_entry("com.amazon.yjconversion", "reflow-style")];
     if is_jp_vertical {
-        features.push(feature_entry("com.amazon.yjconversion", "jpvertical-reflow-language"));
-        features.push(feature_entry("com.amazon.yjconversion", "jp-reflow-language"));
+        features.push(feature_entry(
+            "com.amazon.yjconversion",
+            "jpvertical-reflow-language",
+        ));
+        features.push(feature_entry(
+            "com.amazon.yjconversion",
+            "jp-reflow-language",
+        ));
     }
     if has_tables {
         features.push(feature_entry("com.amazon.yjconversion", "yj_table"));
@@ -2809,9 +2871,8 @@ fn build_reflowable_container(
     });
 
     // $490 book_metadata
-    let kv = |k: &str, v: IonValue| {
-        IonValue::Struct(vec![(492, IonValue::String(k.into())), (307, v)])
-    };
+    let kv =
+        |k: &str, v: IonValue| IonValue::Struct(vec![(492, IonValue::String(k.into())), (307, v)]);
     let mut title_entries = vec![
         kv("ASIN", IonValue::String(content_id.clone())),
         kv("asset_id", IonValue::String(container_id.clone())),
@@ -2841,7 +2902,10 @@ fn build_reflowable_container(
                         258,
                         IonValue::List(vec![
                             kv("file_creator", IonValue::String("Kindle Thing".into())),
-                            kv("creator_version", IonValue::String(env!("CARGO_PKG_VERSION").into())),
+                            kv(
+                                "creator_version",
+                                IonValue::String(env!("CARGO_PKG_VERSION").into()),
+                            ),
                         ]),
                     ),
                 ]),
@@ -2890,7 +2954,10 @@ fn build_reflowable_container(
             (560, IonValue::Symbol(writing_mode_sid)),
             (
                 16,
-                IonValue::Struct(vec![(307, IonValue::dec_int(1)), (306, IonValue::Symbol(308))]),
+                IonValue::Struct(vec![
+                    (307, IonValue::dec_int(1)),
+                    (306, IonValue::Symbol(308)),
+                ]),
             ),
             (192, IonValue::Symbol(direction_sid)),
             (436, IonValue::Symbol(441)),
@@ -3017,29 +3084,29 @@ where
 
     let mut li_nodes = Vec::with_capacity(items.len());
     for li in items {
-        if li.children.len() == 1 {
-            if let StoryItem::Text(tb) = &li.children[0] {
-                let content_ref = intern_content(symtab, tb.text.clone());
-                let events = build_style_events(&tb.spans, symtab, intern_style, intern_anchor);
-                let mut fields = vec![
-                    (155, IonValue::Int(li.eid as i128)),
-                    (159, IonValue::Symbol(277)),
-                ];
-                if !events.is_empty() {
-                    fields.push((142, IonValue::List(events)));
-                }
-                fields.push((145, content_ref));
-                li_nodes.push(IonValue::Struct(fields));
-
-                sec_eids.push(li.eid);
-                let char_count = tb.text.chars().count().max(1) as i64;
-                pid_offsets.push(IonValue::Struct(vec![
-                    (184, IonValue::Int(*cur_pid as i128)),
-                    (185, IonValue::Int(li.eid as i128)),
-                ]));
-                *cur_pid += char_count;
-                continue;
+        if li.children.len() == 1
+            && let StoryItem::Text(tb) = &li.children[0]
+        {
+            let content_ref = intern_content(symtab, tb.text.clone());
+            let events = build_style_events(&tb.spans, symtab, intern_style, intern_anchor);
+            let mut fields = vec![
+                (155, IonValue::Int(li.eid as i128)),
+                (159, IonValue::Symbol(277)),
+            ];
+            if !events.is_empty() {
+                fields.push((142, IonValue::List(events)));
             }
+            fields.push((145, content_ref));
+            li_nodes.push(IonValue::Struct(fields));
+
+            sec_eids.push(li.eid);
+            let char_count = tb.text.chars().count().max(1) as i64;
+            pid_offsets.push(IonValue::Struct(vec![
+                (184, IonValue::Int(*cur_pid as i128)),
+                (185, IonValue::Int(li.eid as i128)),
+            ]));
+            *cur_pid += char_count;
+            continue;
         }
 
         // Complex list item (e.g., text + nested list, or multiple paragraphs/images)
@@ -3165,10 +3232,10 @@ where
             let sid = intern_style(symtab, st);
             fields.push((157, IonValue::Symbol(sid)));
         }
-        if let Some(ref href) = sp.href {
-            if let Some(anchor_sid) = intern_anchor(symtab, href) {
-                fields.push((179, IonValue::Symbol(anchor_sid)));
-            }
+        if let Some(ref href) = sp.href
+            && let Some(anchor_sid) = intern_anchor(symtab, href)
+        {
+            fields.push((179, IonValue::Symbol(anchor_sid)));
         }
         if fields.len() > 2 {
             events.push(IonValue::Struct(fields));
@@ -3184,13 +3251,12 @@ fn resolve_target_eid(targets: &HashMap<(String, Option<String>), i64>, href: &s
         None => (href, None),
     };
     let decoded_doc = percent_decode(doc_path);
-    if let Some(f) = frag {
-        if let Some(&eid) = targets
+    if let Some(f) = frag
+        && let Some(&eid) = targets
             .get(&(doc_path.to_owned(), Some(f.to_owned())))
             .or_else(|| targets.get(&(decoded_doc.clone(), Some(f.to_owned()))))
-        {
-            return Some(eid);
-        }
+    {
+        return Some(eid);
     }
     targets
         .get(&(doc_path.to_owned(), None))
@@ -3214,14 +3280,20 @@ fn build_toc_units(
             ),
             (
                 246,
-                IonValue::Struct(vec![(155, IonValue::Int(eid as i128)), (143, IonValue::Int(0))]),
+                IonValue::Struct(vec![
+                    (155, IonValue::Int(eid as i128)),
+                    (143, IonValue::Int(0)),
+                ]),
             ),
         ];
         let children = build_toc_units(&entry.children, targets);
         if !children.is_empty() {
             fields.push((247, IonValue::List(children)));
         }
-        out.push(IonValue::Annotated(vec![393], Box::new(IonValue::Struct(fields))));
+        out.push(IonValue::Annotated(
+            vec![393],
+            Box::new(IonValue::Struct(fields)),
+        ));
     }
     out
 }

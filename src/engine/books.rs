@@ -7,7 +7,7 @@ use crate::{
             prepare_comic_into_spool, read_cbz_entry, save_cover_thumbnail_from_bytes,
             save_cover_thumbnail_from_file, source_fingerprint,
         },
-        kfx::{KfxContainer, write_comic_with_progress},
+        kfx::{CoverData, KfxContainer, write_comic_with_progress},
     },
     settings::SpreadMode,
 };
@@ -139,13 +139,13 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         let comic_info = read_comic_info_cbz(&path);
         let direction = detect_comic_direction_cbz(&path, &entries, &comic_info);
         let mut cover = String::new();
-        if let Ok(first_bytes) = read_cbz_entry(&path, &entries[0]) {
-            if !first_bytes.is_empty() {
-                fs::create_dir_all(folder)?;
-                let thumb_path = folder.join("cover-thumb.jpg");
-                if save_cover_thumbnail_from_bytes(&first_bytes, &thumb_path).is_ok() {
-                    cover = thumb_path.to_string_lossy().into_owned();
-                }
+        if let Ok(first_bytes) = read_cbz_entry(&path, &entries[0])
+            && !first_bytes.is_empty()
+        {
+            fs::create_dir_all(folder)?;
+            let thumb_path = folder.join("cover-thumb.jpg");
+            if save_cover_thumbnail_from_bytes(&first_bytes, &thumb_path).is_ok() {
+                cover = thumb_path.to_string_lossy().into_owned();
             }
         }
         return Ok(InspectedSource {
@@ -185,17 +185,17 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
     };
 
     let mut cover = String::new();
-    if let Some((cover_ext, bytes)) = cover_data {
-        if !bytes.is_empty() {
-            fs::create_dir_all(folder)?;
-            let thumb_path = folder.join("cover-thumb.jpg");
-            if save_cover_thumbnail_from_bytes(&bytes, &thumb_path).is_ok() {
-                cover = thumb_path.to_string_lossy().into_owned();
-            } else {
-                let cover_path = folder.join(format!("source-cover.{cover_ext}"));
-                fs::write(&cover_path, bytes)?;
-                cover = cover_path.to_string_lossy().into_owned();
-            }
+    if let Some((cover_ext, bytes)) = cover_data
+        && !bytes.is_empty()
+    {
+        fs::create_dir_all(folder)?;
+        let thumb_path = folder.join("cover-thumb.jpg");
+        if save_cover_thumbnail_from_bytes(&bytes, &thumb_path).is_ok() {
+            cover = thumb_path.to_string_lossy().into_owned();
+        } else {
+            let cover_path = folder.join(format!("source-cover.{cover_ext}"));
+            fs::write(&cover_path, bytes)?;
+            cover = cover_path.to_string_lossy().into_owned();
         }
     }
 
@@ -251,34 +251,33 @@ where
     let (fingerprint, originals) = source_fingerprint(&paths, root, &settings_json)?;
 
     let manifest_path = folder.join("manifest.json");
-    if manifest_path.exists() {
-        if let Ok(raw) = fs::read_to_string(&manifest_path) {
-            if let Ok(mut manifest) = serde_json::from_str::<ConversionResult>(&raw) {
-                let cached_output = PathBuf::from(&manifest.output);
-                let size_ok = fs::metadata(&cached_output)
-                    .map(|m| m.is_file() && m.len() == manifest.bytes && m.len() > 0)
-                    .unwrap_or(false);
-                let magic_ok = if cached_output
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("kfx"))
-                {
-                    File::open(&cached_output)
-                        .and_then(|mut f| {
-                            let mut hdr = [0u8; 4];
-                            f.read_exact(&mut hdr)?;
-                            Ok(&hdr == b"CONT")
-                        })
-                        .unwrap_or(false)
-                } else {
-                    true
-                };
-                if manifest.fingerprint == fingerprint && size_ok && magic_ok {
-                    manifest.cached = true;
-                    progress("ready", "Using already converted book", 1.0);
-                    return Ok(manifest);
-                }
-            }
+    if manifest_path.exists()
+        && let Ok(raw) = fs::read_to_string(&manifest_path)
+        && let Ok(mut manifest) = serde_json::from_str::<ConversionResult>(&raw)
+    {
+        let cached_output = PathBuf::from(&manifest.output);
+        let size_ok = fs::metadata(&cached_output)
+            .map(|m| m.is_file() && m.len() == manifest.bytes && m.len() > 0)
+            .unwrap_or(false);
+        let magic_ok = if cached_output
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("kfx"))
+        {
+            File::open(&cached_output)
+                .and_then(|mut f| {
+                    let mut hdr = [0u8; 4];
+                    f.read_exact(&mut hdr)?;
+                    Ok(&hdr == b"CONT")
+                })
+                .unwrap_or(false)
+        } else {
+            true
+        };
+        if manifest.fingerprint == fingerprint && size_ok && magic_ok {
+            manifest.cached = true;
+            progress("ready", "Using already converted book", 1.0);
+            return Ok(manifest);
         }
     }
 
@@ -474,10 +473,10 @@ where
 // Pure-Rust EPUB Metadata & Cover Inspector
 // ============================================================================
 
-fn inspect_epub(
-    path: &Path,
-    fallback_title: &str,
-) -> Result<(String, String, String, Option<(&'static str, Vec<u8>)>)> {
+type EpubMetadata = (String, String, String, Option<CoverData>);
+type BookMetadata = (String, String, Option<CoverData>);
+
+fn inspect_epub(path: &Path, fallback_title: &str) -> Result<EpubMetadata> {
     let file = File::open(path)?;
     let mut archive = zip::ZipArchive::new(file).context("Couldn't open EPUB archive.")?;
 
@@ -485,7 +484,7 @@ fn inspect_epub(
         let mut enc_xml = String::new();
         let _ = archive
             .by_name("META-INF/encryption.xml")
-            .and_then(|mut f| Ok(f.read_to_string(&mut enc_xml).ok()));
+            .map(|mut f| f.read_to_string(&mut enc_xml).ok());
         // Font obfuscation uses idpf/adobe font algorithms; real DRM encrypts content documents.
         if enc_xml.contains("EncryptedData")
             && !enc_xml.contains("http://www.idpf.org/2008/embedding")
@@ -545,10 +544,10 @@ fn inspect_epub(
                     }
                 }
                 "meta" => {
-                    if child.attribute("name") == Some("cover") {
-                        if let Some(c) = child.attribute("content") {
-                            meta_cover_id = Some(c.to_owned());
-                        }
+                    if child.attribute("name") == Some("cover")
+                        && let Some(c) = child.attribute("content")
+                    {
+                        meta_cover_id = Some(c.to_owned());
                     }
                 }
                 _ => {}
@@ -651,7 +650,10 @@ struct ComicInfo {
 
 fn is_rtl_language(lang: &str) -> bool {
     let base = lang.split(['-', '_']).next().unwrap_or("");
-    matches!(base, "ja" | "jpn" | "ar" | "ara" | "he" | "heb" | "fa" | "ur")
+    matches!(
+        base,
+        "ja" | "jpn" | "ar" | "ara" | "he" | "heb" | "fa" | "ur"
+    )
 }
 
 fn parse_comic_info_xml(raw: &str) -> ComicInfo {
@@ -694,15 +696,12 @@ fn read_comic_info_folder(folder: &Path) -> ComicInfo {
     let Ok(entries) = fs::read_dir(folder) else {
         return ComicInfo::default();
     };
-    let xml_path = entries
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case("ComicInfo.xml"))
-        });
+    let xml_path = entries.flatten().map(|e| e.path()).find(|p| {
+        p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("ComicInfo.xml"))
+    });
     let Some(xml_path) = xml_path else {
         return ComicInfo::default();
     };
@@ -1072,14 +1071,14 @@ pub(crate) fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -1181,10 +1180,7 @@ fn verify_drm_free_mobi_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn inspect_mobi(
-    path: &Path,
-    fallback_title: &str,
-) -> Result<(String, String, Option<(&'static str, Vec<u8>)>)> {
+fn inspect_mobi(path: &Path, fallback_title: &str) -> Result<BookMetadata> {
     let mut file = File::open(path)?;
     let pdb = read_pdb_header(&mut file)?;
     let rec0 = read_pdb_record(&mut file, pdb.records[0])?;
@@ -1228,8 +1224,8 @@ fn inspect_mobi(
         && exth_start.saturating_add(12) <= rec0.len()
         && &rec0[exth_start..exth_start + 4] == b"EXTH"
     {
-        let count = u32::from_be_bytes(rec0[exth_start + 8..exth_start + 12].try_into().unwrap())
-            as usize;
+        let count =
+            u32::from_be_bytes(rec0[exth_start + 8..exth_start + 12].try_into().unwrap()) as usize;
         let mut pos = exth_start + 12;
         for _ in 0..count {
             if pos + 8 > rec0.len() {
@@ -1285,10 +1281,7 @@ fn inspect_mobi(
     Ok((title, authors.join("; "), cover))
 }
 
-fn inspect_kfx(
-    path: &Path,
-    fallback_title: &str,
-) -> Result<(String, String, Option<(&'static str, Vec<u8>)>)> {
+fn inspect_kfx(path: &Path, fallback_title: &str) -> Result<BookMetadata> {
     let (meta, cover) = KfxContainer::inspect_file(path)?;
     let title = if meta.title.is_empty() {
         fallback_title.to_owned()

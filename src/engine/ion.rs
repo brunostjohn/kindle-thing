@@ -189,7 +189,10 @@ impl SymbolTable {
                 ),
             ));
         }
-        IonValue::Annotated(vec![SID_ION_SYMBOL_TABLE], Box::new(IonValue::Struct(fields)))
+        IonValue::Annotated(
+            vec![SID_ION_SYMBOL_TABLE],
+            Box::new(IonValue::Struct(fields)),
+        )
     }
 
     /// Parse a KFX or KDF `$ion_symbol_table` value.
@@ -220,10 +223,10 @@ impl SymbolTable {
         if let Some(IonValue::List(imports)) = inner.field(SID_IMPORTS) {
             for imp in imports {
                 let name = imp.field(SID_NAME).and_then(IonValue::as_str);
-                if name == Some("YJ_symbols") {
-                    if let Some(m) = imp.field(SID_MAX_ID).and_then(IonValue::as_i64) {
-                        import_max_id = u32::try_from(m).ok();
-                    }
+                if name == Some("YJ_symbols")
+                    && let Some(m) = imp.field(SID_MAX_ID).and_then(IonValue::as_i64)
+                {
+                    import_max_id = u32::try_from(m).ok();
                 }
             }
         }
@@ -234,11 +237,7 @@ impl SymbolTable {
             (_, Some(imp)) => {
                 // If imp looks like pure shared-table count (<= 850) without system symbols,
                 // add SYSTEM_MAX_ID; otherwise keep as combined max_id.
-                if imp <= 850 {
-                    imp + SYSTEM_MAX_ID
-                } else {
-                    imp
-                }
+                if imp <= 850 { imp + SYSTEM_MAX_ID } else { imp }
             }
             _ => YJ_SYMBOLS_MAX_ID,
         };
@@ -666,7 +665,10 @@ fn checked_end(data: &[u8], pos: usize, len: usize) -> Result<usize> {
         .checked_add(len)
         .ok_or_else(|| anyhow::anyhow!("Ion length overflow"))?;
     if end > data.len() {
-        bail!("Truncated Ion value (need {len} bytes at {pos}, total {})", data.len());
+        bail!(
+            "Truncated Ion value (need {len} bytes at {pos}, total {})",
+            data.len()
+        );
     }
     Ok(end)
 }
@@ -773,7 +775,10 @@ mod tests {
                 (411, IonValue::Int(-42)),
                 (16, IonValue::dec_int(16)),
                 (42, IonValue::dec_from_f64(1.2000000476837158)),
-                (170, IonValue::List(vec![IonValue::Symbol(c0), IonValue::Symbol(rsrc)])),
+                (
+                    170,
+                    IonValue::List(vec![IonValue::Symbol(c0), IonValue::Symbol(rsrc)]),
+                ),
                 (417, IonValue::Blob(vec![0xFF, 0xD8, 0xFF])),
                 (560, IonValue::Bool(true)),
             ])),

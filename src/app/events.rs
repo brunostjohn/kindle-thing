@@ -105,9 +105,9 @@ impl KindleThing {
                 }
             }
             Event::Error { id, message } => {
-                let matched_book = id.as_deref().and_then(|book_id| {
-                    self.books.iter_mut().find(|book| book.id == book_id)
-                });
+                let matched_book = id
+                    .as_deref()
+                    .and_then(|book_id| self.books.iter_mut().find(|book| book.id == book_id));
                 if let Some(book) = matched_book {
                     book.status = Status::Failed;
                     book.progress = 0.0;
@@ -132,13 +132,13 @@ impl KindleThing {
                 self.device_action = None;
                 self.running = false;
                 self.pending.clear();
-                if let Some(identity) = self.active.take() {
-                    if let Some(book) = self.books.iter_mut().find(|book| book.id == identity) {
-                        book.status = Status::Failed;
-                        book.progress = 0.0;
-                        book.message = "The engine stopped. Reopen the app to retry.".into();
-                        should_persist = true;
-                    }
+                if let Some(identity) = self.active.take()
+                    && let Some(book) = self.books.iter_mut().find(|book| book.id == identity)
+                {
+                    book.status = Status::Failed;
+                    book.progress = 0.0;
+                    book.message = "The engine stopped. Reopen the app to retry.".into();
+                    should_persist = true;
                 }
             }
         }

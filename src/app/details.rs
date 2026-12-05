@@ -84,7 +84,12 @@ impl KindleThing {
                     .flex_col()
                     .gap_2()
                     .mb_4()
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Title"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Title"),
+                    )
                     .child(if editable {
                         Input::new(&self.title_input).into_any_element()
                     } else {
@@ -177,9 +182,9 @@ impl KindleThing {
                                     "Keep original JPEGs"
                                 })
                                 .disabled(!editable)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_compression(cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_compression(cx)),
+                                ),
                         ),
                 )
             })
@@ -368,11 +373,10 @@ impl KindleThing {
             if !self.send(Request::Inspect {
                 id: identity.to_owned(),
                 source,
-            }) {
-                if let Some(book) = self.books.iter_mut().find(|book| book.id == identity) {
-                    book.status = Status::Failed;
-                    book.message = "The conversion engine is unavailable.".into();
-                }
+            }) && let Some(book) = self.books.iter_mut().find(|book| book.id == identity)
+            {
+                book.status = Status::Failed;
+                book.message = "The conversion engine is unavailable.".into();
             }
             self.persist();
             cx.notify();
@@ -397,12 +401,11 @@ impl KindleThing {
             Some(&book.id) == self.selected.as_ref()
                 && Some(&book.id) != self.active.as_ref()
                 && book.editable()
-        }) {
-            if book.direction != direction {
-                book.direction = direction.into();
-                book.invalidate_output_on_edit();
-                changed = true;
-            }
+        }) && book.direction != direction
+        {
+            book.direction = direction.into();
+            book.invalidate_output_on_edit();
+            changed = true;
         }
         if changed {
             self.persist();

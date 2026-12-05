@@ -8,8 +8,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use image::{
     ColorType as ImgColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage,
-    imageops::FilterType,
-    metadata::Orientation,
+    imageops::FilterType, metadata::Orientation,
 };
 use jpeg_encoder::{ColorType as JpegColor, Encoder as JpegEncoder, SamplingFactor};
 use serde::{Deserialize, Serialize};
@@ -121,7 +120,10 @@ impl MediaSpool {
                 fs::create_dir_all(parent)?;
             }
             let f = File::create(&self.path).with_context(|| {
-                format!("Couldn't create temporary media spool {}", self.path.display())
+                format!(
+                    "Couldn't create temporary media spool {}",
+                    self.path.display()
+                )
             })?;
             self.file = Some(BufWriter::with_capacity(256 * 1024, f));
         }
@@ -210,9 +212,8 @@ pub fn is_comic_source(path: &Path) -> bool {
 }
 
 fn is_hidden_zip_path(name: &str) -> bool {
-    name.split('/').any(|seg| {
-        seg.is_empty() || seg == ".." || seg.starts_with('.') || seg == "__MACOSX"
-    })
+    name.split('/')
+        .any(|seg| seg.is_empty() || seg == ".." || seg.starts_with('.') || seg == "__MACOSX")
 }
 
 fn has_image_ext_str(name: &str) -> bool {
@@ -302,7 +303,8 @@ pub fn extract_chapter_markers(rel_paths: &[String]) -> Vec<Option<String>> {
         }
     }
     let has_root_cover = folder_of.first().is_some_and(Option::is_none);
-    let meaningful = distinct_folders.len() >= 2 || (has_root_cover && !distinct_folders.is_empty());
+    let meaningful =
+        distinct_folders.len() >= 2 || (has_root_cover && !distinct_folders.is_empty());
     if !meaningful {
         return vec![None; n];
     }
@@ -310,11 +312,11 @@ pub fn extract_chapter_markers(rel_paths: &[String]) -> Vec<Option<String>> {
     let mut markers = vec![None; n];
     let mut prev: Option<&str> = None;
     for (i, folder) in folder_of.iter().enumerate() {
-        if let Some(name) = folder.as_deref() {
-            if prev != Some(name) {
-                markers[i] = Some(name.to_owned());
-                prev = Some(name);
-            }
+        if let Some(name) = folder.as_deref()
+            && prev != Some(name)
+        {
+            markers[i] = Some(name.to_owned());
+            prev = Some(name);
         }
     }
     markers
@@ -412,10 +414,8 @@ fn collect_recursive(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<
                     out.push(path);
                 }
             }
-            Err(_) => {
-                if has_image_ext(&path) {
-                    out.push(path);
-                }
+            Err(_) if has_image_ext(&path) => {
+                out.push(path);
             }
             _ => {}
         }
@@ -567,9 +567,7 @@ fn prepare_single_page_bytes(
         options.slice_webtoons && peek_w >= 64 && (peek_h as f32) / (peek_w as f32) >= 2.0;
     if peek_w > u16::MAX as u32 || (!can_slice_height && peek_h > u16::MAX as u32) {
         let name = label.file_name().unwrap_or_default().to_string_lossy();
-        bail!(
-            "Page dimensions ({peek_w}×{peek_h}) exceed JPEG's 65,535 px limit: {name}"
-        );
+        bail!("Page dimensions ({peek_w}×{peek_h}) exceed JPEG's 65,535 px limit: {name}");
     }
     let estimated_bytes = (peek_w as usize)
         .saturating_mul(peek_h as usize)
@@ -816,13 +814,13 @@ where
         let mut pages = Vec::with_capacity(total);
         let mut src_acc = 0u64;
         let mut out_acc = 0u64;
-        for idx in 0..total {
+        for (idx, chapter) in chapters.iter().enumerate().take(total) {
             let (label, raw) = read_entry(idx)?;
             let batch = prepare_single_page_bytes(
                 idx,
                 &label,
                 raw,
-                chapters[idx].clone(),
+                chapter.clone(),
                 options,
                 &budget,
                 spool,
@@ -856,53 +854,55 @@ where
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                if failed.load(AtomicOrdering::Relaxed) {
-                    break;
-                }
-                let idx = next_index.fetch_add(1, AtomicOrdering::Relaxed);
-                if idx >= total {
-                    break;
-                }
-                let step = read_entry(idx).and_then(|(label, raw)| {
-                    prepare_single_page_bytes(
-                        idx,
-                        &label,
-                        raw,
-                        chapters[idx].clone(),
-                        options,
-                        &budget,
-                        spool,
-                    )
-                });
-                match step {
-                    Ok(batch) => {
-                        let src_b: u64 = batch.iter().map(|p| p.source_bytes).sum();
-                        let out_b: u64 = batch.iter().map(|p| p.bytes).sum();
-                        if let Ok(mut slots) = results.lock() {
-                            slots[idx] = Some(batch);
-                        }
-                        if let Ok(mut guard) = tracker.lock() {
-                            guard.0 += 1;
-                            guard.1 += src_b;
-                            guard.2 += out_b;
-                            let stats = PrepareStats {
-                                done: guard.0,
-                                total,
-                                source_bytes: guard.1,
-                                output_bytes: guard.2,
-                            };
-                            (guard.3)(stats);
-                        }
+            scope.spawn(|| {
+                loop {
+                    if failed.load(AtomicOrdering::Relaxed) {
+                        break;
                     }
-                    Err(err) => {
-                        failed.store(true, AtomicOrdering::Relaxed);
-                        if let Ok(mut slot) = first_error.lock() {
-                            if slot.is_none() {
-                                *slot = Some(err);
+                    let idx = next_index.fetch_add(1, AtomicOrdering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let step = read_entry(idx).and_then(|(label, raw)| {
+                        prepare_single_page_bytes(
+                            idx,
+                            &label,
+                            raw,
+                            chapters[idx].clone(),
+                            options,
+                            &budget,
+                            spool,
+                        )
+                    });
+                    match step {
+                        Ok(batch) => {
+                            let src_b: u64 = batch.iter().map(|p| p.source_bytes).sum();
+                            let out_b: u64 = batch.iter().map(|p| p.bytes).sum();
+                            if let Ok(mut slots) = results.lock() {
+                                slots[idx] = Some(batch);
+                            }
+                            if let Ok(mut guard) = tracker.lock() {
+                                guard.0 += 1;
+                                guard.1 += src_b;
+                                guard.2 += out_b;
+                                let stats = PrepareStats {
+                                    done: guard.0,
+                                    total,
+                                    source_bytes: guard.1,
+                                    output_bytes: guard.2,
+                                };
+                                (guard.3)(stats);
                             }
                         }
-                        break;
+                        Err(err) => {
+                            failed.store(true, AtomicOrdering::Relaxed);
+                            if let Ok(mut slot) = first_error.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
                     }
                 }
             });
@@ -957,7 +957,9 @@ pub fn save_cover_thumbnail_from_bytes(raw: &[u8], dest: &Path) -> Result<()> {
     let reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .context("Couldn't identify cover image format")?;
-    let mut decoder = reader.into_decoder().context("Couldn't decode cover image")?;
+    let mut decoder = reader
+        .into_decoder()
+        .context("Couldn't decode cover image")?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut decoded = DynamicImage::from_decoder(decoder).context("Couldn't load cover pixels")?;
     if orientation != Orientation::NoTransforms {

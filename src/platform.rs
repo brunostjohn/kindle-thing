@@ -72,14 +72,13 @@ pub fn start_instance_ipc(
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                 let mut reader = BufReader::new((&stream).take(MAX_IPC_BYTES));
                 let mut line = String::new();
-                if reader.read_line(&mut line).is_ok() {
-                    if let Ok(msg) = serde_json::from_str::<InstanceMessage>(&line) {
-                        if msg.token == token {
-                            let _ = incoming.send_blocking(msg.paths);
-                            let mut writer = stream;
-                            let _ = writer.write_all(b"ok\n");
-                        }
-                    }
+                if reader.read_line(&mut line).is_ok()
+                    && let Ok(msg) = serde_json::from_str::<InstanceMessage>(&line)
+                    && msg.token == token
+                {
+                    let _ = incoming.send_blocking(msg.paths);
+                    let mut writer = stream;
+                    let _ = writer.write_all(b"ok\n");
                 }
             }
         });
@@ -275,10 +274,7 @@ pub fn reveal_path(path: &Path) {
     let target = clean_path(path.to_path_buf());
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("/usr/bin/open")
-            .arg("-R")
-            .arg(&target)
-            .spawn();
+        let _ = Command::new("/usr/bin/open").arg("-R").arg(&target).spawn();
     }
     #[cfg(target_os = "windows")]
     {
@@ -391,7 +387,10 @@ mod tests {
         }
 
         // Valid token delivers paths
-        let expected = vec![PathBuf::from("/tmp/comic-a"), PathBuf::from("/tmp/book.epub")];
+        let expected = vec![
+            PathBuf::from("/tmp/comic-a"),
+            PathBuf::from("/tmp/book.epub"),
+        ];
         assert!(notify_running_instance(&dir, &expected));
         assert_eq!(rx.recv_blocking().unwrap(), expected);
 

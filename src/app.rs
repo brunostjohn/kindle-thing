@@ -2,8 +2,6 @@ mod details;
 mod events;
 mod ui;
 
-#[cfg(not(feature = "fake-ui"))]
-use crate::{model::restore_books, platform::InstanceIpcGuard};
 use crate::{
     appearance,
     engine::{Engine, Request},
@@ -11,6 +9,8 @@ use crate::{
     settings::{Settings, SpreadMode},
     updater::{self, UpdateEvent, UpdateState},
 };
+#[cfg(not(feature = "fake-ui"))]
+use crate::{model::restore_books, platform::InstanceIpcGuard};
 use gpui_kit::{
     component::input::{InputEvent, InputState},
     *,
@@ -248,7 +248,8 @@ impl KindleThing {
     pub fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
         self.flush_metadata();
         if matches!(self.update_state, UpdateState::Installing { .. }) {
-            self.notice = Some("Finishing update installation. Wait a moment before closing.".into());
+            self.notice =
+                Some("Finishing update installation. Wait a moment before closing.".into());
             cx.notify();
             return false;
         }
@@ -402,13 +403,12 @@ impl KindleThing {
             Some(&book.id) == self.selected.as_ref()
                 && Some(&book.id) != self.active.as_ref()
                 && book.editable()
-        }) {
-            if book.title != title || book.author != author {
-                book.title = title;
-                book.author = author;
-                book.invalidate_output_on_edit();
-                changed = true;
-            }
+        }) && (book.title != title || book.author != author)
+        {
+            book.title = title;
+            book.author = author;
+            book.invalidate_output_on_edit();
+            changed = true;
         }
         if changed {
             self.metadata_dirty = true;

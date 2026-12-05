@@ -160,10 +160,7 @@ pub fn crop_page_margins(rgb: RgbImage) -> (RgbImage, bool) {
         .iter()
         .filter(|&&(l, c)| l >= 228 && c <= 24)
         .count();
-    let dark_corners = corners
-        .iter()
-        .filter(|&&(l, c)| l <= 28 && c <= 24)
-        .count();
+    let dark_corners = corners.iter().filter(|&&(l, c)| l <= 28 && c <= 24).count();
 
     let is_light = if light_corners >= 3 {
         true
@@ -368,8 +365,8 @@ fn rainbow_mask() -> &'static [f32; FFT_TILE * FFT_TILE] {
 fn fft_1d(buf: &mut [Complex], inverse: bool) {
     debug_assert_eq!(buf.len(), FFT_TILE);
     let rev = bit_reverse_table();
-    for i in 0..FFT_TILE {
-        let j = rev[i] as usize;
+    for (i, &rev_i) in rev.iter().enumerate() {
+        let j = rev_i as usize;
         if i < j {
             buf.swap(i, j);
         }
@@ -501,7 +498,7 @@ pub fn erase_rainbow_luma(luma: &mut [u8], width: u32, height: u32) {
     }
     let src: Vec<f32> = luma.iter().map(|&v| v as f32).collect();
     let filtered = filter_luma_plane(&src, w, h);
-    for (dst, val) in luma.iter_mut().zip(filtered.into_iter()) {
+    for (dst, val) in luma.iter_mut().zip(filtered) {
         *dst = val.round().clamp(0.0, 255.0) as u8;
     }
 }

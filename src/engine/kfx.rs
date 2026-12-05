@@ -106,6 +106,8 @@ fn escape_ion_text(s: &str) -> String {
 // CONT v2 Serializer & Deserializer
 // ============================================================================
 
+pub type CoverData = (&'static str, Vec<u8>);
+
 impl KfxContainer {
     /// Stream this CONT v2 KFX container straight to a `Write + Seek` destination in a single
     /// pass without buffering the full payload or container in RAM, computing `kfxgen_payload_sha1`
@@ -140,15 +142,24 @@ impl KfxContainer {
             .context("KFX format capabilities exceed 4 GiB header limit")?;
 
         let container_info_val = IonValue::Struct(vec![
-            (SID_CONTAINER_ID, IonValue::String(self.container_id.clone())),
+            (
+                SID_CONTAINER_ID,
+                IonValue::String(self.container_id.clone()),
+            ),
             (SID_COMPR_TYPE, IonValue::Int(0)),
             (SID_DRM_SCHEME, IonValue::Int(0)),
             (SID_INDEX_OFFSET, IonValue::Int(index_offset as i128)),
             (SID_INDEX_LEN, IonValue::Int(index_len as i128)),
-            (SID_DOC_SYM_OFFSET, IonValue::Int(doc_symbols_offset as i128)),
+            (
+                SID_DOC_SYM_OFFSET,
+                IonValue::Int(doc_symbols_offset as i128),
+            ),
             (SID_DOC_SYM_LEN, IonValue::Int(doc_symbols_len as i128)),
             (SID_CHUNK_SIZE, IonValue::Int(4096)),
-            (SID_FORMAT_CAPS_OFFSET, IonValue::Int(format_caps_offset as i128)),
+            (
+                SID_FORMAT_CAPS_OFFSET,
+                IonValue::Int(format_caps_offset as i128),
+            ),
             (SID_FORMAT_CAPS_LEN, IonValue::Int(format_caps_len as i128)),
         ]);
         let container_info_bytes = encode_doc(&container_info_val);
@@ -293,7 +304,7 @@ impl KfxContainer {
 
     /// Lightweight O(1)-RAM KFX inspector: reads only the CONT header, symbol table, index bounds,
     /// `$490` metadata entity, and optional cover image entity without loading the full book into RAM.
-    pub fn inspect_file(path: &Path) -> Result<(KfxBookMetadata, Option<(&'static str, Vec<u8>)>)> {
+    pub fn inspect_file(path: &Path) -> Result<(KfxBookMetadata, Option<CoverData>)> {
         let mut file = File::open(path)
             .with_context(|| format!("Couldn't open KFX file {}", path.display()))?;
         let file_len = file.metadata()?.len();
@@ -327,21 +338,43 @@ impl KfxContainer {
 
         let ci = decode_single(&header[ci_offset..ci_offset + ci_len])
             .context("Failed to decode KFX container info")?;
-        if ci.field(SID_COMPR_TYPE).and_then(IonValue::as_i64).unwrap_or(0) != 0 {
+        if ci
+            .field(SID_COMPR_TYPE)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0)
+            != 0
+        {
             bail!("Unsupported compressed KFX container");
         }
-        if ci.field(SID_DRM_SCHEME).and_then(IonValue::as_i64).unwrap_or(0) != 0 {
+        if ci
+            .field(SID_DRM_SCHEME)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0)
+            != 0
+        {
             bail!("DRM-protected KFX books are not supported");
         }
 
-        let index_offset = ci.field(SID_INDEX_OFFSET).and_then(IonValue::as_i64).unwrap_or(18) as usize;
-        let index_len = ci.field(SID_INDEX_LEN).and_then(IonValue::as_i64).unwrap_or(0) as usize;
-        if index_offset.saturating_add(index_len) > header_len || index_len % 24 != 0 {
+        let index_offset = ci
+            .field(SID_INDEX_OFFSET)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(18) as usize;
+        let index_len = ci
+            .field(SID_INDEX_LEN)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0) as usize;
+        if index_offset.saturating_add(index_len) > header_len || !index_len.is_multiple_of(24) {
             bail!("Invalid KFX entity index table");
         }
 
-        let doc_sym_offset = ci.field(SID_DOC_SYM_OFFSET).and_then(IonValue::as_i64).unwrap_or(0) as usize;
-        let doc_sym_len = ci.field(SID_DOC_SYM_LEN).and_then(IonValue::as_i64).unwrap_or(0) as usize;
+        let doc_sym_offset = ci
+            .field(SID_DOC_SYM_OFFSET)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0) as usize;
+        let doc_sym_len = ci
+            .field(SID_DOC_SYM_LEN)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0) as usize;
         let symtab = if doc_sym_len > 0 {
             if doc_sym_offset.saturating_add(doc_sym_len) > header_len {
                 bail!("Invalid KFX document symbol table bounds");
@@ -388,8 +421,16 @@ impl KfxContainer {
             }
             if e_hlen > 10 {
                 let einfo = decode_single(&raw[10..e_hlen])?;
-                if einfo.field(SID_COMPR_TYPE).and_then(IonValue::as_i64).unwrap_or(0) != 0
-                    || einfo.field(SID_DRM_SCHEME).and_then(IonValue::as_i64).unwrap_or(0) != 0
+                if einfo
+                    .field(SID_COMPR_TYPE)
+                    .and_then(IonValue::as_i64)
+                    .unwrap_or(0)
+                    != 0
+                    || einfo
+                        .field(SID_DRM_SCHEME)
+                        .and_then(IonValue::as_i64)
+                        .unwrap_or(0)
+                        != 0
                 {
                     bail!("Compressed or DRM-protected KFX entities are not supported");
                 }
@@ -466,21 +507,43 @@ impl KfxContainer {
             .and_then(IonValue::as_str)
             .unwrap_or("")
             .to_owned();
-        if ci.field(SID_COMPR_TYPE).and_then(IonValue::as_i64).unwrap_or(0) != 0 {
+        if ci
+            .field(SID_COMPR_TYPE)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0)
+            != 0
+        {
             bail!("Unsupported compressed KFX container");
         }
-        if ci.field(SID_DRM_SCHEME).and_then(IonValue::as_i64).unwrap_or(0) != 0 {
+        if ci
+            .field(SID_DRM_SCHEME)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0)
+            != 0
+        {
             bail!("DRM-protected KFX books are not supported");
         }
 
-        let index_offset = ci.field(SID_INDEX_OFFSET).and_then(IonValue::as_i64).unwrap_or(18) as usize;
-        let index_len = ci.field(SID_INDEX_LEN).and_then(IonValue::as_i64).unwrap_or(0) as usize;
-        if index_offset + index_len > header_len || index_len % 24 != 0 {
+        let index_offset = ci
+            .field(SID_INDEX_OFFSET)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(18) as usize;
+        let index_len = ci
+            .field(SID_INDEX_LEN)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0) as usize;
+        if index_offset + index_len > header_len || !index_len.is_multiple_of(24) {
             bail!("Invalid KFX entity index table");
         }
 
-        let doc_sym_offset = ci.field(SID_DOC_SYM_OFFSET).and_then(IonValue::as_i64).unwrap_or(0) as usize;
-        let doc_sym_len = ci.field(SID_DOC_SYM_LEN).and_then(IonValue::as_i64).unwrap_or(0) as usize;
+        let doc_sym_offset = ci
+            .field(SID_DOC_SYM_OFFSET)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0) as usize;
+        let doc_sym_len = ci
+            .field(SID_DOC_SYM_LEN)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0) as usize;
         let symtab = if doc_sym_len > 0 {
             if doc_sym_offset + doc_sym_len > header_len {
                 bail!("Invalid KFX document symbol table bounds");
@@ -515,19 +578,19 @@ impl KfxContainer {
 
         // Check payload SHA-1 if present in trailer
         let trailer = std::str::from_utf8(&data[ci_offset + ci_len..header_len]).unwrap_or("");
-        if let Some(pos) = trailer.find("kfxgen_payload_sha1") {
-            if let Some(vpos) = trailer[pos..].find("value:\"") {
-                let start = pos + vpos + 7;
-                if let Some(end_rel) = trailer[start..].find('"') {
-                    let expected_sha1 = &trailer[start..start + end_rel];
-                    let actual_sha1 = {
-                        let mut hasher = Sha1::new();
-                        hasher.update(&data[header_len..]);
-                        hex::encode(hasher.finalize())
-                    };
-                    if actual_sha1 != expected_sha1 {
-                        bail!("KFX payload SHA-1 verification failed");
-                    }
+        if let Some(pos) = trailer.find("kfxgen_payload_sha1")
+            && let Some(vpos) = trailer[pos..].find("value:\"")
+        {
+            let start = pos + vpos + 7;
+            if let Some(end_rel) = trailer[start..].find('"') {
+                let expected_sha1 = &trailer[start..start + end_rel];
+                let actual_sha1 = {
+                    let mut hasher = Sha1::new();
+                    hasher.update(&data[header_len..]);
+                    hex::encode(hasher.finalize())
+                };
+                if actual_sha1 != expected_sha1 {
+                    bail!("KFX payload SHA-1 verification failed");
                 }
             }
         }
@@ -558,8 +621,16 @@ impl KfxContainer {
             }
             if e_hlen > 10 {
                 let einfo = decode_single(&raw[10..e_hlen])?;
-                if einfo.field(SID_COMPR_TYPE).and_then(IonValue::as_i64).unwrap_or(0) != 0
-                    || einfo.field(SID_DRM_SCHEME).and_then(IonValue::as_i64).unwrap_or(0) != 0
+                if einfo
+                    .field(SID_COMPR_TYPE)
+                    .and_then(IonValue::as_i64)
+                    .unwrap_or(0)
+                    != 0
+                    || einfo
+                        .field(SID_DRM_SCHEME)
+                        .and_then(IonValue::as_i64)
+                        .unwrap_or(0)
+                        != 0
                 {
                     bail!("Compressed or DRM-protected KFX entities are not supported");
                 }
@@ -677,20 +748,18 @@ fn parse_metadata_ion(md: &IonValue) -> KfxBookMetadata {
 
     if let Some(cats) = md.field(491).and_then(IonValue::as_list) {
         for cat in cats {
-            if cat.field(495).and_then(IonValue::as_str) == Some("kindle_title_metadata") {
-                if let Some(entries) = cat.field(258).and_then(IonValue::as_list) {
-                    for entry in entries {
-                        let key = entry.field(492).and_then(IonValue::as_str).unwrap_or("");
-                        let val = entry.field(307).and_then(IonValue::as_str).unwrap_or("");
-                        match key {
-                            "title" => title = val.to_owned(),
-                            "author" if !val.is_empty() => authors.push(val.to_owned()),
-                            "cde_content_type" => cde_content_type = val.to_owned(),
-                            "cover_image" if !val.is_empty() => {
-                                cover_resource = Some(val.to_owned())
-                            }
-                            _ => {}
-                        }
+            if cat.field(495).and_then(IonValue::as_str) == Some("kindle_title_metadata")
+                && let Some(entries) = cat.field(258).and_then(IonValue::as_list)
+            {
+                for entry in entries {
+                    let key = entry.field(492).and_then(IonValue::as_str).unwrap_or("");
+                    let val = entry.field(307).and_then(IonValue::as_str).unwrap_or("");
+                    match key {
+                        "title" => title = val.to_owned(),
+                        "author" if !val.is_empty() => authors.push(val.to_owned()),
+                        "cde_content_type" => cde_content_type = val.to_owned(),
+                        "cover_image" if !val.is_empty() => cover_resource = Some(val.to_owned()),
+                        _ => {}
                     }
                 }
             }
@@ -791,9 +860,8 @@ where
     });
 
     // $490 book_metadata
-    let kv = |k: &str, v: IonValue| {
-        IonValue::Struct(vec![(492, IonValue::String(k.into())), (307, v)])
-    };
+    let kv =
+        |k: &str, v: IonValue| IonValue::Struct(vec![(492, IonValue::String(k.into())), (307, v)]);
     let mut title_entries = vec![
         kv("ASIN", IonValue::String(content_id.clone())),
         kv("asset_id", IonValue::String(container_id.clone())),
@@ -831,7 +899,10 @@ where
                 ]),
                 IonValue::Struct(vec![
                     (495, IonValue::String("kindle_ebook_metadata".into())),
-                    (258, IonValue::List(vec![kv("selection", IonValue::String("enabled".into()))])),
+                    (
+                        258,
+                        IonValue::List(vec![kv("selection", IonValue::String("enabled".into()))]),
+                    ),
                 ]),
                 IonValue::Struct(vec![
                     (495, IonValue::String("kindle_audit_metadata".into())),
@@ -839,7 +910,10 @@ where
                         258,
                         IonValue::List(vec![
                             kv("file_creator", IonValue::String("Kindle Thing".into())),
-                            kv("creator_version", IonValue::String(env!("CARGO_PKG_VERSION").into())),
+                            kv(
+                                "creator_version",
+                                IonValue::String(env!("CARGO_PKG_VERSION").into()),
+                            ),
                         ]),
                     ),
                 ]),
@@ -881,7 +955,10 @@ where
                 Some(IonValue::Annotated(
                     vec![393],
                     Box::new(IonValue::Struct(vec![
-                        (241, IonValue::Struct(vec![(244, IonValue::String(label.clone()))])),
+                        (
+                            241,
+                            IonValue::Struct(vec![(244, IonValue::String(label.clone()))]),
+                        ),
                         (
                             246,
                             IonValue::Struct(vec![
@@ -908,7 +985,10 @@ where
         vec![393],
         Box::new(IonValue::Struct(vec![
             (238, IonValue::Symbol(233)),
-            (241, IonValue::Struct(vec![(244, IonValue::String("cover-nav-unit".into()))])),
+            (
+                241,
+                IonValue::Struct(vec![(244, IonValue::String("cover-nav-unit".into()))]),
+            ),
             (
                 246,
                 IonValue::Struct(vec![(155, IonValue::Int(1000)), (143, IonValue::Int(0))]),
@@ -1241,5 +1321,8 @@ pub(crate) fn fragment_order(ftype: u32) -> usize {
         585, 490, 258, 538, 389, 390, 260, 259, 145, 756, 692, 157, 391, 266, 394, 264, 265, 550,
         597, 395, 262, 164, 418, 417, 419,
     ];
-    ORDER.iter().position(|&t| t == ftype).unwrap_or(ORDER.len())
+    ORDER
+        .iter()
+        .position(|&t| t == ftype)
+        .unwrap_or(ORDER.len())
 }

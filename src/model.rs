@@ -91,7 +91,10 @@ impl Book {
         }
     }
 
-    pub fn to_convert_job(&self, settings: &crate::settings::Settings) -> crate::engine::books::ConvertJob {
+    pub fn to_convert_job(
+        &self,
+        settings: &crate::settings::Settings,
+    ) -> crate::engine::books::ConvertJob {
         crate::engine::books::ConvertJob {
             id: self.id.clone(),
             source: self.source.clone(),
