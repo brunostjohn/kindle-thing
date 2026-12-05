@@ -68,7 +68,7 @@ export const Route = createRootRoute({
         {
           name: 'keywords',
           content:
-            'Kindle, e-books, EPUB, MOBI, AZW3, KFX, comics, manga, CBZ, webtoons, Kindle Colorsoft, USB transfer, macOS, Windows, Linux',
+            'Kindle, KFX, e-books, EPUB, PDF, DOCX, Markdown, MOBI, AZW3, comics, manga, CBZ, CBR, CB7, Guided View, webtoons, Kindle Colorsoft, X-Ray, Word Wise, Calibre, custom fonts, My Clippings, USB MTP, macOS, Windows, Linux',
         },
         { name: 'robots', content: 'index, follow' },
         { name: 'color-scheme', content: 'light dark' },

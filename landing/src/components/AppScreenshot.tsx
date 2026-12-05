@@ -1,4 +1,18 @@
-function CoverArt({ variant }: { variant: 'akira' | 'dune' | 'bake' }) {
+function CoverArt({ variant }: { variant: 'akira' | 'dune' | 'ddia' }) {
+  if (variant === 'ddia') {
+    return (
+      <span className="shot__cover shot__cover--ddia">
+        <span className="shot__cover-rule" />
+        <span className="shot__cover-lines">
+          <i />
+          <i />
+          <i />
+        </span>
+        <span className="shot__cover-tag">PDF</span>
+      </span>
+    )
+  }
+
   return (
     <span className={`shot__cover shot__cover--${variant}`}>
       <span className="shot__cover-top" />
@@ -13,7 +27,7 @@ export function AppScreenshot() {
     <div
       className="shot"
       role="img"
-      aria-label="Kindle Thing desktop app showing Akira Vol. 1, Dune, and Bakemonogatari Vol. 1 ready to convert and copy to a connected Kindle"
+      aria-label="Kindle Thing desktop app showing Akira Vol. 1, Dune, and Designing Data-Intensive Applications queued to convert and copy to a connected Kindle Paperwhite with 18.4 GB free"
     >
       <div className="shot__titlebar" aria-hidden="true">
         <span className="shot__lights">
@@ -38,7 +52,11 @@ export function AppScreenshot() {
           <span className="shot__pill">
             <span className="shot__dot" />
             <span className="shot__devname">Kindle Paperwhite</span>
-            <span className="shot__devsub">· Ready</span>
+            <span className="shot__devsub">· 18.4 GB free</span>
+          </span>
+
+          <span className="shot__btn shot__btn--outline shot__btn--sm shot__eject">
+            Eject
           </span>
 
           <span className="shot__icon-btn">
@@ -90,11 +108,52 @@ export function AppScreenshot() {
               />
             </svg>
             <span className="shot__drop-text">
-              Drop comic folders, CBZ, or book files
+              Drop books, PDFs, comics, or folders
             </span>
           </span>
 
           <div className="shot__drop-btns">
+            <span className="shot__btn shot__btn--outline shot__btn--sm">
+              <svg
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                aria-hidden="true"
+              >
+                <circle
+                  cx="8"
+                  cy="8"
+                  r="5.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                />
+                <path
+                  d="M2.6 8h10.8M8 2.5c1.6 1.5 2.4 3.4 2.4 5.5S9.6 12 8 13.5C6.4 12 5.6 10.1 5.6 8S6.4 4 8 2.5Z"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.15"
+                />
+              </svg>
+              Web URL
+            </span>
+            <span className="shot__btn shot__btn--outline shot__btn--sm">
+              <svg
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                aria-hidden="true"
+              >
+                <path
+                  d="M2.5 3.5h4a1.5 1.5 0 0 1 1.5 1.5v8a1.2 1.2 0 0 0-1.2-1.2H2.5V3.5Zm11 0h-4A1.5 1.5 0 0 0 8 5v8a1.2 1.2 0 0 1 1.2-1.2h4.3V3.5Z"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              Calibre
+            </span>
             <span className="shot__btn shot__btn--outline shot__btn--sm">
               <svg
                 viewBox="0 0 16 16"
@@ -149,16 +208,18 @@ export function AppScreenshot() {
             <div className="shot__row-body">
               <div className="shot__row-title">Dune</div>
               <div className="shot__row-sub">Book · 4.2 MB</div>
-              <div className="shot__row-status">Queued</div>
+              <div className="shot__row-status">Ready to copy</div>
             </div>
           </div>
 
           <div className="shot__row">
-            <CoverArt variant="bake" />
+            <CoverArt variant="ddia" />
             <div className="shot__row-body">
-              <div className="shot__row-title">Bakemonogatari Vol. 1</div>
-              <div className="shot__row-sub">Book · 2.2 MB</div>
-              <div className="shot__row-status">Ready to copy</div>
+              <div className="shot__row-title">
+                Designing Data-Intensive Applications
+              </div>
+              <div className="shot__row-sub">PDF · 24.8 MB</div>
+              <div className="shot__row-status">Queued</div>
             </div>
           </div>
         </div>

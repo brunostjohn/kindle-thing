@@ -1,10 +1,10 @@
 export const SITE_NAME = 'Kindle Thing'
 export const SITE_TITLE =
-  'Kindle Thing: Drag and drop e-books, comics, and manga onto your Kindle.'
+  'Kindle Thing: Convert books, PDFs, comics, and manga for your Kindle.'
 export const SITE_DESCRIPTION =
-  'Drag and drop e-books, comics, and manga straight onto your Kindle over USB without juggling Calibre, KCC, and Kindle Previewer. Free for macOS, Windows, and Linux.'
+  'Convert e-books, PDFs, documents, web articles, comics, and manga to Kindle KFX and manage your Kindle over USB without juggling Calibre, KCC, and Kindle Previewer. Free for macOS, Windows, and Linux.'
 export const OG_IMAGE_ALT =
-  'Kindle Thing: Drag and drop e-books, comics, and manga straight onto your Kindle without juggling Calibre, KCC, and Kindle Previewer.'
+  'Kindle Thing: Convert e-books, PDFs, documents, web articles, comics, and manga to Kindle KFX and manage your Kindle over USB.'
 
 function normalizeOrigin(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '')

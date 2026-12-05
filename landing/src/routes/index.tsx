@@ -6,6 +6,7 @@ import { AppScreenshot } from '~/components/AppScreenshot'
 import { DownloadButton } from '~/components/DownloadButton'
 import { DownloadProvider } from '~/components/DownloadContext'
 import { EnhancedImg } from '~/components/EnhancedImg'
+import { FeaturePeeks } from '~/components/FeaturePeeks'
 import { detectPlatformFromHints, REPO_URL } from '~/lib/downloads'
 
 const detectServerPlatform = createServerFn({ method: 'GET' }).handler(() => {
@@ -19,34 +20,59 @@ const detectServerPlatform = createServerFn({ method: 'GET' }).handler(() => {
 
 const FEATURES = [
   {
-    title: 'Native Kindle support.',
+    title: 'Every document format, plus web articles.',
     description:
-      'Plug in your Kindle over USB and it shows up right in the app. Convert books offline whenever you want, then copy them straight across.',
+      'Drop DRM-free EPUB, PDF (Print Replica or reflowable text), DOCX, ODT, Markdown, HTML, RTF, TXT, FB2, LaTeX, Org, AsciiDoc, MOBI, or AZW3 files, or paste a web article URL straight into your queue.',
   },
   {
-    title: 'E-books with full-color covers.',
+    title: 'Manage your Kindle over USB.',
     description:
-      'Drop in DRM-free .epub, .mobi, .azw3, or .kfx files. Books show up on your Kindle with their covers in color and original formatting.',
+      'Works with modern MTP Kindles and older USB Mass Storage models. Check free storage, remove finished books along with their .sdr folders, and eject safely from the app.',
   },
   {
-    title: 'Manga reads the right way automatically.',
+    title: 'Custom reading fonts and highlight exports.',
     description:
-      'Drop in image folders or .cbz files. Kindle Thing detects right-to-left manga versus western comics on its own and turns subfolders into chapters.',
+      'Install .ttf and .otf fonts straight into your Kindle fonts folder, and export deduplicated My Clippings.txt highlights and notes to Markdown and JSON.',
   },
   {
     title: 'Fixes rainbow stripes on Kindle Colorsoft.',
     description:
-      'Manga shading often turns into distracting rainbow stripes on color Kindle screens. Kindle Thing clears them out before the pages ever reach your device.',
+      'Clears diagonal halftone moiré on color e-ink screens, turns washed-out grey scans into black ink on white paper while keeping color pages intact, and slices or scrolls tall webtoons cleanly.',
   },
   {
-    title: 'True blacks and smaller comic files.',
+    title: 'Reading typography presets and custom CSS.',
     description:
-      'Washed-out grey scans come out as black ink on white paper, while color pages stay untouched. Oversized volumes shrink down so more books fit on your Kindle.',
+      'Pick from six reading styles (Publisher, Novel, Modern, Compact, Accessible, Technical), tune line height, indents, spacing, and chapter drop caps, or inject custom CSS with a live e-ink preview.',
   },
   {
-    title: 'Full-screen panels and clean webtoons.',
+    title: 'Merge chapters and volumes in one click.',
     description:
-      'Artwork fills your Kindle screen without wasted white borders. Tall vertical webtoons slice into readable pages, and two-page spreads can stay whole, split, or rotate.',
+      'Queue separate manga chapters or individual documents and merge them into one multi-chapter volume or anthology with a clickable Kindle table of contents.',
+  },
+] as const
+
+const SPECS = [
+  {
+    label: 'Books & docs',
+    value:
+      'EPUB · PDF · DOCX · ODT · MD · HTML · RTF · TXT · FB2 · TEX · ORG · ADOC · MOBI · AZW3 · KFX · Web URL',
+    mono: true,
+  },
+  {
+    label: 'Comics & manga',
+    value: 'Image folders · CBZ · CBR · CB7 · CBT',
+    mono: true,
+  },
+  {
+    label: 'Kindle devices',
+    value: 'MTP (Scribe, Colorsoft, Paperwhite) and USB Mass Storage Kindles',
+    mono: false,
+  },
+  {
+    label: 'Platforms',
+    value:
+      'macOS (Apple Silicon & Intel) · Windows (x64 & ARM64) · Linux (x86_64 & ARM64)',
+    mono: false,
   },
 ] as const
 
@@ -76,8 +102,9 @@ function HomePage() {
             <h1>Kindle Thing</h1>
 
             <p className="hero__lead">
-              Drag and drop e-books, comics, and manga straight onto your Kindle
-              without juggling Calibre, KCC, and Kindle Previewer.
+              Convert e-books, PDFs, documents, web articles, comics, and manga
+              to Kindle KFX and manage your Kindle over USB without juggling
+              Calibre, KCC, and Kindle Previewer.
             </p>
 
             <div className="hero__cta">
@@ -89,7 +116,9 @@ function HomePage() {
             <AppScreenshot />
           </section>
 
-          <section className="features" aria-label="Features">
+          <FeaturePeeks />
+
+          <section className="features" aria-label="More features">
             <ul className="feature-grid">
               {FEATURES.map((feature) => (
                 <li key={feature.title} className="feature-item">
@@ -98,6 +127,19 @@ function HomePage() {
                 </li>
               ))}
             </ul>
+          </section>
+
+          <section className="specs" aria-label="Supported formats and devices">
+            <dl className="spec-list">
+              {SPECS.map((spec) => (
+                <div key={spec.label} className="spec-row">
+                  <dt>{spec.label}</dt>
+                  <dd className={spec.mono ? 'spec-row__mono' : undefined}>
+                    {spec.value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
           </section>
 
           <section className="bottom-cta" aria-label="Download">
