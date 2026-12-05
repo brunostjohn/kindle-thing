@@ -1,21 +1,21 @@
-import { Analytics } from '@vercel/analytics/react'
-import { SpeedInsights } from '@vercel/speed-insights/react'
-import type { ReactNode } from 'react'
 import {
+  createRootRoute,
   HeadContent,
   Outlet,
   Scripts,
-  createRootRoute,
 } from '@tanstack/react-router'
 import { createServerFn } from '@tanstack/react-start'
 import { getRequest } from '@tanstack/react-start/server'
+import { Analytics } from '@vercel/analytics/react'
+import { SpeedInsights } from '@vercel/speed-insights/react'
+import type { ReactNode } from 'react'
 import { REPO_URL } from '~/lib/downloads'
 import {
   OG_IMAGE_ALT,
+  resolveSiteOrigin,
   SITE_DESCRIPTION,
   SITE_NAME,
   SITE_TITLE,
-  resolveSiteOrigin,
 } from '~/lib/site'
 import appCss from '~/styles.css?url'
 

@@ -4,6 +4,7 @@ import { defineConfig } from 'vite'
 import { imagetools } from 'vite-imagetools'
 
 const DEFAULT_WIDTH_LADDER = [320, 640, 960, 1280, 1680]
+const MAX_DEFAULT_WIDTH = 1680
 
 export default defineConfig({
   resolve: {
@@ -20,11 +21,11 @@ export default defineConfig({
         params.delete('enhanced')
 
         const meta = await metadata()
-        const maxWidth = meta.width ?? DEFAULT_WIDTH_LADDER.at(-1)!
+        const maxWidth = meta.width ?? MAX_DEFAULT_WIDTH
 
         if (!params.has('w')) {
           const widths = DEFAULT_WIDTH_LADDER.filter((w) => w < maxWidth)
-          widths.push(Math.min(maxWidth, DEFAULT_WIDTH_LADDER.at(-1)!))
+          widths.push(Math.min(maxWidth, MAX_DEFAULT_WIDTH))
           params.set('w', widths.join(';'))
         }
 

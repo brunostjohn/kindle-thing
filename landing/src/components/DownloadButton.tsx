@@ -2,9 +2,9 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { useDownload } from '~/components/DownloadContext'
 import {
   DOWNLOAD_TARGETS,
-  RELEASES_URL,
-  getDownloadTarget,
   type DownloadTarget,
+  getDownloadTarget,
+  RELEASES_URL,
 } from '~/lib/downloads'
 
 function OsIcon({ os }: { os: DownloadTarget['os'] }) {
@@ -184,7 +184,7 @@ export function DownloadButton({
             )
           })}
 
-          <div className="dl-menu__rule" role="separator" />
+          <hr className="dl-menu__rule" />
 
           <a
             href={RELEASES_URL}

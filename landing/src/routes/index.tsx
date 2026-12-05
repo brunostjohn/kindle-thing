@@ -6,7 +6,7 @@ import { AppScreenshot } from '~/components/AppScreenshot'
 import { DownloadButton } from '~/components/DownloadButton'
 import { DownloadProvider } from '~/components/DownloadContext'
 import { EnhancedImg } from '~/components/EnhancedImg'
-import { REPO_URL, detectPlatformFromHints } from '~/lib/downloads'
+import { detectPlatformFromHints, REPO_URL } from '~/lib/downloads'
 
 const detectServerPlatform = createServerFn({ method: 'GET' }).handler(() => {
   const headers = getRequestHeaders()

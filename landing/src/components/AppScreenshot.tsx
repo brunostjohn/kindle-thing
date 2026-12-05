@@ -42,7 +42,7 @@ export function AppScreenshot() {
           </span>
 
           <span className="shot__icon-btn">
-            <svg viewBox="0 0 16 16" width="15" height="15">
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
               <path
                 d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.2 1.5h5A1.5 1.5 0 0 1 14 6v1H2V4.5Zm0 2.5h12l-1 5.2a1.3 1.3 0 0 1-1.3 1.05H4.3A1.3 1.3 0 0 1 3 12.2L2 7Z"
                 fill="none"
@@ -54,7 +54,7 @@ export function AppScreenshot() {
           </span>
 
           <span className="shot__icon-btn">
-            <svg viewBox="0 0 24 24" width="15" height="15">
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
               <path
                 d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
                 fill="none"
@@ -79,7 +79,7 @@ export function AppScreenshot() {
       <div className="shot__content" aria-hidden="true">
         <div className="shot__drop">
           <span className="shot__drop-left">
-            <svg viewBox="0 0 16 16" width="14" height="14">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
               <path
                 d="M8 10V3m0 0L5.2 5.8M8 3l2.8 2.8M2.5 10.5v1.8A1.2 1.2 0 0 0 3.7 13.5h8.6a1.2 1.2 0 0 0 1.2-1.2v-1.8"
                 fill="none"
@@ -96,7 +96,12 @@ export function AppScreenshot() {
 
           <div className="shot__drop-btns">
             <span className="shot__btn shot__btn--outline shot__btn--sm">
-              <svg viewBox="0 0 16 16" width="13" height="13">
+              <svg
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                aria-hidden="true"
+              >
                 <path
                   d="M2.2 4.5A1.3 1.3 0 0 1 3.5 3.2h2.7l1.1 1.3h5.2a1.3 1.3 0 0 1 1.3 1.3v5.7a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3v-7ZM8 7v3.4M6.3 8.7h3.4"
                   fill="none"
@@ -109,7 +114,12 @@ export function AppScreenshot() {
               Comic folder
             </span>
             <span className="shot__btn shot__btn--outline shot__btn--sm">
-              <svg viewBox="0 0 16 16" width="13" height="13">
+              <svg
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                aria-hidden="true"
+              >
                 <path
                   d="M4 2.5h5l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5 0v3h3M8 7.5v3.4M6.3 9.2h3.4"
                   fill="none"
@@ -157,7 +167,7 @@ export function AppScreenshot() {
       <div className="shot__footer" aria-hidden="true">
         <span className="shot__btn shot__btn--outline">Convert only</span>
         <span className="shot__btn shot__btn--primary">
-          <svg viewBox="0 0 16 16" width="13" height="13">
+          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
             <path
               d="M3 8h10m0 0L9.5 4.5M13 8l-3.5 3.5"
               fill="none"

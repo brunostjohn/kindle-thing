@@ -16,10 +16,11 @@
   --success: #15803d;
   --radius: 7px;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI",
-    sans-serif;
-  --font-mono: "DM Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas,
-    monospace;
+  --motion-duration: 140ms;
+  --font-sans:
+    "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono:
+    "DM Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -168,17 +169,12 @@ code {
   font-weight: 500;
   line-height: 1.25;
   text-decoration: none;
-  transition: background-color 140ms var(--ease);
+  transition: background-color var(--motion-duration) var(--ease);
 }
 
 .dl-primary:hover,
 .dl-primary:focus-visible {
   background: var(--action-hover);
-}
-
-.dl-primary:focus-visible,
-.dl-toggle:focus-visible {
-  outline-offset: -2px;
 }
 
 .dl-icon {
@@ -202,7 +198,7 @@ code {
   background: transparent;
   color: inherit;
   cursor: pointer;
-  transition: background-color 140ms var(--ease);
+  transition: background-color var(--motion-duration) var(--ease);
 }
 
 .dl-toggle:hover,
@@ -210,8 +206,13 @@ code {
   background: var(--action-hover);
 }
 
+.dl-primary:focus-visible,
+.dl-toggle:focus-visible {
+  outline-offset: -2px;
+}
+
 .dl-chev {
-  transition: transform 160ms var(--ease);
+  transition: transform var(--motion-duration) var(--ease);
 }
 
 .dl-chev.is-open {
@@ -254,7 +255,7 @@ code {
   border-radius: 5px;
   font-size: 14px;
   text-decoration: none;
-  transition: background-color 130ms var(--ease);
+  transition: background-color var(--motion-duration) var(--ease);
 }
 
 .dl-item:hover,
@@ -299,6 +300,7 @@ code {
 
 .dl-menu__rule {
   height: 1px;
+  border: 0;
   margin: 4px 2px;
   background: var(--line);
 }
@@ -718,7 +720,7 @@ code {
   text-decoration: underline;
   text-decoration-color: var(--line-strong);
   text-underline-offset: 4px;
-  transition: text-decoration-color 140ms var(--ease);
+  transition: text-decoration-color var(--motion-duration) var(--ease);
 }
 
 .bottom-links a:hover,
@@ -727,9 +729,7 @@ code {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    transition-duration: 0.01ms !important;
+  :root {
+    --motion-duration: 0.01ms;
   }
 }
