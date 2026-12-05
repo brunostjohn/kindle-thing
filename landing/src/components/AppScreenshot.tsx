@@ -108,7 +108,7 @@ export function AppScreenshot() {
               />
             </svg>
             <span className="shot__drop-text">
-              Drop books, PDFs, comics, or folders
+              Drop books, PDFs, comics, or folders.
             </span>
           </span>
 

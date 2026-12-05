@@ -215,19 +215,21 @@ function ComicPreviewPeek() {
 
           <div className="peek__comic-group">
             <span className="peek__label">Preview overlays</span>
-            <div className="peek__comic-toggles">
-              <span className="shot__btn shot__btn--outline peek__mini-btn">
-                Panels · on
-              </span>
-              <span className="shot__btn shot__btn--outline peek__mini-btn">
-                Filters · on
-              </span>
+            <div className="peek__switch-list">
+              <div className="peek__switch-row">
+                <span className="peek__switch-label">Panels</span>
+                <span className="peek__switch is-on">
+                  <span className="peek__switch-thumb" />
+                </span>
+              </div>
+              <div className="peek__switch-row">
+                <span className="peek__switch-label">Filters</span>
+                <span className="peek__switch is-on">
+                  <span className="peek__switch-thumb" />
+                </span>
+              </div>
             </div>
           </div>
-
-          <span className="peek__comic-note">
-            4 panels detected · margins trimmed
-          </span>
         </div>
       </div>
     </div>

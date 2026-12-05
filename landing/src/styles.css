@@ -1196,15 +1196,49 @@ code {
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
 }
 
-.peek__comic-toggles {
-  display: flex;
-  flex-wrap: wrap;
+.peek__switch-list {
+  display: grid;
   gap: 6px;
 }
 
-.peek__comic-note {
-  font-size: 11.5px;
-  color: var(--muted);
+.peek__switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 22px;
+}
+
+.peek__switch-label {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.peek__switch {
+  position: relative;
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  flex: none;
+}
+
+.peek__switch.is-on {
+  background: var(--action);
+}
+
+.peek__switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--action-ink);
+}
+
+.peek__switch.is-on .peek__switch-thumb {
+  transform: translateX(12px);
 }
 
 @media (max-width: 440px) {
