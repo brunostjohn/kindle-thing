@@ -1012,10 +1012,10 @@ fn walk_svg_dom(
                 .map(|s| parse_number_list(&s))
                 .unwrap_or_default();
             let mut p = KvgPath::default();
-            let mut pairs = pts.chunks_exact(2);
-            if let Some(first) = pairs.next() {
+            let (pairs, _) = pts.as_chunks::<2>();
+            if let Some((first, rest)) = pairs.split_first() {
                 p.move_to(first[0], first[1]);
-                for pair in pairs {
+                for pair in rest {
                     p.line_to(pair[0], pair[1]);
                 }
                 if tag == "polygon" {

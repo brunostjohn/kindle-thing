@@ -455,8 +455,10 @@ fn extract_pdf_string_field(body: &str, key: &str) -> Option<String> {
         let bytes = hex::decode(hex_clean).ok()?;
         let decoded = if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
             let units: Vec<u16> = bytes[2..]
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c))
                 .collect();
             String::from_utf16_lossy(&units)
         } else {
@@ -1805,8 +1807,10 @@ fn decode_pdf_hex_string(hex_str: &str) -> String {
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
             .collect();
         return String::from_utf16_lossy(&units);
     }

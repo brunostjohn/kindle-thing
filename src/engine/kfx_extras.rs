@@ -254,10 +254,9 @@ pub fn parse_css_gradient(raw: &str) -> Option<CssGradient> {
     let lower = raw.trim().to_ascii_lowercase();
     let (is_conic, prefix) = if let Some(idx) = lower.find("linear-gradient(") {
         (false, &raw[idx + "linear-gradient(".len()..])
-    } else if let Some(idx) = lower.find("conic-gradient(") {
-        (true, &raw[idx + "conic-gradient(".len()..])
     } else {
-        return None;
+        let idx = lower.find("conic-gradient(")?;
+        (true, &raw[idx + "conic-gradient(".len()..])
     };
     // Extract balanced paren body
     let mut depth = 1i32;

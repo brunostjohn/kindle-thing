@@ -299,6 +299,7 @@ pub fn open_folder(path: &Path) {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const SUPPORTED_BOOK_SUFFIXES: &[&str] = &[
     ".epub",
     ".fb2",
@@ -328,10 +329,13 @@ pub const SUPPORTED_BOOK_SUFFIXES: &[&str] = &[
     ".cbt",
 ];
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const SUPPORTED_COVER_SUFFIXES: &[&str] = &[".jpg", ".jpeg", ".png", ".webp", ".gif"];
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const SUPPORTED_FONT_SUFFIXES: &[&str] = &[".ttf", ".otf"];
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FolderFilterKind {
     ComicFolder,
@@ -339,6 +343,7 @@ pub enum FolderFilterKind {
 }
 
 /// Validate a user-selected directory for a specialized folder picker (`Comic folder` or `Calibre`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn validate_folder_selection(path: &Path, kind: FolderFilterKind) -> Result<(), &'static str> {
     if !path.is_dir() {
         return Err("Please choose a folder.");
@@ -375,6 +380,7 @@ pub fn validate_folder_selection(path: &Path, kind: FolderFilterKind) -> Result<
 
 /// Returns `true` when `path`'s filename matches any allowed lowercase suffix (including compound
 /// suffixes such as `.fb2.zip`, without allowing arbitrary `.zip` files).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn path_matches_allowed_suffixes(path: &Path, allowed_suffixes: &[&str]) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
