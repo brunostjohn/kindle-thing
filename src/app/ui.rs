@@ -1,18 +1,24 @@
+use super::components::{
+    BookCoverThumb, CachedTitleBarView, CachedTypographyPreviewView, EmptyState, MutedText,
+    ProgressMeter, SectionCard, SegmentedGroup, SettingRow,
+};
 use super::*;
 use crate::model::human_bytes;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     assets::IconName as I,
-    component::{button::*, input::Input, switch::Switch, *},
+    component::{
+        button::*,
+        input::{Editor, Input},
+        switch::Switch,
+        *,
+    },
 };
 
 const CONTENT_MAX_W: f32 = 860.0;
 
-pub(super) fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
-    div()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.into())
+pub(super) fn muted(text: impl Into<SharedString>, _cx: &App) -> MutedText {
+    MutedText::new(text)
 }
 
 pub(super) fn icon(name: I) -> Icon {
@@ -98,6 +104,7 @@ impl Render for KindleThing {
         div()
             .id("kindle-thing")
             .track_focus(&self.focus)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -140,38 +147,30 @@ impl Render for KindleThing {
                     }
                 }),
             )
-            .child(self.title_bar(cx))
+            .child(
+                self.title_bar_view
+                    .clone()
+                    .cached(CachedTitleBarView::cache_style()),
+            )
             .child(body)
+            .when_some(
+                {
+                    #[cfg(feature = "fake-ui")]
+                    {
+                        self.show_fps
+                            .then(|| gpui_fps::fps_monitor(window, cx).anchor(Anchor::BottomLeft))
+                    }
+                    #[cfg(not(feature = "fake-ui"))]
+                    {
+                        None::<AnyElement>
+                    }
+                },
+                |root, hud| root.child(hud),
+            )
     }
 }
 
 impl KindleThing {
-    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let weak = cx.entity().downgrade();
-        TitleBar::new()
-            .bg(cx.theme().background)
-            .border_color(cx.theme().border)
-            .on_close_window(move |_, window, cx| {
-                let allow = weak
-                    .update(cx, |this, cx| this.can_close(cx))
-                    .unwrap_or(true);
-                if allow {
-                    window.remove_window();
-                }
-            })
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if cfg!(feature = "fake-ui") {
-                        "Kindle Thing · Fake UI Mode"
-                    } else {
-                        "Kindle Thing"
-                    }),
-            )
-    }
-
     fn top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let queued = self
@@ -440,48 +439,18 @@ impl KindleThing {
              enabled: bool,
              last: bool,
              on_toggle: fn(&mut KindleThing, &mut Context<Self>)| {
-                div()
-                    .p_4()
-                    .when(!last, |el| el.border_b_1().border_color(colors.border))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
-                            .child(muted(description, cx)),
-                    )
-                    .child(
-                        Switch::new(id)
-                            .checked(enabled)
-                            .disabled(busy)
-                            .color(colors.primary)
-                            .accessibility_label(title)
-                            .on_change(cx.listener(move |this, _, _, cx| on_toggle(this, cx))),
-                    )
+                let row = SettingRow::new(
+                    title,
+                    description,
+                    Switch::new(id)
+                        .checked(enabled)
+                        .disabled(busy)
+                        .color(colors.primary)
+                        .accessibility_label(title)
+                        .on_change(cx.listener(move |this, _, _, cx| on_toggle(this, cx))),
+                );
+                if last { row.last() } else { row }
             };
-
-        let section = |label: &'static str, content: AnyElement| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .px_1()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.muted_foreground)
-                        .child(label),
-                )
-                .child(content)
-        };
 
         div()
             .flex_1()
@@ -539,7 +508,7 @@ impl KindleThing {
                             .flex_col()
                             .gap_5()
                             .child(updates_card)
-                            .child(section(
+                            .child(SectionCard::new(
                                 "Comic & manga image processing",
                                 div()
                                     .rounded_lg()
@@ -548,60 +517,23 @@ impl KindleThing {
                                     .bg(colors.background)
                                     .flex()
                                     .flex_col()
-                                    .child(
-                                        div()
-                                            .p_4()
-                                            .border_b_1()
-                                            .border_color(colors.border)
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_4()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .child("Double-page spreads"),
-                                                    )
-                                                    .child(muted(
-                                                        "How wide two-page spreads are handled",
-                                                        cx,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .h_8()
-                                                    .p(px(3.))
-                                                    .rounded(cx.theme().radius)
-                                                    .bg(colors.muted)
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .flex_shrink_0()
-                                                    .child(spread_option(
-                                                        "spread-keep",
-                                                        "Keep",
-                                                        SpreadMode::Keep,
-                                                    ))
-                                                    .child(spread_option(
-                                                        "spread-split",
-                                                        "Split",
-                                                        SpreadMode::Split,
-                                                    ))
-                                                    .child(spread_option(
-                                                        "spread-rotate",
-                                                        "Rotate",
-                                                        SpreadMode::Rotate,
-                                                    )),
+                                    .child(SettingRow::new(
+                                        "Double-page spreads",
+                                        "How wide two-page spreads are handled",
+                                        SegmentedGroup::new([
+                                            spread_option("spread-keep", "Keep", SpreadMode::Keep),
+                                            spread_option(
+                                                "spread-split",
+                                                "Split",
+                                                SpreadMode::Split,
                                             ),
-                                    )
+                                            spread_option(
+                                                "spread-rotate",
+                                                "Rotate",
+                                                SpreadMode::Rotate,
+                                            ),
+                                        ]),
+                                    ))
                                     .child(toggle_row(
                                         "setting-crop-margins",
                                         "Margin cropping",
@@ -625,10 +557,9 @@ impl KindleThing {
                                         self.settings.rainbow_eraser,
                                         true,
                                         KindleThing::toggle_rainbow_eraser,
-                                    ))
-                                    .into_any_element(),
+                                    )),
                             ))
-                            .child(section(
+                            .child(SectionCard::new(
                                 "Comic & manga KFX layout",
                                 div()
                                     .rounded_lg()
@@ -637,57 +568,21 @@ impl KindleThing {
                                     .bg(colors.background)
                                     .flex()
                                     .flex_col()
-                                    .child(
-                                        div()
-                                            .p_4()
-                                            .border_b_1()
-                                            .border_color(colors.border)
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_4()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .child("Panel navigation"),
-                                                    )
-                                                    .child(muted(
-                                                        "Virtual Panels (Kindle Manga) or auto-detected Guided View",
-                                                        cx,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .h_8()
-                                                    .p(px(3.))
-                                                    .rounded(cx.theme().radius)
-                                                    .bg(colors.muted)
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .flex_shrink_0()
-                                                    .child(panel_option(
-                                                        "panel-virtual",
-                                                        ComicPanelMode::VirtualPanels,
-                                                    ))
-                                                    .child(panel_option(
-                                                        "panel-guided",
-                                                        ComicPanelMode::GuidedView,
-                                                    ))
-                                                    .child(panel_option(
-                                                        "panel-off",
-                                                        ComicPanelMode::Off,
-                                                    )),
+                                    .child(SettingRow::new(
+                                        "Panel navigation",
+                                        "Virtual Panels (Kindle Manga) or auto-detected Guided View",
+                                        SegmentedGroup::new([
+                                            panel_option(
+                                                "panel-virtual",
+                                                ComicPanelMode::VirtualPanels,
                                             ),
-                                    )
+                                            panel_option(
+                                                "panel-guided",
+                                                ComicPanelMode::GuidedView,
+                                            ),
+                                            panel_option("panel-off", ComicPanelMode::Off),
+                                        ]),
+                                    ))
                                     .child(toggle_row(
                                         "setting-facing-pages",
                                         "Dynamic landscape facing spreads",
@@ -727,10 +622,9 @@ impl KindleThing {
                                         self.settings.auto_contrast,
                                         true,
                                         KindleThing::toggle_auto_contrast,
-                                    ))
-                                    .into_any_element(),
+                                    )),
                             ))
-                            .child(section(
+                            .child(SectionCard::new(
                                 "Documents & PDF",
                                 div()
                                     .rounded_lg()
@@ -754,10 +648,9 @@ impl KindleThing {
                                         self.settings.auto_generate_covers,
                                         true,
                                         KindleThing::toggle_auto_generate_covers,
-                                    ))
-                                    .into_any_element(),
+                                    )),
                             ))
-                            .child(section(
+                            .child(SectionCard::new(
                                 "Reading typography & CSS",
                                 self.typography_card(cx),
                             )),
@@ -796,18 +689,6 @@ impl KindleThing {
                     el.on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
                 })
                 .child(label)
-        };
-
-        let segmented = |items: Vec<Stateful<Div>>| {
-            div()
-                .p(px(3.))
-                .rounded(cx.theme().radius)
-                .bg(colors.muted)
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1()
-                .children(items)
         };
 
         let preset_pills: Vec<_> = ReadingPreset::all()
@@ -852,7 +733,7 @@ impl KindleThing {
             ),
         ];
 
-        let lh_pills = [
+        let lh_pills: Vec<_> = [
             ("typo-lh-auto", "Auto", 0u16),
             ("typo-lh-132", "1.32×", 132),
             ("typo-lh-150", "1.5×", 150),
@@ -871,7 +752,7 @@ impl KindleThing {
         })
         .collect();
 
-        let indent_pills = [
+        let indent_pills: Vec<_> = [
             ("typo-ind-0", "0", 0u16),
             ("typo-ind-100", "1.0em", 100),
             ("typo-ind-120", "1.2em", 120),
@@ -888,7 +769,7 @@ impl KindleThing {
         })
         .collect();
 
-        let spacing_pills = [
+        let spacing_pills: Vec<_> = [
             ("typo-sp-0", "0", 0u16),
             ("typo-sp-20", "0.2em", 20),
             ("typo-sp-60", "0.6em", 60),
@@ -905,7 +786,7 @@ impl KindleThing {
         })
         .collect();
 
-        let tracking_pills = [
+        let tracking_pills: Vec<_> = [
             ("typo-ls-0", "0", 0u16),
             ("typo-ls-20", "+0.02em", 20),
             ("typo-ls-30", "+0.03em", 30),
@@ -922,7 +803,7 @@ impl KindleThing {
         })
         .collect();
 
-        let code_pills = [
+        let code_pills: Vec<_> = [
             ("typo-code-85", "85%", 85u16),
             ("typo-code-92", "92%", 92),
             ("typo-code-100", "100%", 100),
@@ -937,6 +818,8 @@ impl KindleThing {
             )
         })
         .collect();
+
+        let has_preview = self.typography_preview_view.read(cx).has_preview();
 
         div()
             .rounded_lg()
@@ -961,9 +844,11 @@ impl KindleThing {
                             .min_w(px(280.))
                             .flex()
                             .flex_col()
+                            .items_start()
                             .gap_2p5()
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -987,191 +872,57 @@ impl KindleThing {
                                         )
                                     }),
                             )
-                            .child(segmented(preset_pills))
-                            .child(muted(active_preset.description(), cx)),
+                            .child(SegmentedGroup::new(preset_pills))
+                            .child(MutedText::new(active_preset.description())),
                     )
-                    .when_some(self.typography_preview_path.clone(), |row, preview_path| {
+                    .when(has_preview, |row| {
                         row.child(
-                            div()
-                                .w(px(238.))
-                                .h(px(147.))
-                                .flex_shrink_0()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(colors.border)
-                                .overflow_hidden()
-                                .bg(colors.secondary)
-                                .child(
-                                    img(preview_path)
-                                        .w_full()
-                                        .h_full()
-                                        .object_fit(ObjectFit::Contain),
-                                ),
+                            self.typography_preview_view
+                                .clone()
+                                .cached(CachedTypographyPreviewView::cache_style()),
                         )
                     }),
             )
-            .child(
-                div()
-                    .p_4()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Line height"),
-                            )
-                            .child(muted("Vertical spacing between lines of body text", cx)),
-                    )
-                    .child(segmented(lh_pills)),
-            )
-            .child(
-                div()
-                    .p_4()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Paragraph alignment"),
-                            )
-                            .child(muted("Override book justification or keep publisher style", cx)),
-                    )
-                    .child(segmented(align_pills)),
-            )
-            .child(
-                div()
-                    .p_4()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Indent"),
-                            )
-                            .child(segmented(indent_pills)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Spacing"),
-                            )
-                            .child(segmented(spacing_pills)),
-                    ),
-            )
-            .child(
-                div()
-                    .p_4()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Chapter drop caps"),
-                            )
-                            .child(muted(
-                                "Style the first letter of each chapter's opening paragraph as a 3-line drop cap",
-                                cx,
-                            )),
-                    )
-                    .child(
-                        Switch::new("setting-typo-drop-caps")
-                            .checked(cfg.drop_caps)
-                            .disabled(busy)
-                            .color(colors.primary)
-                            .accessibility_label("Chapter drop caps")
-                            .on_change(
-                                cx.listener(|this, _, _, cx| this.toggle_typography_drop_caps(cx)),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .p_4()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Letter spacing"),
-                            )
-                            .child(segmented(tracking_pills)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Code size"),
-                            )
-                            .child(segmented(code_pills)),
-                    ),
-            )
+            .child(SettingRow::new(
+                "Line height",
+                "Vertical spacing between lines of body text",
+                SegmentedGroup::new(lh_pills),
+            ))
+            .child(SettingRow::new(
+                "Paragraph alignment",
+                "Override book justification or keep publisher style",
+                SegmentedGroup::new(align_pills),
+            ))
+            .child(SettingRow::new(
+                "Paragraph indent",
+                "First-line indentation at the start of each paragraph",
+                SegmentedGroup::new(indent_pills),
+            ))
+            .child(SettingRow::new(
+                "Paragraph spacing",
+                "Vertical gap added below each paragraph",
+                SegmentedGroup::new(spacing_pills),
+            ))
+            .child(SettingRow::new(
+                "Chapter drop caps",
+                "Style the first letter of each chapter's opening paragraph as a 3-line drop cap",
+                Switch::new("setting-typo-drop-caps")
+                    .checked(cfg.drop_caps)
+                    .disabled(busy)
+                    .color(colors.primary)
+                    .accessibility_label("Chapter drop caps")
+                    .on_change(cx.listener(|this, _, _, cx| this.toggle_typography_drop_caps(cx))),
+            ))
+            .child(SettingRow::new(
+                "Letter spacing",
+                "Extra horizontal tracking between characters to improve readability",
+                SegmentedGroup::new(tracking_pills),
+            ))
+            .child(SettingRow::new(
+                "Code font size",
+                "Scale of monospace code blocks and inline code relative to body text",
+                SegmentedGroup::new(code_pills),
+            ))
             .child(
                 div()
                     .p_4()
@@ -1184,10 +935,16 @@ impl KindleThing {
                             .font_weight(FontWeight::MEDIUM)
                             .child("Custom CSS"),
                     )
-                    .child(Input::new(&self.custom_css_input))
-                    .child(muted(
+                    .child(
+                        Editor::new(&self.custom_css_editor)
+                            .h(px(150.))
+                            .w_full()
+                            .bordered(true)
+                            .disabled(busy)
+                            .aria_label("Custom CSS"),
+                    )
+                    .child(MutedText::new(
                         "Appended after preset rules for EPUB, FB2, DOCX, ODT, Markdown, HTML, LaTeX, Org, AsciiDoc, MOBI, and reflowable PDF",
-                        cx,
                     )),
             )
             .into_any_element()
@@ -1333,21 +1090,7 @@ impl KindleThing {
                     .when_some(action, |view, button| view.child(button)),
             )
             .when_some(progress_frac, |view, frac| {
-                view.child(
-                    div()
-                        .h(px(4.))
-                        .w_full()
-                        .rounded_full()
-                        .bg(colors.border)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(frac))
-                                .rounded_full()
-                                .bg(colors.foreground),
-                        ),
-                )
+                view.child(ProgressMeter::new(frac, px(4.)))
             })
             .into_any_element()
     }
@@ -1425,22 +1168,6 @@ impl KindleThing {
             }
         };
 
-        let section = |label: SharedString, content: AnyElement| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .px_1()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.muted_foreground)
-                        .child(label),
-                )
-                .child(content)
-        };
-
         div()
             .id("device-scroll")
             .flex_1()
@@ -1510,25 +1237,11 @@ impl KindleThing {
                                     ),
                             )
                             .when_some(used_frac, |card, frac| {
-                                card.child(
-                                    div()
-                                        .h(px(6.))
-                                        .w_full()
-                                        .rounded_full()
-                                        .bg(colors.border)
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(frac))
-                                                .rounded_full()
-                                                .bg(colors.foreground),
-                                        ),
-                                )
+                                card.child(ProgressMeter::new(frac, px(6.)))
                             }),
                     )
-                    .child(section(
-                        "Tools".into(),
+                    .child(SectionCard::new(
+                        "Tools",
                         div()
                             .rounded_lg()
                             .border_1()
@@ -1536,82 +1249,38 @@ impl KindleThing {
                             .bg(colors.background)
                             .flex()
                             .flex_col()
+                            .child(SettingRow::new(
+                                "Custom reading fonts",
+                                "Install .ttf or .otf fonts into your Kindle's fonts/ folder",
+                                Button::new("install-kindle-fonts")
+                                    .outline()
+                                    .small()
+                                    .icon(I::Type)
+                                    .label("Install fonts")
+                                    .disabled(busy || !can_talk)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_install_fonts(window, cx)
+                                    })),
+                            ))
                             .child(
-                                div()
-                                    .p_4()
-                                    .border_b_1()
-                                    .border_color(colors.border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_4()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child("Custom reading fonts"),
-                                            )
-                                            .child(muted(
-                                                "Install .ttf or .otf fonts into your Kindle's fonts/ folder",
-                                                cx,
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("install-kindle-fonts")
-                                            .outline()
-                                            .small()
-                                            .icon(I::Type)
-                                            .label("Install fonts…")
-                                            .disabled(busy || !can_talk)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.pick_install_fonts(window, cx)
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .p_4()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_4()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child("Highlights & notes (My Clippings.txt)"),
-                                            )
-                                            .child(muted(
-                                                "Extract and deduplicate your Kindle highlights into Markdown and JSON",
-                                                cx,
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("extract-kindle-clippings")
-                                            .outline()
-                                            .small()
-                                            .icon(I::Highlighter)
-                                            .label("Export highlights…")
-                                            .disabled(busy || !can_talk)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.pick_extract_clippings(window, cx)
-                                            })),
-                                    ),
-                            )
-                            .into_any_element(),
+                                SettingRow::new(
+                                    "Highlights & notes (My Clippings.txt)",
+                                    "Extract and deduplicate your Kindle highlights into Markdown and JSON",
+                                    Button::new("extract-kindle-clippings")
+                                        .outline()
+                                        .small()
+                                        .icon(I::Highlighter)
+                                        .label("Export highlights")
+                                        .disabled(busy || !can_talk)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_extract_clippings(window, cx)
+                                        })),
+                                )
+                                .last(),
+                            ),
                     ))
-                    .child(section(
-                        format!("Books in Kindle Thing ({})", self.device_books.len()).into(),
+                    .child(SectionCard::new(
+                        format!("Books in Kindle Thing ({})", self.device_books.len()),
                         div()
                             .rounded_lg()
                             .border_1()
@@ -1670,8 +1339,7 @@ impl KindleThing {
                                             this.delete_device_book(fname.clone(), cx)
                                         })),
                                     )
-                            }))
-                            .into_any_element(),
+                            })),
                     )),
             )
             .into_any_element()
@@ -1695,22 +1363,6 @@ impl KindleThing {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-
-        let section = |label: SharedString, content: AnyElement| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .px_1()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.muted_foreground)
-                        .child(label),
-                )
-                .child(content)
-        };
 
         let matched_owned: Vec<CalibreBookEntry> = matched.iter().map(|e| (*e).clone()).collect();
         let unqueued_count = matched_owned
@@ -1793,7 +1445,7 @@ impl KindleThing {
                                                     .outline()
                                                     .small()
                                                     .icon(I::FolderOpen)
-                                                    .label("Change library…")
+                                                    .label("Change library")
                                                     .disabled(self.calibre_loading)
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.pick_calibre_library(window, cx)
@@ -1843,11 +1495,11 @@ impl KindleThing {
                                     ),
                             ),
                     )
-                    .child(section(
+                    .child(SectionCard::new(
                         if query.trim().is_empty() {
-                            format!("Library books ({total_count})").into()
+                            format!("Library books ({total_count})")
                         } else {
-                            format!("Matching books ({match_count} of {total_count})").into()
+                            format!("Matching books ({match_count} of {total_count})")
                         },
                         div()
                             .rounded_lg()
@@ -1922,30 +1574,11 @@ impl KindleThing {
                                                 .gap_3()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .w(px(34.))
-                                                        .h(px(48.))
-                                                        .flex_shrink_0()
-                                                        .rounded_sm()
-                                                        .border_1()
-                                                        .border_color(colors.border)
-                                                        .bg(colors.secondary)
-                                                        .overflow_hidden()
-                                                        .when_some(
-                                                            entry.cover_path.clone(),
-                                                            |box_el, cov| {
-                                                                box_el.child(
-                                                                    img(cov)
-                                                                        .w_full()
-                                                                        .h_full()
-                                                                        .object_fit(
-                                                                            ObjectFit::Cover,
-                                                                        ),
-                                                                )
-                                                            },
-                                                        ),
-                                                )
+                                                .child(BookCoverThumb::new(
+                                                    entry.cover_path.clone(),
+                                                    px(34.),
+                                                    px(48.),
+                                                ))
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -1999,8 +1632,7 @@ impl KindleThing {
                                             })),
                                         )
                                 },
-                            ))
-                            .into_any_element(),
+                            )),
                     )),
             )
             .into_any_element()
@@ -2079,6 +1711,17 @@ impl KindleThing {
                                         this.start_update(false, window, cx)
                                     })),
                             )
+                            .child({
+                                let btn = Button::new("fake-toggle-fps")
+                                    .small()
+                                    .label(if self.show_fps { "FPS · on" } else { "FPS" })
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_fps(cx)));
+                                if self.show_fps {
+                                    btn.primary()
+                                } else {
+                                    btn.outline()
+                                }
+                            })
                             .child(
                                 Button::new("fake-reset")
                                     .outline()
@@ -2152,21 +1795,7 @@ impl KindleThing {
                                                     .child(format!("{pct}%")),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .h(px(5.))
-                                            .w_full()
-                                            .rounded_full()
-                                            .bg(colors.border)
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(overall))
-                                                    .rounded_full()
-                                                    .bg(colors.foreground),
-                                            ),
-                                    ),
+                                    .child(ProgressMeter::new(overall, px(5.))),
                             )
                         },
                     ))
@@ -2237,7 +1866,6 @@ impl KindleThing {
     }
 
     fn queue(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
         let visible: Vec<_> = self
             .books
             .iter()
@@ -2259,26 +1887,7 @@ impl KindleThing {
         }
 
         if self.completed_view && visible.is_empty() {
-            return div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .px_6()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .text_color(colors.muted_foreground)
-                .child(Icon::new(I::BookCheck).size_8())
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.foreground)
-                        .child("No completed books yet"),
-                )
-                .into_any_element();
+            return EmptyState::new(I::BookCheck, "No completed books yet").into_any_element();
         }
 
         div()
@@ -2603,16 +2212,9 @@ impl KindleThing {
                     .items_center()
                     .gap_3()
                     .child(
-                        div()
-                            .w(px(42.))
-                            .h(px(58.))
-                            .flex_shrink_0()
-                            .rounded_sm()
-                            .overflow_hidden()
-                            .bg(colors.muted)
-                            .when_some(book.cover.clone(), |view, path| {
-                                view.child(img(path).size_full().object_fit(ObjectFit::Contain))
-                            }),
+                        BookCoverThumb::new(book.cover.clone(), px(42.), px(58.))
+                            .contain()
+                            .borderless(),
                     )
                     .child(
                         div()
@@ -2694,18 +2296,7 @@ impl KindleThing {
                     view.child(
                         div()
                             .mt_3()
-                            .h(px(6.))
-                            .w_full()
-                            .rounded_full()
-                            .bg(colors.border)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(book.progress.clamp(0.0, 1.0)))
-                                    .rounded_full()
-                                    .bg(colors.foreground),
-                            ),
+                            .child(ProgressMeter::new(book.progress, px(6.))),
                     )
                 },
             )

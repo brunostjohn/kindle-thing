@@ -174,6 +174,9 @@ impl KindleThing {
                     }
                     should_persist = true;
                 }
+                if self.selected.as_ref() == Some(&id) {
+                    self.sync_selected_cover(cx);
+                }
             }
             Event::Finished { id, copied } => {
                 if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
@@ -205,6 +208,9 @@ impl KindleThing {
                     book.invalidate_output_on_edit();
                     should_persist = true;
                 }
+                if self.selected.as_ref() == Some(&id) {
+                    self.sync_selected_cover(cx);
+                }
                 self.notice = Some("Cover downloaded from Open Library.".into());
             }
             Event::ExportFinished { exported_path } => {
@@ -228,25 +234,26 @@ impl KindleThing {
                 cropped,
                 preview_path,
             } => {
-                if self.selected.as_ref() == Some(&book_id) {
-                    let (apply_filters, show_panel_boxes) = self
-                        .preview_state
-                        .as_ref()
-                        .map(|p| (p.apply_filters, p.show_panel_boxes))
-                        .unwrap_or((true, true));
-                    self.preview_state = Some(ComicPreviewState {
-                        book_id,
-                        page_index,
-                        total_pages,
-                        width,
-                        height,
-                        panel_count,
-                        cropped,
-                        apply_filters,
-                        show_panel_boxes,
-                        loading: false,
-                        preview_path: Some(preview_path),
+                if let Some((win_handle, ref view)) = self.preview_window {
+                    let view = view.clone();
+                    let updated = win_handle.update(cx, |_, _, cx| {
+                        view.update(cx, |win, cx| {
+                            win.apply_preview_ready(
+                                &book_id,
+                                page_index,
+                                total_pages,
+                                width,
+                                height,
+                                panel_count,
+                                cropped,
+                                preview_path,
+                                cx,
+                            );
+                        });
                     });
+                    if updated.is_err() {
+                        self.preview_window = None;
+                    }
                 }
             }
             Event::DeviceBooksListed {
@@ -293,8 +300,16 @@ impl KindleThing {
                 self.url_importing = false;
                 self.device_loading = false;
                 self.calibre_loading = false;
-                if let Some(p) = &mut self.preview_state {
-                    p.loading = false;
+                if let Some((win_handle, ref view)) = self.preview_window {
+                    let view = view.clone();
+                    if win_handle
+                        .update(cx, |_, _, cx| {
+                            view.update(cx, |win, cx| win.set_loading_failed(cx));
+                        })
+                        .is_err()
+                    {
+                        self.preview_window = None;
+                    }
                 }
                 let matched_book = id
                     .as_deref()

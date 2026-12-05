@@ -299,6 +299,302 @@ pub fn open_folder(path: &Path) {
     }
 }
 
+pub const SUPPORTED_BOOK_SUFFIXES: &[&str] = &[
+    ".epub",
+    ".fb2",
+    ".fb2.zip",
+    ".docx",
+    ".odt",
+    ".md",
+    ".markdown",
+    ".html",
+    ".htm",
+    ".xhtml",
+    ".rtf",
+    ".txt",
+    ".tex",
+    ".org",
+    ".adoc",
+    ".asciidoc",
+    ".pdf",
+    ".mobi",
+    ".azw3",
+    ".azw",
+    ".prc",
+    ".kfx",
+    ".cbz",
+    ".cbr",
+    ".cb7",
+    ".cbt",
+];
+
+pub const SUPPORTED_COVER_SUFFIXES: &[&str] = &[".jpg", ".jpeg", ".png", ".webp", ".gif"];
+
+pub const SUPPORTED_FONT_SUFFIXES: &[&str] = &[".ttf", ".otf"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderFilterKind {
+    ComicFolder,
+    CalibreLibrary,
+}
+
+/// Validate a user-selected directory for a specialized folder picker (`Comic folder` or `Calibre`).
+pub fn validate_folder_selection(path: &Path, kind: FolderFilterKind) -> Result<(), &'static str> {
+    if !path.is_dir() {
+        return Err("Please choose a folder.");
+    }
+    #[cfg(feature = "fake-ui")]
+    {
+        let _ = kind;
+        Ok(())
+    }
+    #[cfg(not(feature = "fake-ui"))]
+    match kind {
+        FolderFilterKind::ComicFolder => {
+            if crate::engine::images::image_paths(path).is_ok() {
+                Ok(())
+            } else {
+                Err(
+                    "That folder doesn't contain any supported comic images (JPG, PNG, WebP, or GIF).",
+                )
+            }
+        }
+        FolderFilterKind::CalibreLibrary => {
+            if crate::engine::calibre::is_calibre_library_root(path)
+                || crate::engine::calibre::is_calibre_book_folder(path)
+            {
+                Ok(())
+            } else {
+                Err(
+                    "Select a Calibre library folder (containing metadata.db or Calibre book folders).",
+                )
+            }
+        }
+    }
+}
+
+/// Returns `true` when `path`'s filename matches any allowed lowercase suffix (including compound
+/// suffixes such as `.fb2.zip`, without allowing arbitrary `.zip` files).
+pub fn path_matches_allowed_suffixes(path: &Path, allowed_suffixes: &[&str]) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    allowed_suffixes
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+#[cfg(target_os = "macos")]
+mod macos_picker {
+    use super::{FolderFilterKind, path_matches_allowed_suffixes, validate_folder_selection};
+    use block2::RcBlock;
+    use objc2::{
+        DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject},
+    };
+    use objc2_app_kit::{
+        NSModalResponse, NSModalResponseOK, NSOpenPanel, NSOpenSavePanelDelegate, NSWorkspace,
+    };
+    use objc2_foundation::{
+        NSCocoaErrorDomain, NSDictionary, NSError, NSLocalizedDescriptionKey, NSString, NSURL,
+    };
+    use std::{cell::Cell, path::PathBuf};
+
+    enum PickerFilter {
+        Files(&'static [&'static str]),
+        Folder(FolderFilterKind),
+    }
+
+    struct FilterIvars {
+        filter: PickerFilter,
+    }
+
+    define_class!(
+        // SAFETY: `NSObject` has no subclassing requirements and `FileFilterDelegate` does not
+        // implement `Drop`.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = FilterIvars]
+        struct FileFilterDelegate;
+
+        unsafe impl NSObjectProtocol for FileFilterDelegate {}
+
+        unsafe impl NSOpenSavePanelDelegate for FileFilterDelegate {
+            #[unsafe(method(panel:shouldEnableURL:))]
+            unsafe fn panel_should_enable_url(&self, _sender: &AnyObject, url: &NSURL) -> bool {
+                self.should_enable(url)
+            }
+
+            #[unsafe(method(panel:validateURL:error:))]
+            unsafe fn panel_validate_url(
+                &self,
+                _sender: &AnyObject,
+                url: &NSURL,
+                out_error: Option<&mut *mut NSError>,
+            ) -> bool {
+                match self.validate_url(url) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        if let Some(out) = out_error {
+                            *out = Retained::autorelease_ptr(err);
+                        }
+                        false
+                    }
+                }
+            }
+        }
+    );
+
+    impl FileFilterDelegate {
+        fn new(mtm: MainThreadMarker, filter: PickerFilter) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(FilterIvars { filter });
+            // SAFETY: Standard `[NSObject init]` on freshly allocated subclass.
+            unsafe { msg_send![super(this), init] }
+        }
+
+        fn is_browsable_directory(url: &NSURL, path: &std::path::Path) -> bool {
+            if !path.is_dir() {
+                return false;
+            }
+            // Allow browsing regular directories while greying out macOS packages (.app, .pages, etc.).
+            let is_package = url
+                .path()
+                .is_some_and(|p| NSWorkspace::sharedWorkspace().isFilePackageAtPath(&p));
+            !is_package
+        }
+
+        fn should_enable(&self, url: &NSURL) -> bool {
+            if !url.isFileURL() {
+                return false;
+            }
+            let Some(path) = url.to_file_path() else {
+                return false;
+            };
+            match self.ivars().filter {
+                PickerFilter::Files(suffixes) => {
+                    if path.is_dir() {
+                        Self::is_browsable_directory(url, &path)
+                    } else {
+                        path_matches_allowed_suffixes(&path, suffixes)
+                    }
+                }
+                PickerFilter::Folder(_) => Self::is_browsable_directory(url, &path),
+            }
+        }
+
+        fn validate_url(&self, url: &NSURL) -> Result<(), Retained<NSError>> {
+            let PickerFilter::Folder(kind) = self.ivars().filter else {
+                return Ok(());
+            };
+            let Some(path) = url.to_file_path() else {
+                return Err(make_ns_error("Please choose a local folder."));
+            };
+            validate_folder_selection(&path, kind).map_err(make_ns_error)
+        }
+    }
+
+    fn make_ns_error(message: &str) -> Retained<NSError> {
+        let desc = NSString::from_str(message);
+        let desc_obj: &AnyObject = desc.as_ref();
+        // SAFETY: `NSLocalizedDescriptionKey` and `NSCocoaErrorDomain` are static Foundation constants.
+        unsafe {
+            let user_info = NSDictionary::from_slices(&[NSLocalizedDescriptionKey], &[desc_obj]);
+            NSError::errorWithDomain_code_userInfo(NSCocoaErrorDomain, 256, Some(&user_info))
+        }
+    }
+
+    fn run_open_panel(
+        prompt: &str,
+        multiple: bool,
+        choose_files: bool,
+        choose_directories: bool,
+        filter: PickerFilter,
+    ) -> async_channel::Receiver<Option<Vec<PathBuf>>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(mtm) = MainThreadMarker::new() else {
+            let _ = tx.send_blocking(None);
+            return rx;
+        };
+
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(choose_files);
+        panel.setCanChooseDirectories(choose_directories);
+        panel.setAllowsMultipleSelection(multiple);
+        panel.setCanCreateDirectories(false);
+        panel.setResolvesAliases(false);
+        if !prompt.is_empty() {
+            panel.setPrompt(Some(&NSString::from_str(prompt)));
+        }
+
+        let suffixes_guard = match filter {
+            PickerFilter::Files(s) => Some(s),
+            PickerFilter::Folder(_) => None,
+        };
+        let delegate = FileFilterDelegate::new(mtm, filter);
+        // SAFETY: `delegate` is retained inside `handler` until the panel finishes and clears it.
+        unsafe {
+            panel.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        }
+
+        let done_tx = Cell::new(Some(tx));
+        let panel_ref = panel.clone();
+        let handler = RcBlock::new(move |response: NSModalResponse| {
+            // Keep delegate alive through the full panel session, then detach cleanly.
+            let _keep_delegate = &delegate;
+            // SAFETY: Clearing the weak delegate reference on the main thread when dismissed.
+            unsafe {
+                panel_ref.setDelegate(None);
+            }
+            let Some(tx) = done_tx.take() else {
+                return;
+            };
+            let selected = (response == NSModalResponseOK).then(|| {
+                panel_ref
+                    .URLs()
+                    .iter()
+                    .filter(|u| u.isFileURL())
+                    .filter_map(|u| u.to_file_path())
+                    .filter(|p| match suffixes_guard {
+                        Some(s) => path_matches_allowed_suffixes(p, s),
+                        None => p.is_dir(),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let _ = tx.send_blocking(selected);
+        });
+
+        panel.beginWithCompletionHandler(&handler);
+        rx
+    }
+
+    pub fn prompt_for_filtered_files(
+        prompt: &str,
+        multiple: bool,
+        allowed_suffixes: &'static [&'static str],
+    ) -> async_channel::Receiver<Option<Vec<PathBuf>>> {
+        run_open_panel(
+            prompt,
+            multiple,
+            true,
+            false,
+            PickerFilter::Files(allowed_suffixes),
+        )
+    }
+
+    pub fn prompt_for_filtered_folders(
+        prompt: &str,
+        multiple: bool,
+        kind: FolderFilterKind,
+    ) -> async_channel::Receiver<Option<Vec<PathBuf>>> {
+        run_open_panel(prompt, multiple, false, true, PickerFilter::Folder(kind))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_picker::{prompt_for_filtered_files, prompt_for_filtered_folders};
+
 /// Reveal a file or folder in the platform's file manager.
 pub fn reveal_path(path: &Path) {
     let target = clean_path(path.to_path_buf());
@@ -427,5 +723,73 @@ mod tests {
         drop(guard);
         assert!(!dir.join(INSTANCE_IPC_FILE).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_supported_book_cover_and_font_extensions() {
+        assert!(path_matches_allowed_suffixes(
+            Path::new("/tmp/Dune.epub"),
+            SUPPORTED_BOOK_SUFFIXES
+        ));
+        assert!(path_matches_allowed_suffixes(
+            Path::new("/tmp/WarAndPeace.FB2.ZIP"),
+            SUPPORTED_BOOK_SUFFIXES
+        ));
+        assert!(path_matches_allowed_suffixes(
+            Path::new("/tmp/Akira.CBZ"),
+            SUPPORTED_BOOK_SUFFIXES
+        ));
+        assert!(!path_matches_allowed_suffixes(
+            Path::new("/tmp/archive.zip"),
+            SUPPORTED_BOOK_SUFFIXES
+        ));
+        assert!(!path_matches_allowed_suffixes(
+            Path::new("/tmp/installer.dmg"),
+            SUPPORTED_BOOK_SUFFIXES
+        ));
+        assert!(path_matches_allowed_suffixes(
+            Path::new("/tmp/cover.WEBP"),
+            SUPPORTED_COVER_SUFFIXES
+        ));
+        assert!(!path_matches_allowed_suffixes(
+            Path::new("/tmp/book.epub"),
+            SUPPORTED_COVER_SUFFIXES
+        ));
+        assert!(path_matches_allowed_suffixes(
+            Path::new("/tmp/Literata.ttf"),
+            SUPPORTED_FONT_SUFFIXES
+        ));
+        assert!(!path_matches_allowed_suffixes(
+            Path::new("/tmp/Literata.woff2"),
+            SUPPORTED_FONT_SUFFIXES
+        ));
+    }
+
+    #[test]
+    fn validates_comic_and_calibre_folder_selections() {
+        let root = std::env::temp_dir().join(format!("kt-folder-val-{}", uuid::Uuid::new_v4()));
+        let empty = root.join("empty");
+        let comic = root.join("comic");
+        let calibre = root.join("calibre");
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(&comic).unwrap();
+        fs::create_dir_all(&calibre).unwrap();
+        fs::write(comic.join("001.jpg"), b"fake-jpeg").unwrap();
+        fs::write(calibre.join("metadata.db"), b"sqlite").unwrap();
+
+        assert!(validate_folder_selection(&comic, FolderFilterKind::ComicFolder).is_ok());
+        assert!(validate_folder_selection(&calibre, FolderFilterKind::CalibreLibrary).is_ok());
+        assert!(
+            validate_folder_selection(&comic.join("001.jpg"), FolderFilterKind::ComicFolder)
+                .is_err()
+        );
+
+        #[cfg(not(feature = "fake-ui"))]
+        {
+            assert!(validate_folder_selection(&empty, FolderFilterKind::ComicFolder).is_err());
+            assert!(validate_folder_selection(&empty, FolderFilterKind::CalibreLibrary).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

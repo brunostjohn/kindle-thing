@@ -1,3 +1,4 @@
+use super::components::CachedBookCoverView;
 use super::ui::{icon, muted};
 use super::*;
 use crate::model::human_bytes;
@@ -128,35 +129,46 @@ impl KindleThing {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap_2()
+                            .gap_2p5()
                             .mb_5()
                             .child(
                                 div()
-                                    .w(px(100.))
-                                    .h(px(140.))
+                                    .id("details-cover-box")
                                     .rounded_md()
+                                    .border_1()
+                                    .border_color(colors.border)
                                     .overflow_hidden()
-                                    .bg(colors.muted)
-                                    .when_some(book.cover.clone(), |view, path| {
-                                        view.child(
-                                            img(path).size_full().object_fit(ObjectFit::Contain),
-                                        )
-                                    }),
+                                    .when(editable, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.border_color(colors.ring))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.pick_custom_cover(window, cx)
+                                            }))
+                                    })
+                                    .child(
+                                        self.book_cover_view
+                                            .clone()
+                                            .cached(CachedBookCoverView::cache_style()),
+                                    ),
                             )
                             .when(editable, |view| {
                                 let has_isbn = !book.isbn.trim().is_empty();
                                 let has_custom = book.custom_cover.is_some();
                                 view.child(
                                     div()
+                                        .w_full()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
+                                        .justify_center()
                                         .gap_1p5()
                                         .child(
                                             Button::new("pick-custom-cover")
                                                 .outline()
                                                 .small()
                                                 .icon(I::Image)
-                                                .label("Cover…")
+                                                .label("Replace")
+                                                .tooltip("Choose custom cover image")
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.pick_custom_cover(window, cx)
                                                 })),
@@ -524,7 +536,7 @@ impl KindleThing {
                                             this.toggle_compression(cx)
                                         })),
                                 )
-                                .child(self.comic_preview_card(book, panel_w, cx)),
+                                .child(self.comic_preview_card(cx)),
                         )
                     })
                     .child(
@@ -629,7 +641,8 @@ impl KindleThing {
                                         .outline()
                                         .small()
                                         .icon(I::Download)
-                                        .label("Export KFX + sidecars…")
+                                        .label("Export KFX")
+                                        .tooltip("Export converted KFX and sidecars to a folder")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.pick_export_book(
                                                 export_id.clone(),
@@ -777,16 +790,8 @@ impl KindleThing {
         }
     }
 
-    fn comic_preview_card(&self, book: &Book, panel_w: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn comic_preview_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let active_preview = self.preview_state.as_ref().filter(|p| p.book_id == book.id);
-        let cur_page = active_preview.map(|p| p.page_index).unwrap_or(0);
-        let total_pages = active_preview
-            .map(|p| p.total_pages)
-            .unwrap_or(book.pages.max(1));
-        let apply_filters = active_preview.map(|p| p.apply_filters).unwrap_or(true);
-        let show_panels = active_preview.map(|p| p.show_panel_boxes).unwrap_or(true);
-        let loading = active_preview.is_some_and(|p| p.loading);
         let engine_ready = self.engine_ready();
 
         div()
@@ -797,152 +802,26 @@ impl KindleThing {
             .border_color(colors.border)
             .bg(colors.secondary)
             .flex()
-            .flex_col()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
             .gap_2()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Page & panel preview"),
-                    )
-                    .child(
-                        Button::new("preview-load")
-                            .outline()
-                            .small()
-                            .icon(I::Eye)
-                            .label(if loading {
-                                "Rendering…"
-                            } else if active_preview.is_some() {
-                                "Refresh"
-                            } else {
-                                "Preview"
-                            })
-                            .disabled(loading || !engine_ready)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_comic_preview(cur_page, apply_filters, show_panels, cx)
-                            })),
-                    ),
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Page & panel preview"),
             )
-            .when_some(active_preview.cloned(), |card, prev| {
-                let can_prev = prev.page_index > 0 && !prev.loading;
-                let can_next = prev.page_index + 1 < total_pages && !prev.loading;
-                let preview_h = (panel_w * 1.05).clamp(240.0, 520.0);
-                card.when_some(prev.preview_path.clone(), |c, path| {
-                    c.child(
-                        div()
-                            .w_full()
-                            .h(px(preview_h))
-                            .rounded_sm()
-                            .overflow_hidden()
-                            .bg(colors.muted)
-                            .child(img(path).size_full().object_fit(ObjectFit::Contain)),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .child(
-                            Button::new("preview-prev")
-                                .outline()
-                                .small()
-                                .icon(I::ChevronLeft)
-                                .disabled(!can_prev)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_comic_preview(
-                                        prev.page_index.saturating_sub(1),
-                                        prev.apply_filters,
-                                        prev.show_panel_boxes,
-                                        cx,
-                                    )
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(format!("{} / {total_pages}", prev.page_index + 1)),
-                        )
-                        .child(
-                            Button::new("preview-next")
-                                .outline()
-                                .small()
-                                .icon(I::ChevronRight)
-                                .disabled(!can_next)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_comic_preview(
-                                        prev.page_index + 1,
-                                        prev.apply_filters,
-                                        prev.show_panel_boxes,
-                                        cx,
-                                    )
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_1p5()
-                        .child(
-                            Button::new("preview-toggle-panels")
-                                .outline()
-                                .small()
-                                .label(if prev.show_panel_boxes {
-                                    "Panels · on"
-                                } else {
-                                    "Panels · off"
-                                })
-                                .disabled(prev.loading)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_comic_preview(
-                                        prev.page_index,
-                                        prev.apply_filters,
-                                        !prev.show_panel_boxes,
-                                        cx,
-                                    )
-                                })),
-                        )
-                        .child(
-                            Button::new("preview-toggle-filters")
-                                .outline()
-                                .small()
-                                .label(if prev.apply_filters {
-                                    "Filters · on"
-                                } else {
-                                    "Original"
-                                })
-                                .disabled(prev.loading)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_comic_preview(
-                                        prev.page_index,
-                                        !prev.apply_filters,
-                                        prev.show_panel_boxes,
-                                        cx,
-                                    )
-                                })),
-                        ),
-                )
-                .when(prev.width > 0, |c| {
-                    let crop_lbl = if prev.cropped { " · cropped" } else { "" };
-                    c.child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child(format!(
-                                "{}×{} · {} panels{crop_lbl}",
-                                prev.width, prev.height, prev.panel_count
-                            )),
-                    )
-                })
-            })
+            .child(
+                Button::new("preview-open-window")
+                    .outline()
+                    .small()
+                    .icon(I::Eye)
+                    .label("Preview")
+                    .tooltip("Open comic page & Guided View preview in a new window")
+                    .disabled(!engine_ready)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_comic_preview_window(cx))),
+            )
             .into_any_element()
     }
 

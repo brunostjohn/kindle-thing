@@ -7,10 +7,11 @@ description = "A quiet home for getting books onto your Kindle"
 
 [features]
 default = []
-fake-ui = []
+fake-ui = ["dep:gpui-fps", "gpui-kit/profiler"]
 
 [dependencies]
-gpui-kit = "=0.8.0"
+gpui-kit = { version = "=0.8.0", features = ["tree-sitter-css"] }
+gpui-fps = { version = "=0.8.0", optional = true }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -37,6 +38,12 @@ nusb = "0.2"
 gpui-updater-core = "0.4"
 ureq = "3"
 url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSWindow", "NSWorkspace", "block2"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL", "std"] }
 
 [dev-dependencies]
 rars = { version = "0.13", default-features = false, features = ["write", "cjk-names"] }

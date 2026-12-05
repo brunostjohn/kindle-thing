@@ -1,5 +1,7 @@
+mod components;
 mod details;
 mod events;
+mod preview_window;
 mod ui;
 
 use crate::{
@@ -15,10 +17,15 @@ use crate::{
 };
 #[cfg(not(feature = "fake-ui"))]
 use crate::{model::restore_books, platform::InstanceIpcGuard};
+use components::{CachedBookCoverView, CachedTitleBarView, CachedTypographyPreviewView};
 use gpui_kit::{
-    component::input::{InputEvent, InputState},
+    component::{
+        TitleBar,
+        input::{EditorState, InputEvent, InputState},
+    },
     *,
 };
+use preview_window::ComicPreviewWindow;
 use std::{collections::VecDeque, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,21 +51,6 @@ impl Drop for FakeSandboxGuard {
     }
 }
 
-#[derive(Clone, Debug)]
-struct ComicPreviewState {
-    book_id: String,
-    page_index: usize,
-    total_pages: usize,
-    width: u32,
-    height: u32,
-    panel_count: usize,
-    cropped: bool,
-    apply_filters: bool,
-    show_panel_boxes: bool,
-    loading: bool,
-    preview_path: Option<PathBuf>,
-}
-
 pub struct KindleThing {
     books: Vec<Book>,
     settings: Settings,
@@ -70,6 +62,8 @@ pub struct KindleThing {
     root: PathBuf,
     #[cfg(feature = "fake-ui")]
     fake_sample_seq: usize,
+    #[cfg(feature = "fake-ui")]
+    show_fps: bool,
     engine: Option<Engine>,
     engine_state: EngineState,
     device_detected: bool,
@@ -85,8 +79,10 @@ pub struct KindleThing {
     calibre_books: Vec<CalibreBookEntry>,
     calibre_loading: bool,
     calibre_search_input: Entity<InputState>,
-    custom_css_input: Entity<InputState>,
-    typography_preview_path: Option<PathBuf>,
+    custom_css_editor: Entity<EditorState>,
+    title_bar_view: Entity<CachedTitleBarView>,
+    typography_preview_view: Entity<CachedTypographyPreviewView>,
+    book_cover_view: Entity<CachedBookCoverView>,
     notice: Option<String>,
     active: Option<String>,
     pending: VecDeque<String>,
@@ -104,7 +100,7 @@ pub struct KindleThing {
     url_input: Entity<InputState>,
     url_bar_open: bool,
     url_importing: bool,
-    preview_state: Option<ComicPreviewState>,
+    preview_window: Option<(AnyWindowHandle, Entity<ComicPreviewWindow>)>,
     details_width: f32,
     details_resizing: Option<(f32, f32)>,
     focus: FocusHandle,
@@ -174,14 +170,21 @@ impl KindleThing {
                 .placeholder("Search title, author, series, tag, ISBN, ASIN…")
         });
         let initial_custom_css = settings.typography.custom_css.clone();
-        let custom_css_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .placeholder("p { hyphens: auto; }  blockquote { font-style: italic; }");
+        let custom_css_editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("css")
+                .line_number(true)
+                .soft_wrap(true)
+                .placeholder("p {\n  hyphens: auto;\n}\n\nblockquote {\n  font-style: italic;\n}");
             if !initial_custom_css.is_empty() {
                 state.set_value(initial_custom_css, window, cx);
             }
             state
         });
+        let title_bar_parent = cx.entity().downgrade();
+        let title_bar_view = cx.new(|_| CachedTitleBarView::new(title_bar_parent));
+        let typography_preview_view = cx.new(|_| CachedTypographyPreviewView::new());
+        let book_cover_view = cx.new(|_| CachedBookCoverView::new());
         let mut subscriptions: Vec<_> = [
             &title_input,
             &author_input,
@@ -217,21 +220,22 @@ impl KindleThing {
         );
         subscriptions.push(
             cx.subscribe_in(
-                &custom_css_input,
+                &custom_css_editor,
                 window,
                 |this, _, event, _, cx| match event {
                     InputEvent::Change => this.save_custom_css(false, cx),
-                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
-                        this.save_custom_css(true, cx)
-                    }
-                    InputEvent::Focus => {}
+                    InputEvent::Blur => this.save_custom_css(true, cx),
+                    InputEvent::PressEnter { .. } | InputEvent::Focus => {}
                 },
             ),
         );
         let theme_weak = cx.entity().downgrade();
         subscriptions.push(window.observe_window_appearance(move |window, cx| {
-            let _ = theme_weak.update(cx, |_, cx| {
+            let _ = theme_weak.update(cx, |this, cx| {
                 appearance::apply_system(window, cx);
+                this.title_bar_view.update(cx, |_, cx| cx.notify());
+                this.typography_preview_view.update(cx, |_, cx| cx.notify());
+                this.book_cover_view.update(cx, |_, cx| cx.notify());
                 cx.notify();
             });
         }));
@@ -255,6 +259,8 @@ impl KindleThing {
             root,
             #[cfg(feature = "fake-ui")]
             fake_sample_seq: 0,
+            #[cfg(feature = "fake-ui")]
+            show_fps: true,
             engine: None,
             engine_state: EngineState::Starting,
             device_detected: false,
@@ -270,8 +276,10 @@ impl KindleThing {
             calibre_books: Vec::new(),
             calibre_loading: false,
             calibre_search_input,
-            custom_css_input,
-            typography_preview_path: None,
+            custom_css_editor,
+            title_bar_view,
+            typography_preview_view,
+            book_cover_view,
             notice: notice.or(settings_notice),
             active: None,
             pending: VecDeque::new(),
@@ -289,7 +297,7 @@ impl KindleThing {
             url_input,
             url_bar_open: false,
             url_importing: false,
-            preview_state: None,
+            preview_window: None,
             details_width: 300.0,
             details_resizing: None,
             focus,
@@ -380,6 +388,9 @@ impl KindleThing {
             cx.notify();
             false
         } else {
+            if let Some((win_handle, _)) = self.preview_window.take() {
+                let _ = win_handle.update(cx, |_, window, _| window.remove_window());
+            }
             true
         }
     }
@@ -477,39 +488,68 @@ impl KindleThing {
     }
 
     fn pick(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: !folders,
-            directories: folders,
-            multiple: true,
-            prompt: Some(
-                if folders {
-                    "Choose comic folders"
-                } else {
-                    "Choose EPUB, FB2, DOCX, ODT, MD, HTML, RTF, TXT, TEX, ORG, ADOC, PDF, MOBI, AZW3, KFX, or comic archives"
+        #[cfg(target_os = "macos")]
+        {
+            let rx = if folders {
+                crate::platform::prompt_for_filtered_folders(
+                    "Add",
+                    true,
+                    crate::platform::FolderFilterKind::ComicFolder,
+                )
+            } else {
+                crate::platform::prompt_for_filtered_files(
+                    "Add",
+                    true,
+                    crate::platform::SUPPORTED_BOOK_SUFFIXES,
+                )
+            };
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Some(paths)) = rx.recv().await
+                    && !paths.is_empty()
+                {
+                    let _ =
+                        this.update_in(cx, |view, window, cx| view.import_paths(paths, window, cx));
                 }
-                .into(),
-            ),
-        });
-        cx.spawn_in(window, async move |this, cx| match picker.await {
-            Ok(Ok(Some(paths))) => {
-                let _ = this.update_in(cx, |view, window, cx| view.import_paths(paths, window, cx));
-            }
-            Ok(Err(error)) => {
-                let _ = this.update(cx, |view, cx| {
-                    view.notice = Some(error.to_string());
-                    cx.notify();
-                });
-            }
-            _ => {}
-        })
-        .detach();
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let picker = cx.prompt_for_paths(PathPromptOptions {
+                files: !folders,
+                directories: folders,
+                multiple: true,
+                prompt: Some("Add".into()),
+            });
+            cx.spawn_in(window, async move |this, cx| match picker.await {
+                Ok(Ok(Some(paths))) => {
+                    let _ =
+                        this.update_in(cx, |view, window, cx| view.import_paths(paths, window, cx));
+                }
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.notice = Some(error.to_string());
+                        cx.notify();
+                    });
+                }
+                _ => {}
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn sync_selected_cover(&self, cx: &mut Context<Self>) {
+        let cover = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.books.iter().find(|b| &b.id == id))
+            .and_then(|b| b.cover.clone());
+        self.book_cover_view
+            .update(cx, |view, cx| view.set_cover(cover, cx));
     }
 
     fn select(&mut self, identity: String, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_metadata();
-        if self.selected.as_deref() != Some(identity.as_str()) {
-            self.preview_state = None;
-        }
         self.selected = Some(identity.clone());
         if let Some(book) = self.books.iter().find(|book| book.id == identity) {
             self.title_input.update(cx, |input, cx| {
@@ -531,13 +571,14 @@ impl KindleThing {
                 input.set_value(book.asin.clone(), window, cx)
             });
         }
+        self.sync_selected_cover(cx);
         cx.notify();
     }
 
     fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.flush_metadata();
         self.selected = None;
-        self.preview_state = None;
+        self.sync_selected_cover(cx);
         cx.notify();
     }
 
@@ -839,8 +880,8 @@ impl KindleThing {
         self.flush_metadata();
         self.selected = None;
         self.settings_view = true;
-        if self.typography_preview_path.is_none() {
-            self.refresh_typography_preview();
+        if !self.typography_preview_view.read(cx).has_preview() {
+            self.refresh_typography_preview(cx);
         }
         cx.notify();
     }
@@ -854,6 +895,7 @@ impl KindleThing {
     }
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.save_custom_css(true, cx);
         self.settings_view = false;
         cx.notify();
     }
@@ -887,7 +929,7 @@ impl KindleThing {
         cx.notify();
     }
 
-    fn refresh_typography_preview(&mut self) {
+    fn refresh_typography_preview(&mut self, cx: &mut Context<Self>) {
         let Ok(jpeg) = self.settings.typography.render_live_preview_jpeg() else {
             return;
         };
@@ -907,7 +949,8 @@ impl KindleThing {
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         ));
         if std::fs::write(&path, jpeg).is_ok() {
-            self.typography_preview_path = Some(path);
+            self.typography_preview_view
+                .update(cx, |view, cx| view.set_path(Some(path), cx));
         }
     }
 
@@ -929,7 +972,7 @@ impl KindleThing {
 
     fn on_typography_changed(&mut self, cx: &mut Context<Self>) {
         self.persist_settings();
-        self.refresh_typography_preview();
+        self.refresh_typography_preview(cx);
         self.invalidate_ready_reflowable_books();
         cx.notify();
     }
@@ -992,13 +1035,13 @@ impl KindleThing {
     }
 
     fn save_custom_css(&mut self, persist_now: bool, cx: &mut Context<Self>) {
-        let raw = self.custom_css_input.read(cx).value().to_string();
+        let raw = self.custom_css_editor.read(cx).value().to_string();
         if self.settings.typography.custom_css != raw {
             self.settings.typography.custom_css = raw;
             if persist_now {
                 self.on_typography_changed(cx);
             } else {
-                self.refresh_typography_preview();
+                self.refresh_typography_preview(cx);
                 cx.notify();
             }
         } else if persist_now {
@@ -1008,8 +1051,8 @@ impl KindleThing {
 
     fn reset_typography(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.typography = TypographyConfig::default();
-        self.custom_css_input
-            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.custom_css_editor
+            .update(cx, |editor, cx| editor.set_value(String::new(), window, cx));
         self.on_typography_changed(cx);
     }
 
@@ -1027,22 +1070,43 @@ impl KindleThing {
     }
 
     fn pick_calibre_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose your Calibre Library folder".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picker.await
-                && let Some(root) = paths.into_iter().next()
-            {
-                let _ = this.update_in(cx, |view, window, cx| {
-                    view.scan_calibre_library(root, window, cx);
-                });
-            }
-        })
-        .detach();
+        #[cfg(target_os = "macos")]
+        {
+            let rx = crate::platform::prompt_for_filtered_folders(
+                "Open",
+                false,
+                crate::platform::FolderFilterKind::CalibreLibrary,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Some(paths)) = rx.recv().await
+                    && let Some(root) = paths.into_iter().next()
+                {
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        view.scan_calibre_library(root, window, cx);
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let picker = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Open".into()),
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Ok(Some(paths))) = picker.await
+                    && let Some(root) = paths.into_iter().next()
+                {
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        view.scan_calibre_library(root, window, cx);
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn scan_calibre_library(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1150,22 +1214,43 @@ impl KindleThing {
         let Some(book_id) = self.selected.clone() else {
             return;
         };
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose cover image (JPG, PNG, WebP)".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picker.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |view, cx| {
-                    view.apply_custom_cover(&book_id, path, cx);
-                });
-            }
-        })
-        .detach();
+        #[cfg(target_os = "macos")]
+        {
+            let rx = crate::platform::prompt_for_filtered_files(
+                "Choose",
+                false,
+                crate::platform::SUPPORTED_COVER_SUFFIXES,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Some(paths)) = rx.recv().await
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    let _ = this.update(cx, |view, cx| {
+                        view.apply_custom_cover(&book_id, path, cx);
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let picker = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Choose".into()),
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Ok(Some(paths))) = picker.await
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    let _ = this.update(cx, |view, cx| {
+                        view.apply_custom_cover(&book_id, path, cx);
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn apply_custom_cover(&mut self, book_id: &str, path: PathBuf, cx: &mut Context<Self>) {
@@ -1192,6 +1277,7 @@ impl KindleThing {
             book.custom_cover = Some(path);
             book.cover = Some(thumb_path);
             book.invalidate_output_on_edit();
+            self.sync_selected_cover(cx);
             self.persist();
             cx.notify();
         }
@@ -1204,6 +1290,7 @@ impl KindleThing {
         {
             book.custom_cover = None;
             book.invalidate_output_on_edit();
+            self.sync_selected_cover(cx);
             self.persist();
             cx.notify();
         }
@@ -1238,7 +1325,7 @@ impl KindleThing {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose folder to export KFX + sidecars".into()),
+            prompt: Some("Export".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picker.await
@@ -1336,13 +1423,7 @@ impl KindleThing {
         cx.notify();
     }
 
-    fn request_comic_preview(
-        &mut self,
-        page_index: usize,
-        apply_filters: bool,
-        show_panel_boxes: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_comic_preview_window(&mut self, cx: &mut Context<Self>) {
         if !self.engine_ready() {
             return;
         }
@@ -1354,6 +1435,96 @@ impl KindleThing {
             return;
         };
         let book_id = book.id.clone();
+        let book_title = book.title.clone();
+        let direction = book.direction.clone();
+        let total_pages = book.pages.max(1);
+
+        if let Some((win_handle, ref view)) = self.preview_window {
+            let view = view.clone();
+            let book_id_u = book_id.clone();
+            let book_title_u = book_title.clone();
+            let direction_u = direction.clone();
+            let reused = win_handle.update(cx, |_, window, cx| {
+                let win_title = format!("{book_title_u} · Preview");
+                window.set_window_title(&win_title);
+                let state = view.update(cx, |win_view, cx| {
+                    win_view.load_book(book_id_u, book_title_u, direction_u, total_pages, cx)
+                });
+                window.activate_window();
+                state
+            });
+            if let Ok((page_index, apply_filters, show_panels)) = reused {
+                self.request_comic_preview_for_book(
+                    &book_id,
+                    page_index,
+                    apply_filters,
+                    show_panels,
+                    cx,
+                );
+                return;
+            }
+            self.preview_window = None;
+        }
+
+        let parent = cx.entity().downgrade();
+        let bounds = Bounds::centered(None, size(px(760.), px(860.)), cx);
+        let win_title = format!("{book_title} · Preview");
+        let book_id_w = book_id.clone();
+        let opened = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(520.), px(620.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(win_title.into()),
+                    ..TitleBar::title_bar_options()
+                }),
+                ..TitleBar::window_options()
+            },
+            cx,
+            move |window, cx| {
+                cx.new(|cx| {
+                    ComicPreviewWindow::new(
+                        parent,
+                        book_id_w,
+                        book_title,
+                        direction,
+                        total_pages,
+                        window,
+                        cx,
+                    )
+                })
+            },
+        );
+        match opened {
+            Ok(handle) => {
+                self.preview_window = Some(handle);
+                self.request_comic_preview_for_book(&book_id, 0, true, true, cx);
+            }
+            Err(err) => {
+                self.notice = Some(format!("Couldn't open preview window: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn request_comic_preview_for_book(
+        &mut self,
+        book_id: &str,
+        page_index: usize,
+        apply_filters: bool,
+        show_panel_boxes: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() {
+            return;
+        }
+        let Some(book) = self
+            .books
+            .iter()
+            .find(|b| b.id == book_id && b.kind == "comic")
+        else {
+            return;
+        };
         let source = book.source.clone();
         let total = book.pages.max(1);
         let clamped = page_index.min(total - 1);
@@ -1367,26 +1538,8 @@ impl KindleThing {
             apply_filters,
             show_panel_boxes,
         };
-        let prev_path = self
-            .preview_state
-            .as_ref()
-            .filter(|p| p.book_id == book_id)
-            .and_then(|p| p.preview_path.clone());
-        self.preview_state = Some(ComicPreviewState {
-            book_id: book_id.clone(),
-            page_index: clamped,
-            total_pages: total,
-            width: 0,
-            height: 0,
-            panel_count: 0,
-            cropped: false,
-            apply_filters,
-            show_panel_boxes,
-            loading: true,
-            preview_path: prev_path,
-        });
         self.send(Request::PreviewComicPage {
-            book_id,
+            book_id: book_id.to_owned(),
             source,
             request: req,
         });
@@ -1416,24 +1569,47 @@ impl KindleThing {
     }
 
     fn pick_install_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Choose custom reading fonts (.ttf or .otf)".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picker.await
-                && !paths.is_empty()
-            {
-                let _ = this.update(cx, |view, cx| {
-                    view.notice = Some("Installing custom fonts onto your Kindle…".into());
-                    view.send(Request::InstallDeviceFonts { paths });
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        #[cfg(target_os = "macos")]
+        {
+            let rx = crate::platform::prompt_for_filtered_files(
+                "Install",
+                true,
+                crate::platform::SUPPORTED_FONT_SUFFIXES,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Some(paths)) = rx.recv().await
+                    && !paths.is_empty()
+                {
+                    let _ = this.update(cx, |view, cx| {
+                        view.notice = Some("Installing custom fonts onto your Kindle…".into());
+                        view.send(Request::InstallDeviceFonts { paths });
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let picker = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("Install".into()),
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Ok(Some(paths))) = picker.await
+                    && !paths.is_empty()
+                {
+                    let _ = this.update(cx, |view, cx| {
+                        view.notice = Some("Installing custom fonts onto your Kindle…".into());
+                        view.send(Request::InstallDeviceFonts { paths });
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn pick_extract_clippings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1441,7 +1617,7 @@ impl KindleThing {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose folder to save Kindle Highlights (Markdown & JSON)".into()),
+            prompt: Some("Save".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picker.await
@@ -1692,6 +1868,12 @@ impl KindleThing {
             let _ = std::fs::create_dir_all(&self.root);
             crate::platform::open_folder(&self.root);
         }
+    }
+
+    #[cfg(feature = "fake-ui")]
+    fn toggle_fps(&mut self, cx: &mut Context<Self>) {
+        self.show_fps = !self.show_fps;
+        cx.notify();
     }
 
     #[cfg(feature = "fake-ui")]
