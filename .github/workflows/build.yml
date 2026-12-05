@@ -32,7 +32,6 @@ jobs:
             arch: aarch64
             runner: macos-15
             target: aarch64-apple-darwin
-            run_tests: true
             artifact: dist/Kindle-Thing-macos-aarch64.dmg
 
           - name: macOS amd64
@@ -40,7 +39,6 @@ jobs:
             arch: amd64
             runner: macos-15
             target: x86_64-apple-darwin
-            run_tests: false
             artifact: dist/Kindle-Thing-macos-amd64.dmg
 
           - name: Windows amd64
@@ -48,7 +46,6 @@ jobs:
             arch: amd64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
-            run_tests: true
             artifact: dist/Kindle-Thing-windows-amd64.exe
 
           - name: Windows aarch64
@@ -56,7 +53,6 @@ jobs:
             arch: aarch64
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
-            run_tests: true
             artifact: dist/Kindle-Thing-windows-aarch64.exe
 
           - name: Linux amd64 (AppImage)
@@ -64,7 +60,6 @@ jobs:
             arch: amd64
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            run_tests: true
             artifact: dist/Kindle-Thing-linux-amd64.AppImage
 
           - name: Linux aarch64 (AppImage)
@@ -72,7 +67,6 @@ jobs:
             arch: aarch64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            run_tests: true
             artifact: dist/Kindle-Thing-linux-aarch64.AppImage
 
     steps:
@@ -115,18 +109,6 @@ jobs:
         with:
           path: ~/.cache/appimagetool
           key: appimagetool-${{ matrix.arch }}-v1
-
-      - name: Run test suite
-        if: matrix.run_tests
-        run: |
-          cargo test --locked --target ${{ matrix.target }}
-          cargo test --locked --features fake-ui --target ${{ matrix.target }}
-
-      - name: Compile test suite (cross target)
-        if: ${{ !matrix.run_tests }}
-        run: |
-          cargo test --locked --target ${{ matrix.target }} --no-run
-          cargo test --locked --features fake-ui --target ${{ matrix.target }} --no-run
 
       - name: Package macOS disk image
         if: matrix.os == 'macos'

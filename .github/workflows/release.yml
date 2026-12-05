@@ -41,7 +41,7 @@ jobs:
           fi
 
   build:
-    name: Build & Test
+    name: Build
     needs: verify
     uses: ./.github/workflows/build.yml
     with:

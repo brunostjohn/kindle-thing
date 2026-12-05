@@ -12,12 +12,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  lint:
-    name: Lint & Format
+  checks:
+    name: Checks
     uses: ./.github/workflows/lint.yml
 
   build:
-    name: Build & Test
+    name: Build
     uses: ./.github/workflows/build.yml
     with:
       artifact_prefix: pr-${{ github.event.pull_request.number }}

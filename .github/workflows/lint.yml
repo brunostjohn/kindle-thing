@@ -1,4 +1,4 @@
-name: Lint & Format
+name: Checks
 
 on:
   workflow_call:
@@ -7,8 +7,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust-lint:
-    name: Rust Format & Clippy
+  rust-checks:
+    name: Rust Format, Clippy & Tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +38,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: rust-clippy-linux-amd64
+          shared-key: rust-checks-linux-amd64
           cache-on-failure: true
 
       - name: Check formatting
@@ -50,7 +50,13 @@ jobs:
       - name: Run Clippy (fake-ui)
         run: cargo clippy --locked --all-targets --features fake-ui -- -D warnings
 
-  landing-lint:
+      - name: Run test suite (default)
+        run: cargo test --locked
+
+      - name: Run test suite (fake-ui)
+        run: cargo test --locked --features fake-ui
+
+  landing-checks:
     name: Landing Format, Lint & Typecheck
     runs-on: ubuntu-24.04
     defaults:
