@@ -187,16 +187,14 @@ pub enum Event {
         book_id: String,
         page_index: usize,
         total_pages: usize,
-        width: u32,
-        height: u32,
-        panel_count: usize,
-        cropped: bool,
         preview_path: PathBuf,
     },
-    DeviceBooksListed {
+    DeviceBooksBatch {
         books: Vec<RemoteBookEntry>,
         free_bytes: Option<u64>,
         total_bytes: Option<u64>,
+        reset: bool,
+        done: bool,
     },
     DeviceActionDone {
         message: String,
@@ -206,9 +204,12 @@ pub enum Event {
         book_count: usize,
         dest_dir: PathBuf,
     },
-    CalibreLibraryScanned {
+    CalibreLibraryBatch {
         root: PathBuf,
         books: Vec<calibre::CalibreBookEntry>,
+        total_candidates: usize,
+        reset: bool,
+        done: bool,
     },
     Error {
         id: Option<String>,
@@ -285,6 +286,44 @@ fn append_log(log_path: &Path, line: &str) {
 
 fn emit(tx: &Sender<Event>, event: Event) {
     let _ = tx.send_blocking(event);
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn emit_device_books_batched(
+    tx: &Sender<Event>,
+    books: Vec<RemoteBookEntry>,
+    free_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+) {
+    const CHUNK: usize = 64;
+    if books.is_empty() {
+        emit(
+            tx,
+            Event::DeviceBooksBatch {
+                books,
+                free_bytes,
+                total_bytes,
+                reset: true,
+                done: true,
+            },
+        );
+        return;
+    }
+    let total_chunks = books.len().div_ceil(CHUNK);
+    let mut iter = books.into_iter();
+    for chunk_ix in 0..total_chunks {
+        let batch: Vec<RemoteBookEntry> = iter.by_ref().take(CHUNK).collect();
+        emit(
+            tx,
+            Event::DeviceBooksBatch {
+                books: batch,
+                free_bytes,
+                total_bytes,
+                reset: chunk_ix == 0,
+                done: chunk_ix + 1 == total_chunks,
+            },
+        );
+    }
 }
 
 fn spawn_usb_watcher(
@@ -774,10 +813,6 @@ fn run_worker(
                                             book_id,
                                             page_index: out.page_index,
                                             total_pages: out.total_pages,
-                                            width: out.width,
-                                            height: out.height,
-                                            panel_count: out.panel_count,
-                                            cropped: out.cropped,
                                             preview_path,
                                         },
                                     );
@@ -810,14 +845,7 @@ fn run_worker(
                         total_bytes: info.total_bytes,
                     },
                 );
-                emit(
-                    &events,
-                    Event::DeviceBooksListed {
-                        books,
-                        free_bytes: info.free_bytes,
-                        total_bytes: info.total_bytes,
-                    },
-                );
+                emit_device_books_batched(&events, books, info.free_bytes, info.total_bytes);
                 Ok(())
             }
             Request::DeleteDeviceBook { filename } => {
@@ -835,14 +863,7 @@ fn run_worker(
                         total_bytes: info.total_bytes,
                     },
                 );
-                emit(
-                    &events,
-                    Event::DeviceBooksListed {
-                        books,
-                        free_bytes: info.free_bytes,
-                        total_bytes: info.total_bytes,
-                    },
-                );
+                emit_device_books_batched(&events, books, info.free_bytes, info.total_bytes);
                 emit(
                     &events,
                     Event::DeviceActionDone {
@@ -908,28 +929,37 @@ fn run_worker(
                 let events_bg = events.clone();
                 let _ = std::thread::Builder::new()
                     .name("kindle-thing-calibre".into())
-                    .spawn(
-                        move || match calibre::scan_calibre_library(&lib_root, |_, _| {}) {
-                            Ok(books) => {
+                    .spawn(move || {
+                        let mut first_batch = true;
+                        let root_for_batches = lib_root.clone();
+                        let res = calibre::scan_calibre_library_batched(
+                            &lib_root,
+                            64,
+                            |batch, total_candidates, done| {
+                                let reset = first_batch;
+                                first_batch = false;
                                 emit(
                                     &events_bg,
-                                    Event::CalibreLibraryScanned {
-                                        root: lib_root,
-                                        books,
+                                    Event::CalibreLibraryBatch {
+                                        root: root_for_batches.clone(),
+                                        books: batch,
+                                        total_candidates,
+                                        reset,
+                                        done,
                                     },
                                 );
-                            }
-                            Err(err) => {
-                                emit(
-                                    &events_bg,
-                                    Event::Error {
-                                        id: None,
-                                        message: err.to_string(),
-                                    },
-                                );
-                            }
-                        },
-                    );
+                            },
+                        );
+                        if let Err(err) = res {
+                            emit(
+                                &events_bg,
+                                Event::Error {
+                                    id: None,
+                                    message: err.to_string(),
+                                },
+                            );
+                        }
+                    });
                 Ok(())
             }
             Request::Run { job, copy } => {

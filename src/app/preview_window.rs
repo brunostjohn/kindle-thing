@@ -1,31 +1,26 @@
 use super::KindleThing;
+use super::components::decode_render_image_from_path;
 use crate::appearance;
 use gpui_kit::{
     assets::IconName as I,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, TitleBar,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme as _, Disableable as _, Sizable as _, TitleBar, button::Button, switch::Switch,
     },
     prelude::FluentBuilder,
     *,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 pub struct ComicPreviewWindow {
     parent: WeakEntity<KindleThing>,
     pub book_id: String,
     book_title: String,
-    direction: String,
     page_index: usize,
     total_pages: usize,
-    width: u32,
-    height: u32,
-    panel_count: usize,
-    cropped: bool,
     apply_filters: bool,
     show_panel_boxes: bool,
     loading: bool,
-    preview_path: Option<PathBuf>,
+    preview_image: Option<Arc<RenderImage>>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -35,7 +30,6 @@ impl ComicPreviewWindow {
         parent: WeakEntity<KindleThing>,
         book_id: String,
         book_title: String,
-        direction: String,
         total_pages: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -54,17 +48,12 @@ impl ComicPreviewWindow {
             parent,
             book_id,
             book_title,
-            direction,
             page_index: 0,
             total_pages: total_pages.max(1),
-            width: 0,
-            height: 0,
-            panel_count: 0,
-            cropped: false,
             apply_filters: true,
             show_panel_boxes: true,
             loading: true,
-            preview_path: None,
+            preview_image: None,
             focus,
             _subscriptions: vec![sub],
         }
@@ -74,22 +63,18 @@ impl ComicPreviewWindow {
         &mut self,
         book_id: String,
         book_title: String,
-        direction: String,
         total_pages: usize,
         cx: &mut Context<Self>,
     ) -> (usize, bool, bool) {
         let changed = self.book_id != book_id;
         self.book_id = book_id;
         self.book_title = book_title;
-        self.direction = direction;
         self.total_pages = total_pages.max(1);
         if changed {
             self.page_index = 0;
-            self.preview_path = None;
-            self.width = 0;
-            self.height = 0;
-            self.panel_count = 0;
-            self.cropped = false;
+            if let Some(prev) = self.preview_image.take() {
+                cx.drop_image(prev, None);
+            }
         } else {
             self.page_index = self.page_index.min(self.total_pages - 1);
         }
@@ -98,16 +83,11 @@ impl ComicPreviewWindow {
         (self.page_index, self.apply_filters, self.show_panel_boxes)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn apply_preview_ready(
         &mut self,
         book_id: &str,
         page_index: usize,
         total_pages: usize,
-        width: u32,
-        height: u32,
-        panel_count: usize,
-        cropped: bool,
         preview_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
@@ -116,12 +96,12 @@ impl ComicPreviewWindow {
         }
         self.page_index = page_index;
         self.total_pages = total_pages.max(1);
-        self.width = width;
-        self.height = height;
-        self.panel_count = panel_count;
-        self.cropped = cropped;
         self.loading = false;
-        self.preview_path = Some(preview_path);
+        if let Some(next_image) = decode_render_image_from_path(&preview_path)
+            && let Some(prev) = self.preview_image.replace(next_image)
+        {
+            cx.drop_image(prev, None);
+        }
         cx.notify();
     }
 
@@ -161,36 +141,12 @@ impl ComicPreviewWindow {
 impl Render for ComicPreviewWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let can_prev = self.page_index > 0 && !self.loading;
-        let can_next = self.page_index + 1 < self.total_pages && !self.loading;
+        let can_prev = self.page_index > 0;
+        let can_next = self.page_index + 1 < self.total_pages;
         let page_index = self.page_index;
         let apply_filters = self.apply_filters;
         let show_panels = self.show_panel_boxes;
         let title_text = format!("{} · Preview", self.book_title);
-
-        let meta_summary = if self.width > 0 {
-            let mut parts = vec![
-                format!("{} × {} px", self.width, self.height),
-                if self.panel_count == 1 {
-                    "1 Guided View panel".to_owned()
-                } else {
-                    format!("{} Guided View panels", self.panel_count)
-                },
-                if self.direction == "rtl" {
-                    "Right to left".to_owned()
-                } else {
-                    "Left to right".to_owned()
-                },
-            ];
-            if self.cropped {
-                parts.push("Margins cropped".to_owned());
-            }
-            parts.join(" · ")
-        } else if self.loading {
-            "Rendering comic page & panel detection…".to_owned()
-        } else {
-            "Click Refresh to render preview.".to_owned()
-        };
 
         div()
             .id("comic-preview-window")
@@ -203,7 +159,7 @@ impl Render for ComicPreviewWindow {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => window.remove_window(),
-                    "left" if this.page_index > 0 && !this.loading => {
+                    "left" if this.page_index > 0 => {
                         this.request_page(
                             this.page_index - 1,
                             this.apply_filters,
@@ -211,7 +167,7 @@ impl Render for ComicPreviewWindow {
                             cx,
                         );
                     }
-                    "right" if this.page_index + 1 < this.total_pages && !this.loading => {
+                    "right" if this.page_index + 1 < this.total_pages => {
                         this.request_page(
                             this.page_index + 1,
                             this.apply_filters,
@@ -258,6 +214,7 @@ impl Render for ComicPreviewWindow {
                                     .small()
                                     .icon(I::ChevronLeft)
                                     .label("Prev")
+                                    .tooltip("Previous page (←)")
                                     .disabled(!can_prev)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.request_page(
@@ -286,6 +243,7 @@ impl Render for ComicPreviewWindow {
                                     .small()
                                     .icon(I::ChevronRight)
                                     .label("Next")
+                                    .tooltip("Next page (→)")
                                     .disabled(!can_next)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.request_page(
@@ -301,68 +259,62 @@ impl Render for ComicPreviewWindow {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child({
-                                let btn = Button::new("preview-win-panels")
-                                    .small()
-                                    .label(if show_panels {
-                                        "Panels · on"
-                                    } else {
-                                        "Panels · off"
-                                    })
-                                    .disabled(self.loading)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.request_page(
-                                            page_index,
-                                            apply_filters,
-                                            !show_panels,
-                                            cx,
-                                        );
-                                    }));
-                                if show_panels {
-                                    btn.primary()
-                                } else {
-                                    btn.outline()
-                                }
-                            })
-                            .child({
-                                let btn = Button::new("preview-win-filters")
-                                    .small()
-                                    .label(if apply_filters {
-                                        "Filters · on"
-                                    } else {
-                                        "Original"
-                                    })
-                                    .disabled(self.loading)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.request_page(
-                                            page_index,
-                                            !apply_filters,
-                                            show_panels,
-                                            cx,
-                                        );
-                                    }));
-                                if apply_filters {
-                                    btn.primary()
-                                } else {
-                                    btn.outline()
-                                }
-                            })
+                            .gap_4()
                             .child(
-                                Button::new("preview-win-refresh")
-                                    .outline()
-                                    .small()
-                                    .icon(I::RefreshCw)
-                                    .disabled(self.loading)
-                                    .tooltip("Re-render current page")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.request_page(
-                                            page_index,
-                                            apply_filters,
-                                            show_panels,
-                                            cx,
-                                        );
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors.muted_foreground)
+                                            .child("Panels"),
+                                    )
+                                    .child(
+                                        Switch::new("preview-win-panels")
+                                            .small()
+                                            .checked(show_panels)
+                                            .color(colors.primary)
+                                            .accessibility_label("Show panel overlay boxes")
+                                            .on_change(cx.listener(move |this, _, _, cx| {
+                                                this.request_page(
+                                                    page_index,
+                                                    apply_filters,
+                                                    !show_panels,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors.muted_foreground)
+                                            .child("Filters"),
+                                    )
+                                    .child(
+                                        Switch::new("preview-win-filters")
+                                            .small()
+                                            .checked(apply_filters)
+                                            .color(colors.primary)
+                                            .accessibility_label("Apply comic image filters")
+                                            .on_change(cx.listener(move |this, _, _, cx| {
+                                                this.request_page(
+                                                    page_index,
+                                                    !apply_filters,
+                                                    show_panels,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -375,10 +327,10 @@ impl Render for ComicPreviewWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when_some(self.preview_path.clone(), |canvas, path| {
-                        canvas.child(img(path).size_full().object_fit(ObjectFit::Contain))
+                    .when_some(self.preview_image.clone(), |canvas, image| {
+                        canvas.child(img(image).size_full().object_fit(ObjectFit::Contain))
                     })
-                    .when(self.preview_path.is_none(), |canvas| {
+                    .when(self.preview_image.is_none(), |canvas| {
                         canvas.child(div().text_sm().text_color(colors.muted_foreground).child(
                             if self.loading {
                                 "Rendering page preview…"
@@ -387,30 +339,6 @@ impl Render for ComicPreviewWindow {
                             },
                         ))
                     }),
-            )
-            .child(
-                div()
-                    .px_5()
-                    .py_2p5()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(colors.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child(meta_summary),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child("← / → flip pages · Esc closes"),
-                    ),
             )
     }
 }

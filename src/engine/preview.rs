@@ -32,10 +32,8 @@ pub struct ComicPreviewRequest {
 pub struct ComicPreviewOutput {
     pub page_index: usize,
     pub total_pages: usize,
-    pub width: u32,
-    pub height: u32,
+    #[cfg(test)]
     pub panel_count: usize,
-    pub cropped: bool,
     pub preview_jpeg: Vec<u8>,
 }
 
@@ -52,12 +50,10 @@ pub fn render_comic_page_preview(
     let mut decoded = reader.decode().context("Couldn't decode comic page.")?;
 
     let mut rgb = flatten_to_rgb(&decoded);
-    let mut cropped = false;
     if req.apply_filters {
         if req.crop_margins {
-            let (out, did_crop) = crop_page_margins(rgb);
+            let (out, _) = crop_page_margins(rgb);
             rgb = out;
-            cropped = did_crop;
         }
         if req.rainbow_eraser {
             erase_rainbow_rgb(&mut rgb);
@@ -134,10 +130,8 @@ pub fn render_comic_page_preview(
     Ok(ComicPreviewOutput {
         page_index: clamped_idx,
         total_pages,
-        width: orig_w,
-        height: orig_h,
+        #[cfg(test)]
         panel_count: panels.len(),
-        cropped,
         preview_jpeg,
     })
 }

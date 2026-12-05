@@ -167,6 +167,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             direction: "rtl".into(),
             compress: true,
             panel_mode: None,
+            typography_preset_id: None,
             pages: 364,
             source_bytes: 192_937_984,
             output_bytes: 0,
@@ -197,6 +198,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             direction: "ltr".into(),
             compress: true,
             panel_mode: None,
+            typography_preset_id: None,
             pages: 0,
             source_bytes: 4_404_019,
             output_bytes: 0,
@@ -227,6 +229,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             direction: "ltr".into(),
             compress: true,
             panel_mode: None,
+            typography_preset_id: None,
             pages: 0,
             source_bytes: 2_306_867,
             output_bytes: 1_887_436,
@@ -257,6 +260,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             direction: "ltr".into(),
             compress: true,
             panel_mode: None,
+            typography_preset_id: None,
             pages: 0,
             source_bytes: 1_450_000,
             output_bytes: 0,
@@ -289,6 +293,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             direction: "ltr".into(),
             compress: true,
             panel_mode: None,
+            typography_preset_id: None,
             pages: 0,
             source_bytes: 2_936_012,
             output_bytes: 2_333_955,
@@ -771,10 +776,6 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             book_id,
                             page_index: out.page_index,
                             total_pages: out.total_pages,
-                            width: out.width,
-                            height: out.height,
-                            panel_count: out.panel_count,
-                            cropped: out.cropped,
                             preview_path,
                         },
                     );
@@ -785,14 +786,6 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             book_id,
                             page_index: request.page_index,
                             total_pages: 24,
-                            width: 1200,
-                            height: 1800,
-                            panel_count: if request.panel_mode == ComicPanelMode::Off {
-                                0
-                            } else {
-                                4
-                            },
-                            cropped: request.apply_filters && request.crop_margins,
                             preview_path: p,
                         },
                     );
@@ -823,10 +816,12 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                 );
                 emit(
                     &events,
-                    Event::DeviceBooksListed {
+                    Event::DeviceBooksBatch {
                         books: fake_device_books.clone(),
                         free_bytes: Some(11_400_000_000),
                         total_bytes: Some(14_500_000_000),
+                        reset: true,
+                        done: true,
                     },
                 );
             }
@@ -834,10 +829,12 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                 fake_device_books.retain(|b| b.filename != filename);
                 emit(
                     &events,
-                    Event::DeviceBooksListed {
+                    Event::DeviceBooksBatch {
                         books: fake_device_books.clone(),
                         free_bytes: Some(11_470_000_000),
                         total_bytes: Some(14_500_000_000),
+                        reset: true,
+                        done: true,
                     },
                 );
                 emit(
@@ -926,12 +923,64 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             cover_path: cov,
                         }
                     };
-                    vec![
+                    let seeded_dune = root.join("fake-sources").join("Dune.epub");
+                    let seeded_dune_cov = covers_dir.join("cover-1.png");
+                    let mut list = Vec::new();
+                    if seeded_dune.exists() {
+                        list.push(super::calibre::CalibreBookEntry {
+                            book_dir: sources_dir.join("book-0"),
+                            primary_file: seeded_dune.clone(),
+                            primary_format: "epub".into(),
+                            available_formats: vec![("epub".into(), seeded_dune)],
+                            title: "Dune".into(),
+                            authors: vec!["Frank Herbert".into()],
+                            series: Some("Dune".into()),
+                            series_index: Some("1".into()),
+                            isbn: Some("9780441172719".into()),
+                            asin: Some("B00B7NPRY8".into()),
+                            tags: vec!["Science Fiction".into(), "Classic".into()],
+                            rating: Some(5),
+                            publisher: Some("Ace".into()),
+                            description: None,
+                            language: Some("en".into()),
+                            cover_path: seeded_dune_cov
+                                .exists()
+                                .then_some(seeded_dune_cov)
+                                .or_else(|| {
+                                    generate_fake_cover(&covers_dir.join("calibre-0.png"), 1)
+                                }),
+                        });
+                    }
+                    list.extend([
                         mk(
                             1,
+                            "The Left Hand of Darkness",
+                            "Ursula K. Le Guin",
+                            None,
+                            None,
+                            Some("9780441478125"),
+                            Some("B00YBA7PGW"),
+                            &["Science Fiction", "Classic"],
+                            Some(4),
+                            "epub",
+                        ),
+                        mk(
+                            2,
+                            "Akira Vol. 2",
+                            "Katsuhiro Otomo",
+                            Some("Akira"),
+                            Some("2"),
+                            Some("9781935429029"),
+                            None,
+                            &["Manga", "Cyberpunk"],
+                            Some(5),
+                            "cbz",
+                        ),
+                        mk(
+                            3,
                             "Dune Messiah",
                             "Frank Herbert",
-                            Some("Dune Chronicles"),
+                            Some("Dune"),
                             Some("2"),
                             Some("9780593098233"),
                             Some("B0011UGNDG"),
@@ -940,19 +989,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             "epub",
                         ),
                         mk(
-                            2,
-                            "Children of Dune",
-                            "Frank Herbert",
-                            Some("Dune Chronicles"),
-                            Some("3"),
-                            Some("9780593098240"),
-                            Some("B0011UGNE0"),
-                            &["Science Fiction"],
-                            Some(4),
-                            "epub",
-                        ),
-                        mk(
-                            3,
+                            4,
                             "Piranesi",
                             "Susanna Clarke",
                             None,
@@ -964,7 +1001,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             "epub",
                         ),
                         mk(
-                            4,
+                            5,
                             "Designing Data-Intensive Applications",
                             "Martin Kleppmann",
                             None,
@@ -975,13 +1012,18 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             Some(5),
                             "epub",
                         ),
-                    ]
+                    ]);
+                    list
                 };
+                let total_candidates = books.len();
                 emit(
                     &events,
-                    Event::CalibreLibraryScanned {
+                    Event::CalibreLibraryBatch {
                         root: lib_root,
                         books,
+                        total_candidates,
+                        reset: true,
+                        done: true,
                     },
                 );
             }

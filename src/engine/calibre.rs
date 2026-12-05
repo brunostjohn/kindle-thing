@@ -90,6 +90,7 @@ pub fn is_calibre_library_root(dir: &Path) -> bool {
 /// (such as `.caltrash` and `.calnotes`), refusing symlinks escaping `root`, capping at
 /// 25,000 books, reporting monotonic progress via `on_progress(scanned, total_candidates)`,
 /// and sorting naturally by author → series → numeric `series_index` → title.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn scan_calibre_library<F>(root: &Path, mut on_progress: F) -> Result<Vec<CalibreBookEntry>>
 where
     F: FnMut(usize, usize),
@@ -130,24 +131,93 @@ where
     Ok(books)
 }
 
-/// Case-insensitive multi-word AND search across title, authors, series, tags,
-/// publisher, ISBN, ASIN, and primary format.
-pub fn search_calibre_books<'a>(
-    books: &'a [CalibreBookEntry],
-    query: &str,
-) -> Vec<&'a CalibreBookEntry> {
+/// Incrementally scan a Calibre library directory, emitting parsed books in batches of
+/// `batch_size` via `on_batch(batch, total_candidates, done)` so large libraries stream into
+/// the UI without blocking until every `metadata.opf` has been read.
+pub fn scan_calibre_library_batched<F>(
+    root: &Path,
+    batch_size: usize,
+    mut on_batch: F,
+) -> Result<usize>
+where
+    F: FnMut(Vec<CalibreBookEntry>, usize, bool),
+{
+    let canonical_root = root
+        .canonicalize()
+        .with_context(|| format!("Couldn't open Calibre library at {}", root.display()))?;
+    if !canonical_root.is_dir() {
+        bail!(
+            "Calibre library path is not a directory: {}",
+            root.display()
+        );
+    }
+
+    let mut visited_dirs = HashSet::new();
+    visited_dirs.insert(canonical_root.clone());
+    let mut candidate_dirs = Vec::new();
+    collect_candidate_book_dirs(
+        &canonical_root,
+        &canonical_root,
+        0,
+        &mut visited_dirs,
+        &mut candidate_dirs,
+    );
+    candidate_dirs.sort();
+
+    let total_candidates = candidate_dirs.len();
+    let chunk_cap = batch_size.max(1);
+    let mut batch = Vec::with_capacity(chunk_cap);
+    let mut parsed_total = 0usize;
+
+    for book_dir in candidate_dirs {
+        if let Ok(entry) = parse_calibre_book_folder_within(&book_dir, Some(&canonical_root)) {
+            batch.push(entry);
+            parsed_total += 1;
+            if batch.len() >= chunk_cap {
+                let outgoing = std::mem::replace(&mut batch, Vec::with_capacity(chunk_cap));
+                on_batch(outgoing, total_candidates, false);
+            }
+        }
+    }
+
+    on_batch(batch, total_candidates, true);
+    Ok(parsed_total)
+}
+
+/// Sort Calibre book entries naturally by author → series → numeric `series_index` → title.
+pub fn sort_calibre_books(books: &mut [CalibreBookEntry]) {
+    books.sort_by(compare_calibre_books);
+}
+
+/// Case-insensitive multi-word AND search returning matching indices into `books`.
+pub fn search_calibre_book_indices(books: &[CalibreBookEntry], query: &str) -> Vec<usize> {
     let tokens: Vec<String> = query
         .split_whitespace()
         .map(str::to_lowercase)
         .filter(|t| !t.is_empty())
         .collect();
     if tokens.is_empty() {
-        return books.iter().collect();
+        return (0..books.len()).collect();
     }
 
     books
         .iter()
-        .filter(|book| book_matches_tokens(book, &tokens))
+        .enumerate()
+        .filter(|(_, book)| book_matches_tokens(book, &tokens))
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
+/// Case-insensitive multi-word AND search across title, authors, series, tags,
+/// publisher, ISBN, ASIN, and primary format.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn search_calibre_books<'a>(
+    books: &'a [CalibreBookEntry],
+    query: &str,
+) -> Vec<&'a CalibreBookEntry> {
+    search_calibre_book_indices(books, query)
+        .into_iter()
+        .map(|ix| &books[ix])
         .collect()
 }
 
@@ -1783,5 +1853,41 @@ mod tests {
         assert_eq!(parse_calibre_rating("10.0"), Some(5));
         assert_eq!(parse_calibre_rating("-2"), None);
         assert_eq!(parse_calibre_rating("nope"), None);
+    }
+
+    #[test]
+    fn incremental_batched_scan_streams_in_chunks_and_matches_full_scan() {
+        let tmp = TestDir::new("batched-scan");
+        let lib = tmp.path().join("BatchLib");
+        for i in 1..=5 {
+            let dir = lib
+                .join(format!("Author {i}"))
+                .join(format!("Book {i} ({i})"));
+            let opf = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Book {i}</dc:title>
+    <dc:creator>Author {i}</dc:creator>
+  </metadata>
+</package>"#
+            );
+            write_file(&dir.join("metadata.opf"), opf.as_bytes());
+            write_file(&dir.join(format!("book-{i}.epub")), b"epub");
+        }
+
+        let mut batches = Vec::new();
+        let mut collected = Vec::new();
+        let total = scan_calibre_library_batched(&lib, 2, |batch, candidates, done| {
+            batches.push((batch.len(), candidates, done));
+            collected.extend(batch);
+        })
+        .expect("batched scan");
+
+        assert_eq!(total, 5);
+        assert_eq!(batches, vec![(2, 5, false), (2, 5, false), (1, 5, true)]);
+        sort_calibre_books(&mut collected);
+        assert_eq!(search_calibre_book_indices(&collected, "author 3"), vec![2]);
+        assert_eq!(search_calibre_book_indices(&collected, "").len(), 5);
     }
 }

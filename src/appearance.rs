@@ -25,6 +25,11 @@ pub fn apply_system(window: &mut Window, cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.colors = palette(mode);
         theme.radius = px(7.);
+        let mut hl = (*theme.highlight_theme).clone();
+        hl.style.editor_background = Some(theme.colors.background);
+        hl.style.editor_gutter_background = Some(theme.colors.background);
+        hl.style.editor_active_line = None;
+        theme.highlight_theme = std::sync::Arc::new(hl);
     });
     window.refresh();
 }

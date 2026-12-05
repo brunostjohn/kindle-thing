@@ -1,4 +1,6 @@
+#[cfg(test)]
 use crate::engine::images::encode_opaque_jpeg_rgb;
+#[cfg(test)]
 use anyhow::Result;
 use image::{Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
@@ -420,8 +422,15 @@ impl TypographyConfig {
         css
     }
 
+    /// Render a fast pure-Rust synthetic e-ink page preview (340×210 RGB)
+    /// visualizing the active typography preset and overrides.
+    pub fn render_live_preview_rgb(&self) -> RgbImage {
+        render_preview_image(self)
+    }
+
     /// Render a fast pure-Rust synthetic e-ink page preview (340×210 baseline JPEG)
     /// visualizing the active typography preset and overrides.
+    #[cfg(test)]
     pub fn render_live_preview_jpeg(&self) -> Result<Vec<u8>> {
         let img = render_preview_image(self);
         encode_opaque_jpeg_rgb(&img, 88)

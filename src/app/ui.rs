@@ -1,18 +1,14 @@
+use super::actions::*;
 use super::components::{
-    BookCoverThumb, CachedTitleBarView, CachedTypographyPreviewView, EmptyState, MutedText,
-    ProgressMeter, SectionCard, SegmentedGroup, SettingRow,
+    BookCoverThumb, CachedTitleBarView, EmptyState, MutedText, ProgressMeter, SectionCard,
+    SegmentedGroup, SettingRow,
 };
 use super::*;
 use crate::model::human_bytes;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     assets::IconName as I,
-    component::{
-        button::*,
-        input::{Editor, Input},
-        switch::Switch,
-        *,
-    },
+    component::{button::*, input::Input, native_menu::NativeMenu, switch::Switch, *},
 };
 
 const CONTENT_MAX_W: f32 = 860.0;
@@ -27,7 +23,20 @@ pub(super) fn icon(name: I) -> Icon {
 
 impl Render for KindleThing {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(not(feature = "fake-ui"))]
+        let _ = window;
         let colors = cx.theme().colors;
+        if self.settings_view {
+            self.ensure_presets_cache(cx);
+        } else if self.device_view {
+            self.ensure_device_cache(cx);
+        } else if self.calibre_view {
+            self.ensure_calibre_cache(cx);
+        } else if self.completed_view {
+            self.ensure_completed_cache(cx);
+        } else {
+            self.ensure_queue_cache(cx);
+        }
         let body = if self.settings_view {
             self.settings_screen(cx)
         } else {
@@ -88,17 +97,7 @@ impl Render for KindleThing {
                     view.child(self.footer(cx))
                 });
 
-            div()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .flex()
-                .child(main)
-                .when(
-                    !self.device_view && !self.calibre_view && self.selected.is_some(),
-                    |view| view.child(self.details(window, cx)),
-                )
-                .into_any_element()
+            main.into_any_element()
         };
 
         div()
@@ -123,30 +122,59 @@ impl Render for KindleThing {
                     cx.quit();
                 }
             }))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                if let Some((start_x, start_w)) = this.details_resizing {
-                    let max_w = Self::max_details_width(window);
-                    let delta = start_x - f32::from(event.position.x);
-                    this.details_width = (start_w + delta).clamp(240.0, max_w);
-                    cx.notify();
-                }
+            .on_action(cx.listener(|this, action: &OpenBookDetailsAction, _, cx| {
+                this.open_book_details_window(action.id.clone(), cx);
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.details_resizing.take().is_some() {
-                        cx.notify();
-                    }
+            .on_action(cx.listener(|this, action: &PreviewBookAction, _, cx| {
+                this.open_comic_preview_window_for(&action.id, cx);
+            }))
+            .on_action(cx.listener(|this, action: &AssignBookPresetAction, _, cx| {
+                this.assign_book_typography_preset(&action.book_id, action.preset_id.clone(), cx);
+            }))
+            .on_action(cx.listener(|this, action: &OpenNewPresetAction, _, cx| {
+                this.open_preset_editor_window(None, action.assign_to_book_id.clone(), cx);
+            }))
+            .on_action(cx.listener(|this, action: &EditPresetAction, _, cx| {
+                this.open_preset_editor_window(Some(action.id.clone()), None, cx);
+            }))
+            .on_action(cx.listener(|this, action: &DuplicatePresetAction, _, cx| {
+                this.duplicate_typography_preset(&action.id, cx);
+            }))
+            .on_action(cx.listener(|this, action: &DeletePresetAction, _, cx| {
+                this.delete_typography_preset(&action.id, cx);
+            }))
+            .on_action(cx.listener(|this, action: &ExportBookAction, window, cx| {
+                this.export_book_by_id(&action.id, window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &RevealBookOutputAction, _, _| {
+                this.reveal_book_output(&action.id);
+            }))
+            .on_action(cx.listener(|this, action: &RevealBookSourceAction, _, _| {
+                this.reveal_book_source(&action.id);
+            }))
+            .on_action(cx.listener(|this, action: &RetryBookAction, _, cx| {
+                this.retry_book(&action.id, cx);
+            }))
+            .on_action(cx.listener(|this, action: &RequeueBookAction, window, cx| {
+                this.requeue_book(&action.id, window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &RemoveBookAction, _, cx| {
+                this.remove_book(&action.id, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RevealLogsAction, _, _| {
+                this.reveal_logs();
+            }))
+            .on_action(cx.listener(|this, action: &DeleteDeviceBookAction, _, cx| {
+                this.delete_device_book(action.filename.clone(), cx);
+            }))
+            .on_action(
+                cx.listener(|this, action: &AddCalibreBookAction, window, cx| {
+                    this.add_calibre_book_by_dir(&action.book_dir, window, cx);
                 }),
             )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.details_resizing.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
+            .on_action(cx.listener(|this, action: &RevealCalibreBookAction, _, _| {
+                this.reveal_calibre_book_by_dir(&action.book_dir);
+            }))
             .child(
                 self.title_bar_view
                     .clone()
@@ -173,12 +201,8 @@ impl Render for KindleThing {
 impl KindleThing {
     fn top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let queued = self
-            .books
-            .iter()
-            .filter(|book| book.status != Status::Complete)
-            .count();
-        let complete = self.books.len() - queued;
+        let queued = self.queued_count;
+        let complete = self.completed_count;
         let device_online = self.connected || (self.device_detected && !self.device_ejected);
 
         let device_label: SharedString = match self.device_action {
@@ -280,11 +304,9 @@ impl KindleThing {
                                     .cursor_pointer()
                                     .hover(move |style| style.bg(colors.secondary_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.flush_metadata();
                                         this.device_view = !this.device_view;
                                         if this.device_view {
                                             this.calibre_view = false;
-                                            this.selected = None;
                                             if (this.connected
                                                 || (this.device_detected && !this.device_ejected))
                                                 && !this.device_loading
@@ -303,7 +325,7 @@ impl KindleThing {
                                         if device_online {
                                             colors.success
                                         } else {
-                                            colors.border
+                                            colors.muted_foreground.opacity(0.65)
                                         },
                                     ))
                                     .child(
@@ -491,461 +513,553 @@ impl KindleThing {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .id("settings-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_6()
-                    .py_6()
+            .child({
+                let total_presets = self.settings.typography_presets.len();
+                let indices = self.presets_cache.indices.clone();
+                let item_kinds = self.presets_cache.item_kinds.clone();
+                let matched_presets = indices.len();
+                let preset_query = self.preset_search_input.read(cx).value();
+                let filtering_presets = !preset_query.trim().is_empty();
+
+                let before_section = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(updates_card)
+                    .child(SectionCard::new(
+                        "Comic & manga image processing",
+                        div()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.background)
+                            .flex()
+                            .flex_col()
+                            .child(SettingRow::new(
+                                "Double-page spreads",
+                                "How wide two-page spreads are handled",
+                                SegmentedGroup::new([
+                                    spread_option("spread-keep", "Keep", SpreadMode::Keep),
+                                    spread_option("spread-split", "Split", SpreadMode::Split),
+                                    spread_option("spread-rotate", "Rotate", SpreadMode::Rotate),
+                                ]),
+                            ))
+                            .child(toggle_row(
+                                "setting-crop-margins",
+                                "Margin cropping",
+                                "Trim empty outer borders on comic and manga pages",
+                                self.settings.crop_margins,
+                                false,
+                                KindleThing::toggle_crop_margins,
+                            ))
+                            .child(toggle_row(
+                                "setting-slice-webtoons",
+                                "Webtoon strip slicing",
+                                "Slice tall vertical strips at horizontal panel gutters",
+                                self.settings.slice_webtoons,
+                                false,
+                                KindleThing::toggle_slice_webtoons,
+                            ))
+                            .child(toggle_row(
+                                "setting-rainbow-eraser",
+                                "Colorsoft rainbow eraser",
+                                "Reduce diagonal halftone moiré on color e-ink screens",
+                                self.settings.rainbow_eraser,
+                                true,
+                                KindleThing::toggle_rainbow_eraser,
+                            )),
+                    ))
+                    .child(SectionCard::new(
+                        "Comic & manga KFX layout",
+                        div()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.background)
+                            .flex()
+                            .flex_col()
+                            .child(SettingRow::new(
+                                "Panel navigation",
+                                "Virtual Panels (Kindle Manga) or auto-detected Guided View",
+                                SegmentedGroup::new([
+                                    panel_option("panel-virtual", ComicPanelMode::VirtualPanels),
+                                    panel_option("panel-guided", ComicPanelMode::GuidedView),
+                                    panel_option("panel-off", ComicPanelMode::Off),
+                                ]),
+                            ))
+                            .child(toggle_row(
+                                "setting-facing-pages",
+                                "Dynamic landscape facing spreads",
+                                "Show 1 page in portrait and 2-page spreads in landscape on Kindle",
+                                self.settings.facing_pages,
+                                false,
+                                KindleThing::toggle_facing_pages,
+                            ))
+                            .child(toggle_row(
+                                "setting-webtoon-scroll",
+                                "Native webtoon continuous scroll",
+                                "Use Kindle vertical scroll mode instead of slicing tall strips",
+                                self.settings.webtoon_scroll,
+                                false,
+                                KindleThing::toggle_webtoon_scroll,
+                            ))
+                            .child(toggle_row(
+                                "setting-hdv-tiles",
+                                "HDV tiled high-res images",
+                                "Tile oversized pages (>1920px) for crisp pan & zoom on Kindle",
+                                self.settings.hdv_tiles,
+                                false,
+                                KindleThing::toggle_hdv_tiles,
+                            ))
+                            .child(toggle_row(
+                                "setting-thumbnails",
+                                "Page thumbnail scrubber",
+                                "Embed page thumbnails for Kindle's quick scrubber bar",
+                                self.settings.thumbnails,
+                                false,
+                                KindleThing::toggle_thumbnails,
+                            ))
+                            .child(toggle_row(
+                                "setting-auto-contrast",
+                                "Auto-contrast hint",
+                                "Ask Kindle to automatically boost comic page contrast",
+                                self.settings.auto_contrast,
+                                true,
+                                KindleThing::toggle_auto_contrast,
+                            )),
+                    ))
+                    .child(SectionCard::new(
+                        "Documents & PDF",
+                        div()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.background)
+                            .flex()
+                            .flex_col()
+                            .child(toggle_row(
+                                "setting-pdf-reflow",
+                                "Reflowable PDF mode",
+                                "Extract PDF text & chapters into reflowable KFX with X-Ray & Word Wise instead of Print Replica",
+                                self.settings.pdf_reflow,
+                                false,
+                                KindleThing::toggle_pdf_reflow,
+                            ))
+                            .child(toggle_row(
+                                "setting-auto-covers",
+                                "Auto-generate covers",
+                                "Create clean typographic covers for coverless Markdown, TXT, LaTeX, Org, AsciiDoc, and PDF files",
+                                self.settings.auto_generate_covers,
+                                true,
+                                KindleThing::toggle_auto_generate_covers,
+                            )),
+                    ))
                     .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.muted_foreground)
+                                    .child("Reading typography & CSS"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .rounded_t_lg()
+                                            .border_t_1()
+                                            .border_x_1()
+                                            .border_color(colors.border)
+                                            .bg(colors.background)
+                                            .p_4()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(200.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .child("Reading presets"),
+                                                    )
+                                                    .child(MutedText::new(
+                                                        "Create named typography and CSS presets, then assign them to books.",
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("new-typography-preset")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(I::Plus)
+                                                    .label("New preset")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_preset_editor_window(
+                                                            None, None, cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    )
+                                    .when(total_presets == 0, |col| {
+                                        col.child(
+                                            div()
+                                                .rounded_b_lg()
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .bg(colors.background)
+                                                .px_4()
+                                                .py_5()
+                                                .child(MutedText::new(
+                                                    "No presets yet. Click \"New preset\" to create one.",
+                                                )),
+                                        )
+                                    }),
+                            ),
+                    );
+
+                let page = sticky_virtual_page(
+                    cx.entity().clone(),
+                    "settings-scroll",
+                    &self.presets_scroll,
+                    item_kinds,
+                    move |this, range, _window, cx| {
+                        let total_matched = indices.len();
+                        range
+                            .filter_map(|row_ix| {
+                                let preset_ix = *indices.get(row_ix)?;
+                                let preset = this.settings.typography_presets.get(preset_ix)?;
+                                Some(this.preset_row(preset, row_ix + 1 == total_matched, cx))
+                            })
+                            .collect()
+                    },
+                )
+                .max_width(px(CONTENT_MAX_W))
+                .pad_x(px(24.))
+                .pad_top(px(24.))
+                .pad_bottom(px(24.))
+                .before(before_section);
+
+                let page = if total_presets > 0 {
+                    page.sticky(
                         div()
                             .w_full()
-                            .max_w(px(CONTENT_MAX_W))
-                            .mx_auto()
-                            .flex()
-                            .flex_col()
-                            .gap_5()
-                            .child(updates_card)
-                            .child(SectionCard::new(
-                                "Comic & manga image processing",
-                                div()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(colors.border)
-                                    .bg(colors.background)
-                                    .flex()
-                                    .flex_col()
-                                    .child(SettingRow::new(
-                                        "Double-page spreads",
-                                        "How wide two-page spreads are handled",
-                                        SegmentedGroup::new([
-                                            spread_option("spread-keep", "Keep", SpreadMode::Keep),
-                                            spread_option(
-                                                "spread-split",
-                                                "Split",
-                                                SpreadMode::Split,
-                                            ),
-                                            spread_option(
-                                                "spread-rotate",
-                                                "Rotate",
-                                                SpreadMode::Rotate,
-                                            ),
-                                        ]),
-                                    ))
-                                    .child(toggle_row(
-                                        "setting-crop-margins",
-                                        "Margin cropping",
-                                        "Trim empty outer borders on comic and manga pages",
-                                        self.settings.crop_margins,
-                                        false,
-                                        KindleThing::toggle_crop_margins,
-                                    ))
-                                    .child(toggle_row(
-                                        "setting-slice-webtoons",
-                                        "Webtoon strip slicing",
-                                        "Slice tall vertical strips at horizontal panel gutters",
-                                        self.settings.slice_webtoons,
-                                        false,
-                                        KindleThing::toggle_slice_webtoons,
-                                    ))
-                                    .child(toggle_row(
-                                        "setting-rainbow-eraser",
-                                        "Colorsoft rainbow eraser",
-                                        "Reduce diagonal halftone moiré on color e-ink screens",
-                                        self.settings.rainbow_eraser,
-                                        true,
-                                        KindleThing::toggle_rainbow_eraser,
-                                    )),
-                            ))
-                            .child(SectionCard::new(
-                                "Comic & manga KFX layout",
-                                div()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(colors.border)
-                                    .bg(colors.background)
-                                    .flex()
-                                    .flex_col()
-                                    .child(SettingRow::new(
-                                        "Panel navigation",
-                                        "Virtual Panels (Kindle Manga) or auto-detected Guided View",
-                                        SegmentedGroup::new([
-                                            panel_option(
-                                                "panel-virtual",
-                                                ComicPanelMode::VirtualPanels,
-                                            ),
-                                            panel_option(
-                                                "panel-guided",
-                                                ComicPanelMode::GuidedView,
-                                            ),
-                                            panel_option("panel-off", ComicPanelMode::Off),
-                                        ]),
-                                    ))
-                                    .child(toggle_row(
-                                        "setting-facing-pages",
-                                        "Dynamic landscape facing spreads",
-                                        "Show 1 page in portrait and 2-page spreads in landscape on Kindle",
-                                        self.settings.facing_pages,
-                                        false,
-                                        KindleThing::toggle_facing_pages,
-                                    ))
-                                    .child(toggle_row(
-                                        "setting-webtoon-scroll",
-                                        "Native webtoon continuous scroll",
-                                        "Use Kindle vertical scroll mode instead of slicing tall strips",
-                                        self.settings.webtoon_scroll,
-                                        false,
-                                        KindleThing::toggle_webtoon_scroll,
-                                    ))
-                                    .child(toggle_row(
-                                        "setting-hdv-tiles",
-                                        "HDV tiled high-res images",
-                                        "Tile oversized pages (>1920px) for crisp pan & zoom on Kindle",
-                                        self.settings.hdv_tiles,
-                                        false,
-                                        KindleThing::toggle_hdv_tiles,
-                                    ))
-                                    .child(toggle_row(
-                                        "setting-thumbnails",
-                                        "Page thumbnail scrubber",
-                                        "Embed page thumbnails for Kindle's quick scrubber bar",
-                                        self.settings.thumbnails,
-                                        false,
-                                        KindleThing::toggle_thumbnails,
-                                    ))
-                                    .child(toggle_row(
-                                        "setting-auto-contrast",
-                                        "Auto-contrast hint",
-                                        "Ask Kindle to automatically boost comic page contrast",
-                                        self.settings.auto_contrast,
-                                        true,
-                                        KindleThing::toggle_auto_contrast,
-                                    )),
-                            ))
-                            .child(SectionCard::new(
-                                "Documents & PDF",
-                                div()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(colors.border)
-                                    .bg(colors.background)
-                                    .flex()
-                                    .flex_col()
-                                    .child(toggle_row(
-                                        "setting-pdf-reflow",
-                                        "Reflowable PDF mode",
-                                        "Extract PDF text & chapters into reflowable KFX with X-Ray & Word Wise instead of Print Replica",
-                                        self.settings.pdf_reflow,
-                                        false,
-                                        KindleThing::toggle_pdf_reflow,
-                                    ))
-                                    .child(toggle_row(
-                                        "setting-auto-covers",
-                                        "Auto-generate covers",
-                                        "Create clean typographic covers for coverless Markdown, TXT, LaTeX, Org, AsciiDoc, and PDF files",
-                                        self.settings.auto_generate_covers,
-                                        true,
-                                        KindleThing::toggle_auto_generate_covers,
-                                    )),
-                            ))
-                            .child(SectionCard::new(
-                                "Reading typography & CSS",
-                                self.typography_card(cx),
-                            )),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn typography_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
-        let busy = self.active.is_some();
-        let cfg = &self.settings.typography;
-        let active_preset = cfg.preset;
-
-        type PillAction = Box<dyn Fn(&mut KindleThing, &mut Context<KindleThing>)>;
-        let pill = |id: &'static str, label: &'static str, selected: bool, on_click: PillAction| {
-            div()
-                .id(id)
-                .h(px(26.))
-                .px_2p5()
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .when(!busy, |el| el.cursor_pointer())
-                .when(selected, |el| {
-                    el.bg(colors.background).text_color(colors.foreground)
-                })
-                .when(!selected, |el| {
-                    el.text_color(colors.muted_foreground).when(!busy, |el| {
-                        el.hover(move |s| s.text_color(colors.foreground))
-                    })
-                })
-                .when(!busy, |el| {
-                    el.on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-                })
-                .child(label)
-        };
-
-        let preset_pills: Vec<_> = ReadingPreset::all()
-            .iter()
-            .copied()
-            .map(|preset| {
-                let id: &'static str = match preset {
-                    ReadingPreset::Publisher => "typo-preset-publisher",
-                    ReadingPreset::Novel => "typo-preset-novel",
-                    ReadingPreset::Modern => "typo-preset-modern",
-                    ReadingPreset::Compact => "typo-preset-compact",
-                    ReadingPreset::Accessible => "typo-preset-accessible",
-                    ReadingPreset::Technical => "typo-preset-technical",
-                };
-                pill(
-                    id,
-                    preset.label(),
-                    active_preset == preset,
-                    Box::new(move |this, cx| this.set_reading_preset(preset, cx)),
-                )
-            })
-            .collect();
-
-        let align_pills = vec![
-            pill(
-                "typo-align-auto",
-                "Auto",
-                cfg.justify_text.is_none(),
-                Box::new(|this, cx| this.set_typography_justify(None, cx)),
-            ),
-            pill(
-                "typo-align-justify",
-                "Justify",
-                cfg.justify_text == Some(true),
-                Box::new(|this, cx| this.set_typography_justify(Some(true), cx)),
-            ),
-            pill(
-                "typo-align-left",
-                "Left",
-                cfg.justify_text == Some(false),
-                Box::new(|this, cx| this.set_typography_justify(Some(false), cx)),
-            ),
-        ];
-
-        let lh_pills: Vec<_> = [
-            ("typo-lh-auto", "Auto", 0u16),
-            ("typo-lh-132", "1.32×", 132),
-            ("typo-lh-150", "1.5×", 150),
-            ("typo-lh-165", "1.65×", 165),
-            ("typo-lh-175", "1.75×", 175),
-            ("typo-lh-200", "2.0×", 200),
-        ]
-        .into_iter()
-        .map(|(id, label, pct)| {
-            pill(
-                id,
-                label,
-                cfg.line_height_pct == pct,
-                Box::new(move |this, cx| this.set_typography_line_height(pct, cx)),
-            )
-        })
-        .collect();
-
-        let indent_pills: Vec<_> = [
-            ("typo-ind-0", "0", 0u16),
-            ("typo-ind-100", "1.0em", 100),
-            ("typo-ind-120", "1.2em", 120),
-            ("typo-ind-150", "1.5em", 150),
-        ]
-        .into_iter()
-        .map(|(id, label, pct)| {
-            pill(
-                id,
-                label,
-                cfg.paragraph_indent_pct == pct,
-                Box::new(move |this, cx| this.set_typography_para_indent(pct, cx)),
-            )
-        })
-        .collect();
-
-        let spacing_pills: Vec<_> = [
-            ("typo-sp-0", "0", 0u16),
-            ("typo-sp-20", "0.2em", 20),
-            ("typo-sp-60", "0.6em", 60),
-            ("typo-sp-85", "0.85em", 85),
-        ]
-        .into_iter()
-        .map(|(id, label, pct)| {
-            pill(
-                id,
-                label,
-                cfg.paragraph_spacing_pct == pct,
-                Box::new(move |this, cx| this.set_typography_para_spacing(pct, cx)),
-            )
-        })
-        .collect();
-
-        let tracking_pills: Vec<_> = [
-            ("typo-ls-0", "0", 0u16),
-            ("typo-ls-20", "+0.02em", 20),
-            ("typo-ls-30", "+0.03em", 30),
-            ("typo-ls-50", "+0.05em", 50),
-        ]
-        .into_iter()
-        .map(|(id, label, ms)| {
-            pill(
-                id,
-                label,
-                cfg.letter_spacing_milli_em == ms,
-                Box::new(move |this, cx| this.set_typography_letter_spacing(ms, cx)),
-            )
-        })
-        .collect();
-
-        let code_pills: Vec<_> = [
-            ("typo-code-85", "85%", 85u16),
-            ("typo-code-92", "92%", 92),
-            ("typo-code-100", "100%", 100),
-        ]
-        .into_iter()
-        .map(|(id, label, pct)| {
-            pill(
-                id,
-                label,
-                cfg.code_font_scale_pct == pct,
-                Box::new(move |this, cx| this.set_typography_code_scale(pct, cx)),
-            )
-        })
-        .collect();
-
-        let has_preview = self.typography_preview_view.read(cx).has_preview();
-
-        div()
-            .rounded_lg()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.background)
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .p_4()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .flex()
-                    .flex_wrap()
-                    .items_start()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(280.))
-                            .flex()
-                            .flex_col()
-                            .items_start()
-                            .gap_2p5()
+                            .bg(colors.background)
+                            .occlude()
                             .child(
                                 div()
                                     .w_full()
+                                    .border_1()
+                                    .border_color(colors.border)
+                                    .bg(colors.background)
+                                    .px_4()
+                                    .py_2p5()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
                                     .gap_2()
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("Reading preset"),
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.preset_search_input)
+                                                .prefix(
+                                                    icon(I::Search)
+                                                        .text_color(colors.muted_foreground),
+                                                )
+                                                .cleanable(true),
+                                        ),
                                     )
-                                    .when(!cfg.is_noop(), |row| {
-                                        row.child(
-                                            Button::new("typo-reset")
-                                                .outline()
-                                                .small()
-                                                .label("Reset")
-                                                .disabled(busy)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.reset_typography(window, cx)
-                                                })),
+                                    .when(filtering_presets, |bar| {
+                                        bar.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(colors.muted_foreground)
+                                                .flex_shrink_0()
+                                                .child(format!(
+                                                    "{matched_presets} of {total_presets}"
+                                                )),
                                         )
                                     }),
-                            )
-                            .child(SegmentedGroup::new(preset_pills))
-                            .child(MutedText::new(active_preset.description())),
+                            ),
                     )
-                    .when(has_preview, |row| {
-                        row.child(
-                            self.typography_preview_view
-                                .clone()
-                                .cached(CachedTypographyPreviewView::cache_style()),
-                        )
-                    }),
+                    .sticky_fade(colors.background, px(20.), px(1.))
+                } else {
+                    page
+                };
+
+                let page = if total_presets > 0 && matched_presets == 0 {
+                    page.after(
+                        div()
+                            .w_full()
+                            .rounded_b_lg()
+                            .border_x_1()
+                            .border_b_1()
+                            .border_color(colors.border)
+                            .bg(colors.background)
+                            .px_4()
+                            .py_5()
+                            .child(MutedText::new("No presets match your search.")),
+                    )
+                } else {
+                    page
+                };
+
+                div().flex_1().min_h_0().w_full().child(page)
+            })
+            .into_any_element()
+    }
+
+    fn show_preset_context_menu(
+        &self,
+        preset_id: String,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        NativeMenu::new()
+            .menu_with_icon(
+                "Edit…",
+                Icon::new(I::Pencil),
+                Box::new(EditPresetAction {
+                    id: preset_id.clone(),
+                }),
             )
-            .child(SettingRow::new(
-                "Line height",
-                "Vertical spacing between lines of body text",
-                SegmentedGroup::new(lh_pills),
-            ))
-            .child(SettingRow::new(
-                "Paragraph alignment",
-                "Override book justification or keep publisher style",
-                SegmentedGroup::new(align_pills),
-            ))
-            .child(SettingRow::new(
-                "Paragraph indent",
-                "First-line indentation at the start of each paragraph",
-                SegmentedGroup::new(indent_pills),
-            ))
-            .child(SettingRow::new(
-                "Paragraph spacing",
-                "Vertical gap added below each paragraph",
-                SegmentedGroup::new(spacing_pills),
-            ))
-            .child(SettingRow::new(
-                "Chapter drop caps",
-                "Style the first letter of each chapter's opening paragraph as a 3-line drop cap",
-                Switch::new("setting-typo-drop-caps")
-                    .checked(cfg.drop_caps)
-                    .disabled(busy)
-                    .color(colors.primary)
-                    .accessibility_label("Chapter drop caps")
-                    .on_change(cx.listener(|this, _, _, cx| this.toggle_typography_drop_caps(cx))),
-            ))
-            .child(SettingRow::new(
-                "Letter spacing",
-                "Extra horizontal tracking between characters to improve readability",
-                SegmentedGroup::new(tracking_pills),
-            ))
-            .child(SettingRow::new(
-                "Code font size",
-                "Scale of monospace code blocks and inline code relative to body text",
-                SegmentedGroup::new(code_pills),
-            ))
+            .menu_with_icon(
+                "Duplicate",
+                Icon::new(I::Copy),
+                Box::new(DuplicatePresetAction {
+                    id: preset_id.clone(),
+                }),
+            )
+            .separator()
+            .menu_with_icon(
+                "Delete",
+                Icon::new(I::Trash),
+                Box::new(DeletePresetAction { id: preset_id }),
+            )
+            .show(position, window, cx);
+    }
+
+    fn show_book_context_menu(
+        &self,
+        book_id: &str,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(book) = self.books.iter().find(|b| b.id == book_id) else {
+            return;
+        };
+        self.focus.focus(window, cx);
+        let id = book.id.clone();
+        let is_active = self.active.as_deref() == Some(book.id.as_str());
+        let editable = book.editable() && !is_active;
+        let comic = book.kind == "comic";
+
+        let mut menu = NativeMenu::new().menu_with_icon(
+            if editable {
+                "Edit details…"
+            } else {
+                "View details…"
+            },
+            Icon::new(if editable { I::Pencil } else { I::Info }),
+            Box::new(OpenBookDetailsAction { id: id.clone() }),
+        );
+
+        if comic {
+            menu = menu.menu_with_icon_disabled(
+                "Preview pages…",
+                Icon::new(I::Eye),
+                !self.engine_ready(),
+                Box::new(PreviewBookAction { id: id.clone() }),
+            );
+        } else if editable {
+            let mut preset_menu = NativeMenu::new().menu_with_check(
+                "None (Publisher defaults)",
+                book.typography_preset_id.is_none(),
+                Box::new(AssignBookPresetAction {
+                    book_id: id.clone(),
+                    preset_id: None,
+                }),
+            );
+            if !self.settings.typography_presets.is_empty() {
+                preset_menu = preset_menu.separator();
+                for preset in &self.settings.typography_presets {
+                    let checked = book.typography_preset_id.as_deref() == Some(preset.id.as_str());
+                    preset_menu = preset_menu.menu_with_check(
+                        preset.name.clone(),
+                        checked,
+                        Box::new(AssignBookPresetAction {
+                            book_id: id.clone(),
+                            preset_id: Some(preset.id.clone()),
+                        }),
+                    );
+                }
+            }
+            preset_menu = preset_menu.separator().menu_with_icon(
+                "New preset…",
+                Icon::new(I::Plus),
+                Box::new(OpenNewPresetAction {
+                    assign_to_book_id: Some(id.clone()),
+                }),
+            );
+            menu = menu.submenu("Reading preset", preset_menu);
+        }
+
+        menu = menu.separator();
+
+        if book.status == Status::Failed {
+            menu = menu.menu_with_icon_disabled(
+                "Retry",
+                Icon::new(I::RotateCw),
+                self.active.is_some() || !self.engine_ready(),
+                Box::new(RetryBookAction { id: id.clone() }),
+            );
+        }
+        if book.status == Status::Complete {
+            menu = menu.menu_with_icon_disabled(
+                "Queue again",
+                Icon::new(I::RotateCcw),
+                is_active,
+                Box::new(RequeueBookAction { id: id.clone() }),
+            );
+        }
+        if book.output.is_some() {
+            menu = menu
+                .menu_with_icon(
+                    "Export KFX…",
+                    Icon::new(I::Download),
+                    Box::new(ExportBookAction { id: id.clone() }),
+                )
+                .menu_with_icon(
+                    "Show converted book",
+                    Icon::new(I::FolderOpen),
+                    Box::new(RevealBookOutputAction { id: id.clone() }),
+                );
+        }
+        menu = menu.menu_with_icon(
+            "Show source",
+            Icon::new(I::Folder),
+            Box::new(RevealBookSourceAction { id: id.clone() }),
+        );
+        if book.status == Status::Failed {
+            menu = menu.menu_with_icon(
+                "View conversion logs",
+                Icon::new(I::FileText),
+                Box::new(RevealLogsAction),
+            );
+        }
+
+        if !book.status.active() && !is_active {
+            menu = menu.separator().menu_with_icon(
+                if book.status == Status::Complete {
+                    "Remove from list"
+                } else {
+                    "Remove from queue"
+                },
+                Icon::new(I::Trash),
+                Box::new(RemoveBookAction { id }),
+            );
+        }
+
+        menu.show(position, window, cx);
+    }
+
+    fn preset_row(
+        &self,
+        preset: &SavedTypographyPreset,
+        is_last: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let id_open = preset.id.clone();
+        let id_ctx = preset.id.clone();
+        let id_dots = preset.id.clone();
+        let summary = preset.summary();
+        div()
+            .id(SharedString::from(format!("preset-row-{}", preset.id)))
+            .w_full()
+            .px_4()
+            .py_3()
+            .border_x_1()
+            .border_b_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .when(is_last, |row| row.rounded_b_lg())
+            .cursor_pointer()
+            .hover(move |s| s.bg(colors.secondary))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_preset_editor_window(Some(id_open.clone()), None, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.show_preset_context_menu(id_ctx.clone(), event.position, window, cx);
+                }),
+            )
             .child(
                 div()
-                    .p_4()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_0p5()
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .child("Custom CSS"),
+                            .truncate()
+                            .child(preset.name.clone()),
                     )
                     .child(
-                        Editor::new(&self.custom_css_editor)
-                            .h(px(150.))
-                            .w_full()
-                            .bordered(true)
-                            .disabled(busy)
-                            .aria_label("Custom CSS"),
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .truncate()
+                            .child(summary),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("preset-menu-btn-{}", preset.id)))
+                    .size_7()
+                    .rounded(cx.theme().radius)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(colors.muted_foreground)
+                    .hover(move |s| s.bg(colors.accent).text_color(colors.foreground))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.show_preset_context_menu(
+                                id_dots.clone(),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
                     )
-                    .child(MutedText::new(
-                        "Appended after preset rules for EPUB, FB2, DOCX, ODT, Markdown, HTML, LaTeX, Org, AsciiDoc, MOBI, and reflowable PDF",
-                    )),
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(Icon::new(I::Ellipsis).size_4()),
             )
             .into_any_element()
     }
@@ -1126,11 +1240,9 @@ impl KindleThing {
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.completed_view != target_completed || this.device_view || this.calibre_view
                 {
-                    this.flush_metadata();
                     this.completed_view = target_completed;
                     this.device_view = false;
                     this.calibre_view = false;
-                    this.selected = None;
                     cx.notify();
                 }
             }))
@@ -1161,135 +1273,131 @@ impl KindleThing {
                 human_bytes(total),
                 human_bytes(total.saturating_sub(free))
             ),
-            _ if can_talk => "Click Refresh to read storage and books from your Kindle.".into(),
+            _ if can_talk && self.device_loading => {
+                "Reading storage and books from your Kindle…".into()
+            }
+            _ if can_talk => "Connected to Kindle.".into(),
             _ => {
                 "Plug in your Kindle with a USB data cable to manage books, fonts, and highlights."
                     .into()
             }
         };
 
-        div()
-            .id("device-scroll")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .px_6()
-            .py_6()
+        let total_books = self.device_books.len();
+        let indices = self.device_cache.indices.clone();
+        let item_kinds = self.device_cache.item_kinds.clone();
+        let matched_count = indices.len();
+        let query = self.device_search_input.read(cx).value();
+        let filtering = !query.trim().is_empty();
+        let section_title = if filtering {
+            format!("Books in Kindle Thing ({matched_count} of {total_books})")
+        } else if self.device_loading && total_books > 0 {
+            format!("Books in Kindle Thing ({total_books}…)")
+        } else {
+            format!("Books in Kindle Thing ({total_books})")
+        };
+
+        let before_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_5()
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(CONTENT_MAX_W))
-                    .mx_auto()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.background)
+                    .p_4()
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap_3()
                     .child(
                         div()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.background)
-                            .p_4()
                             .flex()
-                            .flex_col()
-                            .gap_3()
+                            .items_center()
+                            .gap_2p5()
+                            .child(icon(I::Tablet))
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
+                                    .flex_col()
+                                    .gap_0p5()
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2p5()
-                                            .child(icon(I::Tablet))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_0p5()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .child(self.device_name.clone()),
-                                                    )
-                                                    .child(muted(storage_sub, cx)),
-                                            ),
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(self.device_name.clone()),
                                     )
-                                    .child(
-                                        Button::new("device-refresh")
-                                            .outline()
-                                            .small()
-                                            .icon(I::RefreshCw)
-                                            .label(if self.device_loading {
-                                                "Loading…"
-                                            } else {
-                                                "Refresh"
-                                            })
-                                            .disabled(busy || !can_talk)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.refresh_device_manager(cx)
-                                            })),
-                                    ),
-                            )
-                            .when_some(used_frac, |card, frac| {
-                                card.child(ProgressMeter::new(frac, px(6.)))
-                            }),
-                    )
-                    .child(SectionCard::new(
-                        "Tools",
-                        div()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.background)
-                            .flex()
-                            .flex_col()
-                            .child(SettingRow::new(
-                                "Custom reading fonts",
-                                "Install .ttf or .otf fonts into your Kindle's fonts/ folder",
-                                Button::new("install-kindle-fonts")
-                                    .outline()
-                                    .small()
-                                    .icon(I::Type)
-                                    .label("Install fonts")
-                                    .disabled(busy || !can_talk)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pick_install_fonts(window, cx)
-                                    })),
-                            ))
-                            .child(
-                                SettingRow::new(
-                                    "Highlights & notes (My Clippings.txt)",
-                                    "Extract and deduplicate your Kindle highlights into Markdown and JSON",
-                                    Button::new("extract-kindle-clippings")
-                                        .outline()
-                                        .small()
-                                        .icon(I::Highlighter)
-                                        .label("Export highlights")
-                                        .disabled(busy || !can_talk)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.pick_extract_clippings(window, cx)
-                                        })),
-                                )
-                                .last(),
+                                    .child(muted(storage_sub, cx)),
                             ),
+                    )
+                    .when_some(used_frac, |card, frac| {
+                        card.child(ProgressMeter::new(frac, px(6.)))
+                    }),
+            )
+            .child(SectionCard::new(
+                "Tools",
+                div()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.background)
+                    .flex()
+                    .flex_col()
+                    .child(SettingRow::new(
+                        "Custom reading fonts",
+                        "Install .ttf or .otf fonts into your Kindle's fonts/ folder",
+                        Button::new("install-kindle-fonts")
+                            .outline()
+                            .small()
+                            .icon(I::Type)
+                            .label("Install fonts")
+                            .disabled(busy || !can_talk)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_install_fonts(window, cx)
+                            })),
                     ))
-                    .child(SectionCard::new(
-                        format!("Books in Kindle Thing ({})", self.device_books.len()),
+                    .child(
+                        SettingRow::new(
+                            "Highlights & notes (My Clippings.txt)",
+                            "Extract and deduplicate your Kindle highlights into Markdown and JSON",
+                            Button::new("extract-kindle-clippings")
+                                .outline()
+                                .small()
+                                .icon(I::Highlighter)
+                                .label("Export highlights")
+                                .disabled(busy || !can_talk)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_extract_clippings(window, cx)
+                                })),
+                        )
+                        .last(),
+                    ),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(total_books > 0, |col| col.pb_2())
+                    .child(
                         div()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.background)
-                            .flex()
-                            .flex_col()
-                            .when(self.device_books.is_empty(), |card| {
-                                card.child(div().p_4().child(muted(
+                            .px_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.muted_foreground)
+                            .child(section_title),
+                    )
+                    .when(total_books == 0, |col| {
+                        col.child(
+                            div()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(colors.border)
+                                .bg(colors.background)
+                                .p_4()
+                                .child(muted(
                                     if self.device_loading {
                                         "Reading books from Kindle…"
                                     } else if can_talk {
@@ -1298,59 +1406,171 @@ impl KindleThing {
                                         "Connect your Kindle to browse and remove books."
                                     },
                                     cx,
-                                )))
-                            })
-                            .children(self.device_books.iter().enumerate().map(|(idx, entry)| {
-                                let fname = entry.filename.clone();
-                                let is_last = idx + 1 == self.device_books.len();
-                                div()
-                                    .px_4()
-                                    .py_3()
-                                    .when(!is_last, |r| r.border_b_1().border_color(colors.border))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .truncate()
-                                                    .child(entry.filename.clone()),
-                                            )
-                                            .child(muted(human_bytes(entry.size), cx)),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "del-dev-book-{idx}"
-                                        )))
-                                        .outline()
-                                        .small()
-                                        .label("Delete")
-                                        .disabled(busy)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_device_book(fname.clone(), cx)
-                                        })),
-                                    )
-                            })),
-                    )),
+                                )),
+                        )
+                    }),
+            );
+
+        let page = sticky_virtual_page(
+            cx.entity().clone(),
+            "device-scroll",
+            &self.device_scroll,
+            item_kinds,
+            move |this, range, _window, cx| {
+                let row_busy = this.active.is_some() || this.device_loading || !this.engine_ready();
+                let total_matched = indices.len();
+                range
+                    .filter_map(|row_ix| {
+                        let entry_ix = *indices.get(row_ix)?;
+                        let entry = this.device_books.get(entry_ix)?;
+                        Some(this.device_book_row(
+                            entry,
+                            entry_ix,
+                            row_ix + 1 == total_matched,
+                            row_busy,
+                            cx,
+                        ))
+                    })
+                    .collect()
+            },
+        )
+        .max_width(px(CONTENT_MAX_W))
+        .pad_x(px(24.))
+        .pad_top(px(24.))
+        .pad_bottom(px(24.))
+        .before(before_section);
+
+        let page = if total_books > 0 {
+            page.sticky(
+                div().w_full().bg(colors.background).occlude().child(
+                    div()
+                        .w_full()
+                        .rounded_t_lg()
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.background)
+                        .px_4()
+                        .py_2p5()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.device_search_input)
+                                    .prefix(icon(I::Search).text_color(colors.muted_foreground))
+                                    .cleanable(true),
+                            ),
+                        ),
+                ),
+            )
+            .sticky_fade(colors.background, px(20.), px(1.))
+        } else {
+            page
+        };
+
+        let page = if total_books > 0 && matched_count == 0 {
+            page.after(
+                div()
+                    .w_full()
+                    .rounded_b_lg()
+                    .border_x_1()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .bg(colors.background)
+                    .p_4()
+                    .child(muted("No books on Kindle match your search.", cx)),
+            )
+        } else {
+            page
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(page)
+            .into_any_element()
+    }
+
+    fn device_book_row(
+        &self,
+        entry: &crate::engine::device::RemoteBookEntry,
+        entry_ix: usize,
+        is_last: bool,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let fname = entry.filename.clone();
+        let fname_ctx = entry.filename.clone();
+        div()
+            .id(SharedString::from(format!("dev-book-row-{entry_ix}")))
+            .w_full()
+            .px_4()
+            .py_3()
+            .border_x_1()
+            .border_b_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .when(is_last, |r| r.rounded_b_lg())
+            .hover(move |s| s.bg(colors.secondary))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    NativeMenu::new()
+                        .menu_with_icon_disabled(
+                            "Delete from Kindle",
+                            Icon::new(I::Trash),
+                            busy,
+                            Box::new(DeleteDeviceBookAction {
+                                filename: fname_ctx.clone(),
+                            }),
+                        )
+                        .show(ev.position, window, cx);
+                }),
+            )
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(entry.filename.clone()),
+                    )
+                    .child(muted(human_bytes(entry.size), cx)),
+            )
+            .child(
+                Button::new(SharedString::from(format!("del-dev-book-{entry_ix}")))
+                    .outline()
+                    .small()
+                    .label("Delete")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.delete_device_book(fname.clone(), cx)
+                    })),
             )
             .into_any_element()
     }
 
     fn calibre_browser_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let query = self.calibre_search_input.read(cx).value().to_string();
-        let matched = crate::engine::calibre::search_calibre_books(&self.calibre_books, &query);
-        let match_count = matched.len();
+        let query = self.calibre_search_input.read(cx).value();
+        let indices = self.calibre_cache.indices.clone();
+        let item_kinds = self.calibre_cache.item_kinds.clone();
+        let match_count = indices.len();
         let total_count = self.calibre_books.len();
+        let unqueued_count = self.calibre_unqueued_count;
         let lib_label = self
             .calibre_root
             .as_ref()
@@ -1364,276 +1584,316 @@ impl KindleThing {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
 
-        let matched_owned: Vec<CalibreBookEntry> = matched.iter().map(|e| (*e).clone()).collect();
-        let unqueued_count = matched_owned
-            .iter()
-            .filter(|e| !self.is_calibre_entry_in_queue(e))
-            .count();
+        let count_label = if self.calibre_loading {
+            if self.calibre_total_candidates > 0 && total_count > 0 {
+                format!("Loading {total_count} / {}…", self.calibre_total_candidates)
+            } else if total_count > 0 {
+                format!("Loading {total_count}…")
+            } else {
+                "Scanning…".to_owned()
+            }
+        } else if query.trim().is_empty() {
+            if total_count == 1 {
+                "1 book".to_owned()
+            } else {
+                format!("{total_count} books")
+            }
+        } else {
+            format!("{match_count} of {total_count} books")
+        };
+
+        let header_bar = div()
+            .w_full()
+            .rounded_t_lg()
+            .border_t_1()
+            .border_x_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .px_4()
+            .py_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(icon(I::BookOpen).text_color(colors.muted_foreground))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(lib_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .mr_1()
+                            .child(count_label),
+                    )
+                    .child(
+                        Button::new("calibre-change-folder")
+                            .ghost()
+                            .small()
+                            .icon(I::FolderOpen)
+                            .tooltip(if lib_path_text.is_empty() {
+                                "Choose Calibre library folder".to_owned()
+                            } else {
+                                format!("Change library ({lib_path_text})")
+                            })
+                            .disabled(self.calibre_loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_calibre_library(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("calibre-close")
+                            .ghost()
+                            .small()
+                            .icon(I::X)
+                            .tooltip("Back to queue")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.calibre_view = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let sticky_search = div().w_full().bg(colors.background).occlude().child(
+            div()
+                .w_full()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.background)
+                .px_4()
+                .py_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&self.calibre_search_input)
+                            .prefix(icon(I::Search).text_color(colors.muted_foreground))
+                            .cleanable(true),
+                    ),
+                )
+                .child(
+                    Button::new("calibre-import-all")
+                        .primary()
+                        .label(if unqueued_count > 0 {
+                            format!("Import {unqueued_count}")
+                        } else {
+                            "All queued".into()
+                        })
+                        .disabled(self.calibre_loading || unqueued_count == 0)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.import_filtered_calibre_entries(window, cx);
+                        })),
+                ),
+        );
+
+        let page = sticky_virtual_page(
+            cx.entity().clone(),
+            "calibre-scroll",
+            &self.calibre_scroll,
+            item_kinds,
+            move |this, range, _window, cx| {
+                let total_matched = indices.len();
+                range
+                    .filter_map(|row_ix| {
+                        let entry_ix = *indices.get(row_ix)?;
+                        let cover_path = this.calibre_books.get(entry_ix)?.cover_path.clone();
+                        let cover_img = this.cover_thumb_for(cover_path.as_deref(), cx);
+                        let entry = this.calibre_books.get(entry_ix)?;
+                        Some(this.calibre_book_row(
+                            entry,
+                            entry_ix,
+                            row_ix + 1 == total_matched,
+                            cover_img,
+                            cx,
+                        ))
+                    })
+                    .collect()
+            },
+        )
+        .max_width(px(CONTENT_MAX_W))
+        .pad_x(px(24.))
+        .pad_top(px(24.))
+        .pad_bottom(px(24.))
+        .before(header_bar)
+        .sticky(sticky_search)
+        .sticky_fade(colors.background, px(20.), px(1.));
+
+        let page = if self.calibre_loading && total_count == 0 {
+            page.after(
+                div()
+                    .w_full()
+                    .rounded_b_lg()
+                    .border_x_1()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .bg(colors.background)
+                    .p_4()
+                    .child(muted(
+                        "Scanning folders for metadata.opf and cover.jpg…",
+                        cx,
+                    )),
+            )
+        } else if !self.calibre_loading && match_count == 0 {
+            page.after(
+                div()
+                    .w_full()
+                    .rounded_b_lg()
+                    .border_x_1()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .bg(colors.background)
+                    .p_4()
+                    .child(muted(
+                        if total_count == 0 {
+                            "No convertible books found in this Calibre library."
+                        } else {
+                            "No books match your search."
+                        },
+                        cx,
+                    )),
+            )
+        } else {
+            page
+        };
 
         div()
-            .id("calibre-scroll")
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_y_scroll()
-            .px_6()
-            .py_6()
+            .child(page)
+            .into_any_element()
+    }
+
+    fn calibre_book_row(
+        &self,
+        entry: &CalibreBookEntry,
+        entry_ix: usize,
+        is_last: bool,
+        cover_img: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let already = self.is_calibre_entry_in_queue(entry);
+        let entry_clone = entry.clone();
+        let author_text = entry.author_display();
+        let mut sub_parts: Vec<String> = Vec::new();
+        if !author_text.is_empty() {
+            sub_parts.push(author_text);
+        }
+        if let Some(ref series) = entry.series {
+            if let Some(ref si) = entry.series_index {
+                sub_parts.push(format!("{series} #{si}"));
+            } else {
+                sub_parts.push(series.clone());
+            }
+        }
+        sub_parts.push(entry.primary_format.to_ascii_uppercase());
+        if let Some(stars) = entry.rating
+            && stars > 0
+        {
+            sub_parts.push("★".repeat(stars.min(5) as usize));
+        }
+        let book_dir_ctx = entry.book_dir.to_string_lossy().into_owned();
+        div()
+            .id(SharedString::from(format!("calibre-row-{entry_ix}")))
+            .w_full()
+            .px_4()
+            .py_3()
+            .border_x_1()
+            .border_b_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .when(is_last, |row| row.rounded_b_lg())
+            .hover(move |s| s.bg(colors.secondary))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    NativeMenu::new()
+                        .menu_with_icon_disabled(
+                            if already {
+                                "Already in queue"
+                            } else {
+                                "Add to queue"
+                            },
+                            Icon::new(I::Plus),
+                            already,
+                            Box::new(AddCalibreBookAction {
+                                book_dir: book_dir_ctx.clone(),
+                            }),
+                        )
+                        .menu_with_icon(
+                            "Show folder",
+                            Icon::new(I::FolderOpen),
+                            Box::new(RevealCalibreBookAction {
+                                book_dir: book_dir_ctx.clone(),
+                            }),
+                        )
+                        .show(ev.position, window, cx);
+                }),
+            )
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(CONTENT_MAX_W))
-                    .mx_auto()
                     .flex()
-                    .flex_col()
-                    .gap_5()
+                    .items_center()
+                    .gap_3()
+                    .flex_1()
+                    .min_w_0()
+                    .child(BookCoverThumb::new(cover_img, px(36.), px(48.)))
                     .child(
                         div()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.background)
-                            .p_4()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_3()
+                            .gap_0p5()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2p5()
-                                            .min_w_0()
-                                            .child(icon(I::BookOpen))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .truncate()
-                                                            .child(lib_label),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(colors.muted_foreground)
-                                                            .truncate()
-                                                            .child(if self.calibre_loading {
-                                                                "Scanning Calibre metadata.opf sidecars…".to_owned()
-                                                            } else {
-                                                                lib_path_text
-                                                            }),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                Button::new("calibre-change-folder")
-                                                    .outline()
-                                                    .small()
-                                                    .icon(I::FolderOpen)
-                                                    .label("Change library")
-                                                    .disabled(self.calibre_loading)
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.pick_calibre_library(window, cx)
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("calibre-close")
-                                                    .outline()
-                                                    .small()
-                                                    .label("Back to queue")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.calibre_view = false;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    ),
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(entry.title.clone()),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(Input::new(&self.calibre_search_input)),
-                                    )
-                                    .child(
-                                        Button::new("calibre-import-all")
-                                            .primary()
-                                            .label(if unqueued_count > 0 {
-                                                format!("Import {unqueued_count}")
-                                            } else {
-                                                "All queued".into()
-                                            })
-                                            .disabled(
-                                                self.calibre_loading || unqueued_count == 0,
-                                            )
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.import_calibre_entries(
-                                                    matched_owned.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .truncate()
+                                    .child(sub_parts.join(" · ")),
                             ),
-                    )
-                    .child(SectionCard::new(
-                        if query.trim().is_empty() {
-                            format!("Library books ({total_count})")
-                        } else {
-                            format!("Matching books ({match_count} of {total_count})")
-                        },
-                        div()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.background)
-                            .flex()
-                            .flex_col()
-                            .when(self.calibre_loading, |card| {
-                                card.child(div().p_4().child(muted(
-                                    "Scanning folders for metadata.opf and cover.jpg…",
-                                    cx,
-                                )))
-                            })
-                            .when(!self.calibre_loading && matched.is_empty(), |card| {
-                                card.child(div().p_4().child(muted(
-                                    if total_count == 0 {
-                                        "No convertible books found in this Calibre library."
-                                    } else {
-                                        "No books match your search."
-                                    },
-                                    cx,
-                                )))
-                            })
-                            .children(matched.into_iter().take(200).enumerate().map(
-                                |(idx, entry)| {
-                                    let already = self.is_calibre_entry_in_queue(entry);
-                                    let entry_clone = entry.clone();
-                                    let author_text = entry.author_display();
-                                    let mut sub_parts: Vec<String> = Vec::new();
-                                    if !author_text.is_empty() {
-                                        sub_parts.push(author_text);
-                                    }
-                                    if let Some(ref series) = entry.series {
-                                        if let Some(ref si) = entry.series_index {
-                                            sub_parts.push(format!("{series} #{si}"));
-                                        } else {
-                                            sub_parts.push(series.clone());
-                                        }
-                                    }
-                                    sub_parts.push(entry.primary_format.to_ascii_uppercase());
-                                    if let Some(stars) = entry.rating
-                                        && stars > 0
-                                    {
-                                        let filled = "★".repeat(stars.min(5) as usize);
-                                        sub_parts.push(filled);
-                                    }
-                                    let tags_preview: Option<String> = (!entry.tags.is_empty())
-                                        .then(|| {
-                                            entry
-                                                .tags
-                                                .iter()
-                                                .take(4)
-                                                .cloned()
-                                                .collect::<Vec<_>>()
-                                                .join(" · ")
-                                        });
-                                    div()
-                                        .px_4()
-                                        .py_3()
-                                        .when(idx > 0, |row| {
-                                            row.border_t_1().border_color(colors.border)
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_3()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(BookCoverThumb::new(
-                                                    entry.cover_path.clone(),
-                                                    px(34.),
-                                                    px(48.),
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_0p5()
-                                                        .child(
-                                                            div()
-                                                                .text_sm()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .truncate()
-                                                                .child(entry.title.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(
-                                                                    colors.muted_foreground,
-                                                                )
-                                                                .truncate()
-                                                                .child(sub_parts.join(" · ")),
-                                                        )
-                                                        .when_some(tags_preview, |col, tags| {
-                                                            col.child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(
-                                                                        colors.muted_foreground,
-                                                                    )
-                                                                    .truncate()
-                                                                    .child(tags),
-                                                            )
-                                                        }),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "calibre-add-{idx}"
-                                            )))
-                                            .outline()
-                                            .small()
-                                            .label(if already { "In queue" } else { "Add" })
-                                            .disabled(already)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.import_calibre_entries(
-                                                    vec![entry_clone.clone()],
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                },
-                            )),
-                    )),
+                    ),
+            )
+            .child(
+                Button::new(SharedString::from(format!("calibre-add-{entry_ix}")))
+                    .outline()
+                    .small()
+                    .label(if already { "In queue" } else { "Add" })
+                    .disabled(already)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.import_calibre_entries(vec![entry_clone.clone()], true, window, cx);
+                    })),
             )
             .into_any_element()
     }
@@ -1866,13 +2126,14 @@ impl KindleThing {
     }
 
     fn queue(&self, cx: &mut Context<Self>) -> AnyElement {
-        let visible: Vec<_> = self
-            .books
-            .iter()
-            .filter(|book| (book.status == Status::Complete) == self.completed_view)
-            .collect();
+        let colors = cx.theme().colors;
+        let total = if self.completed_view {
+            self.completed_count
+        } else {
+            self.queued_count
+        };
 
-        if !self.completed_view && visible.is_empty() {
+        if !self.completed_view && total == 0 {
             return div()
                 .flex_1()
                 .min_w_0()
@@ -1886,28 +2147,112 @@ impl KindleThing {
                 .into_any_element();
         }
 
-        if self.completed_view && visible.is_empty() {
+        if self.completed_view && total == 0 {
             return EmptyState::new(I::BookCheck, "No completed books yet").into_any_element();
         }
 
+        let (cache, scroll_handle, search_input, list_id) = if self.completed_view {
+            (
+                &self.completed_cache,
+                self.completed_scroll.clone(),
+                &self.completed_search_input,
+                "completed-scroll",
+            )
+        } else {
+            (
+                &self.queue_cache,
+                self.queue_scroll.clone(),
+                &self.queue_search_input,
+                "queue-scroll",
+            )
+        };
+        let indices = cache.indices.clone();
+        let item_kinds = cache.item_kinds.clone();
+        let matched = indices.len();
+        let query = search_input.read(cx).value();
+        let filtering = !query.trim().is_empty();
+
+        let sticky_search = div()
+            .w_full()
+            .bg(colors.background)
+            .pt_2()
+            .pb_2p5()
+            .occlude()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(search_input)
+                        .prefix(icon(I::Search).text_color(colors.muted_foreground))
+                        .cleanable(true),
+                ),
+            )
+            .when(filtering, |bar| {
+                bar.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .flex_shrink_0()
+                        .child(format!("{matched} of {total}")),
+                )
+            });
+
+        let mut page = sticky_virtual_page(
+            cx.entity().clone(),
+            list_id,
+            &scroll_handle,
+            item_kinds,
+            move |this, range, _window, cx| {
+                let total_matched = indices.len();
+                range
+                    .filter_map(|row_ix| {
+                        let book_ix = *indices.get(row_ix)?;
+                        let cover_path = this.books.get(book_ix)?.cover.clone();
+                        let cover_img = this.cover_thumb_for(cover_path.as_deref(), cx);
+                        let book = this.books.get(book_ix)?;
+                        Some(this.book_row(
+                            book,
+                            cover_img,
+                            row_ix == 0,
+                            row_ix + 1 == total_matched,
+                            cx,
+                        ))
+                    })
+                    .collect()
+            },
+        )
+        .max_width(px(CONTENT_MAX_W))
+        .pad_x(px(24.))
+        .pad_top(if self.completed_view {
+            px(12.)
+        } else {
+            px(20.)
+        })
+        .pad_bottom(px(20.))
+        .sticky(sticky_search)
+        .sticky_fade(colors.background, px(24.), px(-1.));
+
+        if !self.completed_view {
+            page = page.before(self.drop_zone(false, cx));
+        }
+
+        if matched == 0 {
+            page = page.after(div().py_8().flex().justify_center().child(muted(
+                if self.completed_view {
+                    "No completed books match your search."
+                } else {
+                    "No books in the queue match your search."
+                },
+                cx,
+            )));
+        }
+
         div()
-            .id("queue-scroll")
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_y_scroll()
-            .px_6()
-            .py_5()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(CONTENT_MAX_W))
-                    .mx_auto()
-                    .when(!self.completed_view, |view| {
-                        view.child(self.drop_zone(false, cx))
-                    })
-                    .children(visible.into_iter().map(|book| self.book_row(book, cx))),
-            )
+            .child(page)
             .into_any_element()
     }
 
@@ -1946,7 +2291,7 @@ impl KindleThing {
                     div()
                         .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Drop books here"),
+                        .child("Drop books, PDFs, comics, or folders."),
                 )
                 .child(
                     div()
@@ -2025,10 +2370,11 @@ impl KindleThing {
             .count();
 
         div()
+            .w_full()
             .flex()
             .flex_col()
             .gap_2()
-            .mb_4()
+            .mb_1()
             .child(
                 div()
                     .id("drop-zone")
@@ -2060,7 +2406,7 @@ impl KindleThing {
                                     .text_sm()
                                     .text_color(colors.muted_foreground)
                                     .truncate()
-                                    .child("Drop comic folders, CBZ/CBR/CB7/CBT, or book files"),
+                                    .child("Drop books, PDFs, comics, or folders."),
                             ),
                     )
                     .child(
@@ -2176,43 +2522,83 @@ impl KindleThing {
             .into_any_element()
     }
 
-    fn book_row(&self, book: &Book, cx: &mut Context<Self>) -> AnyElement {
+    fn book_row(
+        &self,
+        book: &Book,
+        cover_img: Option<Arc<RenderImage>>,
+        is_first: bool,
+        is_last: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.theme().colors;
         let id = book.id.clone();
-        let selected = self.selected.as_ref() == Some(&id);
+        let id_ctx = id.clone();
         let color = match book.status {
             Status::Complete => colors.success,
             Status::Failed => colors.warning,
             _ => colors.muted_foreground,
         };
+        let preset_name = book
+            .typography_preset_id
+            .as_deref()
+            .and_then(|pid| self.settings.preset_by_id(pid))
+            .map(|p| p.name.as_str());
+        let subtitle_text = if book.kind == "comic" {
+            let label = if book.direction == "rtl" {
+                "Manga"
+            } else {
+                "Comic"
+            };
+            format!(
+                "{label} · {} pages · {}",
+                book.pages,
+                human_bytes(book.source_bytes)
+            )
+        } else if book.kind.is_empty() {
+            if book.status == Status::Inspecting {
+                "Reading files…".into()
+            } else {
+                "Unrecognized item".into()
+            }
+        } else if let Some(preset) = preset_name {
+            format!("Book · {} · {preset}", human_bytes(book.source_bytes))
+        } else {
+            format!("Book · {}", human_bytes(book.source_bytes))
+        };
+
+        // Keep exact uniform vertical chrome across first/middle/last rows
+        // (1px top border + 11px top padding == 12px top padding) so virtualized
+        // row heights stay pixel-exact with zero hairline gaps or overlaps.
         div()
             .id(SharedString::from(id.clone()))
-            .p_3()
-            .mb_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(if selected { colors.ring } else { colors.border })
-            .bg(if selected {
-                colors.secondary
-            } else {
-                colors.background
-            })
+            .w_full()
+            .px_3()
+            .pb(px(12.))
+            .border_x_1()
+            .border_b_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .when(is_first, |row| row.pt(px(11.)).border_t_1().rounded_t_lg())
+            .when(!is_first, |row| row.pt(px(12.)))
+            .when(is_last, |row| row.rounded_b_lg())
             .cursor_pointer()
             .hover(move |style| style.bg(colors.secondary))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.selected.as_deref() == Some(id.as_str()) {
-                    this.clear_selection(cx);
-                } else {
-                    this.select(id.clone(), window, cx);
-                }
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_book_details_window(id.clone(), cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.show_book_context_menu(&id_ctx, event.position, window, cx);
+                }),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
                     .child(
-                        BookCoverThumb::new(book.cover.clone(), px(42.), px(58.))
+                        BookCoverThumb::new(cover_img, px(42.), px(58.))
                             .contain()
                             .borderless(),
                     )
@@ -2230,29 +2616,13 @@ impl KindleThing {
                                     .truncate()
                                     .child(book.title.clone()),
                             )
-                            .child(muted(
-                                if book.kind == "comic" {
-                                    let label = if book.direction == "rtl" {
-                                        "Manga"
-                                    } else {
-                                        "Comic"
-                                    };
-                                    format!(
-                                        "{label} · {} pages · {}",
-                                        book.pages,
-                                        human_bytes(book.source_bytes)
-                                    )
-                                } else if book.kind.is_empty() {
-                                    if book.status == Status::Inspecting {
-                                        "Reading files…".into()
-                                    } else {
-                                        "Unrecognized item".into()
-                                    }
-                                } else {
-                                    format!("Book · {}", human_bytes(book.source_bytes))
-                                },
-                                cx,
-                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(colors.muted_foreground)
+                                    .truncate()
+                                    .child(subtitle_text),
+                            )
                             .child({
                                 let status_line =
                                     if book.status == Status::Failed && !book.message.is_empty() {

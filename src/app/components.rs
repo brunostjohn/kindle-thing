@@ -5,7 +5,39 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+/// Convert an `RgbImage` directly into a GPUI `RenderImage` (BGRA byte order) so `img(...)`
+/// renders synchronously on the exact same frame with zero async-load flicker.
+pub fn rgb_to_render_image(rgb: &image::RgbImage) -> Arc<RenderImage> {
+    let (w, h) = rgb.dimensions();
+    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in rgb.pixels() {
+        bgra.push(px[2]);
+        bgra.push(px[1]);
+        bgra.push(px[0]);
+        bgra.push(255);
+    }
+    let buf = image::RgbaImage::from_raw(w, h, bgra).expect("valid BGRA dimensions");
+    Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+}
+
+/// Decode an image file on disk into a pre-decoded GPUI `RenderImage` (BGRA byte order)
+/// so swapping images never causes a blank async-decode frame.
+pub fn decode_render_image_from_path(path: &Path) -> Option<Arc<RenderImage>> {
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut rgba = reader.decode().ok()?.into_rgba8();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+}
 
 /// Stateless `RenderOnce` muted caption text.
 #[derive(IntoElement)]
@@ -192,10 +224,11 @@ impl RenderOnce for ProgressMeter {
     }
 }
 
-/// Stateless `RenderOnce` rounded cover art thumbnail frame.
+/// Stateless `RenderOnce` rounded cover art thumbnail frame backed by a pre-decoded
+/// bounded-LRU `RenderImage` so virtualized lists never leak GPU/RAM textures.
 #[derive(IntoElement)]
 pub struct BookCoverThumb {
-    path: Option<PathBuf>,
+    image: Option<Arc<RenderImage>>,
     width: Pixels,
     height: Pixels,
     fit: ObjectFit,
@@ -203,9 +236,9 @@ pub struct BookCoverThumb {
 }
 
 impl BookCoverThumb {
-    pub fn new(path: Option<PathBuf>, width: Pixels, height: Pixels) -> Self {
+    pub fn new(image: Option<Arc<RenderImage>>, width: Pixels, height: Pixels) -> Self {
         Self {
-            path,
+            image,
             width,
             height,
             fit: ObjectFit::Cover,
@@ -237,8 +270,8 @@ impl RenderOnce for BookCoverThumb {
             })
             .bg(colors.secondary)
             .overflow_hidden()
-            .when_some(self.path, |box_el, cov| {
-                box_el.child(img(cov).size_full().object_fit(self.fit))
+            .when_some(self.image, |box_el, cov| {
+                box_el.child(img(cov).size_full().rounded_sm().object_fit(self.fit))
             })
     }
 }
@@ -336,25 +369,24 @@ impl Render for CachedTitleBarView {
 }
 
 /// Cached live e-ink typography preview entity (238 × 147 px).
-/// Re-renders ONLY when a new preview image is written, not on every CSS keystroke or scroll tick.
+/// Uses a pre-decoded `Arc<RenderImage>` so preset/override swaps paint synchronously
+/// with zero flicker, and re-renders ONLY when the image changes.
 pub struct CachedTypographyPreviewView {
-    preview_path: Option<PathBuf>,
+    preview_image: Option<Arc<RenderImage>>,
 }
 
 impl CachedTypographyPreviewView {
     pub fn new() -> Self {
-        Self { preview_path: None }
-    }
-
-    pub fn set_path(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
-        if self.preview_path != path {
-            self.preview_path = path;
-            cx.notify();
+        Self {
+            preview_image: None,
         }
     }
 
-    pub fn has_preview(&self) -> bool {
-        self.preview_path.is_some()
+    pub fn set_image(&mut self, image: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        if let Some(prev) = self.preview_image.replace_or_clear(image) {
+            cx.drop_image(prev, None);
+        }
+        cx.notify();
     }
 
     pub fn cache_style() -> StyleRefinement {
@@ -363,6 +395,16 @@ impl CachedTypographyPreviewView {
         s.size.height = Some(px(147.).into());
         s.flex_shrink = Some(0.0);
         s
+    }
+}
+
+trait OptionReplaceExt<T> {
+    fn replace_or_clear(&mut self, next: Option<T>) -> Option<T>;
+}
+
+impl<T> OptionReplaceExt<T> for Option<T> {
+    fn replace_or_clear(&mut self, next: Option<T>) -> Option<T> {
+        std::mem::replace(self, next)
     }
 }
 
@@ -376,8 +418,8 @@ impl Render for CachedTypographyPreviewView {
             .border_color(colors.border)
             .overflow_hidden()
             .bg(colors.secondary)
-            .when_some(self.preview_path.clone(), |box_el, path| {
-                box_el.child(img(path).size_full().object_fit(ObjectFit::Contain))
+            .when_some(self.preview_image.clone(), |box_el, image| {
+                box_el.child(img(image).size_full().object_fit(ObjectFit::Contain))
             })
     }
 }
@@ -418,7 +460,12 @@ impl Render for CachedBookCoverView {
             .overflow_hidden()
             .bg(colors.muted)
             .when_some(self.cover_path.clone(), |view, path| {
-                view.child(img(path).size_full().object_fit(ObjectFit::Contain))
+                view.child(
+                    img(path)
+                        .size_full()
+                        .rounded_md()
+                        .object_fit(ObjectFit::Contain),
+                )
             })
     }
 }

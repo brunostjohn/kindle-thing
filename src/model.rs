@@ -51,6 +51,8 @@ pub struct Book {
     pub compress: bool,
     #[serde(default)]
     pub panel_mode: Option<crate::settings::ComicPanelMode>,
+    #[serde(default)]
+    pub typography_preset_id: Option<String>,
     pub pages: usize,
     pub source_bytes: u64,
     pub output_bytes: u64,
@@ -98,6 +100,7 @@ impl Book {
             direction: "rtl".into(),
             compress: true,
             panel_mode: None,
+            typography_preset_id: None,
             pages: 0,
             source_bytes: 0,
             output_bytes: 0,
@@ -163,7 +166,7 @@ impl Book {
             auto_contrast: settings.auto_contrast,
             pdf_reflow: settings.pdf_reflow,
             auto_generate_covers: settings.auto_generate_covers,
-            typography: settings.typography.clone(),
+            typography: settings.typography_for_preset(self.typography_preset_id.as_deref()),
         }
     }
 }
