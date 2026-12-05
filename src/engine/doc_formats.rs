@@ -10,7 +10,7 @@ use crate::engine::{
 use anyhow::{Context, Result, bail};
 use std::{
     fs::{self, File},
-    io::Write as _,
+    io::{BufWriter, Write as _},
     path::{Component, Path, PathBuf},
 };
 
@@ -161,25 +161,45 @@ pub fn xml_escape(s: &str) -> String {
 
 /// Pure-Rust base64 decoder ignoring ASCII whitespace (for FB2 `<binary>` & HTML `data:` URIs).
 pub fn decode_base64(input: &str) -> Vec<u8> {
+    const B64_LUT: [u8; 256] = {
+        let mut t = [0xFFu8; 256];
+        let mut i = b'A';
+        while i <= b'Z' {
+            t[i as usize] = i - b'A';
+            i += 1;
+        }
+        let mut i = b'a';
+        while i <= b'z' {
+            t[i as usize] = i - b'a' + 26;
+            i += 1;
+        }
+        let mut i = b'0';
+        while i <= b'9' {
+            t[i as usize] = i - b'0' + 52;
+            i += 1;
+        }
+        t[b'+' as usize] = 62;
+        t[b'-' as usize] = 62;
+        t[b'/' as usize] = 63;
+        t[b'_' as usize] = 63;
+        t[b'=' as usize] = 0xFE;
+        t
+    };
+
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut acc = 0u32;
     let mut bits = 0u8;
-    for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => continue,
-        };
-        acc = (acc << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xFF) as u8);
+    for &b in input.as_bytes() {
+        let val = B64_LUT[b as usize];
+        if val < 64 {
+            acc = (acc << 6) | (val as u32);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((acc >> bits) & 0xFF) as u8);
+            }
+        } else if val == 0xFE {
+            break;
         }
     }
     out
@@ -386,16 +406,17 @@ pub fn parse_doc_file(path: &Path, fallback_title: &str) -> Result<NormalizedBoo
 
 /// Fast metadata + cover inspection for `.fb2`, `.fb2.zip`, `.docx`, `.odt`, `.md`, `.html`, `.rtf`, `.txt`.
 pub fn inspect_doc_file(path: &Path, fallback_title: &str) -> Result<InspectedDocBook> {
-    let book = parse_doc_file(path, fallback_title)?;
-    let cover = book
+    let mut book = parse_doc_file(path, fallback_title)?;
+    let cover_idx = book
         .cover_href
         .as_deref()
-        .and_then(|href| book.images.iter().find(|img| img.href == href))
-        .or_else(|| book.images.first())
-        .and_then(|img| {
-            let (_, ext) = sniff_image_mime_and_ext(&img.bytes)?;
-            Some((ext, img.bytes.clone()))
-        });
+        .and_then(|href| book.images.iter().position(|img| img.href == href))
+        .or_else(|| (!book.images.is_empty()).then_some(0));
+    let cover = cover_idx.and_then(|idx| {
+        let img = book.images.swap_remove(idx);
+        let (_, ext) = sniff_image_mime_and_ext(&img.bytes)?;
+        Some((ext, img.bytes))
+    });
     Ok(InspectedDocBook {
         title: book.title,
         author: book.authors.join("; "),
@@ -416,12 +437,37 @@ pub fn write_normalized_book_as_epub(
     title_override: &str,
     author_override: &str,
 ) -> Result<()> {
-    let file = File::create(epub_path)?;
+    write_normalized_book_as_epub_inner(book, epub_path, title_override, author_override, true)
+}
+
+/// Package a `NormalizedBook` into a fast, uncompressed temporary EPUB 3 archive
+/// intended solely for immediate consumption by `compile_epub_to_kfx_with_overrides`.
+pub(crate) fn write_normalized_book_as_staged_epub(
+    book: &NormalizedBook,
+    epub_path: &Path,
+    title_override: &str,
+    author_override: &str,
+) -> Result<()> {
+    write_normalized_book_as_epub_inner(book, epub_path, title_override, author_override, false)
+}
+
+fn write_normalized_book_as_epub_inner(
+    book: &NormalizedBook,
+    epub_path: &Path,
+    title_override: &str,
+    author_override: &str,
+    compress_text: bool,
+) -> Result<()> {
+    let file = BufWriter::with_capacity(256 * 1024, File::create(epub_path)?);
     let mut zip = zip::ZipWriter::new(file);
     let stored =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let deflated = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+    let deflated = if compress_text {
+        zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+    } else {
+        stored
+    };
 
     zip.start_file("mimetype", stored)?;
     zip.write_all(b"application/epub+zip")?;
@@ -699,31 +745,35 @@ where
         .to_owned();
 
     progress(&format!("Parsing {} structure & media…", fmt.label()), 0.04);
-    let book = parse_doc_file(source, &fallback_title)?;
+    let mut book = parse_doc_file(source, &fallback_title)?;
 
     let staged_epub = output.with_extension("doc-stage.epub");
     let _guard = TempFileGuard(Some(staged_epub.clone()));
     progress("Staging rich EPUB 3 for Enhanced Typesetting…", 0.14);
-    write_normalized_book_as_epub(&book, &staged_epub, title, author)?;
+    // Stage with Stored entries (skipping redundant Deflate+Inflate on a temp file)
+    // and release parsed chapters/images before compiling KFX.
+    write_normalized_book_as_epub_inner(&book, &staged_epub, title, author, false)?;
 
     let eff_title = if title.trim().is_empty() {
-        book.title.as_str()
+        std::mem::take(&mut book.title)
     } else {
-        title
+        title.to_owned()
     };
     let eff_author = if author.trim().is_empty() {
         book.authors.join("; ")
     } else {
         author.to_owned()
     };
+    let book_asin = book.asin.take();
+    drop(book);
 
     compile_epub_to_kfx_with_overrides(
         &staged_epub,
         output,
-        eff_title,
+        &eff_title,
         &eff_author,
         identity,
-        asin.or(book.asin.as_deref()),
+        asin.or(book_asin.as_deref()),
         overrides,
         |msg, frac| progress(msg, 0.18 + 0.82 * frac.clamp(0.0, 1.0)),
     )

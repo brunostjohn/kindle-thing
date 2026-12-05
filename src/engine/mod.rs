@@ -46,7 +46,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
 };
 use uuid::Uuid;
 
@@ -218,8 +218,18 @@ pub enum Event {
     Closed,
 }
 
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+struct FastLane {
+    root: PathBuf,
+    events: Sender<Event>,
+    inspect_tx: Sender<(String, PathBuf)>,
+    lookup_tx: Sender<MetadataLookupJob>,
+}
+
 pub struct Engine {
     input: mpsc::Sender<Request>,
+    #[cfg_attr(feature = "fake-ui", allow(dead_code))]
+    fast_lane: Option<FastLane>,
 }
 
 impl Engine {
@@ -232,13 +242,44 @@ impl Engine {
         let (req_tx, req_rx) = mpsc::channel::<Request>();
         let (evt_tx, evt_rx) = unbounded::<Event>();
         let watcher_tx = req_tx.clone();
+        let log_lock = Arc::new(Mutex::new(()));
+        let lookup_tx = spawn_metadata_lookup_worker(evt_tx.clone());
+        let inspect_tx = spawn_inspect_pool(
+            root.clone(),
+            evt_tx.clone(),
+            lookup_tx.clone(),
+            Arc::clone(&log_lock),
+        );
 
+        let worker_root = root.clone();
+        let worker_events = evt_tx.clone();
+        let worker_lookup = lookup_tx.clone();
         std::thread::Builder::new()
             .name("kindle-thing-engine".into())
-            .spawn(move || run_worker(root, req_rx, watcher_tx, evt_tx))
+            .spawn(move || {
+                run_worker(
+                    worker_root,
+                    req_rx,
+                    watcher_tx,
+                    worker_events,
+                    worker_lookup,
+                    log_lock,
+                )
+            })
             .context("Couldn't start the conversion engine thread.")?;
 
-        Ok((Self { input: req_tx }, evt_rx))
+        Ok((
+            Self {
+                input: req_tx,
+                fast_lane: Some(FastLane {
+                    root,
+                    events: evt_tx,
+                    inspect_tx,
+                    lookup_tx,
+                }),
+            },
+            evt_rx,
+        ))
     }
 
     #[cfg(feature = "fake-ui")]
@@ -255,10 +296,81 @@ impl Engine {
             .spawn(move || fake::run_fake_worker(root, req_rx, evt_tx))
             .context("Couldn't start the fake UI engine thread.")?;
 
-        Ok((Self { input: req_tx }, evt_rx))
+        Ok((
+            Self {
+                input: req_tx,
+                fast_lane: None,
+            },
+            evt_rx,
+        ))
     }
 
     pub fn send(&self, request: Request) -> Result<()> {
+        // Route non-device, independent background requests (Inspect, Metadata Lookup,
+        // Comic Preview, Calibre Scan, Cover Fetch, Web Import, Merge) straight to their
+        // concurrent pools so they never stall behind an active conversion or USB transfer.
+        if let Some(lane) = self.fast_lane.as_ref() {
+            match request {
+                Request::Inspect { id, source } => {
+                    lane.inspect_tx
+                        .send_blocking((id, source))
+                        .map_err(|_| anyhow::anyhow!("The inspection pool is unavailable."))?;
+                    return Ok(());
+                }
+                Request::LookupMetadata {
+                    id,
+                    title,
+                    author,
+                    isbn,
+                    asin,
+                } => {
+                    if lane
+                        .lookup_tx
+                        .send_blocking(MetadataLookupJob {
+                            id: id.clone(),
+                            title,
+                            author,
+                            isbn,
+                            asin,
+                        })
+                        .is_err()
+                    {
+                        emit(
+                            &lane.events,
+                            Event::MetadataLookedUp {
+                                id,
+                                isbn: None,
+                                asin: None,
+                                author: None,
+                            },
+                        );
+                    }
+                    return Ok(());
+                }
+                Request::PreviewComicPage {
+                    book_id,
+                    source,
+                    request,
+                } => {
+                    spawn_preview_comic_page(&lane.root, &lane.events, book_id, source, request);
+                    return Ok(());
+                }
+                Request::ScanCalibreLibrary { root } => {
+                    spawn_scan_calibre_library(&lane.events, root);
+                    return Ok(());
+                }
+                Request::FetchOpenLibraryCover { id, isbn } => {
+                    spawn_fetch_open_library_cover(&lane.root, &lane.events, id, isbn);
+                    return Ok(());
+                }
+                other => {
+                    return self
+                        .input
+                        .send(other)
+                        .map_err(|_| anyhow::anyhow!("The conversion engine is unavailable."));
+                }
+            }
+        }
         self.input
             .send(request)
             .map_err(|_| anyhow::anyhow!("The conversion engine is unavailable."))
@@ -267,11 +379,13 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.fast_lane = None;
         let _ = self.input.send(Request::Shutdown);
     }
 }
 
-fn append_log(log_path: &Path, line: &str) {
+fn append_log(log_lock: &Mutex<()>, log_path: &Path, line: &str) {
+    let _guard = log_lock.lock();
     if fs::metadata(log_path)
         .map(|m| m.len() >= MAX_LOG_BYTES)
         .unwrap_or(false)
@@ -413,12 +527,12 @@ struct MetadataLookupJob {
     asin: String,
 }
 
-fn spawn_metadata_lookup_worker(events: Sender<Event>) -> mpsc::Sender<MetadataLookupJob> {
-    let (tx, rx) = mpsc::channel::<MetadataLookupJob>();
+fn spawn_metadata_lookup_worker(events: Sender<Event>) -> Sender<MetadataLookupJob> {
+    let (tx, rx) = unbounded::<MetadataLookupJob>();
     let _ = std::thread::Builder::new()
         .name("kindle-thing-metadata".into())
         .spawn(move || {
-            while let Ok(job) = rx.recv() {
+            while let Ok(job) = rx.recv_blocking() {
                 #[cfg(not(test))]
                 let found =
                     metadata::lookup_open_library(&job.title, &job.author, &job.isbn, &job.asin);
@@ -441,16 +555,228 @@ fn spawn_metadata_lookup_worker(events: Sender<Event>) -> mpsc::Sender<MetadataL
     tx
 }
 
+/// Bounded parallel worker pool for `Request::Inspect` so bulk imports inspect 2-4 books
+/// concurrently without stalling behind conversions or USB transfers, while bounding RAM.
+fn spawn_inspect_pool(
+    root: PathBuf,
+    events: Sender<Event>,
+    lookup_tx: Sender<MetadataLookupJob>,
+    log_lock: Arc<Mutex<()>>,
+) -> Sender<(String, PathBuf)> {
+    let (tx, rx) = unbounded::<(String, PathBuf)>();
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(2, 4);
+
+    for worker_idx in 0..workers {
+        let rx_w = rx.clone();
+        let root_w = root.clone();
+        let events_w = events.clone();
+        let lookup_w = lookup_tx.clone();
+        let log_lock_w = Arc::clone(&log_lock);
+        let log_path = root.join("engine.log");
+        let _ = std::thread::Builder::new()
+            .name(format!("kindle-thing-inspect-{worker_idx}"))
+            .spawn(move || {
+                while let Ok((id, source)) = rx_w.recv_blocking() {
+                    let res = (|| -> Result<()> {
+                        Uuid::parse_str(&id).context("Invalid book identity.")?;
+                        let folder = root_w.join("books").join(&id);
+                        let info = inspect_source(&source, &folder)?;
+                        let should_lookup = !info.title.trim().is_empty()
+                            && (info.isbn.is_empty() || info.asin.is_empty());
+                        let lookup_job = should_lookup.then(|| MetadataLookupJob {
+                            id: id.clone(),
+                            title: info.title.clone(),
+                            author: info.author.clone(),
+                            isbn: info.isbn.clone(),
+                            asin: info.asin.clone(),
+                        });
+                        // Emit `Event::Inspected` before dispatching lookup so
+                        // `Event::MetadataLookedUp` can never overtake `Event::Inspected`.
+                        emit(
+                            &events_w,
+                            Event::Inspected {
+                                id: id.clone(),
+                                info,
+                                lookup_started: lookup_job.is_some(),
+                            },
+                        );
+                        if let Some(job) = lookup_job
+                            && lookup_w.send_blocking(job).is_err()
+                        {
+                            emit(
+                                &events_w,
+                                Event::MetadataLookedUp {
+                                    id: id.clone(),
+                                    isbn: None,
+                                    asin: None,
+                                    author: None,
+                                },
+                            );
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = res {
+                        append_log(
+                            &log_lock_w,
+                            &log_path,
+                            &format!("Error during 'inspect' (id={id}): {error:#}"),
+                        );
+                        emit(
+                            &events_w,
+                            Event::Error {
+                                id: Some(id),
+                                message: error.to_string(),
+                            },
+                        );
+                    }
+                }
+            });
+    }
+    tx
+}
+
+fn spawn_fetch_open_library_cover(root: &Path, events: &Sender<Event>, id: String, isbn: String) {
+    let events_bg = events.clone();
+    let folder = root.join("books").join(&id);
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-cover".into())
+        .spawn(move || match covers::fetch_open_library_cover_jpeg(&isbn) {
+            Some(bytes) => {
+                let _ = fs::create_dir_all(&folder);
+                let dest = folder.join("fetched-cover.jpg");
+                if fs::write(&dest, bytes).is_ok() {
+                    emit(
+                        &events_bg,
+                        Event::CoverFetched {
+                            id,
+                            cover_path: dest,
+                        },
+                    );
+                }
+            }
+            None => {
+                emit(
+                    &events_bg,
+                    Event::Error {
+                        id: None,
+                        message: format!(
+                            "No cover image was found on Open Library for ISBN {isbn}."
+                        ),
+                    },
+                );
+            }
+        });
+}
+
+fn spawn_preview_comic_page(
+    root: &Path,
+    events: &Sender<Event>,
+    book_id: String,
+    source: PathBuf,
+    request: preview::ComicPreviewRequest,
+) {
+    let events_bg = events.clone();
+    let preview_dir = root.join("books").join(&book_id);
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-preview".into())
+        .spawn(
+            move || match preview::render_comic_page_preview(&source, &request) {
+                Ok(out) => {
+                    let _ = fs::create_dir_all(&preview_dir);
+                    // Use unique filename so GPUI's image cache reloads immediately on page/toggle change
+                    let preview_path = preview_dir.join(format!(
+                        "preview-{}.jpg",
+                        &Uuid::new_v4().simple().to_string()[..8]
+                    ));
+                    // Clean up prior preview-*.jpg files in this book folder
+                    if let Ok(rd) = fs::read_dir(&preview_dir) {
+                        for e in rd.flatten() {
+                            if e.file_name()
+                                .to_str()
+                                .is_some_and(|n| n.starts_with("preview-") && n.ends_with(".jpg"))
+                            {
+                                let _ = fs::remove_file(e.path());
+                            }
+                        }
+                    }
+                    if fs::write(&preview_path, &out.preview_jpeg).is_ok() {
+                        emit(
+                            &events_bg,
+                            Event::ComicPreviewReady {
+                                book_id,
+                                page_index: out.page_index,
+                                total_pages: out.total_pages,
+                                preview_path,
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    emit(
+                        &events_bg,
+                        Event::Error {
+                            id: None,
+                            message: err.to_string(),
+                        },
+                    );
+                }
+            },
+        );
+}
+
+fn spawn_scan_calibre_library(events: &Sender<Event>, lib_root: PathBuf) {
+    let events_bg = events.clone();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-calibre".into())
+        .spawn(move || {
+            let mut first_batch = true;
+            let root_for_batches = lib_root.clone();
+            let res = calibre::scan_calibre_library_batched(
+                &lib_root,
+                64,
+                |batch, total_candidates, done| {
+                    let reset = first_batch;
+                    first_batch = false;
+                    emit(
+                        &events_bg,
+                        Event::CalibreLibraryBatch {
+                            root: root_for_batches.clone(),
+                            books: batch,
+                            total_candidates,
+                            reset,
+                            done,
+                        },
+                    );
+                },
+            );
+            if let Err(err) = res {
+                emit(
+                    &events_bg,
+                    Event::Error {
+                        id: None,
+                        message: err.to_string(),
+                    },
+                );
+            }
+        });
+}
+
 fn run_worker(
     root: PathBuf,
     requests: mpsc::Receiver<Request>,
     notify_tx: mpsc::Sender<Request>,
     events: Sender<Event>,
+    lookup_tx: Sender<MetadataLookupJob>,
+    log_lock: Arc<Mutex<()>>,
 ) {
     let log_path = root.join("engine.log");
     let mut device = KindleDevice::new();
 
     append_log(
+        &log_lock,
         &log_path,
         &format!("Standalone Rust engine started (root={})", root.display()),
     );
@@ -461,7 +787,6 @@ fn run_worker(
     emit_usb_state(&device, &initial_kindles, &events, false);
     let (_stop_tx, stop_rx) = unbounded::<()>();
     spawn_usb_watcher(initial_kindles, notify_tx, stop_rx);
-    let lookup_tx = spawn_metadata_lookup_worker(events.clone());
 
     while let Ok(request) = requests.recv() {
         if matches!(request, Request::Shutdown) {
@@ -550,7 +875,7 @@ fn run_worker(
                     },
                 );
                 if let Some(job) = lookup_job
-                    && lookup_tx.send(job).is_err()
+                    && lookup_tx.send_blocking(job).is_err()
                 {
                     emit(
                         &events,
@@ -572,7 +897,7 @@ fn run_worker(
                 asin,
             } => {
                 if lookup_tx
-                    .send(MetadataLookupJob {
+                    .send_blocking(MetadataLookupJob {
                         id: id.clone(),
                         title,
                         author,
@@ -594,36 +919,7 @@ fn run_worker(
                 Ok(())
             }
             Request::FetchOpenLibraryCover { id, isbn } => {
-                let events_bg = events.clone();
-                let folder = root.join("books").join(&id);
-                let _ = std::thread::Builder::new()
-                    .name("kindle-thing-cover".into())
-                    .spawn(move || match covers::fetch_open_library_cover_jpeg(&isbn) {
-                        Some(bytes) => {
-                            let _ = fs::create_dir_all(&folder);
-                            let dest = folder.join("fetched-cover.jpg");
-                            if fs::write(&dest, bytes).is_ok() {
-                                emit(
-                                    &events_bg,
-                                    Event::CoverFetched {
-                                        id,
-                                        cover_path: dest,
-                                    },
-                                );
-                            }
-                        }
-                        None => {
-                            emit(
-                                &events_bg,
-                                Event::Error {
-                                    id: None,
-                                    message: format!(
-                                        "No cover image was found on Open Library for ISBN {isbn}."
-                                    ),
-                                },
-                            );
-                        }
-                    });
+                spawn_fetch_open_library_cover(&root, &events, id, isbn);
                 Ok(())
             }
             Request::ExportBook {
@@ -783,52 +1079,7 @@ fn run_worker(
                 source,
                 request,
             } => {
-                let events_bg = events.clone();
-                let preview_dir = root.join("books").join(&book_id);
-                let _ = std::thread::Builder::new()
-                    .name("kindle-thing-preview".into())
-                    .spawn(
-                        move || match preview::render_comic_page_preview(&source, &request) {
-                            Ok(out) => {
-                                let _ = fs::create_dir_all(&preview_dir);
-                                // Use unique filename so GPUI's image cache reloads immediately on page/toggle change
-                                let preview_path = preview_dir.join(format!(
-                                    "preview-{}.jpg",
-                                    &Uuid::new_v4().simple().to_string()[..8]
-                                ));
-                                // Clean up prior preview-*.jpg files in this book folder
-                                if let Ok(rd) = fs::read_dir(&preview_dir) {
-                                    for e in rd.flatten() {
-                                        if e.file_name().to_str().is_some_and(|n| {
-                                            n.starts_with("preview-") && n.ends_with(".jpg")
-                                        }) {
-                                            let _ = fs::remove_file(e.path());
-                                        }
-                                    }
-                                }
-                                if fs::write(&preview_path, &out.preview_jpeg).is_ok() {
-                                    emit(
-                                        &events_bg,
-                                        Event::ComicPreviewReady {
-                                            book_id,
-                                            page_index: out.page_index,
-                                            total_pages: out.total_pages,
-                                            preview_path,
-                                        },
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                emit(
-                                    &events_bg,
-                                    Event::Error {
-                                        id: None,
-                                        message: err.to_string(),
-                                    },
-                                );
-                            }
-                        },
-                    );
+                spawn_preview_comic_page(&root, &events, book_id, source, request);
                 Ok(())
             }
             Request::ListDeviceBooks => {
@@ -926,40 +1177,7 @@ fn run_worker(
                 Ok(())
             }
             Request::ScanCalibreLibrary { root: lib_root } => {
-                let events_bg = events.clone();
-                let _ = std::thread::Builder::new()
-                    .name("kindle-thing-calibre".into())
-                    .spawn(move || {
-                        let mut first_batch = true;
-                        let root_for_batches = lib_root.clone();
-                        let res = calibre::scan_calibre_library_batched(
-                            &lib_root,
-                            64,
-                            |batch, total_candidates, done| {
-                                let reset = first_batch;
-                                first_batch = false;
-                                emit(
-                                    &events_bg,
-                                    Event::CalibreLibraryBatch {
-                                        root: root_for_batches.clone(),
-                                        books: batch,
-                                        total_candidates,
-                                        reset,
-                                        done,
-                                    },
-                                );
-                            },
-                        );
-                        if let Err(err) = res {
-                            emit(
-                                &events_bg,
-                                Event::Error {
-                                    id: None,
-                                    message: err.to_string(),
-                                },
-                            );
-                        }
-                    });
+                spawn_scan_calibre_library(&events, lib_root);
                 Ok(())
             }
             Request::Run { job, copy } => {
@@ -1082,6 +1300,7 @@ fn run_worker(
 
         if let Err(error) = result {
             append_log(
+                &log_lock,
                 &log_path,
                 &format!(
                     "Error during '{op_name}' (id={}): {error:#}",
@@ -6404,6 +6623,45 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
         assert!(!copied_sdr.exists());
         assert!(dev.list_books().unwrap().is_empty());
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fast_lane_inspects_multiple_sources_concurrently() {
+        let root = temp_dir("fast-lane");
+        let (engine, events) = Engine::start(&root).unwrap();
+        let src = fixtures_dir().join("comic-pages");
+        let ids: Vec<String> = (0..4).map(|_| Uuid::new_v4().to_string()).collect();
+        for id in &ids {
+            engine
+                .send(Request::Inspect {
+                    id: id.clone(),
+                    source: src.clone(),
+                })
+                .unwrap();
+        }
+
+        let mut inspected = std::collections::HashSet::new();
+        while inspected.len() < ids.len() {
+            match events.recv_blocking().expect("engine channel closed") {
+                Event::Inspected { id, info, .. } => {
+                    assert_eq!(info.pages, 3);
+                    inspected.insert(id);
+                }
+                Event::Error { id, message, .. } => {
+                    panic!("Inspect failed for {id:?}: {message}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(inspected.len(), ids.len());
+
+        engine.send(Request::Shutdown).unwrap();
+        while let Ok(ev) = events.recv_blocking() {
+            if matches!(ev, Event::Closed) {
+                break;
+            }
+        }
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -5,6 +5,7 @@ use mtp_rs::mtp::{MtpDevice, NewObjectInfo, ObjectHandle, Storage};
 use nusb::MaybeFuture as _;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{Read, Write},
     ops::ControlFlow,
@@ -479,12 +480,8 @@ impl DeviceSession for UsbMtpSession {
             Ok(children
                 .into_iter()
                 .map(|obj| {
-                    (
-                        obj.handle.0,
-                        obj.filename.clone(),
-                        obj.size,
-                        obj.is_folder(),
-                    )
+                    let is_folder = obj.is_folder();
+                    (obj.handle.0, obj.filename, obj.size, is_folder)
                 })
                 .collect())
         })
@@ -591,6 +588,7 @@ pub struct UsbMassStorageSession {
     root: PathBuf,
     canon_root: PathBuf,
     handles: Vec<PathBuf>,
+    handle_index: HashMap<PathBuf, u64>,
 }
 
 impl UsbMassStorageSession {
@@ -605,6 +603,7 @@ impl UsbMassStorageSession {
             root,
             canon_root,
             handles: Vec::new(),
+            handle_index: HashMap::new(),
         })
     }
 
@@ -637,11 +636,13 @@ impl UsbMassStorageSession {
     }
 
     fn handle_for(&mut self, path: PathBuf) -> u64 {
-        if let Some(pos) = self.handles.iter().position(|p| p == &path) {
-            return (pos + 1) as u64;
+        if let Some(&handle) = self.handle_index.get(&path) {
+            return handle;
         }
+        let handle = (self.handles.len() + 1) as u64;
+        self.handle_index.insert(path.clone(), handle);
         self.handles.push(path);
-        self.handles.len() as u64
+        handle
     }
 
     fn path_for(&self, handle: u64) -> Result<&PathBuf> {
@@ -1000,7 +1001,7 @@ impl KindleDevice {
                 size,
             })
             .collect();
-        books.sort_by_key(|a| a.filename.to_lowercase());
+        books.sort_by(|a, b| cmp_str_ci(&a.filename, &b.filename));
         Ok(books)
     }
 
@@ -1295,6 +1296,19 @@ fn format_transfer_progress(verb: &str, done: u64, total: u64, started: Instant)
     } else {
         format!("{verb} · {bytes_text}")
     }
+}
+
+fn cmp_str_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (ba, bb) in a.bytes().zip(b.bytes()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.to_lowercase().cmp(&b.to_lowercase())
 }
 
 fn sanitize_slug(title: &str) -> String {

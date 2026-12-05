@@ -5,11 +5,13 @@ use crate::engine::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
 };
 
 const MAX_OPF_BYTES: u64 = 4 * 1024 * 1024;
@@ -119,12 +121,30 @@ where
     let total_candidates = candidate_dirs.len();
     on_progress(0, total_candidates);
 
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 6)
+        .min(total_candidates.max(1));
+
     let mut books = Vec::with_capacity(total_candidates);
-    for (idx, book_dir) in candidate_dirs.into_iter().enumerate() {
-        if let Ok(entry) = parse_calibre_book_folder_within(&book_dir, Some(&canonical_root)) {
-            books.push(entry);
+    if workers <= 1 || total_candidates < 8 {
+        for (idx, book_dir) in candidate_dirs.into_iter().enumerate() {
+            if let Ok(entry) = parse_calibre_book_folder_within(&book_dir, Some(&canonical_root)) {
+                books.push(entry);
+            }
+            on_progress(idx + 1, total_candidates);
         }
-        on_progress(idx + 1, total_candidates);
+    } else {
+        // Parse in bounded parallel chunks so RAM stays small and progress remains monotonic.
+        const CHUNK: usize = 64;
+        let mut processed = 0usize;
+        for chunk in candidate_dirs.chunks(CHUNK) {
+            let chunk_entries = parse_calibre_chunk_parallel(chunk, &canonical_root, workers);
+            books.extend(chunk_entries);
+            processed += chunk.len();
+            on_progress(processed, total_candidates);
+        }
     }
 
     books.sort_by(compare_calibre_books);
@@ -166,22 +186,78 @@ where
 
     let total_candidates = candidate_dirs.len();
     let chunk_cap = batch_size.max(1);
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 6)
+        .min(chunk_cap);
     let mut batch = Vec::with_capacity(chunk_cap);
     let mut parsed_total = 0usize;
 
-    for book_dir in candidate_dirs {
-        if let Ok(entry) = parse_calibre_book_folder_within(&book_dir, Some(&canonical_root)) {
-            batch.push(entry);
-            parsed_total += 1;
-            if batch.len() >= chunk_cap {
-                let outgoing = std::mem::replace(&mut batch, Vec::with_capacity(chunk_cap));
-                on_batch(outgoing, total_candidates, false);
+    if workers <= 1 || total_candidates < 8 {
+        for book_dir in candidate_dirs {
+            if let Ok(entry) = parse_calibre_book_folder_within(&book_dir, Some(&canonical_root)) {
+                batch.push(entry);
+                parsed_total += 1;
+                if batch.len() >= chunk_cap {
+                    let outgoing = std::mem::replace(&mut batch, Vec::with_capacity(chunk_cap));
+                    on_batch(outgoing, total_candidates, false);
+                }
+            }
+        }
+    } else {
+        for chunk in candidate_dirs.chunks(chunk_cap) {
+            let parsed = parse_calibre_chunk_parallel(chunk, &canonical_root, workers);
+            for entry in parsed {
+                batch.push(entry);
+                parsed_total += 1;
+                if batch.len() >= chunk_cap {
+                    let outgoing = std::mem::replace(&mut batch, Vec::with_capacity(chunk_cap));
+                    on_batch(outgoing, total_candidates, false);
+                }
             }
         }
     }
 
     on_batch(batch, total_candidates, true);
     Ok(parsed_total)
+}
+
+fn parse_calibre_chunk_parallel(
+    chunk: &[PathBuf],
+    canonical_root: &Path,
+    max_workers: usize,
+) -> Vec<CalibreBookEntry> {
+    let n = chunk.len();
+    let workers = max_workers.min(n).max(1);
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<CalibreBookEntry>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next_ref = &next_idx;
+            let slots_ref = &slots;
+            scope.spawn(move || {
+                loop {
+                    let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    if let Ok(entry) =
+                        parse_calibre_book_folder_within(&chunk[idx], Some(canonical_root))
+                    {
+                        *slots_ref[idx].lock().unwrap() = Some(entry);
+                    }
+                }
+            });
+        }
+    });
+
+    slots
+        .into_iter()
+        .filter_map(|m| m.into_inner().ok().flatten())
+        .collect()
 }
 
 /// Sort Calibre book entries naturally by author → series → numeric `series_index` → title.
@@ -191,10 +267,19 @@ pub fn sort_calibre_books(books: &mut [CalibreBookEntry]) {
 
 /// Case-insensitive multi-word AND search returning matching indices into `books`.
 pub fn search_calibre_book_indices(books: &[CalibreBookEntry], query: &str) -> Vec<usize> {
-    let tokens: Vec<String> = query
+    let tokens: Vec<(String, Option<String>)> = query
         .split_whitespace()
         .map(str::to_lowercase)
         .filter(|t| !t.is_empty())
+        .map(|tok| {
+            let compact = if tok.contains('-') {
+                let stripped: String = tok.chars().filter(|&c| c != '-').collect();
+                (!stripped.is_empty()).then_some(stripped)
+            } else {
+                None
+            };
+            (tok, compact)
+        })
         .collect();
     if tokens.is_empty() {
         return (0..books.len()).collect();
@@ -415,21 +500,19 @@ fn collect_candidate_book_dirs(
     if out.len() >= MAX_CALIBRE_BOOKS || visited_dirs.len() >= MAX_VISITED_DIRS {
         return;
     }
-    if is_calibre_book_folder_within(dir, Some(canonical_root)) {
-        out.push(dir.to_path_buf());
-        return;
-    }
-    if depth >= MAX_LIBRARY_SCAN_DEPTH {
-        return;
-    }
 
+    // Single `read_dir` pass per directory: detect whether this directory is a Calibre book
+    // folder (bounded `metadata.opf` + convertible book file) while simultaneously collecting
+    // subdirectories, avoiding redundant `read_dir` + `canonicalize` syscalls on regular files.
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+
+    let mut has_valid_opf = false;
+    let mut has_book_file = false;
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+
     for entry in entries.flatten() {
-        if out.len() >= MAX_CALIBRE_BOOKS || visited_dirs.len() >= MAX_VISITED_DIRS {
-            break;
-        }
         let path = entry.path();
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -437,16 +520,60 @@ fn collect_candidate_book_dirs(
         if is_hidden_name(fname) {
             continue;
         }
-        let Ok(canon) = path.canonicalize() else {
+        let Ok(ftype) = entry.file_type() else {
             continue;
         };
-        if !canon.is_dir() || !canon.starts_with(canonical_root) {
+        let is_symlink = ftype.is_symlink();
+
+        if fname.eq_ignore_ascii_case("metadata.opf") {
+            let confined = !is_symlink || path_within_root(&path, Some(canonical_root));
+            if confined
+                && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_OPF_BYTES)
+            {
+                has_valid_opf = true;
+            }
             continue;
         }
-        if !visited_dirs.insert(canon.clone()) {
+
+        if is_symlink {
+            let Ok(canon) = path.canonicalize() else {
+                continue;
+            };
+            if !canon.starts_with(canonical_root) {
+                continue;
+            }
+            if canon.is_dir() {
+                if depth < MAX_LIBRARY_SCAN_DEPTH {
+                    subdirs.push(canon);
+                }
+            } else if !has_book_file && classify_book_file(&path).is_some() {
+                has_book_file = true;
+            }
+        } else if ftype.is_dir() {
+            if depth < MAX_LIBRARY_SCAN_DEPTH {
+                subdirs.push(path);
+            }
+        } else if ftype.is_file() && !has_book_file && classify_book_file(&path).is_some() {
+            has_book_file = true;
+        }
+    }
+
+    if has_valid_opf && has_book_file {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if depth >= MAX_LIBRARY_SCAN_DEPTH {
+        return;
+    }
+
+    for sub in subdirs {
+        if out.len() >= MAX_CALIBRE_BOOKS || visited_dirs.len() >= MAX_VISITED_DIRS {
+            break;
+        }
+        if !visited_dirs.insert(sub.clone()) {
             continue;
         }
-        collect_candidate_book_dirs(&canon, canonical_root, depth + 1, visited_dirs, out);
+        collect_candidate_book_dirs(&sub, canonical_root, depth + 1, visited_dirs, out);
     }
 }
 
@@ -466,7 +593,10 @@ fn parse_calibre_book_folder_within(
     }
 
     let opf_path = dir.join("metadata.opf");
-    if !path_within_root(&opf_path, allowed_root) {
+    let opf_is_symlink = fs::symlink_metadata(&opf_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if opf_is_symlink && !path_within_root(&opf_path, allowed_root) {
         bail!(
             "Refusing metadata.opf escaping library root: {}",
             opf_path.display()
@@ -507,7 +637,8 @@ fn parse_calibre_book_folder_within(
         if is_hidden_name(fname) || fname.eq_ignore_ascii_case("metadata.opf") {
             continue;
         }
-        if !path_within_root(&path, allowed_root) {
+        let is_symlink = entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(true);
+        if is_symlink && !path_within_root(&path, allowed_root) {
             continue;
         }
 
@@ -1186,9 +1317,17 @@ fn decode_single_entity(entity: &str) -> Option<char> {
 // Natural sorting & multi-token search
 // ============================================================================
 
+fn author_display_cow(authors: &[String]) -> Cow<'_, str> {
+    match authors {
+        [] => Cow::Borrowed(""),
+        [single] => Cow::Borrowed(single.as_str()),
+        many => Cow::Owned(many.join("; ")),
+    }
+}
+
 fn compare_calibre_books(a: &CalibreBookEntry, b: &CalibreBookEntry) -> Ordering {
-    let a_author = a.author_display();
-    let b_author = b.author_display();
+    let a_author = author_display_cow(&a.authors);
+    let b_author = author_display_cow(&b.authors);
 
     a_author
         .is_empty()
@@ -1228,91 +1367,127 @@ fn compare_series_index(a: Option<&str>, b: Option<&str>) -> Ordering {
     }
 }
 
+/// Zero-allocation case-insensitive natural string comparator.
 fn natural_cmp_ci(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ai = 0usize;
+    let mut bi = 0usize;
 
     loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return a.cmp(b),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
-                let mut a_digits = String::new();
-                while let Some(&c) = ai.peek() {
-                    if c.is_ascii_digit() {
-                        a_digits.push(c);
-                        ai.next();
-                    } else {
-                        break;
-                    }
-                }
-                let mut b_digits = String::new();
-                while let Some(&c) = bi.peek() {
-                    if c.is_ascii_digit() {
-                        b_digits.push(c);
-                        bi.next();
-                    } else {
-                        break;
-                    }
-                }
-                let a_num = a_digits.trim_start_matches('0');
-                let b_num = b_digits.trim_start_matches('0');
-                let ord = a_num.len().cmp(&b_num.len()).then_with(|| a_num.cmp(b_num));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
+        match (ai < ab.len(), bi < bb.len()) {
+            (false, false) => return a.cmp(b),
+            (false, true) => return Ordering::Less,
+            (true, false) => return Ordering::Greater,
+            (true, true) => {}
+        }
+
+        if ab[ai].is_ascii_digit() && bb[bi].is_ascii_digit() {
+            let a_start = ai;
+            while ai < ab.len() && ab[ai].is_ascii_digit() {
+                ai += 1;
             }
-            (Some(ac), Some(bc)) => {
-                ai.next();
-                bi.next();
-                let ord = ac.to_lowercase().cmp(bc.to_lowercase());
-                if ord != Ordering::Equal {
-                    return ord;
-                }
+            let b_start = bi;
+            while bi < bb.len() && bb[bi].is_ascii_digit() {
+                bi += 1;
+            }
+            let a_digits = &ab[a_start..ai];
+            let b_digits = &bb[b_start..bi];
+            let a_num = a_digits
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&[][..], |p| &a_digits[p..]);
+            let b_num = b_digits
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&[][..], |p| &b_digits[p..]);
+            let ord = a_num.len().cmp(&b_num.len()).then_with(|| a_num.cmp(b_num));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else if ab[ai] < 0x80 && bb[bi] < 0x80 {
+            let ord = ab[ai]
+                .to_ascii_lowercase()
+                .cmp(&bb[bi].to_ascii_lowercase());
+            ai += 1;
+            bi += 1;
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ac = a[ai..].chars().next().unwrap();
+            let bc = b[bi..].chars().next().unwrap();
+            ai += ac.len_utf8();
+            bi += bc.len_utf8();
+            let ord = ac.to_lowercase().cmp(bc.to_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
             }
         }
     }
 }
 
-fn book_matches_tokens(book: &CalibreBookEntry, tokens: &[String]) -> bool {
-    let title = book.title.to_lowercase();
-    let authors: Vec<String> = book.authors.iter().map(|a| a.to_lowercase()).collect();
-    let series = book.series.as_deref().map(str::to_lowercase);
-    let tags: Vec<String> = book.tags.iter().map(|t| t.to_lowercase()).collect();
-    let publisher = book.publisher.as_deref().map(str::to_lowercase);
-    let isbn = book.isbn.as_deref().map(str::to_lowercase);
-    let asin = book.asin.as_deref().map(str::to_lowercase);
-    let format = book.primary_format.to_lowercase();
-
-    tokens.iter().all(|tok| {
-        if title.contains(tok) || format.contains(tok) {
-            return true;
+/// Zero-allocation case-insensitive substring check for ASCII text (with full Unicode fallback).
+#[inline]
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
         }
-        if authors.iter().any(|a| a.contains(tok)) {
-            return true;
-        }
-        if series.as_deref().is_some_and(|s| s.contains(tok)) {
-            return true;
-        }
-        if tags.iter().any(|t| t.contains(tok)) {
-            return true;
-        }
-        if publisher.as_deref().is_some_and(|p| p.contains(tok)) {
-            return true;
-        }
-        if asin.as_deref().is_some_and(|a| a.contains(tok)) {
-            return true;
-        }
-        if let Some(isbn_val) = isbn.as_deref() {
-            if isbn_val.contains(tok) {
+        let first = nb[0];
+        let last = hb.len() - nb.len();
+        for i in 0..=last {
+            if hb[i].to_ascii_lowercase() == first
+                && hb[i + 1..i + nb.len()]
+                    .iter()
+                    .zip(&nb[1..])
+                    .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+            {
                 return true;
             }
-            if tok.contains('-') {
-                let compact: String = tok.chars().filter(|&c| c != '-').collect();
-                if !compact.is_empty() && isbn_val.contains(&compact) {
-                    return true;
-                }
+        }
+        return false;
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+fn book_matches_tokens(book: &CalibreBookEntry, tokens: &[(String, Option<String>)]) -> bool {
+    tokens.iter().all(|(tok, compact_isbn)| {
+        if contains_ci(&book.title, tok) || contains_ci(&book.primary_format, tok) {
+            return true;
+        }
+        if book.authors.iter().any(|a| contains_ci(a, tok)) {
+            return true;
+        }
+        if book.series.as_deref().is_some_and(|s| contains_ci(s, tok)) {
+            return true;
+        }
+        if book.tags.iter().any(|t| contains_ci(t, tok)) {
+            return true;
+        }
+        if book
+            .publisher
+            .as_deref()
+            .is_some_and(|p| contains_ci(p, tok))
+        {
+            return true;
+        }
+        if book.asin.as_deref().is_some_and(|a| contains_ci(a, tok)) {
+            return true;
+        }
+        if let Some(isbn_val) = book.isbn.as_deref() {
+            if contains_ci(isbn_val, tok) {
+                return true;
+            }
+            if let Some(compact) = compact_isbn.as_deref()
+                && contains_ci(isbn_val, compact)
+            {
+                return true;
             }
         }
         false
@@ -1889,5 +2064,65 @@ mod tests {
         sort_calibre_books(&mut collected);
         assert_eq!(search_calibre_book_indices(&collected, "author 3"), vec![2]);
         assert_eq!(search_calibre_book_indices(&collected, "").len(), 5);
+    }
+
+    #[test]
+    fn parallel_scan_ordering_and_zero_alloc_search_parity() {
+        let tmp = TestDir::new("parallel-calibre");
+        let lib = tmp.path().join("ParallelLib");
+        for i in 1..=16 {
+            let author = if i == 16 {
+                "René Descartes"
+            } else {
+                "Ursula K. Le Guin"
+            };
+            let title = if i == 16 {
+                "Méditations 16"
+            } else {
+                &format!("Earthsea {i}")
+            };
+            let dir = lib
+                .join(format!("Author {i}"))
+                .join(format!("Book {i} ({i})"));
+            let opf = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    <dc:creator>{author}</dc:creator>
+    <dc:identifier opf:scheme="ISBN" xmlns:opf="http://www.idpf.org/2007/opf">978-0-547-72202-3</dc:identifier>
+  </metadata>
+</package>"#
+            );
+            write_file(&dir.join("metadata.opf"), opf.as_bytes());
+            write_file(&dir.join(format!("book-{i}.epub")), b"epub");
+        }
+
+        let full = scan_calibre_library(&lib, |_, _| {}).expect("parallel full scan");
+        let mut batched = Vec::new();
+        scan_calibre_library_batched(&lib, 5, |batch, _, _| batched.extend(batch))
+            .expect("parallel batched scan");
+        sort_calibre_books(&mut batched);
+
+        assert_eq!(full.len(), 16);
+        let full_titles: Vec<&str> = full.iter().map(|b| b.title.as_str()).collect();
+        let batched_titles: Vec<&str> = batched.iter().map(|b| b.title.as_str()).collect();
+        assert_eq!(full_titles, batched_titles);
+        // Natural numeric order: Earthsea 2 comes before Earthsea 10
+        let pos2 = full_titles.iter().position(|&t| t == "Earthsea 2").unwrap();
+        let pos10 = full_titles
+            .iter()
+            .position(|&t| t == "Earthsea 10")
+            .unwrap();
+        assert!(pos2 < pos10);
+
+        // Unicode case-insensitive search + hyphenated ISBN search
+        let rene = search_calibre_book_indices(&full, "rené MÉDITATIONS");
+        assert_eq!(rene.len(), 1);
+        assert_eq!(full[rene[0]].title, "Méditations 16");
+        assert_eq!(
+            search_calibre_book_indices(&full, "978-0-547-72202-3").len(),
+            16
+        );
     }
 }

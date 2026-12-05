@@ -1,18 +1,18 @@
 use crate::engine::{
     archives::{
-        ComicArchiveKind, detect_comic_archive_kind, extract_cbr_or_cb7_to_dir_with_progress,
-        list_cbt_image_entries, read_cbt_entry,
+        CbtArchiveIndex, ComicArchiveKind, detect_comic_archive_kind,
+        extract_cbr_or_cb7_to_dir_with_progress,
     },
     doc_formats::{
         NormalizedBook, NormalizedChapter, NormalizedFootnote, NormalizedImage, detect_doc_format,
         parse_doc_file, write_normalized_book_as_epub, xml_escape,
     },
-    images::{cbz_image_entries, image_paths, is_comic_source, read_cbz_entry},
+    images::{cbz_image_entries, image_paths, is_comic_source},
 };
 use anyhow::{Context, Result, bail};
 use std::{
     fs::{self, File},
-    io::Write as _,
+    io::{self, BufWriter, Write as _},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -52,7 +52,7 @@ where
 
     let file = File::create(output_cbz)
         .with_context(|| format!("Couldn't create merged CBZ {}", output_cbz.display()))?;
-    let mut zip = zip::ZipWriter::new(file);
+    let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
     let stored =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let deflated = zip::write::SimpleFileOptions::default()
@@ -106,18 +106,21 @@ where
         match kind {
             Some(ComicArchiveKind::Cbz) => {
                 let entries = cbz_image_entries(src)?;
+                let mut src_zip = zip::ZipArchive::new(File::open(src)?)?;
                 for (p_idx, name) in entries.iter().enumerate() {
-                    let bytes = read_cbz_entry(src, name)?;
+                    let mut entry = src_zip.by_name(name)?;
                     let ext = page_ext(name);
                     zip.start_file(format!("{ch_dir}/{:04}.{ext}", p_idx + 1), stored)?;
-                    zip.write_all(&bytes)?;
+                    io::copy(&mut entry, &mut zip)?;
                     total_pages += 1;
                 }
             }
             Some(ComicArchiveKind::Cbt) => {
-                let entries = list_cbt_image_entries(src)?;
+                let index = CbtArchiveIndex::open(src)?;
+                let entries = index.image_entries()?;
+                let mut src_file = File::open(src)?;
                 for (p_idx, name) in entries.iter().enumerate() {
-                    let bytes = read_cbt_entry(src, name)?;
+                    let bytes = index.read_entry_with_file(&mut src_file, name)?;
                     let ext = page_ext(name);
                     zip.start_file(format!("{ch_dir}/{:04}.{ext}", p_idx + 1), stored)?;
                     zip.write_all(&bytes)?;
@@ -130,28 +133,28 @@ where
                 extract_cbr_or_cb7_to_dir_with_progress(src, &tmp, |_, _| {})?;
                 let paths = image_paths(&tmp)?;
                 for (p_idx, p) in paths.iter().enumerate() {
-                    let bytes = fs::read(p)?;
                     let ext = p
                         .extension()
                         .and_then(|e| e.to_str())
                         .map(str::to_ascii_lowercase)
                         .unwrap_or_else(|| "jpg".into());
                     zip.start_file(format!("{ch_dir}/{:04}.{ext}", p_idx + 1), stored)?;
-                    zip.write_all(&bytes)?;
+                    let mut src_file = File::open(p)?;
+                    io::copy(&mut src_file, &mut zip)?;
                     total_pages += 1;
                 }
             }
             None => {
                 let paths = image_paths(src)?;
                 for (p_idx, p) in paths.iter().enumerate() {
-                    let bytes = fs::read(p)?;
                     let ext = p
                         .extension()
                         .and_then(|e| e.to_str())
                         .map(str::to_ascii_lowercase)
                         .unwrap_or_else(|| "jpg".into());
                     zip.start_file(format!("{ch_dir}/{:04}.{ext}", p_idx + 1), stored)?;
-                    zip.write_all(&bytes)?;
+                    let mut src_file = File::open(p)?;
+                    io::copy(&mut src_file, &mut zip)?;
                     total_pages += 1;
                 }
             }

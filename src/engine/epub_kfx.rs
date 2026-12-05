@@ -9,7 +9,9 @@ use crate::engine::{
         parse_opf_rich_metadata, parse_page_list, parse_rich_css_declarations, parse_ruby_dom,
     },
     fixed_epub::{compile_fixed_layout_epub_to_kfx, is_fixed_layout_epub_opf},
-    images::{MediaBlob, MediaSpool, encode_opaque_jpeg_rgb, flatten_to_rgb, is_baseline_jpeg},
+    images::{
+        MediaBlob, MediaSpool, encode_opaque_jpeg_rgb, into_flatten_to_rgb, is_baseline_jpeg,
+    },
     ion::{IonValue, SID_NAME, SID_VERSION, SymbolTable},
     kfx::{
         EntityPayload, KfxContainer, KfxEntity, ValidationSummary, fragment_order,
@@ -1450,6 +1452,9 @@ where
         cover_raw_bytes.as_deref(),
         &builder.chapter_plain_texts,
     );
+    // Free chapter plain texts before building the KFX Ion AST to keep peak RAM tight.
+    builder.chapter_plain_texts.clear();
+    builder.chapter_plain_texts.shrink_to_fit();
 
     let section_count = builder.sections.len();
     progress(
@@ -1473,7 +1478,7 @@ where
         &landmarks,
         &nav_loi,
         &nav_lot,
-        &embedded_fonts,
+        embedded_fonts,
         &spine_files,
         &rich_meta,
         cover_res_name.as_deref(),
@@ -1578,28 +1583,29 @@ impl<'a> EpubBuilder<'a> {
             .ok()?;
         let src_format = reader.format();
         let mut decoder = reader.into_decoder().ok()?;
+        let (orig_w, orig_h) = decoder.dimensions();
         let orig_color = decoder.color_type();
         let orientation = decoder
             .orientation()
             .unwrap_or(image::metadata::Orientation::NoTransforms);
-        let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
-        if orientation != image::metadata::Orientation::NoTransforms {
-            decoded.apply_orientation(orientation);
-        }
-        let (w, h) = (decoded.width(), decoded.height());
         // Amazon official KFX reflowable books normalize all images (PNG/GIF/WebP/alpha/CMYK/progressive/rotated)
-        // to opaque baseline JPEG ($285).
+        // to opaque baseline JPEG ($285). Check passthrough BEFORE decoding pixels!
         let can_passthrough = src_format == Some(image::ImageFormat::Jpeg)
             && matches!(orig_color, image::ColorType::Rgb8 | image::ColorType::L8)
             && orientation == image::metadata::Orientation::NoTransforms
             && is_baseline_jpeg(&raw);
-        let bytes = if can_passthrough {
-            drop(decoded);
-            raw
+        let (w, h, bytes) = if can_passthrough {
+            drop(decoder);
+            (orig_w, orig_h, raw)
         } else {
-            let rgb = flatten_to_rgb(&decoded);
-            drop(decoded);
-            encode_opaque_jpeg_rgb(&rgb, 90).ok()?
+            let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+            if orientation != image::metadata::Orientation::NoTransforms {
+                decoded.apply_orientation(orientation);
+            }
+            let (w, h) = (decoded.width(), decoded.height());
+            let rgb = into_flatten_to_rgb(decoded);
+            let encoded = encode_opaque_jpeg_rgb(&rgb, 90).ok()?;
+            (w, h, encoded)
         };
         let blob = self.spool.store(bytes).ok()?;
         let format_sid = 285u32;
@@ -3248,18 +3254,22 @@ fn parse_ncx_point(node: roxmltree::Node<'_, '_>, ncx_path: &str) -> Option<TocE
 }
 
 fn read_zip_entry(archive: &mut zip::ZipArchive<File>, path: &str) -> Option<Vec<u8>> {
-    let decoded = percent_decode(path);
-    let mut buf = Vec::new();
-    if let Ok(mut f) = archive.by_name(path)
-        && f.read_to_end(&mut buf).is_ok()
-    {
-        return Some(buf);
+    if let Ok(mut f) = archive.by_name(path) {
+        let mut buf = Vec::with_capacity(f.size().min(64 * 1024 * 1024) as usize);
+        if f.read_to_end(&mut buf).is_ok() {
+            return Some(buf);
+        }
     }
-    buf.clear();
-    if let Ok(mut f) = archive.by_name(&decoded)
-        && f.read_to_end(&mut buf).is_ok()
-    {
-        return Some(buf);
+    if path.contains('%') {
+        let decoded = percent_decode(path);
+        if decoded != path
+            && let Ok(mut f) = archive.by_name(&decoded)
+        {
+            let mut buf = Vec::with_capacity(f.size().min(64 * 1024 * 1024) as usize);
+            if f.read_to_end(&mut buf).is_ok() {
+                return Some(buf);
+            }
+        }
     }
     None
 }
@@ -3276,7 +3286,7 @@ fn build_reflowable_container(
     landmarks: &[LandmarkEntry],
     nav_loi: &[NavLinkEntry],
     nav_lot: &[NavLinkEntry],
-    embedded_fonts: &[EmbeddedFont],
+    embedded_fonts: Vec<EmbeddedFont>,
     spine_files: &[String],
     rich_meta: &RichEpubMetadata,
     cover_res_name: Option<&str>,
@@ -3406,25 +3416,25 @@ fn build_reflowable_container(
         None
     };
 
-    // Embedded Publisher Fonts ($262 root-fid + $418 bcRawFont)
+    // Embedded Publisher Fonts ($262 root-fid + $418 bcRawFont) — moved without cloning font bytes
     for font in embedded_fonts {
         let font_raw_sid = symtab.intern(&font.kfx_location);
         entities.push(KfxEntity {
             ftype: 262,
             fid: None,
             payload: EntityPayload::Ion(IonValue::Struct(vec![
-                (11, IonValue::String(font.family.clone())),
+                (11, IonValue::String(font.family)),
                 (12, IonValue::Symbol(if font.italic { 382 } else { 350 })),
                 (13, IonValue::Symbol(if font.bold { 362 } else { 350 })),
                 (160, IonValue::Bool(true)),
                 (161, IonValue::Symbol(font.format_sid)),
-                (165, IonValue::String(font.kfx_location.clone())),
+                (165, IonValue::String(font.kfx_location)),
             ])),
         });
         entities.push(KfxEntity {
             ftype: SID_RAW_FONT,
             fid: Some(font_raw_sid),
-            payload: EntityPayload::Raw(font.bytes.clone()),
+            payload: EntityPayload::Raw(font.bytes),
         });
     }
 
@@ -3459,8 +3469,10 @@ fn build_reflowable_container(
     }
 
     // Build sections ($260), storylines ($259), aux data ($597), position map ($264), offsets ($265), locations ($550)
+    let first_section_template_eid = builder.sections.first().map(|s| s.template_eid);
+    let mut has_tables = false;
     let mut section_sids: Vec<u32> = Vec::with_capacity(builder.sections.len());
-    let mut pos_map_entries: Vec<IonValue> = Vec::new();
+    let mut pos_map_entries: Vec<IonValue> = Vec::with_capacity(builder.sections.len());
     let mut pid_offsets: Vec<IonValue> = Vec::new();
     let mut location_entries: Vec<IonValue> = Vec::new();
     let mut semantic_groups: Vec<IonValue> = Vec::new();
@@ -3469,7 +3481,7 @@ fn build_reflowable_container(
     let mut next_loc_pid: i64 = 0;
     let mut last_content_eid: Option<i64> = None;
 
-    for section in &builder.sections {
+    for section in builder.sections {
         let sec_sid = symtab.intern(&section.sec_name);
         let story_sid = symtab.intern(&section.story_name);
         let ad_sid = symtab.intern(&format!("{}-ad", section.sec_name));
@@ -3566,13 +3578,14 @@ fn build_reflowable_container(
             cur_pid += 1;
         }
 
-        // Build storyline content_list ($146)
+        // Build storyline content_list ($146) by moving text strings without cloning
         let mut story_nodes = Vec::with_capacity(section.items.len());
-        for item in &section.items {
+        for item in section.items {
             match item {
                 StoryItem::Text(tb) => {
                     let style_sid = intern_style(&mut symtab, &tb.style);
-                    let content_ref = intern_content(&mut symtab, tb.text.clone());
+                    let char_count = tb.text.chars().count().max(1) as i64;
+                    let content_ref = intern_content(&mut symtab, tb.text);
                     let events = build_style_events(
                         &tb.spans,
                         &mut symtab,
@@ -3616,7 +3629,6 @@ fn build_reflowable_container(
 
                     last_content_eid = Some(tb.eid);
                     sec_eids.push(tb.eid);
-                    let char_count = tb.text.chars().count().max(1) as i64;
                     pid_offsets.push(IonValue::Struct(vec![
                         (184, IonValue::Int(cur_pid as i128)),
                         (185, IonValue::Int(tb.eid as i128)),
@@ -3638,15 +3650,15 @@ fn build_reflowable_container(
                     style,
                     pan_zoom,
                 } => {
-                    let Some(&res_sid) = res_sid_map.get(res_name) else {
+                    let Some(&res_sid) = res_sid_map.get(&res_name) else {
                         continue;
                     };
-                    let style_sid = intern_style(&mut symtab, style);
-                    let mut fields = vec![(155, IonValue::Int(*eid as i128))];
+                    let style_sid = intern_style(&mut symtab, &style);
+                    let mut fields = vec![(155, IonValue::Int(eid as i128))];
                     if !alt.is_empty() {
-                        fields.push((584, IonValue::String(alt.clone())));
+                        fields.push((584, IonValue::String(alt)));
                     }
-                    if *pan_zoom {
+                    if pan_zoom {
                         fields.push((684, IonValue::Symbol(441))); // pan_zoom_viewer: enabled
                     }
                     fields.push((157, IonValue::Symbol(style_sid)));
@@ -3654,15 +3666,15 @@ fn build_reflowable_container(
                     fields.push((175, IonValue::Symbol(res_sid)));
                     story_nodes.push(IonValue::Struct(fields));
 
-                    last_content_eid = Some(*eid);
-                    sec_eids.push(*eid);
+                    last_content_eid = Some(eid);
+                    sec_eids.push(eid);
                     pid_offsets.push(IonValue::Struct(vec![
                         (184, IonValue::Int(cur_pid as i128)),
-                        (185, IonValue::Int(*eid as i128)),
+                        (185, IonValue::Int(eid as i128)),
                     ]));
                     if cur_pid >= next_loc_pid {
                         location_entries.push(IonValue::Struct(vec![
-                            (155, IonValue::Int(*eid as i128)),
+                            (155, IonValue::Int(eid as i128)),
                             (143, IonValue::Int(0)),
                         ]));
                         next_loc_pid = cur_pid + 128;
@@ -3677,13 +3689,13 @@ fn build_reflowable_container(
                     let Some(pb_sid) = path_bundle_sid else {
                         continue;
                     };
-                    let style_sid = intern_style(&mut symtab, style);
-                    story_nodes.push(kvg_drawing_to_ion(*eid, drawing, pb_sid, Some(style_sid)));
-                    last_content_eid = Some(*eid);
-                    sec_eids.push(*eid);
+                    let style_sid = intern_style(&mut symtab, &style);
+                    story_nodes.push(kvg_drawing_to_ion(eid, &drawing, pb_sid, Some(style_sid)));
+                    last_content_eid = Some(eid);
+                    sec_eids.push(eid);
                     pid_offsets.push(IonValue::Struct(vec![
                         (184, IonValue::Int(cur_pid as i128)),
-                        (185, IonValue::Int(*eid as i128)),
+                        (185, IonValue::Int(eid as i128)),
                     ]));
                     cur_pid += 1;
                 }
@@ -3697,7 +3709,7 @@ fn build_reflowable_container(
                     let Some(pb_sid) = path_bundle_sid else {
                         continue;
                     };
-                    let outer_style_sid = intern_style(&mut symtab, style);
+                    let outer_style_sid = intern_style(&mut symtab, &style);
                     let kvg_style_sid = intern_style(
                         &mut symtab,
                         &StyleKey {
@@ -3709,18 +3721,18 @@ fn build_reflowable_container(
                     let alt_ref = intern_content(&mut symtab, block.readable_alt.clone());
                     let mathml_ref = intern_content(&mut symtab, block.raw_mathml.clone());
                     story_nodes.push(mathml_to_ion(
-                        *eid,
-                        *seg_eid,
-                        *kvg_eid,
-                        block,
+                        eid,
+                        seg_eid,
+                        kvg_eid,
+                        &block,
                         pb_sid,
                         alt_ref,
                         mathml_ref,
                         outer_style_sid,
                         kvg_style_sid,
                     ));
-                    last_content_eid = Some(*eid);
-                    for meid in [*eid, *seg_eid, *kvg_eid] {
+                    last_content_eid = Some(eid);
+                    for meid in [eid, seg_eid, kvg_eid] {
                         sec_eids.push(meid);
                         pid_offsets.push(IonValue::Struct(vec![
                             (184, IonValue::Int(cur_pid as i128)),
@@ -3730,16 +3742,16 @@ fn build_reflowable_container(
                     }
                 }
                 StoryItem::Hr { eid, style } => {
-                    let style_sid = intern_style(&mut symtab, style);
+                    let style_sid = intern_style(&mut symtab, &style);
                     story_nodes.push(IonValue::Struct(vec![
-                        (155, IonValue::Int(*eid as i128)),
+                        (155, IonValue::Int(eid as i128)),
                         (157, IonValue::Symbol(style_sid)),
                         (159, IonValue::Symbol(596)),
                     ]));
-                    sec_eids.push(*eid);
+                    sec_eids.push(eid);
                     pid_offsets.push(IonValue::Struct(vec![
                         (184, IonValue::Int(cur_pid as i128)),
-                        (185, IonValue::Int(*eid as i128)),
+                        (185, IonValue::Int(eid as i128)),
                     ]));
                     cur_pid += 1;
                 }
@@ -3752,11 +3764,11 @@ fn build_reflowable_container(
                     items,
                 } => {
                     let list_node = serialize_list_item(
-                        *eid,
-                        *ordered,
-                        *depth,
-                        *list_style_kind,
-                        style,
+                        eid,
+                        ordered,
+                        depth,
+                        list_style_kind,
+                        &style,
                         items,
                         &res_sid_map,
                         &mut symtab,
@@ -3772,7 +3784,7 @@ fn build_reflowable_container(
                         &mut cur_pid,
                     );
                     story_nodes.push(list_node);
-                    last_content_eid = Some(*eid);
+                    last_content_eid = Some(eid);
                 }
                 StoryItem::Table {
                     eid,
@@ -3785,10 +3797,12 @@ fn build_reflowable_container(
                     body_rows,
                     style,
                 } => {
+                    has_tables = true;
                     // Emit table caption ($615: $453 caption) immediately above table if present
                     if let Some(cap) = caption {
                         let cap_style_sid = intern_style(&mut symtab, &cap.style);
-                        let cap_ref = intern_content(&mut symtab, cap.text.clone());
+                        let char_count = cap.text.chars().count().max(1) as i64;
+                        let cap_ref = intern_content(&mut symtab, cap.text);
                         let cap_events = build_style_events(
                             &cap.spans,
                             &mut symtab,
@@ -3812,7 +3826,6 @@ fn build_reflowable_container(
                         story_nodes.push(IonValue::Struct(cfields));
 
                         sec_eids.push(cap.eid);
-                        let char_count = cap.text.chars().count().max(1) as i64;
                         pid_offsets.push(IonValue::Struct(vec![
                             (184, IonValue::Int(cur_pid as i128)),
                             (185, IonValue::Int(cap.eid as i128)),
@@ -3820,20 +3833,18 @@ fn build_reflowable_container(
                         cur_pid += char_count;
                     }
 
-                    let table_style_sid = intern_style(&mut symtab, style);
+                    let table_style_sid = intern_style(&mut symtab, &style);
 
-                    sec_eids.push(*eid);
+                    sec_eids.push(eid);
                     pid_offsets.push(IonValue::Struct(vec![
                         (184, IonValue::Int(cur_pid as i128)),
-                        (185, IonValue::Int(*eid as i128)),
+                        (185, IonValue::Int(eid as i128)),
                     ]));
                     cur_pid += 1;
 
                     let mut table_parts = Vec::new();
-                    let groups: [(Option<i64>, u32, &[TableRowData]); 2] = [
-                        (*header_eid, 151, header_rows.as_slice()),
-                        (*body_eid, 454, body_rows.as_slice()),
-                    ];
+                    let groups: [(Option<i64>, u32, Vec<TableRowData>); 2] =
+                        [(header_eid, 151, header_rows), (body_eid, 454, body_rows)];
                     for (group_eid_opt, group_type, rows) in groups {
                         let Some(group_eid) = group_eid_opt else {
                             continue;
@@ -3855,7 +3866,7 @@ fn build_reflowable_container(
                             cur_pid += 1;
 
                             let mut cell_nodes = Vec::with_capacity(row.cells.len());
-                            for cell in &row.cells {
+                            for cell in row.cells {
                                 let cell_box_sid = intern_style(&mut symtab, &cell.cell_style);
                                 sec_eids.push(cell.cell_eid);
                                 pid_offsets.push(IonValue::Struct(vec![
@@ -3868,8 +3879,8 @@ fn build_reflowable_container(
                                 if !cell.block.text.is_empty() {
                                     let txt_style_sid =
                                         intern_style(&mut symtab, &cell.block.style);
-                                    let content_ref =
-                                        intern_content(&mut symtab, cell.block.text.clone());
+                                    let char_count = cell.block.text.chars().count().max(1) as i64;
+                                    let content_ref = intern_content(&mut symtab, cell.block.text);
                                     let events = build_style_events(
                                         &cell.block.spans,
                                         &mut symtab,
@@ -3892,7 +3903,6 @@ fn build_reflowable_container(
                                     inner_nodes.push(IonValue::Struct(tfields));
 
                                     sec_eids.push(cell.block.eid);
-                                    let char_count = cell.block.text.chars().count().max(1) as i64;
                                     pid_offsets.push(IonValue::Struct(vec![
                                         (184, IonValue::Int(cur_pid as i128)),
                                         (185, IonValue::Int(cell.block.eid as i128)),
@@ -3924,13 +3934,13 @@ fn build_reflowable_container(
                     }
 
                     let mut tbl_fields = vec![
-                        (155, IonValue::Int(*eid as i128)),
+                        (155, IonValue::Int(eid as i128)),
                         (
                             629,
                             IonValue::List(vec![IonValue::Symbol(581), IonValue::Symbol(326)]),
                         ),
                         (630, IonValue::Symbol(632)),
-                        (150, IonValue::Bool(*border_collapse)),
+                        (150, IonValue::Bool(border_collapse)),
                         (
                             456,
                             IonValue::Struct(vec![
@@ -3954,7 +3964,7 @@ fn build_reflowable_container(
                         tbl_fields.push((684, IonValue::Symbol(441)));
                     }
                     story_nodes.push(IonValue::Struct(tbl_fields));
-                    last_content_eid = Some(*eid);
+                    last_content_eid = Some(eid);
                 }
             }
         }
@@ -4001,10 +4011,10 @@ fn build_reflowable_container(
     ]));
 
     if location_entries.is_empty()
-        && let Some(first_sec) = builder.sections.first()
+        && let Some(first_tpl_eid) = first_section_template_eid
     {
         location_entries.push(IonValue::Struct(vec![
-            (155, IonValue::Int(first_sec.template_eid as i128)),
+            (155, IonValue::Int(first_tpl_eid as i128)),
             (143, IonValue::Int(0)),
         ]));
     }
@@ -4258,10 +4268,6 @@ fn build_reflowable_container(
     ])]);
 
     // $585 content_features
-    let has_tables = builder
-        .sections
-        .iter()
-        .any(|s| s.items.iter().any(|i| matches!(i, StoryItem::Table { .. })));
     let feature_entry = |ns: &str, name: &str, major: i128| {
         IonValue::Struct(vec![
             (586, IonValue::String(ns.into())),
@@ -4543,7 +4549,7 @@ fn serialize_list_item<FS, FA, FC, FE>(
     depth: usize,
     list_style_kind: Option<ListStyleKind>,
     style: &StyleKey,
-    items: &[ListItemData],
+    items: Vec<ListItemData>,
     res_sid_map: &HashMap<String, u32>,
     symtab: &mut SymbolTable,
     intern_style: &mut FS,
@@ -4583,11 +4589,13 @@ where
     *cur_pid += 1;
 
     let mut li_nodes = Vec::with_capacity(items.len());
-    for li in items {
-        if li.children.len() == 1
-            && let StoryItem::Text(tb) = &li.children[0]
-        {
-            let content_ref = intern_content(symtab, tb.text.clone());
+    for mut li in items {
+        if li.children.len() == 1 && matches!(li.children[0], StoryItem::Text(_)) {
+            let StoryItem::Text(tb) = li.children.pop().unwrap() else {
+                unreachable!()
+            };
+            let char_count = tb.text.chars().count().max(1) as i64;
+            let content_ref = intern_content(symtab, tb.text);
             let events = build_style_events(
                 &tb.spans,
                 symtab,
@@ -4609,7 +4617,6 @@ where
             li_nodes.push(IonValue::Struct(fields));
 
             sec_eids.push(li.eid);
-            let char_count = tb.text.chars().count().max(1) as i64;
             pid_offsets.push(IonValue::Struct(vec![
                 (184, IonValue::Int(*cur_pid as i128)),
                 (185, IonValue::Int(li.eid as i128)),
@@ -4626,11 +4633,12 @@ where
         ]));
         *cur_pid += 1;
 
-        let mut child_nodes = Vec::new();
-        for ch in &li.children {
+        let mut child_nodes = Vec::with_capacity(li.children.len());
+        for ch in li.children {
             match ch {
                 StoryItem::Text(tb) => {
-                    let content_ref = intern_content(symtab, tb.text.clone());
+                    let char_count = tb.text.chars().count().max(1) as i64;
+                    let content_ref = intern_content(symtab, tb.text);
                     let events = build_style_events(
                         &tb.spans,
                         symtab,
@@ -4652,7 +4660,6 @@ where
                     child_nodes.push(IonValue::Struct(fields));
 
                     sec_eids.push(tb.eid);
-                    let char_count = tb.text.chars().count().max(1) as i64;
                     pid_offsets.push(IonValue::Struct(vec![
                         (184, IonValue::Int(*cur_pid as i128)),
                         (185, IonValue::Int(tb.eid as i128)),
@@ -4668,11 +4675,11 @@ where
                     items: nl_items,
                 } => {
                     let nested = serialize_list_item(
-                        *nl_eid,
-                        *nl_ord,
-                        *nl_depth,
-                        *nl_kind,
-                        nl_style,
+                        nl_eid,
+                        nl_ord,
+                        nl_depth,
+                        nl_kind,
+                        &nl_style,
                         nl_items,
                         res_sid_map,
                         symtab,
@@ -4696,13 +4703,13 @@ where
                     style: img_style,
                     pan_zoom,
                 } => {
-                    if let Some(&res_sid) = res_sid_map.get(res_name) {
-                        let sid = intern_style(symtab, img_style);
-                        let mut fields = vec![(155, IonValue::Int(*img_eid as i128))];
+                    if let Some(&res_sid) = res_sid_map.get(&res_name) {
+                        let sid = intern_style(symtab, &img_style);
+                        let mut fields = vec![(155, IonValue::Int(img_eid as i128))];
                         if !alt.is_empty() {
-                            fields.push((584, IonValue::String(alt.clone())));
+                            fields.push((584, IonValue::String(alt)));
                         }
-                        if *pan_zoom {
+                        if pan_zoom {
                             fields.push((684, IonValue::Symbol(441)));
                         }
                         fields.push((157, IonValue::Symbol(sid)));
@@ -4710,10 +4717,10 @@ where
                         fields.push((175, IonValue::Symbol(res_sid)));
                         child_nodes.push(IonValue::Struct(fields));
 
-                        sec_eids.push(*img_eid);
+                        sec_eids.push(img_eid);
                         pid_offsets.push(IonValue::Struct(vec![
                             (184, IonValue::Int(*cur_pid as i128)),
-                            (185, IonValue::Int(*img_eid as i128)),
+                            (185, IonValue::Int(img_eid as i128)),
                         ]));
                         *cur_pid += 1;
                     }
@@ -4854,18 +4861,27 @@ fn resolve_target_eid(targets: &HashMap<(String, Option<String>), i64>, href: &s
         Some((p, _)) => (p, None),
         None => (href, None),
     };
-    let decoded_doc = percent_decode(doc_path);
-    if let Some(f) = frag
-        && let Some(&eid) = targets
-            .get(&(doc_path.to_owned(), Some(f.to_owned())))
-            .or_else(|| targets.get(&(decoded_doc.clone(), Some(f.to_owned()))))
-    {
+    let doc_owned = doc_path.to_owned();
+    if let Some(f) = frag {
+        let f_owned = f.to_owned();
+        if let Some(&eid) = targets.get(&(doc_owned.clone(), Some(f_owned.clone()))) {
+            return Some(eid);
+        }
+        if doc_path.contains('%') {
+            let decoded_doc = percent_decode(doc_path);
+            if let Some(&eid) = targets.get(&(decoded_doc, Some(f_owned))) {
+                return Some(eid);
+            }
+        }
+    }
+    if let Some(&eid) = targets.get(&(doc_owned, None)) {
         return Some(eid);
     }
-    targets
-        .get(&(doc_path.to_owned(), None))
-        .or_else(|| targets.get(&(decoded_doc, None)))
-        .copied()
+    if doc_path.contains('%') {
+        let decoded_doc = percent_decode(doc_path);
+        return targets.get(&(decoded_doc, None)).copied();
+    }
+    None
 }
 
 fn build_toc_units(

@@ -1,10 +1,10 @@
 use crate::engine::{
     doc_formats::{
-        NormalizedBook, NormalizedChapter, NormalizedImage, write_normalized_book_as_epub,
+        NormalizedBook, NormalizedChapter, NormalizedImage, write_normalized_book_as_staged_epub,
         xml_escape,
     },
     epub_kfx::{EpubCompileOverrides, compile_epub_to_kfx_with_overrides},
-    images::encode_opaque_jpeg_rgb,
+    images::{MediaBlob, encode_opaque_jpeg_rgb},
     ion::{IonValue, SID_VERSION, SymbolTable},
     kfx::{
         EntityPayload, KfxContainer, KfxEntity, ValidationSummary, fragment_order,
@@ -51,31 +51,103 @@ pub struct PdfMetadata {
     pub outlines: Vec<PdfOutlineItem>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn inspect_pdf(path: &Path, fallback_title: &str) -> Result<PdfMetadata> {
     let data = fs::read(path).with_context(|| format!("Couldn't read PDF {}", path.display()))?;
     parse_pdf_bytes(&data, fallback_title)
 }
 
+/// Single-read PDF inspection returning both structural metadata and the optional embedded cover JPEG.
+pub fn inspect_pdf_with_cover(
+    path: &Path,
+    fallback_title: &str,
+) -> Result<(PdfMetadata, Option<Vec<u8>>)> {
+    let data = fs::read(path).with_context(|| format!("Couldn't read PDF {}", path.display()))?;
+    let meta = parse_pdf_bytes(&data, fallback_title)?;
+    let cover = extract_first_embedded_jpeg(&data);
+    Ok((meta, cover))
+}
+
+#[inline]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut i = 0usize;
+    let last = haystack.len() - needle.len();
+    while i <= last {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut i = haystack.len() - needle.len();
+    loop {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+    }
+}
+
+fn has_encrypt_marker(data: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = find_subslice(&data[pos..], b"/Encrypt") {
+        let after = pos + rel + 8;
+        if let Some(&next) = data.get(after)
+            && (next == b' '
+                || next == b'\n'
+                || next == b'\r'
+                || (next == b'<' && data.get(after + 1) == Some(&b'<')))
+        {
+            return true;
+        }
+        pos = after;
+    }
+    false
+}
+
+fn find_ref_after_bytes(data: &[u8], key: &[u8]) -> Option<u32> {
+    let pos = rfind_subslice(data, key)?;
+    let after_start = pos + key.len();
+    let after_end = (after_start + 64).min(data.len());
+    let snippet = String::from_utf8_lossy(&data[after_start..after_end]);
+    parse_first_indirect_ref(snippet.trim_start())
+}
+
 /// Pure-Rust PDF structural parser extracting `/Info` metadata, exact page tree `/MediaBox` +
 /// `/CropBox` + `/Rotate` boxes, and `/Outlines` bookmarks while rejecting encrypted PDFs.
+/// Scans raw `&[u8]` directly without converting binary streams to a giant UTF-8 String.
 pub fn parse_pdf_bytes(data: &[u8], fallback_title: &str) -> Result<PdfMetadata> {
     if !data.windows(5).take(1024).any(|w| w == b"%PDF-") {
         bail!("Not a valid PDF file.");
     }
-    let text = String::from_utf8_lossy(data);
     // Reject encrypted PDFs cleanly
-    if text.contains("/Encrypt ") || text.contains("/Encrypt<<") || text.contains("/Encrypt\n") {
+    if has_encrypt_marker(data) {
         bail!("Encrypted or DRM-protected PDFs are not supported.");
     }
 
-    // Index indirect objects `N M obj ... endobj`
-    let objects = parse_indirect_objects(&text);
+    // Index indirect objects `N M obj ... endobj` directly from raw bytes (stripping binary streams)
+    let objects = parse_indirect_objects_bytes(data);
 
     // Extract /Info metadata
     let mut title = String::new();
     let mut author = String::new();
     let mut subject = String::new();
-    if let Some(info_num) = find_ref_after(&text, "/Info")
+    if let Some(info_num) = find_ref_after_bytes(data, b"/Info")
         && let Some(info_body) = objects.get(&info_num)
     {
         if let Some(t) = extract_pdf_string_field(info_body, "/Title") {
@@ -96,7 +168,7 @@ pub fn parse_pdf_bytes(data: &[u8], fallback_title: &str) -> Result<PdfMetadata>
     let mut pages: Vec<PdfPageBox> = Vec::new();
     let mut page_obj_to_idx: HashMap<u32, usize> = HashMap::new();
 
-    let catalog_num = find_ref_after(&text, "/Root").or_else(|| {
+    let catalog_num = find_ref_after_bytes(data, b"/Root").or_else(|| {
         objects
             .iter()
             .find(|(_, body)| body.contains("/Type") && body.contains("/Catalog"))
@@ -170,9 +242,8 @@ pub fn parse_pdf_bytes(data: &[u8], fallback_title: &str) -> Result<PdfMetadata>
     })
 }
 
-fn parse_indirect_objects(text: &str) -> HashMap<u32, String> {
+fn parse_indirect_objects_bytes(bytes: &[u8]) -> HashMap<u32, String> {
     let mut map = HashMap::new();
-    let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         // Scan for digits + space + digits + space + "obj"
@@ -197,19 +268,28 @@ fn parse_indirect_objects(text: &str) -> HashMap<u32, String> {
                     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                         i += 1;
                     }
-                    if text[i..].starts_with("obj")
-                        && text
-                            .as_bytes()
+                    if bytes[i..].starts_with(b"obj")
+                        && bytes
                             .get(i + 3)
                             .is_none_or(|b| b.is_ascii_whitespace() || *b == b'<' || *b == b'[')
                     {
                         let body_start = i + 3;
-                        if let Some(end_rel) = text[body_start..].find("endobj") {
-                            if let Ok(obj_num) = text[num_start..num_end].parse::<u32>() {
-                                // Exclude raw stream payloads to keep dictionary scanning tiny & fast
-                                let raw_body = &text[body_start..body_start + end_rel];
-                                let dict_only = raw_body.split("stream").next().unwrap_or(raw_body);
-                                map.insert(obj_num, dict_only.to_owned());
+                        if let Some(end_rel) = find_subslice(&bytes[body_start..], b"endobj") {
+                            if let Ok(num_str) = std::str::from_utf8(&bytes[num_start..num_end])
+                                && let Ok(obj_num) = num_str.parse::<u32>()
+                            {
+                                // Exclude raw binary stream payloads before UTF-8 conversion
+                                let raw_body = &bytes[body_start..body_start + end_rel];
+                                let dict_only =
+                                    if let Some(spos) = find_subslice(raw_body, b"stream") {
+                                        &raw_body[..spos]
+                                    } else {
+                                        raw_body
+                                    };
+                                map.insert(
+                                    obj_num,
+                                    String::from_utf8_lossy(dict_only).into_owned(),
+                                );
                             }
                             i = body_start + end_rel + 6;
                             continue;
@@ -535,7 +615,10 @@ where
     progress("Inspecting PDF structure & page boxes", 0.05);
     let pdf_bytes =
         fs::read(pdf_path).with_context(|| format!("Couldn't read PDF {}", pdf_path.display()))?;
+    let pdf_len = pdf_bytes.len() as u64;
     let meta = parse_pdf_bytes(&pdf_bytes, title)?;
+    // Free the full PDF buffer immediately; KfxContainer streams it directly from disk in 256 KiB chunks.
+    drop(pdf_bytes);
     let total_pages = meta.page_count;
 
     let id_uuid = Uuid::parse_str(identity).context("Invalid PDF book identity")?;
@@ -563,11 +646,15 @@ where
     let mut dependencies: Vec<IonValue> = Vec::with_capacity(total_pages * 2 + 2);
     let mut page_eids: Vec<i64> = Vec::with_capacity(total_pages);
 
-    // Store single shared PDF raw payload + library cover JPEG
+    // Stream single shared PDF raw payload directly from disk + library cover JPEG
     entities.push(KfxEntity {
         ftype: SID_RAW_MEDIA,
         fid: Some(pdf_raw_sid),
-        payload: EntityPayload::Raw(pdf_bytes),
+        payload: EntityPayload::RawBlob(MediaBlob::Spool {
+            path: pdf_path.to_path_buf(),
+            offset: 0,
+            len: pdf_len,
+        }),
     });
     contains.push(IonValue::Symbol(pdf_raw_sid));
 
@@ -1125,13 +1212,12 @@ pub fn extract_pdf_text_as_book(pdf_path: &Path, fallback_title: &str) -> Result
         fs::read(pdf_path).with_context(|| format!("Couldn't read PDF {}", pdf_path.display()))?;
     let meta = parse_pdf_bytes(&raw, fallback_title)?;
 
-    // Parse all indirect objects with their stream byte slices
+    // Parse all indirect objects with their stream byte slices directly from raw bytes (no full-file UTF-8 copy)
     let stream_objs = parse_pdf_streams(&raw);
-    let text_lossy = String::from_utf8_lossy(&raw);
-    let dict_objs = parse_indirect_objects(&text_lossy);
+    let dict_objs = parse_indirect_objects_bytes(&raw);
 
     // Collect ordered leaf page object numbers
-    let page_nums = collect_ordered_page_obj_nums(&text_lossy, &dict_objs);
+    let page_nums = collect_ordered_page_obj_nums(&raw, &dict_objs);
     let mut page_texts: Vec<String> = Vec::with_capacity(page_nums.len());
 
     for page_num in &page_nums {
@@ -1321,20 +1407,21 @@ where
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Document");
-    let book = extract_pdf_text_as_book(pdf_path, fallback)?;
+    let mut book = extract_pdf_text_as_book(pdf_path, fallback)?;
     let staged_epub = output.with_extension("pdf-reflow.epub");
     let _guard = PdfTempGuard(Some(staged_epub.clone()));
     progress("Staging reflowable PDF chapters…", 0.16);
-    write_normalized_book_as_epub(&book, &staged_epub, title, author)?;
+    write_normalized_book_as_staged_epub(&book, &staged_epub, title, author)?;
     let eff_title = if title.trim().is_empty() {
-        book.title.as_str()
+        std::mem::take(&mut book.title)
     } else {
-        title
+        title.to_owned()
     };
+    drop(book);
     compile_epub_to_kfx_with_overrides(
         &staged_epub,
         output,
-        eff_title,
+        &eff_title,
         author,
         identity,
         asin,
@@ -1343,9 +1430,9 @@ where
     )
 }
 
-fn collect_ordered_page_obj_nums(text: &str, objects: &HashMap<u32, String>) -> Vec<u32> {
+fn collect_ordered_page_obj_nums(raw: &[u8], objects: &HashMap<u32, String>) -> Vec<u32> {
     let mut out = Vec::new();
-    let catalog_num = find_ref_after(text, "/Root").or_else(|| {
+    let catalog_num = find_ref_after_bytes(raw, b"/Root").or_else(|| {
         objects
             .iter()
             .find(|(_, body)| body.contains("/Type") && body.contains("/Catalog"))

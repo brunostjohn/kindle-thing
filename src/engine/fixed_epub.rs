@@ -1,7 +1,10 @@
 use crate::engine::{
     books::{percent_decode, resolve_zip_relative},
     epub_rich::parse_opf_rich_metadata,
-    images::{MediaSpool, PreparedPage, encode_opaque_jpeg_rgb, flatten_to_rgb, is_baseline_jpeg},
+    images::{
+        DecodeBudget, MAX_INFLIGHT_DECODE_BYTES, MediaSpool, PreparedPage, encode_opaque_jpeg_rgb,
+        into_flatten_to_rgb, is_baseline_jpeg,
+    },
     kfx::ValidationSummary,
     kfx_comic::{
         ComicExtraMetadata, ComicKfxOptions, ComicPageAnnotations, ComicTextPopup, SpreadSide,
@@ -18,6 +21,11 @@ use std::{
     fs::File,
     io::{Cursor, Read},
     path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    },
+    time::{Duration, Instant},
 };
 
 pub fn is_fixed_layout_epub_opf(opf_doc: &roxmltree::Document<'_>) -> bool {
@@ -25,18 +33,22 @@ pub fn is_fixed_layout_epub_opf(opf_doc: &roxmltree::Document<'_>) -> bool {
 }
 
 fn read_zip_entry(archive: &mut zip::ZipArchive<File>, path: &str) -> Option<Vec<u8>> {
-    let decoded = percent_decode(path);
-    let mut buf = Vec::new();
-    if let Ok(mut f) = archive.by_name(path)
-        && f.read_to_end(&mut buf).is_ok()
-    {
-        return Some(buf);
+    if let Ok(mut f) = archive.by_name(path) {
+        let mut buf = Vec::with_capacity(f.size().min(64 * 1024 * 1024) as usize);
+        if f.read_to_end(&mut buf).is_ok() {
+            return Some(buf);
+        }
     }
-    buf.clear();
-    if let Ok(mut f) = archive.by_name(&decoded)
-        && f.read_to_end(&mut buf).is_ok()
-    {
-        return Some(buf);
+    if path.contains('%') {
+        let decoded = percent_decode(path);
+        if decoded != path
+            && let Ok(mut f) = archive.by_name(&decoded)
+        {
+            let mut buf = Vec::with_capacity(f.size().min(64 * 1024 * 1024) as usize);
+            if f.read_to_end(&mut buf).is_ok() {
+                return Some(buf);
+            }
+        }
     }
     None
 }
@@ -350,94 +362,179 @@ where
         bail!("Fixed-layout EPUB has no spine pages.");
     }
 
-    let mut spool = MediaSpool::new(output.with_extension("fxl.spool"));
-    let mut pages: Vec<PreparedPage> = Vec::new();
-    let mut annotations: Vec<ComicPageAnnotations> = Vec::new();
-    let total = spine_entries.len();
+    drop(archive);
 
-    for (idx, (doc_path, spread_side)) in spine_entries.iter().enumerate() {
-        progress(
-            &format!("Reading fixed-layout page {} of {total}", idx + 1),
-            0.05 + 0.45 * ((idx + 1) as f32 / total as f32),
-        );
-        let Some(html_bytes) = read_zip_entry(&mut archive, doc_path) else {
-            continue;
-        };
+    let spool = Mutex::new(MediaSpool::new(output.with_extension("fxl.spool")));
+    let total = spine_entries.len();
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(total);
+    let budget = DecodeBudget::new(MAX_INFLIGHT_DECODE_BYTES);
+
+    let process_spine_entry = |worker_zip: &mut zip::ZipArchive<File>,
+                               doc_path: &str,
+                               spread_side: Option<SpreadSide>|
+     -> Option<(PreparedPage, ComicPageAnnotations)> {
+        let html_bytes = read_zip_entry(worker_zip, doc_path)?;
         let html = String::from_utf8_lossy(&html_bytes);
-        let Ok(dom) = parse_document(RcDom::default(), ParseOpts::default())
+        let dom = parse_document(RcDom::default(), ParseOpts::default())
             .from_utf8()
             .read_from(&mut Cursor::new(html.as_bytes()))
-        else {
-            continue;
-        };
+            .ok()?;
 
-        let Some(img_href) = find_primary_page_image(&dom.document) else {
-            continue;
-        };
+        let img_href = find_primary_page_image(&dom.document)?;
         let img_zip_path = resolve_zip_relative(doc_path, &img_href);
-        let Some(raw_img) = read_zip_entry(&mut archive, &img_zip_path) else {
-            continue;
-        };
-        let Ok(reader) = ImageReader::new(Cursor::new(&raw_img)).with_guessed_format() else {
-            continue;
-        };
+        let raw_img = read_zip_entry(worker_zip, &img_zip_path)?;
+        let reader = ImageReader::new(Cursor::new(&raw_img))
+            .with_guessed_format()
+            .ok()?;
         let src_fmt = reader.format();
-        let Ok(mut decoder) = reader.into_decoder() else {
-            continue;
-        };
+        let mut decoder = reader.into_decoder().ok()?;
+        let (orig_w, orig_h) = decoder.dimensions();
         let orig_color = decoder.color_type();
         let orientation = decoder
             .orientation()
             .unwrap_or(image::metadata::Orientation::NoTransforms);
-        let Ok(mut decoded) = image::DynamicImage::from_decoder(decoder) else {
-            continue;
-        };
-        if orientation != image::metadata::Orientation::NoTransforms {
-            decoded.apply_orientation(orientation);
-        }
-        let (w, h) = (decoded.width(), decoded.height());
         let src_bytes = raw_img.len() as u64;
+        // Zero-decode fast path for baseline opaque RGB/L8 JPEGs with no orientation transform!
         let can_passthrough = src_fmt == Some(ImageFormat::Jpeg)
             && matches!(orig_color, ImgColorType::Rgb8 | ImgColorType::L8)
             && orientation == image::metadata::Orientation::NoTransforms
             && is_baseline_jpeg(&raw_img);
-        let encoded = if can_passthrough {
-            drop(decoded);
-            raw_img
+        let (w, h, encoded) = if can_passthrough {
+            drop(decoder);
+            (orig_w, orig_h, raw_img)
         } else {
-            let rgb = flatten_to_rgb(&decoded);
-            drop(decoded);
-            encode_opaque_jpeg_rgb(&rgb, 90)?
+            let est = (orig_w as usize)
+                .saturating_mul(orig_h as usize)
+                .saturating_mul(6);
+            let _permit = budget.acquire(est);
+            let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+            if orientation != image::metadata::Orientation::NoTransforms {
+                decoded.apply_orientation(orientation);
+            }
+            let (w, h) = (decoded.width(), decoded.height());
+            let rgb = into_flatten_to_rgb(decoded);
+            let encoded = encode_opaque_jpeg_rgb(&rgb, 90).ok()?;
+            (w, h, encoded)
         };
         let out_bytes = encoded.len() as u64;
-        let blob = spool.store(encoded)?;
+        let blob = spool.lock().ok()?.store(encoded).ok()?;
 
         let (panels, popups, reflow_text) = extract_fixed_page_overlays(&dom.document, w, h);
-        pages.push(PreparedPage {
-            blob,
-            width: w,
-            height: h,
-            source_bytes: src_bytes,
-            bytes: out_bytes,
-            color: true,
-            format: "jpg".into(),
-            psnr: 48.0,
-            chapter: None,
+        Some((
+            PreparedPage {
+                blob,
+                width: w,
+                height: h,
+                source_bytes: src_bytes,
+                bytes: out_bytes,
+                color: orig_color != ImgColorType::L8,
+                format: "jpg".into(),
+                psnr: 48.0,
+                chapter: None,
+            },
+            ComicPageAnnotations {
+                panels,
+                backdrop_argb: None,
+                backdrop_opacity_pct: None,
+                popups,
+                spread_side,
+                reflow_text,
+            },
+        ))
+    };
+
+    let mut pages: Vec<PreparedPage> = Vec::with_capacity(total);
+    let mut annotations: Vec<ComicPageAnnotations> = Vec::with_capacity(total);
+
+    if workers <= 1 {
+        let mut worker_zip = zip::ZipArchive::new(File::open(epub_path)?)?;
+        for (idx, (doc_path, spread_side)) in spine_entries.iter().enumerate() {
+            progress(
+                &format!("Reading fixed-layout page {} of {total}", idx + 1),
+                0.05 + 0.45 * ((idx + 1) as f32 / total as f32),
+            );
+            if let Some((page, ann)) = process_spine_entry(&mut worker_zip, doc_path, *spread_side)
+            {
+                pages.push(page);
+                annotations.push(ann);
+            }
+        }
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let done_count = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<(PreparedPage, ComicPageAnnotations)>>> =
+            (0..total).map(|_| Mutex::new(None)).collect();
+
+        let mut worker_zips = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            worker_zips.push(zip::ZipArchive::new(File::open(epub_path)?)?);
+        }
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for mut worker_zip in worker_zips {
+                let next_ref = &next_idx;
+                let done_ref = &done_count;
+                let slots_ref = &slots;
+                let entries_ref = &spine_entries;
+                let process_ref = &process_spine_entry;
+                handles.push(scope.spawn(move || {
+                    loop {
+                        let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                        if idx >= total {
+                            break;
+                        }
+                        let (ref doc_path, spread_side) = entries_ref[idx];
+                        if let Some(pair) = process_ref(&mut worker_zip, doc_path, spread_side) {
+                            *slots_ref[idx].lock().unwrap() = Some(pair);
+                        }
+                        done_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                }));
+            }
+
+            let mut last_reported = 0usize;
+            let mut last_tick = Instant::now() - Duration::from_secs(1);
+            loop {
+                let done = done_count.load(AtomicOrdering::Relaxed);
+                if done > last_reported
+                    && (done == total || last_tick.elapsed() >= Duration::from_millis(60))
+                {
+                    progress(
+                        &format!("Reading fixed-layout page {done} of {total}"),
+                        0.05 + 0.45 * (done as f32 / total as f32),
+                    );
+                    last_reported = done;
+                    last_tick = Instant::now();
+                }
+                if done >= total {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
         });
-        annotations.push(ComicPageAnnotations {
-            panels,
-            backdrop_argb: None,
-            backdrop_opacity_pct: None,
-            popups,
-            spread_side: *spread_side,
-            reflow_text,
-        });
+
+        for slot in slots {
+            if let Some((page, ann)) = slot.into_inner().unwrap() {
+                pages.push(page);
+                annotations.push(ann);
+            }
+        }
     }
 
     if pages.is_empty() {
         bail!("Fixed-layout EPUB contained no page images.");
     }
-    spool.flush()?;
+    if let Ok(mut guard) = spool.lock() {
+        guard.flush()?;
+    }
 
     let mut opts = base_options.clone();
     opts.facing_pages = rich_meta.rendition_spread.as_deref() != Some("none") && opts.facing_pages;

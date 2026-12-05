@@ -6,7 +6,8 @@ use crate::{
         },
         filters::{crop_page_margins, erase_rainbow_rgb},
         images::{
-            cbz_image_entries, encode_opaque_jpeg_rgb, flatten_to_rgb, image_paths, read_cbz_entry,
+            cbz_image_entries, encode_opaque_jpeg_rgb, image_paths, into_flatten_to_rgb,
+            read_cbz_entry,
         },
         panels::{PanelRect, detect_panels_from_image},
     },
@@ -47,9 +48,9 @@ pub fn render_comic_page_preview(
     let reader = ImageReader::new(Cursor::new(&raw_bytes))
         .with_guessed_format()
         .context("Couldn't detect comic page image format.")?;
-    let mut decoded = reader.decode().context("Couldn't decode comic page.")?;
+    let decoded = reader.decode().context("Couldn't decode comic page.")?;
 
-    let mut rgb = flatten_to_rgb(&decoded);
+    let mut rgb = into_flatten_to_rgb(decoded);
     if req.apply_filters {
         if req.crop_margins {
             let (out, _) = crop_page_margins(rgb);
@@ -61,17 +62,21 @@ pub fn render_comic_page_preview(
         if req.auto_contrast {
             apply_preview_auto_contrast(&mut rgb);
         }
-        decoded = DynamicImage::ImageRgb8(rgb.clone());
     }
 
     let orig_w = rgb.width().max(1);
     let orig_h = rgb.height().max(1);
 
-    // Detect panels using the exact same production algorithm as KFX output
+    // Detect panels using the exact same production algorithm as KFX output without cloning `rgb`.
     let panels: Vec<PanelRect> = if req.panel_mode != ComicPanelMode::Off {
         match req.panel_mode {
             ComicPanelMode::GuidedView => {
-                let analysis = detect_panels_from_image(&decoded, req.rtl);
+                let dyn_img = DynamicImage::ImageRgb8(rgb);
+                let analysis = detect_panels_from_image(&dyn_img, req.rtl);
+                let DynamicImage::ImageRgb8(back) = dyn_img else {
+                    unreachable!()
+                };
+                rgb = back;
                 if analysis.panels.is_empty() {
                     virtual_quadrants(orig_w, orig_h, req.rtl)
                 } else {

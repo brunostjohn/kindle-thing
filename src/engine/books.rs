@@ -1,9 +1,9 @@
 use crate::{
     engine::{
         archives::{
-            ComicArchiveKind, detect_comic_archive_kind, extract_cbr_or_cb7_to_dir_with_progress,
-            inspect_cbr_or_cb7, list_cbt_image_entries, read_cbr_or_cb7_sample_page,
-            read_cbt_comic_info, read_cbt_entry,
+            CbtArchiveIndex, ComicArchiveKind, detect_comic_archive_kind,
+            extract_cbr_or_cb7_to_dir_with_progress, inspect_cbr_or_cb7, list_cbt_image_entries,
+            read_cbr_or_cb7_sample_page, read_cbt_comic_info,
         },
         calibre::{
             CalibreBookEntry, find_sibling_calibre_sidecar, is_calibre_book_folder,
@@ -15,9 +15,9 @@ use crate::{
         epub_rich::parse_opf_rich_metadata,
         images::{
             ComicPageInputs, ImageOptions, MediaSpool, OriginalRecord, cbz_image_entries,
-            flatten_to_rgb, image_paths, is_bw_page, is_comic_source, prepare_comic_into_spool,
-            read_cbz_entry, save_cover_thumbnail_from_bytes, save_cover_thumbnail_from_file,
-            source_fingerprint,
+            image_paths, into_flatten_to_rgb, is_bw_page, is_comic_source,
+            prepare_comic_into_spool, read_cbz_entry, save_cover_thumbnail_from_bytes,
+            save_cover_thumbnail_from_file, source_fingerprint,
         },
         kfx::{CoverData, KfxContainer},
         kfx_comic::{
@@ -28,7 +28,7 @@ use crate::{
         mobi_kfx::compile_mobi_to_kfx_with_overrides,
         pdf_kfx::{
             compile_pdf_reflow_to_kfx_with_overrides, compile_pdf_to_kfx, extract_pdf_cover_jpeg,
-            inspect_pdf,
+            inspect_pdf_with_cover,
         },
         sidecars::{KindleSidecarBundle, generate_sidecar_bundle},
         typography::TypographyConfig,
@@ -317,8 +317,11 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
                 }
             }
             ComicArchiveKind::Cbt => {
-                let entries = list_cbt_image_entries(&path)?;
-                let comic_info = read_cbt_comic_info(&path)
+                let cbt_index = CbtArchiveIndex::open(&path)?;
+                let entries = cbt_index.image_entries()?;
+                let mut cbt_file = File::open(&path)?;
+                let comic_info = cbt_index
+                    .read_comic_info_with_file(&mut cbt_file)
                     .map(|raw| parse_comic_info_xml(&raw))
                     .unwrap_or_default();
                 let sample_names: Vec<String> = entries.iter().take(16).cloned().collect();
@@ -327,10 +330,14 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
                     entries.len(),
                     &sample_names,
                     &comic_info,
-                    |idx| read_cbt_entry(&path, &entries[idx]).ok(),
+                    |idx| {
+                        cbt_index
+                            .read_entry_with_file(&mut cbt_file, &entries[idx])
+                            .ok()
+                    },
                 );
                 let mut cover = String::new();
-                if let Ok(first_bytes) = read_cbt_entry(&path, &entries[0])
+                if let Ok(first_bytes) = cbt_index.read_entry_with_file(&mut cbt_file, &entries[0])
                     && !first_bytes.is_empty()
                 {
                     fs::create_dir_all(folder)?;
@@ -433,9 +440,8 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         .to_owned();
 
     if ext == "pdf" {
-        let pdf_meta = inspect_pdf(&path, &fallback_title)?;
+        let (pdf_meta, extracted_pdf_cov) = inspect_pdf_with_cover(&path, &fallback_title)?;
         let mut cover = String::new();
-        let extracted_pdf_cov = extract_pdf_cover_jpeg(&path);
         let has_embedded_cover = extracted_pdf_cov.is_some();
         let pdf_cov = extracted_pdf_cov.or_else(|| {
             generate_typographic_cover_jpeg(&pdf_meta.title, &pdf_meta.author, None).ok()
@@ -1940,7 +1946,7 @@ where
             continue;
         }
         if let Ok(img) = DynamicImage::from_decoder(decoder) {
-            let rgb = flatten_to_rgb(&img);
+            let rgb = into_flatten_to_rgb(img);
             if is_bw_page(&rgb) {
                 bw_pages += 1;
             } else {

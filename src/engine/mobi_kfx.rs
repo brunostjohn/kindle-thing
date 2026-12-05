@@ -6,8 +6,10 @@ use crate::engine::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -75,14 +77,20 @@ fn read_pdb_records(file: &mut File) -> Result<(String, Vec<(u64, u64)>)> {
     Ok((pdb_name, spans))
 }
 
-fn read_record(file: &mut File, span: (u64, u64)) -> Result<Vec<u8>> {
+fn read_record_into(file: &mut File, span: (u64, u64), buf: &mut Vec<u8>) -> Result<()> {
     let len = span.1.saturating_sub(span.0);
     if len > MAX_MOBI_RECORD_BYTES {
         bail!("MOBI/AZW3 record exceeds safety limit ({len} bytes).");
     }
-    let mut buf = vec![0u8; len as usize];
+    buf.resize(len as usize, 0);
     file.seek(SeekFrom::Start(span.0))?;
-    file.read_exact(&mut buf)?;
+    file.read_exact(buf)?;
+    Ok(())
+}
+
+fn read_record(file: &mut File, span: (u64, u64)) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    read_record_into(file, span, &mut buf)?;
     Ok(buf)
 }
 
@@ -121,8 +129,15 @@ fn strip_trailing_entries(mut data: &[u8], flags: u16) -> &[u8] {
 }
 
 /// Pure-Rust PalmDOC LZ77 decompressor (compression type 2).
+#[allow(dead_code)]
 pub fn decompress_palmdoc(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len() * 2);
+    decompress_palmdoc_into(src, &mut out);
+    out
+}
+
+fn decompress_palmdoc_into(src: &[u8], out: &mut Vec<u8>) {
+    out.reserve(src.len());
     let mut i = 0usize;
     while i < src.len() {
         let b = src[i];
@@ -144,9 +159,14 @@ pub fn decompress_palmdoc(src: &[u8]) -> Vec<u8> {
                 let dist = (combined >> 3) & 0x07FF;
                 let len = (combined & 0x07) + 3;
                 if dist > 0 && dist <= out.len() {
-                    for _ in 0..len {
-                        let idx = out.len() - dist;
-                        out.push(out[idx]);
+                    let start = out.len() - dist;
+                    if dist >= len {
+                        out.extend_from_within(start..start + len);
+                    } else {
+                        for _ in 0..len {
+                            let idx = out.len() - dist;
+                            out.push(out[idx]);
+                        }
                     }
                 }
             }
@@ -156,15 +176,17 @@ pub fn decompress_palmdoc(src: &[u8]) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 /// Pure-Rust HUFF/CDIC decompressor (compression type 17480).
+/// Stores all CDIC dictionary entries contiguously in a single arena to avoid
+/// tens of thousands of tiny per-entry heap allocations.
 struct HuffCdicDecoder {
     table1: [(u8, bool, u32); 256], // (codelen, term, maxcode)
     mincode: [u32; 33],
     maxcode: [u32; 33],
-    dict: Vec<(Vec<u8>, bool)>, // (slice, is_terminal)
+    dict_arena: Vec<u8>,
+    dict_entries: Vec<(u32, u32, bool)>, // (offset, len, is_terminal)
 }
 
 impl HuffCdicDecoder {
@@ -207,14 +229,17 @@ impl HuffCdicDecoder {
                 .wrapping_sub(1);
         }
 
-        let mut dict = Vec::new();
+        let mut dict_arena = Vec::new();
+        let mut dict_entries = Vec::new();
+        let mut cdic = Vec::new();
         for &span in &spans[(huff_rec + 1)..(huff_rec + huff_count)] {
-            let cdic = read_record(file, span)?;
+            read_record_into(file, span, &mut cdic)?;
             if cdic.len() < 16 || &cdic[0..4] != b"CDIC" {
                 continue;
             }
             let code_bits = u32::from_be_bytes(cdic[12..16].try_into().unwrap()).min(16);
             let n = (1usize << code_bits).min((cdic.len().saturating_sub(16)) / 2);
+            dict_entries.reserve(n);
             for k in 0..n {
                 let off = u16::from_be_bytes([cdic[16 + k * 2], cdic[17 + k * 2]]) as usize;
                 let abs = 16 + off;
@@ -225,7 +250,9 @@ impl HuffCdicDecoder {
                 let slen = (blen & 0x7FFF) as usize;
                 let term = (blen & 0x8000) != 0;
                 if abs + 2 + slen <= cdic.len() {
-                    dict.push((cdic[abs + 2..abs + 2 + slen].to_vec(), term));
+                    let start = dict_arena.len() as u32;
+                    dict_arena.extend_from_slice(&cdic[abs + 2..abs + 2 + slen]);
+                    dict_entries.push((start, slen as u32, term));
                 }
             }
         }
@@ -233,14 +260,14 @@ impl HuffCdicDecoder {
             table1,
             mincode,
             maxcode,
-            dict,
+            dict_arena,
+            dict_entries,
         })
     }
 
-    fn decompress(&self, data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(data.len() * 2);
-        self.unpack(data, &mut out, 0);
-        out
+    fn decompress_into(&self, data: &[u8], out: &mut Vec<u8>) {
+        out.reserve(data.len());
+        self.unpack(data, out, 0);
     }
 
     fn unpack(&self, data: &[u8], out: &mut Vec<u8>, depth: usize) {
@@ -250,15 +277,20 @@ impl HuffCdicDecoder {
         let mut bitpos = 0usize;
         let total_bits = data.len() * 8;
         while bitpos < total_bits {
-            let byte_idx = bitpos / 8;
-            let bit_off = bitpos % 8;
-            let mut x = 0u64;
-            for k in 0..8usize {
-                x <<= 8;
-                if byte_idx + k < data.len() {
-                    x |= data[byte_idx + k] as u64;
+            let byte_idx = bitpos >> 3;
+            let bit_off = bitpos & 7;
+            let x = if byte_idx + 8 <= data.len() {
+                u64::from_be_bytes(data[byte_idx..byte_idx + 8].try_into().unwrap())
+            } else {
+                let mut acc = 0u64;
+                for k in 0..8usize {
+                    acc <<= 8;
+                    if byte_idx + k < data.len() {
+                        acc |= data[byte_idx + k] as u64;
+                    }
                 }
-            }
+                acc
+            };
             let bits = ((x << bit_off) >> 32) as u32;
             let t1 = self.table1[(bits >> 24) as usize];
             let mut codelen = t1.0 as usize;
@@ -278,8 +310,9 @@ impl HuffCdicDecoder {
             bitpos += codelen;
             let shift = 32 - codelen;
             let r = (maxc.wrapping_sub(bits)) >> shift;
-            if let Some((slice, is_term)) = self.dict.get(r as usize) {
-                if *is_term {
+            if let Some(&(start, slen, is_term)) = self.dict_entries.get(r as usize) {
+                let slice = &self.dict_arena[start as usize..(start + slen) as usize];
+                if is_term {
                     out.extend_from_slice(slice);
                 } else {
                     self.unpack(slice, out, depth + 1);
@@ -324,30 +357,84 @@ fn mobi_locale_to_lang(locale: u32) -> &'static str {
     }
 }
 
-fn rewrite_recindex_images(html: &str, image_ext_by_recindex: &[(usize, String)]) -> String {
-    let mut out = html.to_owned();
-    for (rec_idx, filename) in image_ext_by_recindex {
-        let padded = format!("{rec_idx:05}");
-        let plain = format!("{rec_idx}");
-        for pattern in [
-            format!("recindex=\"{padded}\""),
-            format!("recindex='{padded}'"),
-            format!("recindex=\"{plain}\""),
-            format!("recindex='{plain}'"),
-            format!("recindex={padded}"),
-        ] {
-            if out.contains(&pattern) {
-                out = out.replace(&pattern, &format!("src=\"images/{filename}\""));
+fn rewrite_recindex_images<'a>(
+    html: &'a str,
+    image_ext_by_recindex: &[(usize, String)],
+) -> Cow<'a, str> {
+    if image_ext_by_recindex.is_empty() || !html.contains("recindex=") {
+        return Cow::Borrowed(html);
+    }
+    let map: HashMap<usize, &str> = image_ext_by_recindex
+        .iter()
+        .map(|(idx, fname)| (*idx, fname.as_str()))
+        .collect();
+
+    let needle = "recindex=";
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut copied = 0usize;
+    let mut search_pos = 0usize;
+    let bytes = html.as_bytes();
+
+    while let Some(rel) = html[search_pos..].find(needle) {
+        let attr_start = search_pos + rel;
+        let val_start = attr_start + needle.len();
+        if val_start >= bytes.len() {
+            break;
+        }
+        let matched = match bytes[val_start] {
+            q @ (b'"' | b'\'') => {
+                let mut end = val_start + 1;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > val_start + 1 && end < bytes.len() && bytes[end] == q {
+                    html[val_start + 1..end]
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|id| map.get(&id).copied())
+                        .map(|fname| (end + 1, fname))
+                } else {
+                    None
+                }
             }
+            b'0'..=b'9' => {
+                let end = val_start + 5;
+                if end <= bytes.len() && bytes[val_start..end].iter().all(u8::is_ascii_digit) {
+                    html[val_start..end]
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|id| map.get(&id).copied())
+                        .map(|fname| (end, fname))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some((attr_end, fname)) = matched {
+            out.push_str(&html[copied..attr_start]);
+            out.push_str("src=\"images/");
+            out.push_str(fname);
+            out.push('"');
+            copied = attr_end;
+            search_pos = attr_end;
+        } else {
+            search_pos = val_start;
         }
     }
-    out
+
+    if copied == 0 {
+        return Cow::Borrowed(html);
+    }
+    out.push_str(&html[copied..]);
+    Cow::Owned(out)
 }
 
 fn split_mobi_html_into_chapters(html: &str) -> Vec<(String, String)> {
-    // Strip outer <html>/<body> wrappers if present so we can split on <mbp:pagebreak/> cleanly
+    // Lowercase once and reuse the slice for both <body> extraction and <mbp:pagebreak> splitting.
     let lower = html.to_ascii_lowercase();
-    let body = if let Some(b_start) = lower.find("<body")
+    let (body, bl) = if let Some(b_start) = lower.find("<body")
         && let Some(gt) = lower[b_start..].find('>')
     {
         let start = b_start + gt + 1;
@@ -355,15 +442,14 @@ fn split_mobi_html_into_chapters(html: &str) -> Vec<(String, String)> {
             .rfind("</body>")
             .map(|e| start + e)
             .unwrap_or(html.len());
-        &html[start..end]
+        (&html[start..end], &lower[start..end])
     } else {
-        html
+        (html, lower.as_str())
     };
 
     // Split on <mbp:pagebreak/> variants (case-insensitive)
     let mut chunks = Vec::new();
     let mut start = 0usize;
-    let bl = body.to_ascii_lowercase();
     let mut pos = 0usize;
     while let Some(rel) = bl[pos..].find("<mbp:pagebreak") {
         let tag_start = pos + rel;
@@ -543,43 +629,52 @@ pub fn extract_mobi_content(path: &Path) -> Result<ExtractedMobi> {
         None
     };
 
-    let mut raw_html = Vec::new();
     let first_text = hdr_rec_idx + 1;
     let end_text = (first_text + text_record_count).min(spans.len());
+    let est_text_bytes: usize = spans[first_text..end_text]
+        .iter()
+        .map(|(s, e)| e.saturating_sub(*s) as usize)
+        .sum::<usize>()
+        .saturating_mul(if compression == 1 { 1 } else { 2 })
+        .min(MAX_TOTAL_TEXT_BYTES);
+    let mut raw_html = Vec::with_capacity(est_text_bytes);
+    let mut rec_bytes = Vec::new();
     for &span in &spans[first_text..end_text] {
-        let rec_bytes = read_record(&mut file, span)?;
+        read_record_into(&mut file, span, &mut rec_bytes)?;
         let trimmed = strip_trailing_entries(&rec_bytes, extra_data_flags);
-        let decoded_chunk = match compression {
-            1 => trimmed.to_vec(),
-            2 => decompress_palmdoc(trimmed),
-            17480 => huff_decoder
-                .as_ref()
-                .map(|d| d.decompress(trimmed))
-                .unwrap_or_default(),
+        let prev_len = raw_html.len();
+        match compression {
+            1 => raw_html.extend_from_slice(trimmed),
+            2 => decompress_palmdoc_into(trimmed, &mut raw_html),
+            17480 => {
+                if let Some(d) = huff_decoder.as_ref() {
+                    d.decompress_into(trimmed, &mut raw_html);
+                }
+            }
             other => bail!("Unsupported MOBI/AZW3 compression type {other}."),
-        };
-        if raw_html.len().saturating_add(decoded_chunk.len()) > MAX_TOTAL_TEXT_BYTES {
+        }
+        if raw_html.len() > MAX_TOTAL_TEXT_BYTES {
+            raw_html.truncate(prev_len);
             break;
         }
-        raw_html.extend_from_slice(&decoded_chunk);
     }
+    drop(rec_bytes);
+    drop(huff_decoder);
 
     let html_str = if encoding == 1252 {
         decode_cp1252(&raw_html)
     } else {
-        String::from_utf8_lossy(&raw_html).into_owned()
+        match String::from_utf8(raw_html) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        }
     };
 
     // Extract embedded images starting at first_image_index
     let mut images = Vec::new();
     let mut recindex_map = Vec::new();
     let mut cover_image_name = None;
-    let img_start = if hdr_rec_idx > 0 && first_image_index < spans.len() {
-        // Combo KF8 first_image_index is usually global or relative to 0
-        first_image_index
-    } else {
-        first_image_index
-    };
+    let img_start = first_image_index;
     if img_start < spans.len() {
         for (offset, rec_i) in (img_start..spans.len()).enumerate() {
             let Ok(bytes) = read_record(&mut file, spans[rec_i]) else {
@@ -608,6 +703,8 @@ pub fn extract_mobi_content(path: &Path) -> Result<ExtractedMobi> {
 
     let rewritten = rewrite_recindex_images(&html_str, &recindex_map);
     let chapters = split_mobi_html_into_chapters(&rewritten);
+    drop(rewritten);
+    drop(html_str);
 
     Ok(ExtractedMobi {
         title,
@@ -632,22 +729,37 @@ fn xml_escape(s: &str) -> String {
 /// Package an `ExtractedMobi` into a clean EPUB 3 archive so our full EPUB→KFX compiler
 /// automatically grants every `.mobi`/`.azw3` book Enhanced Typesetting, Drop Caps, Tables,
 /// Landmarks, X-Ray, Word Wise, and `EBOK` support.
+#[allow(dead_code)]
 pub fn write_extracted_mobi_as_epub(
     mobi: &ExtractedMobi,
     epub_dest: &Path,
     title_override: &str,
     author_override: &str,
 ) -> Result<()> {
-    let file = File::create(epub_dest)?;
+    write_extracted_mobi_as_epub_inner(mobi, epub_dest, title_override, author_override, true)
+}
+
+fn write_extracted_mobi_as_epub_inner(
+    mobi: &ExtractedMobi,
+    epub_dest: &Path,
+    title_override: &str,
+    author_override: &str,
+    compress_text: bool,
+) -> Result<()> {
+    let file = BufWriter::with_capacity(256 * 1024, File::create(epub_dest)?);
     let mut zip = zip::ZipWriter::new(file);
     let stored =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let deflated = zip::write::SimpleFileOptions::default();
+    let text_opts = if compress_text {
+        zip::write::SimpleFileOptions::default()
+    } else {
+        stored
+    };
 
     zip.start_file("mimetype", stored)?;
     zip.write_all(b"application/epub+zip")?;
 
-    zip.start_file("META-INF/container.xml", deflated)?;
+    zip.start_file("META-INF/container.xml", text_opts)?;
     zip.write_all(
         br#"<?xml version="1.0" encoding="UTF-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -691,7 +803,7 @@ pub fn write_extracted_mobi_as_epub(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>\n{html_body}\n</body></html>",
             xml_escape(label)
         );
-        zip.start_file(format!("OEBPS/{ch_name}"), deflated)?;
+        zip.start_file(format!("OEBPS/{ch_name}"), text_opts)?;
         zip.write_all(xhtml.as_bytes())?;
     }
 
@@ -746,13 +858,13 @@ pub fn write_extracted_mobi_as_epub(
         xml_escape(title),
         xml_escape(&mobi.language),
     );
-    zip.start_file("OEBPS/content.opf", deflated)?;
+    zip.start_file("OEBPS/content.opf", text_opts)?;
     zip.write_all(opf.as_bytes())?;
 
     let nav = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol>\n{nav_items}    </ol></nav></body></html>"
     );
-    zip.start_file("OEBPS/nav.xhtml", deflated)?;
+    zip.start_file("OEBPS/nav.xhtml", text_opts)?;
     zip.write_all(nav.as_bytes())?;
 
     zip.finish()?;
@@ -804,19 +916,23 @@ where
     F: FnMut(&str, f32),
 {
     progress("Extracting MOBI/AZW3 text & images", 0.05);
-    let extracted = extract_mobi_content(mobi_path)?;
+    let mut extracted = extract_mobi_content(mobi_path)?;
     let staged_epub = output.with_extension("mobi-stage.epub");
     let _guard = TempFileGuard(Some(staged_epub.clone()));
     progress("Preparing Enhanced Typesetting KFX pipeline", 0.15);
-    write_extracted_mobi_as_epub(&extracted, &staged_epub, title, author)?;
+    // Stage with Stored entries (no wasted Deflate+Inflate round-trip on a temp file)
+    // and release extracted chapter/image buffers before compiling KFX.
+    write_extracted_mobi_as_epub_inner(&extracted, &staged_epub, title, author, false)?;
+    let eff_title = if title.trim().is_empty() {
+        std::mem::take(&mut extracted.title)
+    } else {
+        title.to_owned()
+    };
+    drop(extracted);
     compile_epub_to_kfx_with_overrides(
         &staged_epub,
         output,
-        if title.trim().is_empty() {
-            &extracted.title
-        } else {
-            title
-        },
+        &eff_title,
         author,
         identity,
         asin,
@@ -915,5 +1031,37 @@ mod tests {
         write_extracted_mobi_as_epub(&extracted, &epub_path, "", "").unwrap();
         assert!(epub_path.exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rewrite_recindex_handles_all_quote_and_padding_forms() {
+        let map = vec![
+            (1usize, "img_00001.jpg".to_owned()),
+            (12usize, "img_00012.png".to_owned()),
+        ];
+        let html = concat!(
+            "<img recindex=\"00001\"/>",
+            "<img recindex='00001'/>",
+            "<img recindex=\"1\"/>",
+            "<img recindex='12'/>",
+            "<img recindex=00012>",
+            "<img recindex=\"999\"/>"
+        );
+        let rewritten = rewrite_recindex_images(html, &map);
+        assert!(matches!(rewritten, Cow::Owned(_)));
+        assert_eq!(
+            rewritten.as_ref(),
+            concat!(
+                "<img src=\"images/img_00001.jpg\"/>",
+                "<img src=\"images/img_00001.jpg\"/>",
+                "<img src=\"images/img_00001.jpg\"/>",
+                "<img src=\"images/img_00012.png\"/>",
+                "<img src=\"images/img_00012.png\">",
+                "<img recindex=\"999\"/>"
+            )
+        );
+
+        let untouched = rewrite_recindex_images("<p>No images here</p>", &map);
+        assert!(matches!(untouched, Cow::Borrowed(_)));
     }
 }

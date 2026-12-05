@@ -65,9 +65,16 @@ incremental = true
 opt-level = 3
 
 [profile.release]
+opt-level = 3
 codegen-units = 1
 debug = false
 lto = "fat"
 panic = "abort"
 strip = true
+
+# Explicitly optimize every dependency crate at maximum optimization with single-CGU
+# codegen in release builds as well (mirrors dev dep optimization and pairs with fat LTO).
+[profile.release.package."*"]
+opt-level = 3
+codegen-units = 1
 

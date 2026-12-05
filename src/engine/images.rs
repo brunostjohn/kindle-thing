@@ -1,7 +1,10 @@
 use crate::{
-    engine::filters::{
-        apply_spread_mode, crop_page_margins, erase_rainbow_luma, erase_rainbow_rgb,
-        slice_webtoon_strip,
+    engine::{
+        archives::{CbtArchiveIndex, natural_cmp_path},
+        filters::{
+            apply_spread_mode, crop_page_margins, erase_rainbow_luma, erase_rainbow_rgb,
+            slice_webtoon_strip,
+        },
     },
     settings::SpreadMode,
 };
@@ -14,7 +17,6 @@ use jpeg_encoder::{ColorType as JpegColor, Encoder as JpegEncoder, SamplingFacto
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    cmp::Ordering,
     fs::{self, File},
     io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -26,7 +28,7 @@ use std::{
 };
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
-const MAX_INFLIGHT_DECODE_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_INFLIGHT_DECODE_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_SPOOL_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,11 +70,28 @@ impl MediaBlob {
     }
 
     pub fn read_bytes(&self) -> Result<Vec<u8>> {
+        let mut cached = None;
+        self.read_bytes_with_cache(&mut cached)
+    }
+
+    /// Read blob bytes while reusing an already-open spool `File` handle across calls,
+    /// avoiding repeated `open()` syscalls when iterating hundreds of spooled pages.
+    pub(crate) fn read_bytes_with_cache(
+        &self,
+        cached_file: &mut Option<(PathBuf, File)>,
+    ) -> Result<Vec<u8>> {
         match self {
             Self::Memory(b) => Ok(b.clone()),
             Self::Spool { path, offset, len } => {
-                let mut f = File::open(path)
-                    .with_context(|| format!("Couldn't read spool file {}", path.display()))?;
+                let need_open = cached_file
+                    .as_ref()
+                    .is_none_or(|(p, _)| p.as_path() != path.as_path());
+                if need_open {
+                    let f = File::open(path)
+                        .with_context(|| format!("Couldn't read spool file {}", path.display()))?;
+                    *cached_file = Some((path.clone(), f));
+                }
+                let (_, f) = cached_file.as_mut().unwrap();
                 f.seek(SeekFrom::Start(*offset))?;
                 let size =
                     usize::try_from(*len).context("Media blob exceeds addressable memory")?;
@@ -244,9 +263,7 @@ pub fn cbz_image_entries(path: &Path) -> Result<Vec<String>> {
     if entries.is_empty() {
         bail!("This CBZ archive has no JPG, PNG, or WebP pages.");
     }
-    entries.sort_by(|a, b| {
-        natural_key(&a.replace('\\', "/")).cmp(&natural_key(&b.replace('\\', "/")))
-    });
+    entries.sort_by(|a, b| natural_cmp_path(a, b));
     Ok(entries)
 }
 
@@ -322,63 +339,6 @@ pub fn extract_chapter_markers(rel_paths: &[String]) -> Vec<Option<String>> {
     markers
 }
 
-#[derive(Eq, PartialEq)]
-enum NatPart {
-    Num(u128),
-    Text(String),
-}
-
-impl Ord for NatPart {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (NatPart::Num(a), NatPart::Num(b)) => a.cmp(b),
-            (NatPart::Num(_), NatPart::Text(_)) => Ordering::Less,
-            (NatPart::Text(_), NatPart::Num(_)) => Ordering::Greater,
-            (NatPart::Text(a), NatPart::Text(b)) => a.cmp(b),
-        }
-    }
-}
-
-impl PartialOrd for NatPart {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn natural_key(text: &str) -> Vec<NatPart> {
-    let mut parts = Vec::new();
-    let mut chars = text.chars().peekable();
-    while let Some(&ch) = chars.peek() {
-        if ch.is_ascii_digit() {
-            let mut digits = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_ascii_digit() {
-                    digits.push(c);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            if let Ok(n) = digits.parse::<u128>() {
-                parts.push(NatPart::Num(n));
-            } else {
-                parts.push(NatPart::Text(digits));
-            }
-        } else {
-            let mut seg = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_ascii_digit() {
-                    break;
-                }
-                seg.push(c);
-                chars.next();
-            }
-            parts.push(NatPart::Text(seg.to_lowercase()));
-        }
-    }
-    parts
-}
-
 fn is_hidden_relative(rel: &Path) -> bool {
     rel.components().any(|comp| match comp {
         Component::Normal(name) => name.to_string_lossy().starts_with('.'),
@@ -392,7 +352,7 @@ fn has_image_ext(path: &Path) -> bool {
         .is_some_and(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-fn collect_recursive(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_recursive(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -400,24 +360,45 @@ fn collect_recursive(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<
         if is_hidden_relative(rel) {
             continue;
         }
-        let meta = fs::metadata(&path);
-        match meta {
-            Ok(m) if m.is_dir() => {
-                let canon = path.canonicalize()?;
-                if !canon.starts_with(root) {
-                    bail!("An image links outside the selected folder.");
+        let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            let meta = fs::metadata(&path);
+            match meta {
+                Ok(m) if m.is_dir() => {
+                    let canon = path.canonicalize()?;
+                    if !canon.starts_with(root) {
+                        bail!("An image links outside the selected folder.");
+                    }
+                    collect_recursive(&path, root, out)?;
                 }
-                collect_recursive(&path, root, out)?;
-            }
-            Ok(m) if m.is_file() => {
-                if has_image_ext(&path) {
-                    out.push(path);
+                Ok(m) if m.is_file() => {
+                    if has_image_ext(&path) {
+                        let resolved = path
+                            .canonicalize()
+                            .with_context(|| format!("Couldn't read {}", path.display()))?;
+                        if !resolved.starts_with(root) {
+                            bail!("An image links outside the selected folder.");
+                        }
+                        let norm = crate::platform::normalize_rel_path(rel);
+                        out.push((norm, path));
+                    }
                 }
+                Err(_) if has_image_ext(&path) => {
+                    // Broken symlink: trigger the exact same canonicalize error as before.
+                    let resolved = path
+                        .canonicalize()
+                        .with_context(|| format!("Couldn't read {}", path.display()))?;
+                    if !resolved.starts_with(root) {
+                        bail!("An image links outside the selected folder.");
+                    }
+                }
+                _ => {}
             }
-            Err(_) if has_image_ext(&path) => {
-                out.push(path);
-            }
-            _ => {}
+        } else if ftype.is_dir() {
+            collect_recursive(&path, root, out)?;
+        } else if ftype.is_file() && has_image_ext(&path) {
+            let norm = crate::platform::normalize_rel_path(rel);
+            out.push((norm, path));
         }
     }
     Ok(())
@@ -430,25 +411,13 @@ pub fn image_paths(folder: &Path) -> Result<Vec<PathBuf>> {
     if !root.is_dir() {
         bail!("Selected source is not a folder.");
     }
-    let mut paths = Vec::new();
-    collect_recursive(&root, &root, &mut paths)?;
-    if paths.is_empty() {
+    let mut keyed = Vec::new();
+    collect_recursive(&root, &root, &mut keyed)?;
+    if keyed.is_empty() {
         bail!("This folder has no JPG, PNG, or WebP pages.");
     }
-    paths.sort_by(|a, b| {
-        let ra = crate::platform::normalize_rel_path(a.strip_prefix(&root).unwrap_or(a));
-        let rb = crate::platform::normalize_rel_path(b.strip_prefix(&root).unwrap_or(b));
-        natural_key(&ra).cmp(&natural_key(&rb))
-    });
-    for path in &paths {
-        let resolved = path
-            .canonicalize()
-            .with_context(|| format!("Couldn't read {}", path.display()))?;
-        if !resolved.starts_with(&root) {
-            bail!("An image links outside the selected folder.");
-        }
-    }
-    Ok(paths)
+    keyed.sort_by(|(ra, _), (rb, _)| natural_cmp_path(ra, rb));
+    Ok(keyed.into_iter().map(|(_, p)| p).collect())
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -498,13 +467,13 @@ pub fn source_fingerprint(
     Ok((hex::encode(hasher.finalize()), entries))
 }
 
-struct DecodeBudget {
+pub(crate) struct DecodeBudget {
     state: Mutex<(usize, usize)>,
     cond: Condvar,
     limit: usize,
 }
 
-struct DecodePermit<'a> {
+pub(crate) struct DecodePermit<'a> {
     budget: &'a DecodeBudget,
     bytes: usize,
 }
@@ -520,7 +489,7 @@ impl Drop for DecodePermit<'_> {
 }
 
 impl DecodeBudget {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             state: Mutex::new((0, 0)),
             cond: Condvar::new(),
@@ -528,7 +497,7 @@ impl DecodeBudget {
         }
     }
 
-    fn acquire(&self, bytes: usize) -> DecodePermit<'_> {
+    pub(crate) fn acquire(&self, bytes: usize) -> DecodePermit<'_> {
         let mut guard = self.state.lock().unwrap();
         // Always allow at least 1 active decode so a single huge image never deadlocks.
         while guard.1 > 0 && guard.0.saturating_add(bytes) > self.limit {
@@ -554,26 +523,6 @@ fn prepare_single_page_bytes(
 ) -> Result<Vec<PreparedPage>> {
     let source_bytes = original.len() as u64;
 
-    let peek_reader = ImageReader::new(Cursor::new(&original))
-        .with_guessed_format()
-        .with_context(|| format!("Couldn't identify image format for {}", label.display()))?;
-    let (peek_w, peek_h) = peek_reader
-        .into_dimensions()
-        .with_context(|| format!("Couldn't read image dimensions for {}", label.display()))?;
-    if peek_w == 0 || peek_h == 0 {
-        bail!("Image has zero dimensions: {}", label.display());
-    }
-    let can_slice_height =
-        options.slice_webtoons && peek_w >= 64 && (peek_h as f32) / (peek_w as f32) >= 2.0;
-    if peek_w > u16::MAX as u32 || (!can_slice_height && peek_h > u16::MAX as u32) {
-        let name = label.file_name().unwrap_or_default().to_string_lossy();
-        bail!("Page dimensions ({peek_w}×{peek_h}) exceed JPEG's 65,535 px limit: {name}");
-    }
-    let estimated_bytes = (peek_w as usize)
-        .saturating_mul(peek_h as usize)
-        .saturating_mul(8);
-    let _permit = budget.acquire(estimated_bytes);
-
     let reader = ImageReader::new(Cursor::new(&original))
         .with_guessed_format()
         .with_context(|| format!("Couldn't identify image format for {}", label.display()))?;
@@ -581,16 +530,73 @@ fn prepare_single_page_bytes(
     let mut decoder = reader
         .into_decoder()
         .with_context(|| format!("Couldn't decode {}", label.display()))?;
+    let (peek_w, peek_h) = decoder.dimensions();
+    if peek_w == 0 || peek_h == 0 {
+        bail!("Image has zero dimensions: {}", label.display());
+    }
     let orig_color = decoder.color_type();
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+
+    let can_slice_height =
+        options.slice_webtoons && peek_w >= 64 && (peek_h as f32) / (peek_w as f32) >= 2.0;
+    if peek_w > u16::MAX as u32 || (!can_slice_height && peek_h > u16::MAX as u32) {
+        let name = label.file_name().unwrap_or_default().to_string_lossy();
+        bail!("Page dimensions ({peek_w}×{peek_h}) exceed JPEG's 65,535 px limit: {name}");
+    }
+
+    // Zero-decode fast path: when compression is off and the source is already a baseline
+    // RGB/grayscale JPEG with no orientation, spread, or webtoon transforms needed, spool it
+    // directly without decoding a single pixel.
+    let needs_spread = index > 0
+        && options.spread_mode != SpreadMode::Keep
+        && peek_w >= 128
+        && (peek_w as f32) / (peek_h as f32) >= 1.25;
+    let needs_slice = options.slice_webtoons
+        && peek_w >= 64
+        && (peek_h as f32) / (peek_w as f32) >= if index > 0 { 2.0 } else { 3.0 };
+    if !options.compress
+        && orientation == Orientation::NoTransforms
+        && !needs_spread
+        && !needs_slice
+        && src_format == Some(ImageFormat::Jpeg)
+        && matches!(orig_color, ImgColorType::Rgb8 | ImgColorType::L8)
+        && is_baseline_jpeg(&original)
+    {
+        drop(decoder);
+        let out_len = original.len() as u64;
+        let blob = if let Some(spool_lock) = spool {
+            spool_lock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Media spool lock poisoned."))?
+                .store(original)?
+        } else {
+            MediaBlob::Memory(original)
+        };
+        return Ok(vec![PreparedPage {
+            blob,
+            width: peek_w,
+            height: peek_h,
+            source_bytes,
+            bytes: out_len,
+            color: orig_color != ImgColorType::L8,
+            format: "jpg".into(),
+            psnr: 99.0,
+            chapter,
+        }]);
+    }
+
+    let estimated_bytes = (peek_w as usize)
+        .saturating_mul(peek_h as usize)
+        .saturating_mul(8);
+    let _permit = budget.acquire(estimated_bytes);
+
     let mut decoded = DynamicImage::from_decoder(decoder)
         .with_context(|| format!("Couldn't load image pixels for {}", label.display()))?;
     if orientation != Orientation::NoTransforms {
         decoded.apply_orientation(orientation);
     }
 
-    let rgb = flatten_to_rgb(&decoded);
-    drop(decoded);
+    let rgb = into_flatten_to_rgb(decoded);
 
     let mut transformed = orientation != Orientation::NoTransforms;
 
@@ -770,47 +776,65 @@ where
         return Ok(Vec::new());
     }
     let chapters = extract_chapter_markers(&rel_paths);
-    let cbz_lock = match inputs {
-        ComicPageInputs::Cbz { archive_path, .. } => {
-            let file = File::open(archive_path)
-                .with_context(|| format!("Couldn't open CBZ archive {}", archive_path.display()))?;
-            let archive = zip::ZipArchive::new(file)
-                .with_context(|| format!("Couldn't read CBZ archive {}", archive_path.display()))?;
-            Some(Mutex::new(archive))
-        }
-        ComicPageInputs::Folder { .. } | ComicPageInputs::Cbt { .. } => None,
+    // Pre-index CBT TAR offsets once (O(N)) so every worker seeks in O(1) instead of O(N^2).
+    let cbt_index = match inputs {
+        ComicPageInputs::Cbt { archive_path, .. } => Some(CbtArchiveIndex::open(archive_path)?),
+        ComicPageInputs::Folder { .. } | ComicPageInputs::Cbz { .. } => None,
     };
 
-    let read_entry = |idx: usize| -> Result<(PathBuf, Vec<u8>)> {
+    enum WorkerReader {
+        Folder,
+        Cbz(zip::ZipArchive<File>),
+        Cbt(File),
+    }
+
+    let open_worker_reader = || -> Result<WorkerReader> {
         match inputs {
-            ComicPageInputs::Folder { paths, .. } => {
+            ComicPageInputs::Folder { .. } => Ok(WorkerReader::Folder),
+            ComicPageInputs::Cbz { archive_path, .. } => {
+                let file = File::open(archive_path).with_context(|| {
+                    format!("Couldn't open CBZ archive {}", archive_path.display())
+                })?;
+                let archive = zip::ZipArchive::new(file).with_context(|| {
+                    format!("Couldn't read CBZ archive {}", archive_path.display())
+                })?;
+                Ok(WorkerReader::Cbz(archive))
+            }
+            ComicPageInputs::Cbt { archive_path, .. } => {
+                let file = File::open(archive_path).with_context(|| {
+                    format!("Couldn't open CBT archive {}", archive_path.display())
+                })?;
+                Ok(WorkerReader::Cbt(file))
+            }
+        }
+    };
+
+    let read_entry = |reader: &mut WorkerReader, idx: usize| -> Result<(PathBuf, Vec<u8>)> {
+        match (&inputs, reader) {
+            (ComicPageInputs::Folder { paths, .. }, WorkerReader::Folder) => {
                 let p = &paths[idx];
                 let bytes =
                     fs::read(p).with_context(|| format!("Couldn't read {}", p.display()))?;
                 Ok((p.clone(), bytes))
             }
-            ComicPageInputs::Cbz { entries, .. } => {
+            (ComicPageInputs::Cbz { entries, .. }, WorkerReader::Cbz(archive)) => {
                 let name = &entries[idx];
-                let mut guard = cbz_lock
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("CBZ archive lock poisoned."))?;
-                let mut entry = guard
+                let mut entry = archive
                     .by_name(name)
                     .with_context(|| format!("Couldn't read {name} from CBZ archive"))?;
                 let mut buf = Vec::with_capacity(entry.size().min(64 * 1024 * 1024) as usize);
                 entry.read_to_end(&mut buf)?;
                 Ok((PathBuf::from(name), buf))
             }
-            ComicPageInputs::Cbt {
-                archive_path,
-                entries,
-            } => {
+            (ComicPageInputs::Cbt { entries, .. }, WorkerReader::Cbt(file)) => {
                 let name = &entries[idx];
-                let buf = crate::engine::archives::read_cbt_entry(archive_path, name)?;
+                let buf = cbt_index
+                    .as_ref()
+                    .unwrap()
+                    .read_entry_with_file(file, name)?;
                 Ok((PathBuf::from(name), buf))
             }
+            _ => unreachable!(),
         }
     };
 
@@ -823,11 +847,12 @@ where
 
     if workers <= 1 {
         let mut progress = progress;
+        let mut worker_reader = open_worker_reader()?;
         let mut pages = Vec::with_capacity(total);
         let mut src_acc = 0u64;
         let mut out_acc = 0u64;
         for (idx, chapter) in chapters.iter().enumerate().take(total) {
-            let (label, raw) = read_entry(idx)?;
+            let (label, raw) = read_entry(&mut worker_reader, idx)?;
             let batch = prepare_single_page_bytes(
                 idx,
                 &label,
@@ -858,6 +883,14 @@ where
         return Ok(pages);
     }
 
+    // Validate the archive opens cleanly before spawning worker threads.
+    let first_reader = open_worker_reader()?;
+    let mut worker_readers: Vec<Option<WorkerReader>> = Vec::with_capacity(workers);
+    worker_readers.push(Some(first_reader));
+    for _ in 1..workers {
+        worker_readers.push(Some(open_worker_reader()?));
+    }
+
     let next_index = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let results: Mutex<Vec<Option<Vec<PreparedPage>>>> = Mutex::new(vec![None; total]);
@@ -865,24 +898,33 @@ where
     let tracker = Mutex::new((0usize, 0u64, 0u64, progress));
 
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
+        let next_index_ref = &next_index;
+        let failed_ref = &failed;
+        let results_ref = &results;
+        let first_error_ref = &first_error;
+        let tracker_ref = &tracker;
+        let read_entry_ref = &read_entry;
+        let chapters_ref = chapters.as_slice();
+        let budget_ref = &budget;
+        for slot_reader in worker_readers {
+            let mut worker_reader = slot_reader.unwrap();
+            scope.spawn(move || {
                 loop {
-                    if failed.load(AtomicOrdering::Relaxed) {
+                    if failed_ref.load(AtomicOrdering::Relaxed) {
                         break;
                     }
-                    let idx = next_index.fetch_add(1, AtomicOrdering::Relaxed);
+                    let idx = next_index_ref.fetch_add(1, AtomicOrdering::Relaxed);
                     if idx >= total {
                         break;
                     }
-                    let step = read_entry(idx).and_then(|(label, raw)| {
+                    let step = read_entry_ref(&mut worker_reader, idx).and_then(|(label, raw)| {
                         prepare_single_page_bytes(
                             idx,
                             &label,
                             raw,
-                            chapters[idx].clone(),
+                            chapters_ref[idx].clone(),
                             options,
-                            &budget,
+                            budget_ref,
                             spool,
                         )
                     });
@@ -890,10 +932,10 @@ where
                         Ok(batch) => {
                             let src_b: u64 = batch.iter().map(|p| p.source_bytes).sum();
                             let out_b: u64 = batch.iter().map(|p| p.bytes).sum();
-                            if let Ok(mut slots) = results.lock() {
+                            if let Ok(mut slots) = results_ref.lock() {
                                 slots[idx] = Some(batch);
                             }
-                            if let Ok(mut guard) = tracker.lock() {
+                            if let Ok(mut guard) = tracker_ref.lock() {
                                 guard.0 += 1;
                                 guard.1 += src_b;
                                 guard.2 += out_b;
@@ -907,8 +949,8 @@ where
                             }
                         }
                         Err(err) => {
-                            failed.store(true, AtomicOrdering::Relaxed);
-                            if let Ok(mut slot) = first_error.lock()
+                            failed_ref.store(true, AtomicOrdering::Relaxed);
+                            if let Ok(mut slot) = first_error_ref.lock()
                                 && slot.is_none()
                             {
                                 *slot = Some(err);
@@ -982,7 +1024,7 @@ pub fn save_cover_thumbnail_from_bytes(raw: &[u8], dest: &Path) -> Result<()> {
     } else {
         decoded
     };
-    let rgb = flatten_to_rgb(&thumb);
+    let rgb = into_flatten_to_rgb(thumb);
     let jpeg = encode_rgb_jpeg(&rgb, false, 82)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -1012,22 +1054,60 @@ where
     })
 }
 
-pub(crate) fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
-    if img.color().has_alpha() {
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let mut out = RgbImage::new(w, h);
-        for (dst, src) in out.pixels_mut().zip(rgba.pixels()) {
-            let [r, g, b, a] = src.0;
+fn blend_rgba8_to_rgb(rgba_raw: &[u8], w: u32, h: u32) -> RgbImage {
+    let mut out = RgbImage::new(w, h);
+    let dst_raw: &mut [u8] = out.as_mut();
+    for (dst, src) in dst_raw
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(rgba_raw.as_chunks::<4>().0.iter())
+    {
+        let [r, g, b, a] = *src;
+        if a == 255 {
+            dst[0] = r;
+            dst[1] = g;
+            dst[2] = b;
+        } else if a == 0 {
+            dst[0] = 255;
+            dst[1] = 255;
+            dst[2] = 255;
+        } else {
             let a16 = a as u16;
             let inv = 255 - a16;
-            dst.0 = [
-                ((r as u16 * a16 + 255 * inv + 127) / 255) as u8,
-                ((g as u16 * a16 + 255 * inv + 127) / 255) as u8,
-                ((b as u16 * a16 + 255 * inv + 127) / 255) as u8,
-            ];
+            dst[0] = ((r as u16 * a16 + 255 * inv + 127) / 255) as u8;
+            dst[1] = ((g as u16 * a16 + 255 * inv + 127) / 255) as u8;
+            dst[2] = ((b as u16 * a16 + 255 * inv + 127) / 255) as u8;
         }
-        out
+    }
+    out
+}
+
+/// Consume a `DynamicImage` into an opaque `RgbImage` without cloning when it is already `Rgb8`.
+pub(crate) fn into_flatten_to_rgb(img: DynamicImage) -> RgbImage {
+    match img {
+        DynamicImage::ImageRgb8(rgb) => rgb,
+        DynamicImage::ImageRgba8(rgba) => {
+            let (w, h) = rgba.dimensions();
+            blend_rgba8_to_rgb(rgba.as_raw(), w, h)
+        }
+        other if other.color().has_alpha() => {
+            let rgba = other.into_rgba8();
+            let (w, h) = rgba.dimensions();
+            blend_rgba8_to_rgb(rgba.as_raw(), w, h)
+        }
+        other => other.into_rgb8(),
+    }
+}
+
+pub(crate) fn flatten_to_rgb(img: &DynamicImage) -> RgbImage {
+    if let Some(rgba) = img.as_rgba8() {
+        let (w, h) = rgba.dimensions();
+        blend_rgba8_to_rgb(rgba.as_raw(), w, h)
+    } else if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        blend_rgba8_to_rgb(rgba.as_raw(), w, h)
     } else {
         img.to_rgb8()
     }
@@ -1089,11 +1169,12 @@ pub fn is_bw_page(rgb: &RgbImage) -> bool {
         return true;
     }
 
+    let pixels = rgb.as_raw().as_chunks::<3>().0;
+
     // Pass 1: estimate global average paper tint (R-G and B-G)
     let mut sum_rg: i64 = 0;
     let mut sum_bg: i64 = 0;
-    for p in rgb.pixels() {
-        let [r, g, b] = p.0;
+    for &[r, g, b] in pixels {
         sum_rg += r as i64 - g as i64;
         sum_bg += b as i64 - g as i64;
     }
@@ -1105,39 +1186,53 @@ pub fn is_bw_page(rgb: &RgbImage) -> bool {
         return false;
     }
 
-    // Pass 2: check per-pixel residual chroma relative to the subtle paper tint AND raw strong chroma
+    // Pass 2: check per-pixel residual chroma relative to the subtle paper tint AND raw strong chroma,
+    // early-exiting immediately once either budget is exceeded (makes color pages orders of magnitude faster).
+    let max_mild = (total * 20) / 10_000;
+    let max_accent = (total * 3) / 10_000;
+    let avg_rb = avg_rg - avg_bg;
     let mut residual_mild: u64 = 0;
     let mut strong_accent: u64 = 0;
-    for p in rgb.pixels() {
-        let [r, g, b] = p.0;
-        let drg = (r as i32 - g as i32 - avg_rg).abs();
-        let dbg = (b as i32 - g as i32 - avg_bg).abs();
-        let drb = ((r as i32 - b as i32) - (avg_rg - avg_bg)).abs();
+    for &[r, g, b] in pixels {
+        let ri = r as i32;
+        let gi = g as i32;
+        let bi = b as i32;
+        let drg = (ri - gi - avg_rg).abs();
+        let dbg = (bi - gi - avg_bg).abs();
+        let drb = (ri - bi - avg_rb).abs();
         let res_chroma = drg.max(dbg).max(drb);
         if res_chroma > 16 {
             residual_mild += 1;
-        }
-        let raw_chroma = (r.max(g).max(b) - r.min(g).min(b)) as i32;
-        if raw_chroma > 34 && res_chroma > 22 {
-            strong_accent += 1;
+            if residual_mild > max_mild {
+                return false;
+            }
+            if res_chroma > 22 {
+                let raw_chroma = (r.max(g).max(b) - r.min(g).min(b)) as i32;
+                if raw_chroma > 34 {
+                    strong_accent += 1;
+                    if strong_accent > max_accent {
+                        return false;
+                    }
+                }
+            }
         }
     }
 
-    // <= 0.20% residual mild chroma AND <= 0.03% strong color accents => B&W page
-    residual_mild * 10_000 <= total * 20 && strong_accent * 10_000 <= total * 3
+    true
 }
 
 fn rgb_to_luma(rgb: &RgbImage) -> Vec<u8> {
-    rgb.pixels()
-        .map(|p| {
-            let [r, g, b] = p.0;
-            if r == g && g == b {
-                r
-            } else {
-                ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32 + 128) >> 8) as u8
-            }
-        })
-        .collect()
+    let pixels = rgb.as_raw().as_chunks::<3>().0;
+    let mut luma = Vec::with_capacity(pixels.len());
+    for &[r, g, b] in pixels {
+        let y = if r == g && g == b {
+            r
+        } else {
+            ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32 + 128) >> 8) as u8
+        };
+        luma.push(y);
+    }
+    luma
 }
 
 /// Gentle true-black / pure-white auto-leveling for B&W comic pages.
@@ -1220,16 +1315,19 @@ fn encode_adaptive_luma_jpeg(
     height: u32,
     path: &Path,
 ) -> Result<(Vec<u8>, f64)> {
+    // Huffman table optimization is lossless entropy coding and has zero effect on decoded
+    // pixels or PSNR. Probe in fast 1-pass mode during binary search, then run 2-pass
+    // optimized Huffman encoding ONCE on the winning quality for identical PSNR & smallest size.
     let mut lo: u8 = 58;
     let mut hi: u8 = 84;
-    let mut best: Option<(Vec<u8>, f64)> = None;
+    let mut best_q: Option<(u8, f64)> = None;
 
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let candidate = encode_luma_jpeg(luma, width, height, mid)?;
-        let score = compute_luma_psnr(luma, &candidate)?;
+        let probe = encode_luma_jpeg_with_opt(luma, width, height, mid, false)?;
+        let score = compute_luma_psnr(luma, &probe)?;
         if score >= 34.5 {
-            best = Some((candidate, score));
+            best_q = Some((mid, score));
             if mid == 0 {
                 break;
             }
@@ -1238,14 +1336,16 @@ fn encode_adaptive_luma_jpeg(
             lo = mid + 1;
         }
     }
-    if let Some(winner) = best {
-        return Ok(winner);
+    if let Some((q, score)) = best_q {
+        let optimized = encode_luma_jpeg_with_opt(luma, width, height, q, true)?;
+        return Ok((optimized, score));
     }
     for q in [86u8, 90, 95, 100] {
-        let candidate = encode_luma_jpeg(luma, width, height, q)?;
-        let score = compute_luma_psnr(luma, &candidate)?;
+        let probe = encode_luma_jpeg_with_opt(luma, width, height, q, false)?;
+        let score = compute_luma_psnr(luma, &probe)?;
         if score >= 33.0 {
-            return Ok((candidate, score));
+            let optimized = encode_luma_jpeg_with_opt(luma, width, height, q, true)?;
+            return Ok((optimized, score));
         }
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -1276,7 +1376,9 @@ fn encode_rgb_jpeg(rgb: &RgbImage, gray: bool, quality: u8) -> Result<Vec<u8>> {
     let (w, h) = rgb.dimensions();
     let w16 = u16::try_from(w).context("Image width exceeds JPEG maximum (65535)")?;
     let h16 = u16::try_from(h).context("Image height exceeds JPEG maximum (65535)")?;
-    let mut buf = Vec::new();
+    let est = ((w as usize).saturating_mul(h as usize) / if gray { 6 } else { 4 })
+        .clamp(4096, 4 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(est);
     let mut encoder = JpegEncoder::new(&mut buf, quality);
     encoder.set_sampling_factor(SamplingFactor::F_1_1);
     encoder.set_optimized_huffman_tables(true);
@@ -1289,13 +1391,20 @@ fn encode_rgb_jpeg(rgb: &RgbImage, gray: bool, quality: u8) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn encode_luma_jpeg(luma: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>> {
+fn encode_luma_jpeg_with_opt(
+    luma: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    optimize_huffman: bool,
+) -> Result<Vec<u8>> {
     let w16 = u16::try_from(width).context("Image width exceeds JPEG maximum (65535)")?;
     let h16 = u16::try_from(height).context("Image height exceeds JPEG maximum (65535)")?;
-    let mut buf = Vec::new();
+    let est = (luma.len() / 6).clamp(4096, 2 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(est);
     let mut encoder = JpegEncoder::new(&mut buf, quality);
     encoder.set_sampling_factor(SamplingFactor::F_1_1);
-    encoder.set_optimized_huffman_tables(true);
+    encoder.set_optimized_huffman_tables(optimize_huffman);
     encoder.encode(luma, w16, h16, JpegColor::Luma)?;
     Ok(buf)
 }
@@ -1311,7 +1420,7 @@ fn psnr_from_sq_sum(sq_sum: u64, count: usize) -> f64 {
 fn compute_rgb_psnr(reference: &RgbImage, jpeg_bytes: &[u8]) -> Result<f64> {
     let decoded = image::load_from_memory_with_format(jpeg_bytes, ImageFormat::Jpeg)
         .context("Failed to re-decode encoded JPEG for quality check")?
-        .to_rgb8();
+        .into_rgb8();
     let ref_raw = reference.as_raw();
     let dec_raw = decoded.as_raw();
     if ref_raw.len() != dec_raw.len() || ref_raw.is_empty() {
@@ -1319,7 +1428,7 @@ fn compute_rgb_psnr(reference: &RgbImage, jpeg_bytes: &[u8]) -> Result<f64> {
     }
     let mut sq_sum: u64 = 0;
     for (&a, &b) in ref_raw.iter().zip(dec_raw.iter()) {
-        let d = a as i64 - b as i64;
+        let d = a as i32 - b as i32;
         sq_sum += (d * d) as u64;
     }
     Ok(psnr_from_sq_sum(sq_sum, ref_raw.len()))
@@ -1328,14 +1437,14 @@ fn compute_rgb_psnr(reference: &RgbImage, jpeg_bytes: &[u8]) -> Result<f64> {
 fn compute_luma_psnr(reference: &[u8], jpeg_bytes: &[u8]) -> Result<f64> {
     let decoded = image::load_from_memory_with_format(jpeg_bytes, ImageFormat::Jpeg)
         .context("Failed to re-decode encoded grayscale JPEG for quality check")?
-        .to_luma8();
+        .into_luma8();
     let dec_raw = decoded.as_raw();
     if reference.len() != dec_raw.len() || reference.is_empty() {
         bail!("Decoded grayscale dimensions did not match reference");
     }
     let mut sq_sum: u64 = 0;
     for (&a, &b) in reference.iter().zip(dec_raw.iter()) {
-        let d = a as i64 - b as i64;
+        let d = a as i32 - b as i32;
         sq_sum += (d * d) as u64;
     }
     Ok(psnr_from_sq_sum(sq_sum, reference.len()))

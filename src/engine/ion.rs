@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use std::collections::HashMap;
 
 pub const BVM: [u8; 4] = [0xE0, 0x01, 0x00, 0xEA];
 
@@ -43,6 +44,20 @@ impl IonValue {
             return Self::Decimal { coeff: 0, exp: 0 };
         }
         // Round to 6 decimal places (matches KFX style decimal precision) and strip trailing zeros.
+        // Fast zero-allocation integer path for normal magnitudes; fallback for extreme floats.
+        if v.abs() < 1e15 {
+            let scaled = (v * 1_000_000.0).round() as i128;
+            if scaled == 0 {
+                return Self::Decimal { coeff: 0, exp: 0 };
+            }
+            let mut coeff = scaled;
+            let mut exp = -6i32;
+            while exp < 0 && coeff % 10 == 0 {
+                coeff /= 10;
+                exp += 1;
+            }
+            return Self::Decimal { coeff, exp };
+        }
         let rounded = format!("{v:.6}");
         let negative = rounded.starts_with('-');
         let s = rounded.trim_start_matches('-');
@@ -126,6 +141,7 @@ impl IonValue {
 pub struct SymbolTable {
     pub yj_max_id: u32,
     pub local_symbols: Vec<String>,
+    local_index: HashMap<String, u32>,
 }
 
 impl Default for SymbolTable {
@@ -139,6 +155,7 @@ impl SymbolTable {
         Self {
             yj_max_id: YJ_SYMBOLS_MAX_ID,
             local_symbols: Vec::new(),
+            local_index: HashMap::new(),
         }
     }
 
@@ -151,19 +168,20 @@ impl SymbolTable {
     }
 
     pub fn intern(&mut self, name: &str) -> u32 {
-        if let Some(idx) = self.local_symbols.iter().position(|s| s == name) {
-            return self.local_start() + idx as u32;
+        if let Some(&idx) = self.local_index.get(name) {
+            return self.local_start() + idx;
         }
-        let sid = self.local_start() + self.local_symbols.len() as u32;
-        self.local_symbols.push(name.to_owned());
-        sid
+        let idx = self.local_symbols.len() as u32;
+        let owned = name.to_owned();
+        self.local_index.insert(owned.clone(), idx);
+        self.local_symbols.push(owned);
+        self.local_start() + idx
     }
 
     pub fn lookup(&self, name: &str) -> Option<u32> {
-        self.local_symbols
-            .iter()
-            .position(|s| s == name)
-            .map(|idx| self.local_start() + idx as u32)
+        self.local_index
+            .get(name)
+            .map(|&idx| self.local_start() + idx)
     }
 
     /// Encode as a KFX `$ion_symbol_table` annotated Ion binary document.
@@ -241,9 +259,14 @@ impl SymbolTable {
             }
             _ => YJ_SYMBOLS_MAX_ID,
         };
+        let mut local_index = HashMap::with_capacity(local_symbols.len());
+        for (idx, sym) in local_symbols.iter().enumerate() {
+            local_index.entry(sym.clone()).or_insert(idx as u32);
+        }
         Ok(Self {
             yj_max_id,
             local_symbols,
+            local_index,
         })
     }
 }
@@ -252,133 +275,203 @@ impl SymbolTable {
 // Binary Ion 1.0 Encoder
 // ============================================================================
 
-pub fn encode_doc(value: &IonValue) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(&BVM);
-    encode_value(value, &mut out);
-    out
+const MAX_POOLED_SCRATCH_CAP: usize = 512 * 1024;
+
+/// Reusable scratch buffer pool for Binary Ion encoding so encoding thousands of
+/// nested KFX entities does ~O(depth) allocations total instead of millions.
+#[derive(Default)]
+pub struct IonEncoder {
+    pool: Vec<Vec<u8>>,
 }
 
-pub fn encode_value(value: &IonValue, out: &mut Vec<u8>) {
-    match value {
-        IonValue::Null(type_code) => {
-            out.push(((type_code & 0x0F) << 4) | 0x0F);
+impl IonEncoder {
+    pub fn new() -> Self {
+        Self {
+            pool: Vec::with_capacity(16),
         }
-        IonValue::Bool(b) => {
-            out.push(if *b { 0x11 } else { 0x10 });
+    }
+
+    #[inline]
+    fn take_buf(&mut self) -> Vec<u8> {
+        let mut buf = self.pool.pop().unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
+    #[inline]
+    fn return_buf(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() <= MAX_POOLED_SCRATCH_CAP && self.pool.len() < 32 {
+            buf.clear();
+            self.pool.push(buf);
         }
-        IonValue::Int(v) => {
-            if *v == 0 {
-                out.push(0x20);
-            } else if *v > 0 {
-                let bytes = encode_uint_be(*v as u128);
-                write_typed_len(0x2, bytes.len(), out);
-                out.extend_from_slice(&bytes);
-            } else {
-                let mag = v.unsigned_abs();
-                let bytes = encode_uint_be(mag);
-                write_typed_len(0x3, bytes.len(), out);
-                out.extend_from_slice(&bytes);
+    }
+
+    pub fn encode_doc_into(&mut self, value: &IonValue, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&BVM);
+        self.encode_value(value, out);
+    }
+
+    pub fn encode_value(&mut self, value: &IonValue, out: &mut Vec<u8>) {
+        match value {
+            IonValue::Null(type_code) => {
+                out.push(((type_code & 0x0F) << 4) | 0x0F);
             }
-        }
-        IonValue::Float(v) => {
-            if *v == 0.0 && v.is_sign_positive() {
-                out.push(0x40);
-            } else {
-                out.push(0x48);
-                out.extend_from_slice(&v.to_bits().to_be_bytes());
+            IonValue::Bool(b) => {
+                out.push(if *b { 0x11 } else { 0x10 });
             }
-        }
-        IonValue::Decimal { coeff, exp } => {
-            if *coeff == 0 && *exp == 0 {
-                out.push(0x50);
-            } else {
-                let mut payload = Vec::with_capacity(16);
-                write_varint(*exp as i64, &mut payload);
-                if *coeff != 0 {
-                    write_signed_int_be(*coeff, &mut payload);
-                }
-                write_typed_len(0x5, payload.len(), out);
-                out.extend_from_slice(&payload);
-            }
-        }
-        IonValue::Timestamp(raw) => {
-            write_typed_len(0x6, raw.len(), out);
-            out.extend_from_slice(raw);
-        }
-        IonValue::Symbol(sid) => {
-            if *sid == 0 {
-                out.push(0x70);
-            } else {
-                let bytes = encode_uint_be(*sid as u128);
-                write_typed_len(0x7, bytes.len(), out);
-                out.extend_from_slice(&bytes);
-            }
-        }
-        IonValue::String(s) => {
-            let bytes = s.as_bytes();
-            write_typed_len(0x8, bytes.len(), out);
-            out.extend_from_slice(bytes);
-        }
-        IonValue::Clob(b) => {
-            write_typed_len(0x9, b.len(), out);
-            out.extend_from_slice(b);
-        }
-        IonValue::Blob(b) => {
-            write_typed_len(0xA, b.len(), out);
-            out.extend_from_slice(b);
-        }
-        IonValue::List(items) => {
-            let mut body = Vec::new();
-            for item in items {
-                encode_value(item, &mut body);
-            }
-            write_typed_len(0xB, body.len(), out);
-            out.extend_from_slice(&body);
-        }
-        IonValue::SExp(items) => {
-            let mut body = Vec::new();
-            for item in items {
-                encode_value(item, &mut body);
-            }
-            write_typed_len(0xC, body.len(), out);
-            out.extend_from_slice(&body);
-        }
-        IonValue::Struct(fields) => {
-            if fields.is_empty() {
-                out.push(0xD0);
-            } else {
-                let mut body = Vec::new();
-                for (sid, val) in fields {
-                    write_varuint(*sid as u64, &mut body);
-                    encode_value(val, &mut body);
-                }
-                // Note: for struct (0xD), L==1 means sorted struct with VarUInt length,
-                // so a 1-byte unsorted struct must use L==14 (0xDE) + VarUInt length!
-                if body.len() >= 2 && body.len() <= 13 {
-                    out.push(0xD0 | (body.len() as u8));
+            IonValue::Int(v) => {
+                if *v == 0 {
+                    out.push(0x20);
+                } else if *v > 0 {
+                    let (buf, start) = encode_uint_be_stack(*v as u128);
+                    let bytes = &buf[start..];
+                    write_typed_len(0x2, bytes.len(), out);
+                    out.extend_from_slice(bytes);
                 } else {
-                    out.push(0xDE);
-                    write_varuint(body.len() as u64, out);
+                    let (buf, start) = encode_uint_be_stack(v.unsigned_abs());
+                    let bytes = &buf[start..];
+                    write_typed_len(0x3, bytes.len(), out);
+                    out.extend_from_slice(bytes);
                 }
+            }
+            IonValue::Float(v) => {
+                if *v == 0.0 && v.is_sign_positive() {
+                    out.push(0x40);
+                } else {
+                    out.push(0x48);
+                    out.extend_from_slice(&v.to_bits().to_be_bytes());
+                }
+            }
+            IonValue::Decimal { coeff, exp } => {
+                if *coeff == 0 && *exp == 0 {
+                    out.push(0x50);
+                } else {
+                    let mut payload = [0u8; 32];
+                    let mut len = write_varint_stack(*exp as i64, &mut payload);
+                    if *coeff != 0 {
+                        len += write_signed_int_be_stack(*coeff, &mut payload[len..]);
+                    }
+                    write_typed_len(0x5, len, out);
+                    out.extend_from_slice(&payload[..len]);
+                }
+            }
+            IonValue::Timestamp(raw) => {
+                write_typed_len(0x6, raw.len(), out);
+                out.extend_from_slice(raw);
+            }
+            IonValue::Symbol(sid) => {
+                if *sid == 0 {
+                    out.push(0x70);
+                } else {
+                    let (buf, start) = encode_uint_be_stack(*sid as u128);
+                    let bytes = &buf[start..];
+                    write_typed_len(0x7, bytes.len(), out);
+                    out.extend_from_slice(bytes);
+                }
+            }
+            IonValue::String(s) => {
+                let bytes = s.as_bytes();
+                write_typed_len(0x8, bytes.len(), out);
+                out.extend_from_slice(bytes);
+            }
+            IonValue::Clob(b) => {
+                write_typed_len(0x9, b.len(), out);
+                out.extend_from_slice(b);
+            }
+            IonValue::Blob(b) => {
+                write_typed_len(0xA, b.len(), out);
+                out.extend_from_slice(b);
+            }
+            IonValue::List(items) => {
+                if items.is_empty() {
+                    out.push(0xB0);
+                    return;
+                }
+                let mut body = self.take_buf();
+                for item in items {
+                    self.encode_value(item, &mut body);
+                }
+                write_typed_len(0xB, body.len(), out);
                 out.extend_from_slice(&body);
+                self.return_buf(body);
             }
-        }
-        IonValue::Annotated(annots, inner) => {
-            let mut annot_bytes = Vec::new();
-            for sid in annots {
-                write_varuint(*sid as u64, &mut annot_bytes);
+            IonValue::SExp(items) => {
+                if items.is_empty() {
+                    out.push(0xC0);
+                    return;
+                }
+                let mut body = self.take_buf();
+                for item in items {
+                    self.encode_value(item, &mut body);
+                }
+                write_typed_len(0xC, body.len(), out);
+                out.extend_from_slice(&body);
+                self.return_buf(body);
             }
-            let mut body = Vec::new();
-            write_varuint(annot_bytes.len() as u64, &mut body);
-            body.extend_from_slice(&annot_bytes);
-            encode_value(inner, &mut body);
-            write_typed_len(0xE, body.len(), out);
-            out.extend_from_slice(&body);
+            IonValue::Struct(fields) => {
+                if fields.is_empty() {
+                    out.push(0xD0);
+                } else {
+                    let mut body = self.take_buf();
+                    for (sid, val) in fields {
+                        write_varuint(*sid as u64, &mut body);
+                        self.encode_value(val, &mut body);
+                    }
+                    // Note: for struct (0xD), L==1 means sorted struct with VarUInt length,
+                    // so a 1-byte unsorted struct must use L==14 (0xDE) + VarUInt length!
+                    if body.len() >= 2 && body.len() <= 13 {
+                        out.push(0xD0 | (body.len() as u8));
+                    } else {
+                        out.push(0xDE);
+                        write_varuint(body.len() as u64, out);
+                    }
+                    out.extend_from_slice(&body);
+                    self.return_buf(body);
+                }
+            }
+            IonValue::Annotated(annots, inner) => {
+                let mut body = self.take_buf();
+                if annots.len() <= 3 {
+                    let mut annot_stack = [0u8; 32];
+                    let mut annot_len = 0usize;
+                    for &sid in annots {
+                        annot_len += write_varuint_stack(sid as u64, &mut annot_stack[annot_len..]);
+                    }
+                    write_varuint(annot_len as u64, &mut body);
+                    body.extend_from_slice(&annot_stack[..annot_len]);
+                } else {
+                    let mut annot_bytes = self.take_buf();
+                    for &sid in annots {
+                        write_varuint(sid as u64, &mut annot_bytes);
+                    }
+                    write_varuint(annot_bytes.len() as u64, &mut body);
+                    body.extend_from_slice(&annot_bytes);
+                    self.return_buf(annot_bytes);
+                }
+                self.encode_value(inner, &mut body);
+                write_typed_len(0xE, body.len(), out);
+                out.extend_from_slice(&body);
+                self.return_buf(body);
+            }
         }
     }
 }
 
+pub fn encode_doc(value: &IonValue) -> Vec<u8> {
+    let mut enc = IonEncoder::new();
+    let mut out = Vec::with_capacity(64);
+    enc.encode_doc_into(value, &mut out);
+    out
+}
+
+#[allow(dead_code)]
+pub fn encode_value(value: &IonValue, out: &mut Vec<u8>) {
+    let mut enc = IonEncoder::new();
+    enc.encode_value(value, out);
+}
+
+#[inline]
 fn write_typed_len(type_code: u8, len: usize, out: &mut Vec<u8>) {
     if len <= 13 {
         out.push((type_code << 4) | (len as u8));
@@ -388,7 +481,8 @@ fn write_typed_len(type_code: u8, len: usize, out: &mut Vec<u8>) {
     }
 }
 
-pub fn write_varuint(mut v: u64, out: &mut Vec<u8>) {
+#[inline]
+fn write_varuint_stack(mut v: u64, dst: &mut [u8]) -> usize {
     let mut buf = [0u8; 10];
     let mut len = 0usize;
     loop {
@@ -399,16 +493,29 @@ pub fn write_varuint(mut v: u64, out: &mut Vec<u8>) {
             break;
         }
     }
-    for i in (0..len).rev() {
-        let mut b = buf[i];
-        if i == 0 {
+    for i in 0..len {
+        let mut b = buf[len - 1 - i];
+        if i + 1 == len {
             b |= 0x80;
         }
-        out.push(b);
+        dst[i] = b;
     }
+    len
 }
 
-fn write_varint(v: i64, out: &mut Vec<u8>) {
+#[inline]
+pub fn write_varuint(v: u64, out: &mut Vec<u8>) {
+    if v < 0x80 {
+        out.push((v as u8) | 0x80);
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let len = write_varuint_stack(v, &mut buf);
+    out.extend_from_slice(&buf[..len]);
+}
+
+#[inline]
+fn write_varint_stack(v: i64, dst: &mut [u8]) -> usize {
     let negative = v < 0;
     let mag = v.unsigned_abs();
     let mut chunks = [0u8; 10];
@@ -431,37 +538,46 @@ fn write_varint(v: i64, out: &mut Vec<u8>) {
         chunks[len - 1] |= 0x40;
     }
     chunks[0] |= 0x80;
-    for i in (0..len).rev() {
-        out.push(chunks[i]);
+    for i in 0..len {
+        dst[i] = chunks[len - 1 - i];
     }
+    len
 }
 
-fn encode_uint_be(mut v: u128) -> Vec<u8> {
-    if v == 0 {
-        return Vec::new();
-    }
-    let mut buf = Vec::with_capacity(16);
+#[inline]
+fn encode_uint_be_stack(mut v: u128) -> ([u8; 16], usize) {
+    let mut buf = [0u8; 16];
+    let mut pos = 16usize;
     while v > 0 {
-        buf.push((v & 0xFF) as u8);
+        pos -= 1;
+        buf[pos] = (v & 0xFF) as u8;
         v >>= 8;
     }
-    buf.reverse();
-    buf
+    (buf, pos)
 }
 
-fn write_signed_int_be(v: i128, out: &mut Vec<u8>) {
+#[inline]
+fn write_signed_int_be_stack(v: i128, dst: &mut [u8]) -> usize {
     let negative = v < 0;
-    let mut bytes = encode_uint_be(v.unsigned_abs());
-    if bytes.is_empty() {
-        return;
+    let (buf, start) = encode_uint_be_stack(v.unsigned_abs());
+    let mag_len = 16 - start;
+    if mag_len == 0 {
+        return 0;
     }
-    if bytes[0] & 0x80 != 0 {
-        bytes.insert(0, 0);
+    let mut out_len = 0usize;
+    if buf[start] & 0x80 != 0 {
+        dst[0] = if negative { 0x80 } else { 0x00 };
+        out_len = 1;
+        dst[1..1 + mag_len].copy_from_slice(&buf[start..]);
+        out_len += mag_len;
+    } else {
+        dst[..mag_len].copy_from_slice(&buf[start..]);
+        if negative {
+            dst[0] |= 0x80;
+        }
+        out_len += mag_len;
     }
-    if negative {
-        bytes[0] |= 0x80;
-    }
-    out.extend_from_slice(&bytes);
+    out_len
 }
 
 // ============================================================================
@@ -813,5 +929,90 @@ mod tests {
         assert_eq!(val.field(595).and_then(IonValue::as_i64), Some(9));
         // Re-encoding should be byte-for-byte identical!
         assert_eq!(encode_doc(&val), bytes);
+    }
+
+    #[test]
+    fn symbol_table_o1_index_encoder_reuse_and_decimal_edges() {
+        let mut st = SymbolTable::new();
+        for i in 0..500 {
+            let name = format!("sym_{i}");
+            let first = st.intern(&name);
+            assert_eq!(st.intern(&name), first);
+            assert_eq!(st.lookup(&name), Some(first));
+        }
+        assert_eq!(st.lookup("missing_sym"), None);
+
+        // First-index semantics when decoding a symbol table containing duplicate names.
+        let dup_ion = IonValue::Annotated(
+            vec![3],
+            Box::new(IonValue::Struct(vec![(
+                7,
+                IonValue::List(vec![
+                    IonValue::String("dup".into()),
+                    IonValue::String("other".into()),
+                    IonValue::String("dup".into()),
+                ]),
+            )])),
+        );
+        let decoded_st = SymbolTable::from_ion(&dup_ion).unwrap();
+        assert_eq!(decoded_st.lookup("dup"), Some(YJ_SYMBOLS_MAX_ID + 1));
+        assert_eq!(decoded_st.lookup("other"), Some(YJ_SYMBOLS_MAX_ID + 2));
+
+        // Decimal edge cases: integer, fractional, negative, tiny rounding to zero, large.
+        assert_eq!(
+            IonValue::dec_from_f64(0.0),
+            IonValue::Decimal { exp: 0, coeff: 0 }
+        );
+        assert_eq!(
+            IonValue::dec_from_f64(-0.0000001),
+            IonValue::Decimal { exp: 0, coeff: 0 }
+        );
+        assert_eq!(
+            IonValue::dec_from_f64(16.0),
+            IonValue::Decimal { exp: 0, coeff: 16 }
+        );
+        assert_eq!(
+            IonValue::dec_from_f64(-1.25),
+            IonValue::Decimal {
+                exp: -2,
+                coeff: -125
+            }
+        );
+        assert_eq!(
+            IonValue::dec_from_f64(1.2000000476837158),
+            IonValue::Decimal { exp: -1, coeff: 12 }
+        );
+        assert_eq!(
+            IonValue::dec_from_f64(1e16),
+            IonValue::Decimal {
+                exp: 0,
+                coeff: 10_000_000_000_000_000
+            }
+        );
+
+        // Reusing a single IonEncoder across multiple docs produces identical bytes to encode_doc.
+        let docs = vec![
+            IonValue::Struct(vec![
+                (409, IonValue::String("hello".into())),
+                (410, IonValue::Int(-123456)),
+                (411, IonValue::dec_from_f64(-2.75325)),
+            ]),
+            IonValue::Annotated(
+                vec![593, 608],
+                Box::new(IonValue::List(vec![
+                    IonValue::Symbol(860),
+                    IonValue::Bool(false),
+                    IonValue::Blob(vec![1, 2, 3, 4]),
+                ])),
+            ),
+            st.to_ion(),
+        ];
+        let mut enc = IonEncoder::new();
+        let mut buf = Vec::new();
+        for doc in &docs {
+            enc.encode_doc_into(doc, &mut buf);
+            assert_eq!(buf, encode_doc(doc));
+            assert_eq!(decode_single(&buf).unwrap(), *doc);
+        }
     }
 }

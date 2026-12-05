@@ -2,7 +2,7 @@
 use crate::engine::{images::PreparedPage, ion::SID_VERSION};
 use crate::engine::{
     images::{MediaBlob, sha256_hex},
-    ion::{IonValue, SymbolTable, decode_single, encode_doc},
+    ion::{IonEncoder, IonValue, SymbolTable, decode_single, encode_doc},
 };
 use anyhow::{Context, Result, bail};
 use sha1::{Digest as _, Sha1};
@@ -206,6 +206,8 @@ impl KfxContainer {
 
         let mut spool_handle: Option<(PathBuf, File)> = None;
         let mut copy_buf: Vec<u8> = Vec::new();
+        let mut ion_encoder = IonEncoder::new();
+        let mut ion_buf: Vec<u8> = Vec::with_capacity(4096);
 
         for entity in &mut self.entities {
             let offset = payload_offset;
@@ -214,10 +216,12 @@ impl KfxContainer {
 
             let body_len: u64 = match &mut entity.payload {
                 EntityPayload::Ion(v) => {
-                    let encoded = encode_doc(v);
-                    writer.write_all(&encoded)?;
-                    hasher.update(&encoded);
-                    encoded.len() as u64
+                    ion_encoder.encode_doc_into(v, &mut ion_buf);
+                    // Release the Ion AST immediately after encoding so RAM declines as entities stream out.
+                    *v = IonValue::Null(0);
+                    writer.write_all(&ion_buf)?;
+                    hasher.update(&ion_buf);
+                    ion_buf.len() as u64
                 }
                 EntityPayload::Raw(b) => {
                     let bytes = std::mem::take(b);
@@ -418,18 +422,23 @@ impl KfxContainer {
             if len_usize > MAX_INSPECT_ENTITY_BYTES {
                 bail!("KFX metadata/cover entity is too large ({len_usize} bytes)");
             }
+            if len_usize < 10 {
+                bail!("Invalid KFX entity header length");
+            }
             file.seek(SeekFrom::Start(start))?;
-            let mut raw = vec![0u8; len_usize];
-            file.read_exact(&mut raw)?;
-            if &raw[0..4] != b"ENTY" {
+            let mut prefix = [0u8; 10];
+            file.read_exact(&mut prefix)?;
+            if &prefix[0..4] != b"ENTY" {
                 bail!("Invalid KFX entity header signature");
             }
-            let e_hlen = u32::from_le_bytes(raw[6..10].try_into().unwrap()) as usize;
-            if e_hlen > raw.len() {
+            let e_hlen = u32::from_le_bytes(prefix[6..10].try_into().unwrap()) as usize;
+            if e_hlen < 10 || e_hlen > len_usize {
                 bail!("Invalid KFX entity header length");
             }
             if e_hlen > 10 {
-                let einfo = decode_single(&raw[10..e_hlen])?;
+                let mut einfo_raw = vec![0u8; e_hlen - 10];
+                file.read_exact(&mut einfo_raw)?;
+                let einfo = decode_single(&einfo_raw)?;
                 if einfo
                     .field(SID_COMPR_TYPE)
                     .and_then(IonValue::as_i64)
@@ -444,7 +453,9 @@ impl KfxContainer {
                     bail!("Compressed or DRM-protected KFX entities are not supported");
                 }
             }
-            Ok(raw[e_hlen..].to_vec())
+            let mut body = vec![0u8; len_usize - e_hlen];
+            file.read_exact(&mut body)?;
+            Ok(body)
         };
 
         // Read only $490 book_metadata (root entity)

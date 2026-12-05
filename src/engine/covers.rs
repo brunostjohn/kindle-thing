@@ -1,5 +1,5 @@
 use crate::engine::{
-    images::{encode_opaque_jpeg_rgb, flatten_to_rgb},
+    images::{encode_opaque_jpeg_rgb, into_flatten_to_rgb},
     metadata::normalize_isbn,
 };
 use anyhow::{Context, Result, bail};
@@ -222,7 +222,7 @@ fn normalize_cover_bytes_to_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
     if orientation != image::metadata::Orientation::NoTransforms {
         img.apply_orientation(orientation);
     }
-    let mut rgb = flatten_to_rgb(&img);
+    let mut rgb = into_flatten_to_rgb(img);
     if rgb.width() > 1200 || rgb.height() > 1800 {
         let sx = 1200.0 / rgb.width() as f64;
         let sy = 1800.0 / rgb.height() as f64;

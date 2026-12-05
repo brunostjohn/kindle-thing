@@ -8,7 +8,7 @@ use sevenz_rust2::{
 };
 use std::{
     cmp::Ordering,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -179,50 +179,90 @@ fn is_wanted_comic_entry(raw_name: &str) -> Option<(PathBuf, bool)> {
     None
 }
 
-fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
+/// Zero-allocation natural comparator for archive paths and filenames.
+/// Normalizes `\` to `/` inline, compares runs of ASCII digits numerically, and
+/// orders digit runs before non-digit text (matching `NatPart::Num < NatPart::Text`).
+pub(crate) fn natural_cmp_path(a: &str, b: &str) -> Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+
     loop {
-        match (ai.peek(), bi.peek()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(&ac), Some(&bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
-                let mut an = String::new();
-                while let Some(&c) = ai.peek() {
-                    if c.is_ascii_digit() {
-                        an.push(c);
-                        ai.next();
-                    } else {
-                        break;
-                    }
+        match (ai < ab.len(), bi < bb.len()) {
+            (false, false) => return Ordering::Equal,
+            (false, true) => return Ordering::Less,
+            (true, false) => return Ordering::Greater,
+            (true, true) => {}
+        }
+
+        let a_is_digit = ab[ai].is_ascii_digit();
+        let b_is_digit = bb[bi].is_ascii_digit();
+        match (a_is_digit, b_is_digit) {
+            (true, true) => {
+                let a_start = ai;
+                while ai < ab.len() && ab[ai].is_ascii_digit() {
+                    ai += 1;
                 }
-                let mut bn = String::new();
-                while let Some(&c) = bi.peek() {
-                    if c.is_ascii_digit() {
-                        bn.push(c);
-                        bi.next();
-                    } else {
-                        break;
-                    }
+                let b_start = bi;
+                while bi < bb.len() && bb[bi].is_ascii_digit() {
+                    bi += 1;
                 }
-                let at = an.trim_start_matches('0');
-                let bt = bn.trim_start_matches('0');
-                let ord = at.len().cmp(&bt.len()).then_with(|| at.cmp(bt));
+                let a_digits = &ab[a_start..ai];
+                let b_digits = &bb[b_start..bi];
+                let a_nz = a_digits
+                    .iter()
+                    .position(|&c| c != b'0')
+                    .map_or(&[][..], |p| &a_digits[p..]);
+                let b_nz = b_digits
+                    .iter()
+                    .position(|&c| c != b'0')
+                    .map_or(&[][..], |p| &b_digits[p..]);
+                let ord = a_nz.len().cmp(&b_nz.len()).then_with(|| a_nz.cmp(b_nz));
                 if ord != Ordering::Equal {
                     return ord;
                 }
             }
-            (Some(_), Some(_)) => {
-                let ac = ai.next().unwrap().to_ascii_lowercase();
-                let bc = bi.next().unwrap().to_ascii_lowercase();
-                let ord = ac.cmp(&bc);
-                if ord != Ordering::Equal {
-                    return ord;
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            (false, false) => {
+                // Fast ASCII path (almost all comic filenames); Unicode fallback for non-ASCII.
+                if ab[ai] < 0x80 && bb[bi] < 0x80 {
+                    let ac = if ab[ai] == b'\\' {
+                        b'/'
+                    } else {
+                        ab[ai].to_ascii_lowercase()
+                    };
+                    let bc = if bb[bi] == b'\\' {
+                        b'/'
+                    } else {
+                        bb[bi].to_ascii_lowercase()
+                    };
+                    ai += 1;
+                    bi += 1;
+                    let ord = ac.cmp(&bc);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                } else {
+                    let ac = a[ai..].chars().next().unwrap();
+                    let bc = b[bi..].chars().next().unwrap();
+                    ai += ac.len_utf8();
+                    bi += bc.len_utf8();
+                    let ac = if ac == '\\' { '/' } else { ac };
+                    let bc = if bc == '\\' { '/' } else { bc };
+                    let ord = ac.to_lowercase().cmp(bc.to_lowercase());
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
                 }
             }
         }
     }
+}
+
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    natural_cmp_path(a, b)
 }
 
 // ============================================================================
@@ -233,6 +273,66 @@ struct TarEntrySpan {
     name: String,
     offset: u64,
     size: u64,
+}
+
+/// Pre-scanned O(1)-lookup index of a `.cbt` TAR archive so multi-threaded readers
+/// and mergers seek directly to each entry instead of re-scanning all TAR headers per page.
+pub(crate) struct CbtArchiveIndex {
+    spans: HashMap<String, (u64, u64)>,
+}
+
+impl CbtArchiveIndex {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let entries = scan_tar_entries(path)?;
+        let mut spans = HashMap::with_capacity(entries.len());
+        for e in entries {
+            spans.entry(e.name).or_insert((e.offset, e.size));
+        }
+        Ok(Self { spans })
+    }
+
+    pub(crate) fn read_entry_with_file(
+        &self,
+        file: &mut File,
+        entry_name: &str,
+    ) -> Result<Vec<u8>> {
+        let Some(&(offset, size)) = self.spans.get(entry_name) else {
+            bail!("Entry {entry_name} not found in CBT archive.");
+        };
+        if size > MAX_ARCHIVE_ENTRY_BYTES {
+            bail!("CBT entry {entry_name} is unexpectedly large.");
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; size as usize];
+        file.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    pub(crate) fn image_entries(&self) -> Result<Vec<String>> {
+        let mut names: Vec<String> = self
+            .spans
+            .keys()
+            .filter(|n| is_supported_image_name(n))
+            .cloned()
+            .collect();
+        names.sort_by(|a, b| natural_cmp(a, b));
+        if names.is_empty() {
+            bail!("No supported images found in that CBT comic archive.");
+        }
+        Ok(names)
+    }
+
+    pub(crate) fn read_comic_info_with_file(&self, file: &mut File) -> Option<String> {
+        let &(offset, size) = self
+            .spans
+            .iter()
+            .find(|(name, (_, sz))| *sz <= MAX_COMIC_INFO_BYTES && is_comic_info_name(name))
+            .map(|(_, span)| span)?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; size as usize];
+        file.read_exact(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
 }
 
 fn parse_tar_octal(field: &[u8]) -> u64 {
@@ -246,13 +346,26 @@ fn parse_tar_octal(field: &[u8]) -> u64 {
         }
         return val;
     }
-    let s = field
-        .iter()
-        .take_while(|&&b| b != 0)
-        .copied()
-        .collect::<Vec<_>>();
-    let text = String::from_utf8_lossy(&s);
-    u64::from_str_radix(text.trim(), 8).unwrap_or(0)
+    let mut val = 0u64;
+    let mut started = false;
+    for &b in field {
+        if b == 0 {
+            break;
+        }
+        if b.is_ascii_whitespace() {
+            if started {
+                break;
+            }
+            continue;
+        }
+        if (b'0'..=b'7').contains(&b) {
+            started = true;
+            val = val.saturating_mul(8).saturating_add((b - b'0') as u64);
+        } else {
+            return 0;
+        }
+    }
+    val
 }
 
 fn parse_tar_cstr(field: &[u8]) -> String {
@@ -1227,6 +1340,82 @@ mod tests {
             Some(ComicArchiveKind::Cbz)
         );
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn natural_cmp_path_and_cbt_index_match_direct_readers() {
+        use std::cmp::Ordering;
+
+        let mut paths = vec![
+            "ch2\\page10.jpg",
+            "ch10/page1.jpg",
+            "ch2/page2.jpg",
+            "ch2/page02.jpg",
+            "ch1/page1.jpg",
+        ];
+        paths.sort_by(|a, b| natural_cmp_path(a, b));
+        assert_eq!(
+            paths,
+            vec![
+                "ch1/page1.jpg",
+                "ch2/page2.jpg",
+                "ch2/page02.jpg",
+                "ch2\\page10.jpg",
+                "ch10/page1.jpg",
+            ]
+        );
+        assert_eq!(
+            natural_cmp_path("vol1\\001.jpg", "vol1/001.jpg"),
+            Ordering::Equal
+        );
+
+        // Verify CbtArchiveIndex matches list_cbt_image_entries, read_cbt_entry, and read_cbt_comic_info.
+        let dir = std::env::temp_dir().join(format!("kindle-cbt-idx-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cbt_path = dir.join("indexed.cbt");
+        let p1 = b"\xFF\xD8\xFF\xE0page1".to_vec();
+        let p2 = b"\xFF\xD8\xFF\xE0page2".to_vec();
+        let xml = b"<ComicInfo><Title>Index Test</Title></ComicInfo>".to_vec();
+        {
+            let mut tar_bytes = Vec::new();
+            let push_entry = |out: &mut Vec<u8>, name: &str, data: &[u8]| {
+                let mut hdr = [0u8; 512];
+                hdr[..name.len()].copy_from_slice(name.as_bytes());
+                let size_oct = format!("{:011o}\0", data.len());
+                hdr[124..136].copy_from_slice(size_oct.as_bytes());
+                hdr[156] = b'0';
+                hdr[257..263].copy_from_slice(b"ustar\0");
+                hdr[148..156].fill(b' ');
+                let csum: u32 = hdr.iter().map(|&b| b as u32).sum();
+                let csum_str = format!("{csum:06o}\0 ");
+                hdr[148..156].copy_from_slice(csum_str.as_bytes());
+                out.extend_from_slice(&hdr);
+                out.extend_from_slice(data);
+                let pad = (512 - (data.len() % 512)) % 512;
+                out.resize(out.len() + pad, 0);
+            };
+            push_entry(&mut tar_bytes, "vol1/10.jpg", &p2);
+            push_entry(&mut tar_bytes, "vol1/2.jpg", &p1);
+            push_entry(&mut tar_bytes, "ComicInfo.xml", &xml);
+            tar_bytes.resize(tar_bytes.len() + 1024, 0);
+            fs::write(&cbt_path, tar_bytes).unwrap();
+        }
+
+        let index = CbtArchiveIndex::open(&cbt_path).unwrap();
+        let mut file = File::open(&cbt_path).unwrap();
+        let indexed_entries = index.image_entries().unwrap();
+        assert_eq!(indexed_entries, list_cbt_image_entries(&cbt_path).unwrap());
+        for name in &indexed_entries {
+            assert_eq!(
+                index.read_entry_with_file(&mut file, name).unwrap(),
+                read_cbt_entry(&cbt_path, name).unwrap()
+            );
+        }
+        assert_eq!(
+            index.read_comic_info_with_file(&mut file),
+            read_cbt_comic_info(&cbt_path)
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

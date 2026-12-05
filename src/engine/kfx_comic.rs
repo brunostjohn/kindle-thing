@@ -4,7 +4,10 @@ use crate::{
             SwitchMapping, build_dual_reading_orders, build_reading_order_switch_map,
             dual_reading_order_feature_entry,
         },
-        images::{PreparedPage, encode_opaque_jpeg_rgb, flatten_to_rgb},
+        images::{
+            DecodeBudget, MAX_INFLIGHT_DECODE_BYTES, MediaBlob, MediaSpool, PreparedPage,
+            encode_opaque_jpeg_rgb, flatten_to_rgb, into_flatten_to_rgb,
+        },
         ion::{IonValue, SID_NAME, SID_VERSION, SymbolTable},
         kfx::{
             EntityPayload, KfxContainer, KfxEntity, ValidationSummary, fragment_order,
@@ -15,10 +18,14 @@ use crate::{
     settings::{ComicPanelMode, Settings},
 };
 use anyhow::{Context, Result, bail};
-use image::{GenericImageView as _, imageops::FilterType};
+use image::{GenericImageView as _, RgbImage, imageops::FilterType};
 use std::{
-    path::Path,
-    sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -149,7 +156,7 @@ struct PageDerivedAssets {
     panels: Vec<DetectedPanel>,
     backdrop_argb: u32,
     backdrop_opacity_pct: u8,
-    thumbnail_jpeg: Option<(Vec<u8>, u32, u32)>,
+    thumbnail_jpeg: Option<(MediaBlob, u32, u32)>,
     hdv_tiles: Option<HdvTiledPage>,
 }
 
@@ -157,7 +164,7 @@ struct HdvTiledPage {
     tile_w: u32,
     tile_h: u32,
     padding: u32,
-    rows: Vec<Vec<Vec<u8>>>,
+    rows: Vec<Vec<MediaBlob>>,
 }
 
 enum SectionPlan {
@@ -267,12 +274,13 @@ fn build_section_plans(
 }
 
 fn generate_hdv_tiles(
-    img: &image::DynamicImage,
+    img: image::DynamicImage,
     tile_w: u32,
     tile_h: u32,
     padding: u32,
+    spool: &Mutex<MediaSpool>,
 ) -> Option<HdvTiledPage> {
-    let rgb = flatten_to_rgb(img);
+    let rgb = into_flatten_to_rgb(img);
     let (img_w, img_h) = rgb.dimensions();
     if img_w == 0 || img_h == 0 || tile_w == 0 || tile_h == 0 {
         return None;
@@ -283,11 +291,18 @@ fn generate_hdv_tiles(
         return None;
     }
 
+    let src_raw = rgb.as_raw();
+    let src_stride = (img_w as usize) * 3;
+    let max_tile_bytes = ((tile_w + 2 * padding) as usize)
+        .saturating_mul((tile_h + 2 * padding) as usize)
+        .saturating_mul(3);
+    let mut tile_scratch: Vec<u8> = Vec::with_capacity(max_tile_bytes);
     let mut rows = Vec::with_capacity(nrows as usize);
+
     for y in 0..nrows {
         let top_pad = if y == 0 { 0 } else { padding };
         let bottom_pad = (padding as i64).min(img_h as i64 - (tile_h as i64) * (y as i64 + 1));
-        let mut row_bytes = Vec::with_capacity(ncols as usize);
+        let mut row_blobs = Vec::with_capacity(ncols as usize);
         for x in 0..ncols {
             let left_pad = if x == 0 { 0 } else { padding };
             let right_pad = (padding as i64).min(img_w as i64 - (tile_w as i64) * (x as i64 + 1));
@@ -301,11 +316,23 @@ fn generate_hdv_tiles(
             let ch = ((tile_h as i64) + (top_pad as i64) + bottom_pad).max(1) as u32;
             let cw = cw.min(img_w.saturating_sub(x0));
             let ch = ch.min(img_h.saturating_sub(y0));
-            let sub = image::imageops::crop_imm(&rgb, x0, y0, cw, ch).to_image();
+
+            let row_bytes = (cw as usize) * 3;
+            tile_scratch.clear();
+            tile_scratch.reserve(row_bytes * (ch as usize));
+            let x0_bytes = (x0 as usize) * 3;
+            for dy in 0..(ch as usize) {
+                let src_off = ((y0 as usize) + dy) * src_stride + x0_bytes;
+                tile_scratch.extend_from_slice(&src_raw[src_off..src_off + row_bytes]);
+            }
+            let sub = RgbImage::from_raw(cw, ch, std::mem::take(&mut tile_scratch))?;
             let encoded = encode_opaque_jpeg_rgb(&sub, 88).ok()?;
-            row_bytes.push(encoded);
+            tile_scratch = sub.into_raw();
+
+            let blob = spool.lock().ok()?.store(encoded).ok()?;
+            row_blobs.push(blob);
         }
-        rows.push(row_bytes);
+        rows.push(row_blobs);
     }
 
     Some(HdvTiledPage {
@@ -316,20 +343,28 @@ fn generate_hdv_tiles(
     })
 }
 
-fn generate_page_thumbnail(img: &image::DynamicImage) -> Option<(Vec<u8>, u32, u32)> {
+fn generate_page_thumbnail(
+    img: &image::DynamicImage,
+    spool: &Mutex<MediaSpool>,
+) -> Option<(MediaBlob, u32, u32)> {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
-    let resized = if w > THUMB_MAX_W || h > THUMB_MAX_H {
-        img.resize(THUMB_MAX_W, THUMB_MAX_H, FilterType::Triangle)
+    let rgb = if w > THUMB_MAX_W || h > THUMB_MAX_H {
+        into_flatten_to_rgb(img.resize(THUMB_MAX_W, THUMB_MAX_H, FilterType::Triangle))
+    } else if let Some(rgb_ref) = img.as_rgb8() {
+        let (tw, th) = rgb_ref.dimensions();
+        let bytes = encode_opaque_jpeg_rgb(rgb_ref, 75).ok()?;
+        let blob = spool.lock().ok()?.store(bytes).ok()?;
+        return Some((blob, tw, th));
     } else {
-        img.clone()
+        flatten_to_rgb(img)
     };
-    let rgb = flatten_to_rgb(&resized);
     let (tw, th) = rgb.dimensions();
     let bytes = encode_opaque_jpeg_rgb(&rgb, 75).ok()?;
-    Some((bytes, tw, th))
+    let blob = spool.lock().ok()?.store(bytes).ok()?;
+    Some((blob, tw, th))
 }
 
 fn feature_entry(ns: &str, name: &str, major: i128, minor: i128) -> IonValue {
@@ -350,12 +385,13 @@ fn feature_entry(ns: &str, name: &str, major: i128, minor: i128) -> IonValue {
 }
 
 /// Multi-core bounded-RAM preprocessing pass for Guided View panels, HDV tiles, and page thumbnails.
-/// Decodes each page image AT MOST ONCE across worker threads and drops it immediately after
-/// extracting the compact derived assets.
+/// Decodes each page image AT MOST ONCE across worker threads under a shared `DecodeBudget`,
+/// spools derived HDV tiles/thumbnails to disk once over threshold, and drops decoded buffers immediately.
 fn derive_page_assets_parallel<F>(
     pages: &[PreparedPage],
     options: &ComicKfxOptions,
     rtl: bool,
+    derived_spool: &Mutex<MediaSpool>,
     progress: &mut F,
 ) -> Vec<PageDerivedAssets>
 where
@@ -408,10 +444,11 @@ where
         .min(total)
         .clamp(1, 8);
 
+    let budget = DecodeBudget::new(MAX_INFLIGHT_DECODE_BYTES);
     let next_idx = AtomicUsize::new(0);
     let done_count = AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Option<PageDerivedAssets>>> =
-        (0..total).map(|_| std::sync::Mutex::new(None)).collect();
+    let slots: Vec<Mutex<Option<PageDerivedAssets>>> =
+        (0..total).map(|_| Mutex::new(None)).collect();
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
@@ -419,7 +456,9 @@ where
             let next_ref = &next_idx;
             let done_ref = &done_count;
             let slots_ref = &slots;
+            let budget_ref = &budget;
             handles.push(scope.spawn(move || {
+                let mut cached_spool_file: Option<(PathBuf, File)> = None;
                 loop {
                     let i = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
                     if i >= total {
@@ -444,45 +483,51 @@ where
                     let mut thumbnail_jpeg = None;
                     let mut hdv_tiles = None;
 
-                    if (need_detect || need_tile || need_thumb)
-                        && let Ok(bytes) = page.blob.read_bytes()
-                    {
-                        if need_detect && !need_tile && !need_thumb {
-                            if let Some(PagePanelAnalysis {
-                                panels: det,
-                                backdrop_argb: bg,
-                                backdrop_opacity_pct: op,
-                                ..
-                            }) = detect_panels_from_bytes(&bytes, rtl)
-                            {
-                                panels = det;
-                                if ann.and_then(|a| a.backdrop_argb).is_none() {
-                                    backdrop_argb = bg;
-                                    backdrop_opacity_pct = op;
+                    if need_detect || need_tile || need_thumb {
+                        let est_bytes = (page.width as usize)
+                            .saturating_mul(page.height as usize)
+                            .saturating_mul(if need_tile { 6 } else { 4 });
+                        let _permit = budget_ref.acquire(est_bytes);
+
+                        if let Ok(bytes) = page.blob.read_bytes_with_cache(&mut cached_spool_file) {
+                            if need_detect && !need_tile && !need_thumb {
+                                if let Some(PagePanelAnalysis {
+                                    panels: det,
+                                    backdrop_argb: bg,
+                                    backdrop_opacity_pct: op,
+                                    ..
+                                }) = detect_panels_from_bytes(&bytes, rtl)
+                                {
+                                    panels = det;
+                                    if ann.and_then(|a| a.backdrop_argb).is_none() {
+                                        backdrop_argb = bg;
+                                        backdrop_opacity_pct = op;
+                                    }
+                                }
+                            } else if let Ok(img) = image::load_from_memory(&bytes) {
+                                drop(bytes);
+                                if need_detect {
+                                    let analysis =
+                                        crate::engine::panels::detect_panels_from_image(&img, rtl);
+                                    panels = analysis.panels;
+                                    if ann.and_then(|a| a.backdrop_argb).is_none() {
+                                        backdrop_argb = analysis.backdrop_argb;
+                                        backdrop_opacity_pct = analysis.backdrop_opacity_pct;
+                                    }
+                                }
+                                if need_thumb {
+                                    thumbnail_jpeg = generate_page_thumbnail(&img, derived_spool);
+                                }
+                                if need_tile {
+                                    hdv_tiles = generate_hdv_tiles(
+                                        img,
+                                        options.hdv_tile_size,
+                                        options.hdv_tile_size,
+                                        options.hdv_tile_padding,
+                                        derived_spool,
+                                    );
                                 }
                             }
-                        } else if let Ok(img) = image::load_from_memory(&bytes) {
-                            if need_detect {
-                                let analysis =
-                                    crate::engine::panels::detect_panels_from_image(&img, rtl);
-                                panels = analysis.panels;
-                                if ann.and_then(|a| a.backdrop_argb).is_none() {
-                                    backdrop_argb = analysis.backdrop_argb;
-                                    backdrop_opacity_pct = analysis.backdrop_opacity_pct;
-                                }
-                            }
-                            if need_thumb {
-                                thumbnail_jpeg = generate_page_thumbnail(&img);
-                            }
-                            if need_tile {
-                                hdv_tiles = generate_hdv_tiles(
-                                    &img,
-                                    options.hdv_tile_size,
-                                    options.hdv_tile_size,
-                                    options.hdv_tile_padding,
-                                );
-                            }
-                            drop(img);
                         }
                     }
 
@@ -562,8 +607,13 @@ where
     let rtl = direction == "rtl";
     let total_pages = pages.len();
 
-    // Multi-core preprocessing pass: Guided View panels, HDV tiles, and page thumbnails
-    let mut derived = derive_page_assets_parallel(pages, options, rtl, &mut progress);
+    // Multi-core bounded-RAM preprocessing pass: Guided View panels, spooled HDV tiles, and thumbnails
+    let derived_spool = Mutex::new(MediaSpool::new(output.with_extension("derived.spool")));
+    let mut derived =
+        derive_page_assets_parallel(pages, options, rtl, &derived_spool, &mut progress);
+    if let Ok(mut guard) = derived_spool.lock() {
+        guard.flush()?;
+    }
 
     let id_uuid = Uuid::parse_str(identity).context("Invalid comic book identity")?;
     let synthetic_id = id_uuid.simple().to_string().to_uppercase();
@@ -737,7 +787,7 @@ where
 
         // Optional thumbnail resource ($214: $164:: thumb_res_sid)
         let mut res_deps = Vec::new();
-        if let (Some((thumb_bytes, tw, th)), Some(t_res), Some(t_raw)) = (
+        if let (Some((thumb_blob, tw, th)), Some(t_res), Some(t_raw)) = (
             derived[index].thumbnail_jpeg.take(),
             thumb_res_ids[index],
             thumb_raw_ids[index],
@@ -758,7 +808,7 @@ where
             entities.push(KfxEntity {
                 ftype: SID_RAW_MEDIA,
                 fid: Some(t_raw),
-                payload: EntityPayload::Raw(thumb_bytes),
+                payload: EntityPayload::RawBlob(thumb_blob),
             });
             contains.push(IonValue::Symbol(t_res));
             contains.push(IonValue::Symbol(t_raw));
@@ -778,13 +828,13 @@ where
             let mut tile_rows_ion = Vec::with_capacity(tiled.rows.len());
             for (ty, row) in tiled.rows.into_iter().enumerate() {
                 let mut row_ion = Vec::with_capacity(row.len());
-                for (tx, tile_bytes) in row.into_iter().enumerate() {
+                for (tx, tile_blob) in row.into_iter().enumerate() {
                     let loc = format!("resource/rsrc{index}-hd-tile-{tx}-{ty}");
                     let tile_sid = symtab.intern(&loc);
                     entities.push(KfxEntity {
                         ftype: SID_RAW_MEDIA,
                         fid: Some(tile_sid),
-                        payload: EntityPayload::Raw(tile_bytes),
+                        payload: EntityPayload::RawBlob(tile_blob),
                     });
                     contains.push(IonValue::Symbol(tile_sid));
                     res_deps.push(IonValue::Symbol(tile_sid));

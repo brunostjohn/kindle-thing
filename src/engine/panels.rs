@@ -65,31 +65,31 @@ pub struct PagePanelAnalysis {
     pub backdrop_opacity_pct: u8,
 }
 
-/// Sample the outer 3% perimeter ring of a comic/manga page to choose a matching Guided View
-/// backdrop color (white/light gutter -> white mask, black/dark gutter -> black mask).
-pub fn sample_backdrop_argb(img: &DynamicImage) -> (u32, u8) {
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
+fn sample_backdrop_from_luma(luma: &[u8], gw: usize, gh: usize) -> (u32, u8) {
+    if gw == 0 || gh == 0 {
         return (0xFF00_0000, 92);
     }
-    let small = if w.max(h) > 256 {
-        img.resize(256, 256, FilterType::Nearest)
-    } else {
-        img.clone()
-    };
-    let gray = small.to_luma8();
-    let (gw, gh) = gray.dimensions();
-    let band_x = ((gw as f32) * 0.03).ceil().max(1.0) as u32;
-    let band_y = ((gh as f32) * 0.03).ceil().max(1.0) as u32;
+    let band_x = ((gw as f32) * 0.03).ceil().max(1.0) as usize;
+    let band_y = ((gh as f32) * 0.03).ceil().max(1.0) as usize;
     let mut hist = [0u32; 256];
     let mut count = 0u32;
     for y in 0..gh {
-        let in_y = y < band_y || y >= gh.saturating_sub(band_y);
-        for x in 0..gw {
-            if in_y || x < band_x || x >= gw.saturating_sub(band_x) {
-                hist[gray.get_pixel(x, y)[0] as usize] += 1;
-                count += 1;
+        let row = &luma[y * gw..(y + 1) * gw];
+        if y < band_y || y >= gh.saturating_sub(band_y) {
+            for &v in row {
+                hist[v as usize] += 1;
             }
+            count += gw as u32;
+        } else {
+            let left_end = band_x.min(gw);
+            for &v in &row[..left_end] {
+                hist[v as usize] += 1;
+            }
+            let right_start = gw.saturating_sub(band_x).max(left_end);
+            for &v in &row[right_start..] {
+                hist[v as usize] += 1;
+            }
+            count += (left_end + (gw - right_start)) as u32;
         }
     }
     let median = histogram_percentile(&hist, count, 50);
@@ -99,6 +99,28 @@ pub fn sample_backdrop_argb(img: &DynamicImage) -> (u32, u8) {
         (0xFF00_0000, 92)
     } else {
         (0xFF14_1414, 88)
+    }
+}
+
+/// Sample the outer 3% perimeter ring of a comic/manga page to choose a matching Guided View
+/// backdrop color (white/light gutter -> white mask, black/dark gutter -> black mask).
+pub fn sample_backdrop_argb(img: &DynamicImage) -> (u32, u8) {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return (0xFF00_0000, 92);
+    }
+    if w.max(h) > 256 {
+        let small = img.resize(256, 256, FilterType::Nearest).into_luma8();
+        sample_backdrop_from_luma(
+            small.as_raw(),
+            small.width() as usize,
+            small.height() as usize,
+        )
+    } else if let Some(gray) = img.as_luma8() {
+        sample_backdrop_from_luma(gray.as_raw(), gray.width() as usize, gray.height() as usize)
+    } else {
+        let gray = img.to_luma8();
+        sample_backdrop_from_luma(gray.as_raw(), gray.width() as usize, gray.height() as usize)
     }
 }
 
@@ -114,8 +136,8 @@ pub fn detect_panels_from_bytes(bytes: &[u8], rtl: bool) -> Option<PagePanelAnal
 /// sorting.
 pub fn detect_panels_from_image(img: &DynamicImage, rtl: bool) -> PagePanelAnalysis {
     let (page_w, page_h) = img.dimensions();
-    let (backdrop_argb, backdrop_opacity_pct) = sample_backdrop_argb(img);
     if page_w < 64 || page_h < 64 {
+        let (backdrop_argb, backdrop_opacity_pct) = sample_backdrop_argb(img);
         return PagePanelAnalysis {
             page_width: page_w,
             page_height: page_h,
@@ -125,14 +147,22 @@ pub fn detect_panels_from_image(img: &DynamicImage, rtl: bool) -> PagePanelAnaly
         };
     }
 
-    let work = if page_w.max(page_h) > MAX_WORKING_DIM {
-        img.resize(MAX_WORKING_DIM, MAX_WORKING_DIM, FilterType::Triangle)
+    // Resize ONCE and reuse the same grayscale working buffer for both backdrop sampling and panel detection.
+    let owned_gray;
+    let gray_ref: &image::GrayImage = if page_w.max(page_h) > MAX_WORKING_DIM {
+        owned_gray = img
+            .resize(MAX_WORKING_DIM, MAX_WORKING_DIM, FilterType::Triangle)
+            .into_luma8();
+        &owned_gray
+    } else if let Some(luma) = img.as_luma8() {
+        luma
     } else {
-        img.clone()
+        owned_gray = img.to_luma8();
+        &owned_gray
     };
-    let gray = work.to_luma8();
-    let (w, h) = (gray.width() as usize, gray.height() as usize);
-    let luma = gray.as_raw();
+    let (w, h) = (gray_ref.width() as usize, gray_ref.height() as usize);
+    let luma = gray_ref.as_raw();
+    let (backdrop_argb, backdrop_opacity_pct) = sample_backdrop_from_luma(luma, w, h);
 
     // 1. Estimate gutter luminance & perimeter uniformity from outer 2% border ring
     let (bg_luma, border_uniformity) = estimate_border_luma(luma, w, h);
@@ -463,34 +493,59 @@ fn estimate_border_luma(luma: &[u8], w: usize, h: usize) -> (u8, f32) {
 fn gaussian_blur_5(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut tmp = vec![0u8; w * h];
     for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let x_m2 = x.saturating_sub(2);
-            let x_m1 = x.saturating_sub(1);
-            let x_p1 = (x + 1).min(w - 1);
-            let x_p2 = (x + 2).min(w - 1);
-            let sum = src[row + x_m2] as u32
-                + 4 * src[row + x_m1] as u32
-                + 6 * src[row + x] as u32
-                + 4 * src[row + x_p1] as u32
-                + src[row + x_p2] as u32;
-            tmp[row + x] = ((sum + 8) >> 4) as u8;
+        let srow = &src[y * w..(y + 1) * w];
+        let drow = &mut tmp[y * w..(y + 1) * w];
+        if w >= 5 {
+            for x in 0..2usize {
+                let sum = srow[x.saturating_sub(2)] as u32
+                    + 4 * srow[x.saturating_sub(1)] as u32
+                    + 6 * srow[x] as u32
+                    + 4 * srow[x + 1] as u32
+                    + srow[x + 2] as u32;
+                drow[x] = ((sum + 8) >> 4) as u8;
+            }
+            for x in 2..w - 2 {
+                let sum = srow[x - 2] as u32
+                    + 4 * srow[x - 1] as u32
+                    + 6 * srow[x] as u32
+                    + 4 * srow[x + 1] as u32
+                    + srow[x + 2] as u32;
+                drow[x] = ((sum + 8) >> 4) as u8;
+            }
+            for x in (w - 2)..w {
+                let sum = srow[x - 2] as u32
+                    + 4 * srow[x - 1] as u32
+                    + 6 * srow[x] as u32
+                    + 4 * srow[(x + 1).min(w - 1)] as u32
+                    + srow[(x + 2).min(w - 1)] as u32;
+                drow[x] = ((sum + 8) >> 4) as u8;
+            }
+        } else {
+            for x in 0..w {
+                let sum = srow[x.saturating_sub(2)] as u32
+                    + 4 * srow[x.saturating_sub(1)] as u32
+                    + 6 * srow[x] as u32
+                    + 4 * srow[(x + 1).min(w - 1)] as u32
+                    + srow[(x + 2).min(w - 1)] as u32;
+                drow[x] = ((sum + 8) >> 4) as u8;
+            }
         }
     }
     let mut dst = vec![0u8; w * h];
     for y in 0..h {
-        let y_m2 = y.saturating_sub(2) * w;
-        let y_m1 = y.saturating_sub(1) * w;
-        let y_0 = y * w;
-        let y_p1 = (y + 1).min(h - 1) * w;
-        let y_p2 = (y + 2).min(h - 1) * w;
+        let r_m2 = &tmp[y.saturating_sub(2) * w..(y.saturating_sub(2) + 1) * w];
+        let r_m1 = &tmp[y.saturating_sub(1) * w..(y.saturating_sub(1) + 1) * w];
+        let r_0 = &tmp[y * w..(y + 1) * w];
+        let r_p1 = &tmp[(y + 1).min(h - 1) * w..((y + 1).min(h - 1) + 1) * w];
+        let r_p2 = &tmp[(y + 2).min(h - 1) * w..((y + 2).min(h - 1) + 1) * w];
+        let drow = &mut dst[y * w..(y + 1) * w];
         for x in 0..w {
-            let sum = tmp[y_m2 + x] as u32
-                + 4 * tmp[y_m1 + x] as u32
-                + 6 * tmp[y_0 + x] as u32
-                + 4 * tmp[y_p1 + x] as u32
-                + tmp[y_p2 + x] as u32;
-            dst[y_0 + x] = ((sum + 8) >> 4) as u8;
+            let sum = r_m2[x] as u32
+                + 4 * r_m1[x] as u32
+                + 6 * r_0[x] as u32
+                + 4 * r_p1[x] as u32
+                + r_p2[x] as u32;
+            drow[x] = ((sum + 8) >> 4) as u8;
         }
     }
     dst
@@ -526,55 +581,118 @@ fn sobel_magnitude_and_threshold(src: &[u8], w: usize, h: usize) -> (Vec<u16>, u
     (grad, thresh)
 }
 
-/// O(W*H) separable morphological close = dilate(radius) followed by erode(radius).
+/// O(W*H) separable morphological close = dilate(radius) followed by erode(radius),
+/// reusing two ping-pong buffers and performing the vertical pass in cache-friendly row-major order.
 fn morph_close(mask: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
-    let dilated = morph_1d_separable(mask, w, h, radius, true);
-    morph_1d_separable(&dilated, w, h, radius, false)
+    let mut tmp = vec![0u8; w * h];
+    let mut dilated = vec![0u8; w * h];
+    let mut prefix = vec![0u32; w + 1];
+    let mut col_sum = vec![0u32; w];
+
+    morph_1d_separable_into(
+        mask,
+        &mut tmp,
+        &mut dilated,
+        &mut prefix,
+        &mut col_sum,
+        w,
+        h,
+        radius,
+        true,
+    );
+    let mut closed = vec![0u8; w * h];
+    morph_1d_separable_into(
+        &dilated,
+        &mut tmp,
+        &mut closed,
+        &mut prefix,
+        &mut col_sum,
+        w,
+        h,
+        radius,
+        false,
+    );
+    closed
 }
 
-fn morph_1d_separable(mask: &[u8], w: usize, h: usize, radius: usize, dilate: bool) -> Vec<u8> {
-    let mut tmp = vec![0u8; w * h];
-    let mut prefix = vec![0u32; w + 1];
+#[allow(clippy::too_many_arguments)]
+fn morph_1d_separable_into(
+    mask: &[u8],
+    tmp: &mut [u8],
+    out: &mut [u8],
+    prefix: &mut [u32],
+    col_sum: &mut [u32],
+    w: usize,
+    h: usize,
+    radius: usize,
+    dilate: bool,
+) {
     // Horizontal pass via prefix sum
     for y in 0..h {
-        let row = y * w;
+        let srow = &mask[y * w..(y + 1) * w];
+        let trow = &mut tmp[y * w..(y + 1) * w];
         prefix[0] = 0;
+        let mut acc = 0u32;
         for x in 0..w {
-            prefix[x + 1] = prefix[x] + mask[row + x] as u32;
+            acc += srow[x] as u32;
+            prefix[x + 1] = acc;
         }
-        for x in 0..w {
-            let l = x.saturating_sub(radius);
-            let r = (x + radius + 1).min(w);
-            let sum = prefix[r] - prefix[l];
-            let span = (r - l) as u32;
-            tmp[row + x] = if dilate {
-                u8::from(sum > 0)
-            } else {
-                u8::from(sum == span)
-            };
+        if dilate {
+            for (x, out) in trow.iter_mut().enumerate().take(w) {
+                let l = x.saturating_sub(radius);
+                let r = (x + radius + 1).min(w);
+                *out = u8::from(prefix[r] - prefix[l] > 0);
+            }
+        } else {
+            for (x, out) in trow.iter_mut().enumerate().take(w) {
+                let l = x.saturating_sub(radius);
+                let r = (x + radius + 1).min(w);
+                let span = (r - l) as u32;
+                *out = u8::from(prefix[r] - prefix[l] == span);
+            }
         }
     }
-    // Vertical pass via prefix sum
-    let mut out = vec![0u8; w * h];
-    let mut col_prefix = vec![0u32; h + 1];
-    for x in 0..w {
-        col_prefix[0] = 0;
-        for y in 0..h {
-            col_prefix[y + 1] = col_prefix[y] + tmp[y * w + x] as u32;
-        }
-        for y in 0..h {
-            let t = y.saturating_sub(radius);
-            let b = (y + radius + 1).min(h);
-            let sum = col_prefix[b] - col_prefix[t];
-            let span = (b - t) as u32;
-            out[y * w + x] = if dilate {
-                u8::from(sum > 0)
-            } else {
-                u8::from(sum == span)
-            };
+
+    // Vertical pass in row-major order via running sliding-window column sums (sequential cache access)
+    col_sum.fill(0);
+    let init_end = (radius + 1).min(h);
+    for y in 0..init_end {
+        let trow = &tmp[y * w..(y + 1) * w];
+        for x in 0..w {
+            col_sum[x] += trow[x] as u32;
         }
     }
-    out
+    for y in 0..h {
+        let t = y.saturating_sub(radius);
+        let b = (y + radius + 1).min(h);
+        let span = (b - t) as u32;
+        let orow = &mut out[y * w..(y + 1) * w];
+        if dilate {
+            for x in 0..w {
+                orow[x] = u8::from(col_sum[x] > 0);
+            }
+        } else {
+            for x in 0..w {
+                orow[x] = u8::from(col_sum[x] == span);
+            }
+        }
+        // Slide vertical window down by 1 row for next iteration (y + 1)
+        if y + 1 < h {
+            if y >= radius {
+                let old_row = &tmp[(y - radius) * w..(y - radius + 1) * w];
+                for x in 0..w {
+                    col_sum[x] -= old_row[x] as u32;
+                }
+            }
+            let add_y = y + radius + 1;
+            if add_y < h {
+                let new_row = &tmp[add_y * w..(add_y + 1) * w];
+                for x in 0..w {
+                    col_sum[x] += new_row[x] as u32;
+                }
+            }
+        }
+    }
 }
 
 /// Flood-fill background pixels reachable from the canvas perimeter; everything else is solid panel.
@@ -621,7 +739,10 @@ fn fill_interior_holes(mask: &[u8], w: usize, h: usize) -> Vec<u8> {
             }
         }
     }
-    exterior.into_iter().map(|e| u8::from(e == 0)).collect()
+    for e in &mut exterior {
+        *e = u8::from(*e == 0);
+    }
+    exterior
 }
 
 fn extract_connected_boxes(mask: &[u8], w: usize, h: usize) -> Vec<PanelRect> {

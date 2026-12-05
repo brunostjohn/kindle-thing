@@ -1,7 +1,10 @@
-use crate::engine::images::{encode_opaque_jpeg_rgb, flatten_to_rgb};
+use crate::engine::images::{encode_opaque_jpeg_rgb, into_flatten_to_rgb};
 use anyhow::{Result, bail};
 use image::{GenericImageView as _, imageops::FilterType};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::OnceLock,
+};
 
 const SQLITE_PAGE_SIZE: usize = 4096;
 const MAX_LEAF_CELL_PAYLOAD: usize = 3600;
@@ -29,38 +32,43 @@ pub struct SqlTable {
     pub rows: Vec<(i64, Vec<SqlVal>)>,
 }
 
-fn encode_sqlite_varint(mut v: u64, out: &mut Vec<u8>) {
+fn encode_sqlite_varint_stack(mut v: u64, dst: &mut [u8; 9]) -> usize {
     if v == 0 {
-        out.push(0);
-        return;
+        dst[0] = 0;
+        return 1;
+    }
+    if v > 0x00FF_FFFF_FFFF_FFFF {
+        dst[8] = (v & 0xFF) as u8;
+        v >>= 8;
+        for i in (0..8).rev() {
+            dst[i] = ((v & 0x7F) as u8) | 0x80;
+            v >>= 7;
+        }
+        return 9;
     }
     let mut chunks = [0u8; 9];
     let mut len = 0usize;
-    if v > 0x00FF_FFFF_FFFF_FFFF {
-        // 9-byte varint: byte 8 stores all 8 low bits
-        chunks[8] = (v & 0xFF) as u8;
-        v >>= 8;
-        for i in (0..8).rev() {
-            chunks[i] = ((v & 0x7F) as u8) | 0x80;
-            v >>= 7;
-        }
-        out.extend_from_slice(&chunks);
-        return;
-    }
     while v > 0 {
         chunks[len] = (v & 0x7F) as u8;
         v >>= 7;
         len += 1;
     }
-    for i in (0..len).rev() {
-        let b = if i == 0 { chunks[i] } else { chunks[i] | 0x80 };
-        out.push(b);
+    for i in 0..len {
+        let src = chunks[len - 1 - i];
+        dst[i] = if i + 1 == len { src } else { src | 0x80 };
     }
+    len
+}
+
+fn encode_sqlite_varint(v: u64, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 9];
+    let len = encode_sqlite_varint_stack(v, &mut buf);
+    out.extend_from_slice(&buf[..len]);
 }
 
 fn encode_sqlite_record(values: &[SqlVal]) -> Vec<u8> {
-    let mut header_types = Vec::new();
-    let mut body = Vec::new();
+    let mut header_types = Vec::with_capacity(values.len() * 2);
+    let mut body = Vec::with_capacity(values.len() * 8);
     for v in values {
         match v {
             SqlVal::Null => encode_sqlite_varint(0, &mut header_types),
@@ -117,13 +125,13 @@ fn encode_sqlite_record(values: &[SqlVal]) -> Vec<u8> {
 
     // Header length includes the varint encoding of header_len itself
     let mut hdr_len = header_types.len() + 1;
+    let mut tmp = [0u8; 9];
     loop {
-        let mut tmp = Vec::new();
-        encode_sqlite_varint(hdr_len as u64, &mut tmp);
-        let needed = tmp.len() + header_types.len();
+        let tmp_len = encode_sqlite_varint_stack(hdr_len as u64, &mut tmp);
+        let needed = tmp_len + header_types.len();
         if needed == hdr_len {
             let mut record = Vec::with_capacity(hdr_len + body.len());
-            record.extend_from_slice(&tmp);
+            record.extend_from_slice(&tmp[..tmp_len]);
             record.extend_from_slice(&header_types);
             record.extend_from_slice(&body);
             return record;
@@ -181,11 +189,14 @@ fn build_interior_page(entries: &[(u32, i64)], rightmost_child: u32) -> Vec<u8> 
     let mut content_cursor = SQLITE_PAGE_SIZE;
     let ptr_array_start = 12usize;
     for (idx, &(left_child_page, max_rowid)) in entries.iter().enumerate() {
-        let mut cell = Vec::with_capacity(14);
-        cell.extend_from_slice(&left_child_page.to_be_bytes());
-        encode_sqlite_varint(max_rowid as u64, &mut cell);
-        content_cursor -= cell.len();
-        page[content_cursor..content_cursor + cell.len()].copy_from_slice(&cell);
+        let mut cell = [0u8; 13];
+        cell[0..4].copy_from_slice(&left_child_page.to_be_bytes());
+        let mut var = [0u8; 9];
+        let vlen = encode_sqlite_varint_stack(max_rowid as u64, &mut var);
+        cell[4..4 + vlen].copy_from_slice(&var[..vlen]);
+        let cell_len = 4 + vlen;
+        content_cursor -= cell_len;
+        page[content_cursor..content_cursor + cell_len].copy_from_slice(&cell[..cell_len]);
         let ptr_off = ptr_array_start + idx * 2;
         page[ptr_off..ptr_off + 2].copy_from_slice(&(content_cursor as u16).to_be_bytes());
     }
@@ -207,16 +218,17 @@ pub fn build_sqlite3(tables: &[SqlTable]) -> Result<Vec<u8>> {
     let mut master_rows: Vec<(i64, Vec<SqlVal>)> = Vec::with_capacity(tables.len());
 
     for (t_idx, table) in tables.iter().enumerate() {
-        let mut sorted_rows = table.rows.clone();
-        sorted_rows.sort_by_key(|(rowid, _)| *rowid);
+        let mut row_order: Vec<usize> = (0..table.rows.len()).collect();
+        row_order.sort_by_key(|&i| table.rows[i].0);
 
-        // Pack cells greedily into 4096-byte leaf pages
+        // Pack cells greedily into 4096-byte leaf pages without cloning row data
         let mut leaf_batches: Vec<(Vec<Vec<u8>>, i64)> = Vec::new();
         let mut cur_cells: Vec<Vec<u8>> = Vec::new();
         let mut cur_bytes = 8usize; // leaf header size
         let mut last_rowid = 0i64;
 
-        for (rowid, vals) in &sorted_rows {
+        for row_idx in row_order {
+            let (rowid, vals) = &table.rows[row_idx];
             let cell = encode_leaf_cell(*rowid, vals)?;
             let needed = cell.len() + 2; // cell + 2-byte cell pointer
             if !cur_cells.is_empty() && cur_bytes + needed > SQLITE_PAGE_SIZE {
@@ -313,7 +325,7 @@ pub fn generate_kindle_cover_thumbnail(cover_bytes: &[u8]) -> Result<Vec<u8>> {
     } else {
         img
     };
-    let rgb = flatten_to_rgb(&resized);
+    let rgb = into_flatten_to_rgb(resized);
     encode_opaque_jpeg_rgb(&rgb, 85)
 }
 
@@ -495,12 +507,19 @@ const STOPWORDS: &[&str] = &[
     "Although",
 ];
 
+fn stopword_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| STOPWORDS.iter().copied().collect())
+}
+
 /// Extract recurring proper-noun characters, places, and terms from chapter texts with
 /// context sentences and offsets for Kindle's X-Ray drawer.
 pub fn extract_xray_entities_from_chapters(chapters: &[(String, String)]) -> Vec<XRayEntityInput> {
-    let stopwords: HashSet<&str> = STOPWORDS.iter().copied().collect();
-    let mut counts: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
-    let mut first_sentence: HashMap<String, String> = HashMap::new();
+    let stopwords = stopword_set();
+    let mut counts: HashMap<&str, Vec<(i64, i64)>> = HashMap::new();
+    // Store raw slice coordinates `(chapter_text, sentence_start, phrase_end)` and only
+    // allocate cleaned description strings for the top 80 recurring entities (>= 3 occurrences).
+    let mut first_sentence_span: HashMap<&str, (&str, usize, usize)> = HashMap::new();
 
     let mut global_offset = 0i64;
     for (_, text) in chapters {
@@ -509,25 +528,45 @@ pub fn extract_xray_entities_from_chapters(chapters: &[(String, String)]) -> Vec
         let mut i = 0usize;
         while i < bytes.len() {
             // Find next word token
-            while i < bytes.len() && !text[i..].chars().next().is_some_and(char::is_alphabetic) {
-                let ch = text[i..].chars().next().unwrap();
-                if matches!(ch, '.' | '!' | '?' | '\n') {
-                    sentence_start = i + ch.len_utf8();
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b < 0x80 {
+                    if b.is_ascii_alphabetic() {
+                        break;
+                    }
+                    if matches!(b, b'.' | b'!' | b'?' | b'\n') {
+                        sentence_start = i + 1;
+                    }
+                    i += 1;
+                } else {
+                    let ch = text[i..].chars().next().unwrap();
+                    if ch.is_alphabetic() {
+                        break;
+                    }
+                    i += ch.len_utf8();
                 }
-                i += ch.len_utf8();
             }
             if i >= bytes.len() {
                 break;
             }
             let word_start = i;
             let at_sentence_start = text[sentence_start..word_start].trim().is_empty();
-            while i < bytes.len()
-                && text[i..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphabetic() || c == '\'' || c == '-')
-            {
-                i += text[i..].chars().next().unwrap().len_utf8();
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b < 0x80 {
+                    if b.is_ascii_alphabetic() || b == b'\'' || b == b'-' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let ch = text[i..].chars().next().unwrap();
+                    if ch.is_alphabetic() {
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
             }
             let word = text[word_start..i].trim_matches(['\'', '-']);
             let Some(first_ch) = word.chars().next() else {
@@ -552,13 +591,22 @@ pub fn extract_xray_entities_from_chapters(chapters: &[(String, String)]) -> Vec
             {
                 let next_start = look + 1;
                 let mut next_end = next_start;
-                while next_end < bytes.len()
-                    && text[next_end..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_alphabetic() || c == '-')
-                {
-                    next_end += text[next_end..].chars().next().unwrap().len_utf8();
+                while next_end < bytes.len() {
+                    let b = bytes[next_end];
+                    if b < 0x80 {
+                        if b.is_ascii_alphabetic() || b == b'-' {
+                            next_end += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let ch = text[next_end..].chars().next().unwrap();
+                        if ch.is_alphabetic() {
+                            next_end += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
                 }
                 let next_word = &text[next_start..next_end];
                 if next_word.chars().count() >= 2
@@ -578,37 +626,22 @@ pub fn extract_xray_entities_from_chapters(chapters: &[(String, String)]) -> Vec
             if words_in_phrase == 1 && at_sentence_start {
                 continue;
             }
-            let label = text[word_start..phrase_end].to_owned();
+            let label = &text[word_start..phrase_end];
             let occ_start = global_offset + word_start as i64;
             let occ_len = (phrase_end - word_start) as i64;
-            counts
-                .entry(label.clone())
-                .or_default()
-                .push((occ_start, occ_len));
-
-            first_sentence.entry(label).or_insert_with(|| {
-                let s_end = text[phrase_end..]
-                    .find(['.', '!', '?', '\n'])
-                    .map(|rel| phrase_end + rel + 1)
-                    .unwrap_or_else(|| (phrase_end + 140).min(text.len()));
-                let mut end = s_end.min(sentence_start + 260).min(text.len());
-                while end > sentence_start && !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text[sentence_start.min(end)..end]
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            });
+            counts.entry(label).or_default().push((occ_start, occ_len));
+            first_sentence_span
+                .entry(label)
+                .or_insert((text.as_str(), sentence_start, phrase_end));
         }
         global_offset += text.len() as i64 + 1;
     }
 
-    let mut ranked: Vec<(String, Vec<(i64, i64)>)> = counts
+    let mut ranked: Vec<(&str, Vec<(i64, i64)>)> = counts
         .into_iter()
         .filter(|(_, occs)| occs.len() >= 3)
         .collect();
-    ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
     ranked.truncate(80);
 
     ranked
@@ -616,13 +649,27 @@ pub fn extract_xray_entities_from_chapters(chapters: &[(String, String)]) -> Vec
         .enumerate()
         .map(|(idx, (label, occurrences))| {
             let kind = if label.contains(' ') { 1 } else { 2 };
-            let description = first_sentence
-                .remove(&label)
+            let description = first_sentence_span
+                .get(label)
+                .map(|&(text, sentence_start, phrase_end)| {
+                    let s_end = text[phrase_end..]
+                        .find(['.', '!', '?', '\n'])
+                        .map(|rel| phrase_end + rel + 1)
+                        .unwrap_or_else(|| (phrase_end + 140).min(text.len()));
+                    let mut end = s_end.min(sentence_start + 260).min(text.len());
+                    while end > sentence_start && !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text[sentence_start.min(end)..end]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("Mentioned {} times in this book.", occurrences.len()));
             XRayEntityInput {
                 id: (idx + 1) as i64,
-                label,
+                label: label.to_owned(),
                 kind,
                 description,
                 occurrences,
@@ -943,22 +990,30 @@ const WORD_WISE_GLOSSARY: &[(&str, &str, i64)] = &[
     ("zealous", "having great energy or enthusiasm", 3),
 ];
 
+fn wordwise_dict_map() -> &'static HashMap<&'static str, (i64, &'static str, i64)> {
+    static MAP: OnceLock<HashMap<&'static str, (i64, &'static str, i64)>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = HashMap::with_capacity(WORD_WISE_GLOSSARY.len());
+        for (idx, &(word, gloss, diff)) in WORD_WISE_GLOSSARY.iter().enumerate() {
+            m.insert(word, ((idx + 1) as i64, gloss, diff));
+        }
+        m
+    })
+}
+
 /// Build a genuine Kindle Word Wise SQLite 3 database (`LanguageLayer.en.<ASIN>.kll`) when
 /// matching vocabulary terms appear in the book's text.
 pub fn build_wordwise_sidecar(
     asin: &str,
     chapters: &[(String, String)],
 ) -> Result<Option<Vec<u8>>> {
-    let mut dict_map: HashMap<&str, (i64, &str, i64)> =
-        HashMap::with_capacity(WORD_WISE_GLOSSARY.len());
-    for (idx, &(word, gloss, diff)) in WORD_WISE_GLOSSARY.iter().enumerate() {
-        dict_map.insert(word, ((idx + 1) as i64, gloss, diff));
-    }
+    let dict_map = wordwise_dict_map();
 
     let mut gloss_rows: Vec<(i64, Vec<SqlVal>)> = Vec::new();
     let mut used_defs: BTreeMap<i64, (&str, &str)> = BTreeMap::new();
     let mut global_offset = 0i64;
     let mut row_id = 1i64;
+    let mut lower_buf = [0u8; 32];
 
     for (_, text) in chapters {
         let bytes = text.as_bytes();
@@ -971,9 +1026,14 @@ pub fn build_wordwise_sidecar(
             while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
                 i += 1;
             }
-            if i.saturating_sub(start) >= 5 {
-                let lower = text[start..i].to_ascii_lowercase();
-                let found = dict_map.get(lower.as_str()).copied().or_else(|| {
+            let wlen = i.saturating_sub(start);
+            if (5..=lower_buf.len()).contains(&wlen) {
+                for (dst, &src) in lower_buf[..wlen].iter_mut().zip(&bytes[start..i]) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                // Guaranteed valid UTF-8 because all bytes in `bytes[start..i]` are ASCII alphabetic.
+                let lower = std::str::from_utf8(&lower_buf[..wlen]).unwrap();
+                let found = dict_map.get(lower).copied().or_else(|| {
                     lower
                         .strip_suffix('s')
                         .or_else(|| lower.strip_suffix("ed"))
@@ -1068,29 +1128,50 @@ pub fn generate_sidecar_bundle(
     chapters: &[(String, String)],
 ) -> KindleSidecarBundle {
     let mut bundle = KindleSidecarBundle::default();
+    let want_text_sidecars = !chapters.is_empty() && !asin.is_empty();
 
-    if let Some(cov) = cover_bytes
-        && let Ok(thumb) = generate_kindle_cover_thumbnail(cov)
-    {
+    if !want_text_sidecars {
+        if let Some(cov) = cover_bytes
+            && let Ok(thumb) = generate_kindle_cover_thumbnail(cov)
+        {
+            bundle.thumbnail_filename = Some(kindle_thumbnail_filename(asin, cde_content_type));
+            bundle.thumbnail_jpeg = Some(thumb);
+        }
+        return bundle;
+    }
+
+    // Run cover thumbnail resize/encode, X-Ray extraction+SQLite, and Word Wise scan+SQLite concurrently.
+    let (thumb_opt, xray_opt, ww_opt) = std::thread::scope(|scope| {
+        let thumb_h =
+            cover_bytes.map(|cov| scope.spawn(move || generate_kindle_cover_thumbnail(cov).ok()));
+        let xray_h = scope.spawn(move || {
+            let total_chars: i64 = chapters.iter().map(|(_, t)| t.len() as i64).sum();
+            let entities = extract_xray_entities_from_chapters(chapters);
+            if entities.is_empty() {
+                None
+            } else {
+                build_xray_sidecar(asin, total_chars, &entities).ok()
+            }
+        });
+        let ww_opt = build_wordwise_sidecar(asin, chapters).ok().flatten();
+        let thumb_opt = thumb_h.and_then(|h| h.join().ok().flatten());
+        let xray_opt = xray_h.join().ok().flatten();
+        (thumb_opt, xray_opt, ww_opt)
+    });
+
+    if let Some(thumb) = thumb_opt {
         bundle.thumbnail_filename = Some(kindle_thumbnail_filename(asin, cde_content_type));
         bundle.thumbnail_jpeg = Some(thumb);
     }
-
-    if !chapters.is_empty() && !asin.is_empty() {
-        let total_chars: i64 = chapters.iter().map(|(_, t)| t.len() as i64).sum();
-        let entities = extract_xray_entities_from_chapters(chapters);
-        if !entities.is_empty()
-            && let Ok(xray) = build_xray_sidecar(asin, total_chars, &entities)
-        {
-            bundle.sdr_folder_name = Some(format!("{book_stem}.sdr"));
-            bundle.xray_filename = Some(format!("XRAY.entities.{asin}.asc"));
-            bundle.xray_bytes = Some(xray);
-        }
-        if let Ok(Some(ww)) = build_wordwise_sidecar(asin, chapters) {
-            bundle.sdr_folder_name = Some(format!("{book_stem}.sdr"));
-            bundle.wordwise_filename = Some(format!("LanguageLayer.en.{asin}.kll"));
-            bundle.wordwise_bytes = Some(ww);
-        }
+    if let Some(xray) = xray_opt {
+        bundle.sdr_folder_name = Some(format!("{book_stem}.sdr"));
+        bundle.xray_filename = Some(format!("XRAY.entities.{asin}.asc"));
+        bundle.xray_bytes = Some(xray);
+    }
+    if let Some(ww) = ww_opt {
+        bundle.sdr_folder_name = Some(format!("{book_stem}.sdr"));
+        bundle.wordwise_filename = Some(format!("LanguageLayer.en.{asin}.kll"));
+        bundle.wordwise_bytes = Some(ww);
     }
 
     bundle
