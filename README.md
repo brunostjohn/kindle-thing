@@ -3,7 +3,7 @@
 
 <div align="center">
   <a href="https://github.com/brunostjohn/kindle-thing">
-    <img src="assets/icon.svg" alt="Kindle Thing logo" width="96" height="96">
+    <img src="assets/AppIcon.png" alt="Kindle Thing logo" width="96" height="96">
   </a>
 
   <h3 align="center">Kindle Thing</h3>

@@ -1,18 +1,12 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { createServerFn } from '@tanstack/react-start'
 import { getRequestHeaders } from '@tanstack/react-start/server'
-import { useEffect, useRef, useState } from 'react'
-import { BrandIcon } from '~/components/BrandIcon'
+import appIcon from '~/assets/app-icon.png?w=88;176;264&enhanced'
+import { AppScreenshot } from '~/components/AppScreenshot'
 import { DownloadButton } from '~/components/DownloadButton'
-import {
-  DEFAULT_TARGET_ID,
-  RELEASES_URL,
-  REPO_URL,
-  SPONSORS_URL,
-  detectClientPlatform,
-  detectPlatformFromHints,
-  type PlatformId,
-} from '~/lib/downloads'
+import { DownloadProvider } from '~/components/DownloadContext'
+import { EnhancedImg } from '~/components/EnhancedImg'
+import { REPO_URL, detectPlatformFromHints } from '~/lib/downloads'
 
 const detectServerPlatform = createServerFn({ method: 'GET' }).handler(() => {
   const headers = getRequestHeaders()
@@ -25,34 +19,34 @@ const detectServerPlatform = createServerFn({ method: 'GET' }).handler(() => {
 
 const FEATURES = [
   {
-    title: 'Comics & manga to KFX',
+    title: 'Native Kindle support.',
     description:
-      'Drop image folders or .cbz archives to compile fixed-layout KFX (CONT v2) with covers, automatic RTL/LTR reading-direction detection, and nested subfolder chapter TOCs.',
+      'Plug in your Kindle over USB and it shows up right in the app. Convert books offline whenever you want, then copy them straight across.',
   },
   {
-    title: 'Smart image pipeline',
+    title: 'E-books with full-color covers.',
     description:
-      'Tint-aware B&W auto-leveling, adaptive JPEG compression, outer margin cropping, vertical webtoon gutter slicing, Colorsoft/Kaleido 3 rainbow moiré suppression, and Keep, Split, or Rotate spreads.',
+      'Drop in DRM-free .epub, .mobi, .azw3, or .kfx files. Books show up on your Kindle with their covers in color and original formatting.',
   },
   {
-    title: 'Native EPUB & book support',
+    title: 'Manga reads the right way automatically.',
     description:
-      'Pure-Rust EPUB 2 & 3 to reflowable KFX compiler (styles, covers, TOC, tables, vertical Japanese and RTL text) plus direct passthrough for DRM-free .mobi, .azw3, and .kfx files.',
+      'Drop in image folders or .cbz files. Kindle Thing detects right-to-left manga versus western comics on its own and turns subfolders into chapters.',
   },
   {
-    title: 'Direct USB MTP transfer',
+    title: 'Fixes rainbow stripes on Kindle Colorsoft.',
     description:
-      'Zero-polling Kindle USB hotplug auto-detection and byte-verified transfers over MTP (nusb on macOS and Linux, built-in WPD on Windows — no Zadig driver swap) with safe Eject.',
+      'Manga shading often turns into distracting rainbow stripes on color Kindle screens. Kindle Thing clears them out before the pages ever reach your device.',
   },
   {
-    title: 'Local and self-contained',
+    title: 'True blacks and smaller comic files.',
     description:
-      'A standalone native Rust and GPUI desktop app. Everything runs locally in-process — no Calibre, no Kindle Previewer, no KindleGen, no Python, and no cloud uploads.',
+      'Washed-out grey scans come out as black ink on white paper, while color pages stay untouched. Oversized volumes shrink down so more books fit on your Kindle.',
   },
   {
-    title: 'Offline queue & safe copies',
+    title: 'Full-screen panels and clean webtoons.',
     description:
-      'Convert books offline before plugging in your Kindle, leave source files read-only, never overwrite different files on device, and retry partial failures cleanly.',
+      'Artwork fills your Kindle screen without wasted white borders. Tall vertical webtoons slice into readable pages, and two-page spreads can stay whole, split, or rotate.',
   },
 ] as const
 
@@ -63,167 +57,70 @@ export const Route = createFileRoute('/')({
 
 function HomePage() {
   const initialDetectedId = Route.useLoaderData()
-  const [detectedId, setDetectedId] = useState<PlatformId | null>(
-    initialDetectedId,
-  )
-  const [selectedId, setSelectedId] = useState<PlatformId>(
-    initialDetectedId ?? DEFAULT_TARGET_ID,
-  )
-  const userOverrodeRef = useRef(false)
-
-  useEffect(() => {
-    let active = true
-    void detectClientPlatform().then((resolved) => {
-      if (!active) return
-      setDetectedId(resolved)
-      if (!userOverrodeRef.current && resolved) {
-        setSelectedId(resolved)
-      }
-    })
-    return () => {
-      active = false
-    }
-  }, [])
-
-  function handleSelect(id: PlatformId) {
-    userOverrodeRef.current = true
-    setSelectedId(id)
-  }
 
   return (
-    <div className="min-h-screen flex flex-col">
-      <header className="w-full max-w-[660px] mx-auto px-5 sm:px-6 pt-7 pb-4 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-2.5">
-          <BrandIcon className="size-6 shrink-0" />
-          <span className="text-sm font-semibold tracking-tight">
-            Kindle Thing
-          </span>
-        </div>
-
-        <nav className="flex items-center gap-5 text-sm text-muted-foreground">
-          <a
-            href={RELEASES_URL}
-            target="_blank"
-            rel="noreferrer"
-            className="transition-colors hover:text-foreground"
-          >
-            Releases
-          </a>
-          <a
-            href={REPO_URL}
-            target="_blank"
-            rel="noreferrer"
-            className="transition-colors hover:text-foreground"
-          >
-            GitHub
-          </a>
-        </nav>
-      </header>
-
-      <main className="flex-1 w-full max-w-[660px] mx-auto px-5 sm:px-6">
-        <section className="pt-12 pb-14 sm:pt-16 sm:pb-16">
-          <h1 className="text-3xl sm:text-[34px] font-semibold tracking-tight leading-[1.15] text-foreground">
-            A quiet desktop app for getting comics, manga, and books onto your
-            Kindle.
-          </h1>
-
-          <p className="mt-4 text-[15px] leading-relaxed text-muted-foreground max-w-[580px]">
-            Kindle Thing is a fast, standalone native Rust app for macOS,
-            Windows, and Linux. Drop in comic folders,{' '}
-            <code className="font-mono text-[13px] text-foreground">.cbz</code>{' '}
-            archives, or{' '}
-            <code className="font-mono text-[13px] text-foreground">.epub</code>{' '}
-            books to compile native KFX and transfer directly over USB — no
-            Calibre, Kindle Previewer, Python, or cloud uploads.
-          </p>
-
-          <div className="mt-8">
-            <DownloadButton
-              selectedId={selectedId}
-              detectedId={detectedId}
-              onSelect={handleSelect}
-              dropdownDirection="down"
+    <DownloadProvider initialDetectedId={initialDetectedId}>
+      <div className="page">
+        <main className="wrap">
+          <section className="hero">
+            <EnhancedImg
+              picture={appIcon}
+              alt="Kindle Thing app icon"
+              width={88}
+              height={88}
+              sizes="88px"
+              fetchPriority="high"
+              className="hero__icon"
             />
-          </div>
-        </section>
 
-        <section className="border-t border-border py-12 sm:py-14">
-          <h2 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-            Features
-          </h2>
+            <h1>Kindle Thing</h1>
 
-          <ul className="mt-5 divide-y divide-border">
-            {FEATURES.map((feature) => (
-              <li key={feature.title} className="py-4 first:pt-0 last:pb-0">
-                <h3 className="text-[15px] font-medium text-foreground">
-                  {feature.title}
-                </h3>
-                <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
-                  {feature.description}
-                </p>
-              </li>
-            ))}
-          </ul>
-        </section>
-
-        <section className="border-t border-border py-12 sm:py-14">
-          <div className="rounded-[var(--radius)] border border-border bg-secondary p-6 sm:p-7">
-            <h2 className="text-lg font-semibold tracking-tight text-foreground">
-              Download Kindle Thing
-            </h2>
-            <p className="mt-1.5 text-sm text-muted-foreground">
-              Free, open source, and standalone for macOS, Windows, and Linux on
-              ARM64 and x64.
+            <p className="hero__lead">
+              Drag and drop e-books, comics, and manga straight onto your Kindle
+              without juggling Calibre, KCC, and Kindle Previewer.
             </p>
 
-            <div className="mt-5">
-              <DownloadButton
-                selectedId={selectedId}
-                detectedId={detectedId}
-                onSelect={handleSelect}
-                dropdownDirection="up"
-              />
+            <div className="hero__cta">
+              <DownloadButton dropdownDirection="down" />
             </div>
-          </div>
-        </section>
-      </main>
+          </section>
 
-      <footer className="w-full max-w-[660px] mx-auto px-5 sm:px-6 py-8 border-t border-border text-xs text-muted-foreground space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
-          <span>Kindle Thing · GPL-3.0</span>
-          <div className="flex items-center gap-4">
-            <a
-              href={REPO_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="transition-colors hover:text-foreground"
-            >
-              GitHub
-            </a>
-            <a
-              href={RELEASES_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="transition-colors hover:text-foreground"
-            >
-              Releases
-            </a>
-            <a
-              href={SPONSORS_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="transition-colors hover:text-foreground"
-            >
-              Sponsors
-            </a>
-          </div>
-        </div>
-        <p className="text-[11px] leading-relaxed">
-          Amazon, Kindle, Kindle Scribe, and Kindle Colorsoft are trademarks of
-          Amazon.com, Inc. or its affiliates. This project is not affiliated
-          with Amazon.
-        </p>
-      </footer>
-    </div>
+          <section className="preview" aria-label="App preview">
+            <AppScreenshot />
+          </section>
+
+          <section className="features" aria-label="Features">
+            <ul className="feature-grid">
+              {FEATURES.map((feature) => (
+                <li key={feature.title} className="feature-item">
+                  <h2>{feature.title}</h2>
+                  <p>{feature.description}</p>
+                </li>
+              ))}
+            </ul>
+          </section>
+
+          <section className="bottom-cta" aria-label="Download">
+            <DownloadButton dropdownDirection="up" />
+
+            <p className="bottom-links">
+              <a href={REPO_URL} target="_blank" rel="noreferrer">
+                GitHub
+              </a>
+              <span>·</span>
+              <a
+                href="https://x.com/brunostjohn"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Twitter
+              </a>
+              <span>·</span>
+              <span>GPL-3.0 open source</span>
+            </p>
+          </section>
+        </main>
+      </div>
+    </DownloadProvider>
   )
 }

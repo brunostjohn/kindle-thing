@@ -17,7 +17,7 @@ export interface DownloadTarget {
   osLabel: string
   arch: 'aarch64' | 'amd64'
   archLabel: string
-  format: '.zip' | '.AppImage'
+  format: '.dmg' | '.exe' | '.AppImage'
   filename: string
   url: string
 }
@@ -31,9 +31,9 @@ export const DOWNLOAD_TARGETS: readonly DownloadTarget[] = [
     osLabel: 'macOS',
     arch: 'aarch64',
     archLabel: 'Apple Silicon',
-    format: '.zip',
-    filename: 'Kindle-Thing-macos-aarch64.zip',
-    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-macos-aarch64.zip`,
+    format: '.dmg',
+    filename: 'Kindle-Thing-macos-aarch64.dmg',
+    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-macos-aarch64.dmg`,
   },
   {
     id: 'macos-amd64',
@@ -41,9 +41,9 @@ export const DOWNLOAD_TARGETS: readonly DownloadTarget[] = [
     osLabel: 'macOS',
     arch: 'amd64',
     archLabel: 'Intel',
-    format: '.zip',
-    filename: 'Kindle-Thing-macos-amd64.zip',
-    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-macos-amd64.zip`,
+    format: '.dmg',
+    filename: 'Kindle-Thing-macos-amd64.dmg',
+    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-macos-amd64.dmg`,
   },
   {
     id: 'windows-amd64',
@@ -51,9 +51,9 @@ export const DOWNLOAD_TARGETS: readonly DownloadTarget[] = [
     osLabel: 'Windows',
     arch: 'amd64',
     archLabel: 'x64',
-    format: '.zip',
-    filename: 'Kindle-Thing-windows-amd64.zip',
-    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-windows-amd64.zip`,
+    format: '.exe',
+    filename: 'Kindle-Thing-windows-amd64.exe',
+    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-windows-amd64.exe`,
   },
   {
     id: 'windows-aarch64',
@@ -61,9 +61,9 @@ export const DOWNLOAD_TARGETS: readonly DownloadTarget[] = [
     osLabel: 'Windows',
     arch: 'aarch64',
     archLabel: 'ARM64',
-    format: '.zip',
-    filename: 'Kindle-Thing-windows-aarch64.zip',
-    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-windows-aarch64.zip`,
+    format: '.exe',
+    filename: 'Kindle-Thing-windows-aarch64.exe',
+    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-windows-aarch64.exe`,
   },
   {
     id: 'linux-amd64',
@@ -120,7 +120,11 @@ function resolveOs(
   }
 
   const combined = `${platform} ${ua}`
-  if (combined.includes('macintosh') || combined.includes('mac os') || platform.startsWith('mac')) {
+  if (
+    combined.includes('macintosh') ||
+    combined.includes('mac os') ||
+    platform.startsWith('mac')
+  ) {
     return 'macos'
   }
   if (combined.includes('windows') || platform.startsWith('win')) {
@@ -140,7 +144,11 @@ function resolveArch(
 ): 'aarch64' | 'amd64' {
   if (chArch) {
     if (chArch.includes('arm') || chArch.includes('aarch')) return 'aarch64'
-    if (chArch.includes('x86') || chArch.includes('x64') || chArch.includes('amd')) {
+    if (
+      chArch.includes('x86') ||
+      chArch.includes('x64') ||
+      chArch.includes('amd')
+    ) {
       return 'amd64'
     }
   }
@@ -148,8 +156,6 @@ function resolveArch(
   const combined = `${platform} ${ua}`
 
   if (os === 'macos') {
-    // Browsers freeze "Intel Mac OS X" in the UA string even on Apple Silicon,
-    // so default macOS to Apple Silicon unless client hints or WebGL indicate Intel.
     return 'aarch64'
   }
 
@@ -224,7 +230,6 @@ export async function detectClientPlatform(): Promise<PlatformId | null> {
   const ua = navigator.userAgent ?? ''
   const navPlatform = navigator.platform ?? ''
 
-  // Catch iPadOS Safari reporting a desktop Macintosh UA.
   if (navigator.maxTouchPoints > 1 && /mac/i.test(`${navPlatform} ${ua}`)) {
     return null
   }
@@ -248,7 +253,7 @@ export async function detectClientPlatform(): Promise<PlatformId | null> {
       if (highEntropy.platform) chPlatform = highEntropy.platform
       if (highEntropy.architecture) chArch = highEntropy.architecture
     } catch {
-      // Ignore blocked or unsupported Client Hints and fall back below.
+      // Fall back to UA and WebGL when Client Hints are unavailable.
     }
   }
 
