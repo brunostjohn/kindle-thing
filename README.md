@@ -38,6 +38,14 @@
 
 ## About the project
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/screenshot-light.png">
+    <img src="assets/screenshot-dark.png" alt="Kindle Thing desktop app" width="840">
+  </picture>
+</p>
+
 Kindle Thing is a fast, standalone native desktop app (macOS, Windows, and Linux on `aarch64` & `amd64`) built in pure Rust and GPUI. Everything runs locally in-process, with no Calibre, Kindle Previewer, KindleGen, Python, or cloud uploads.
 
 - **Comics & manga (folders or `.cbz`)** compile directly to fixed-layout KFX (`CONT` v2) with colorful covers, automatic manga (RTL) vs western comic / manhwa (LTR) reading-direction detection (`ComicInfo.xml`, naming/script cues, and interior page sampling), and an automatic Kindle chapter Table of Contents from nested subfolders.
