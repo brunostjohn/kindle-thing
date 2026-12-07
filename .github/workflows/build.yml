@@ -27,19 +27,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS aarch64
+          - name: macOS (aarch64 & amd64)
             os: macos
-            arch: aarch64
-            runner: macos-26
-            target: aarch64-apple-darwin
-            artifact: dist/Kindle-Thing-macos-aarch64.dmg
-
-          - name: macOS amd64
-            os: macos
-            arch: amd64
-            runner: macos-26
-            target: x86_64-apple-darwin
-            artifact: dist/Kindle-Thing-macos-amd64.dmg
+            arch: all
+            runner: macos-15
+            target: aarch64-apple-darwin, x86_64-apple-darwin
+            artifact: dist/Kindle-Thing-macos-*.dmg
 
           - name: Windows amd64
             os: windows
@@ -110,19 +103,19 @@ jobs:
           path: ~/.cache/appimagetool
           key: appimagetool-${{ matrix.arch }}-v1
 
-      - name: Package macOS disk image
+      - name: Package macOS disk images
         if: matrix.os == 'macos'
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
-          ARCH: ${{ matrix.arch }}
           KINDLE_THING_UPDATE_REPO: ${{ github.repository }}
           KINDLE_THING_MINISIGN_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           export MACOSX_DEPLOYMENT_TARGET=12.0
           export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=. --remap-path-prefix=$HOME=~"
-          cargo build --locked --profile release --target "$TARGET"
+
+          cargo build --locked --profile release --target aarch64-apple-darwin
+          cargo build --locked --profile release --target x86_64-apple-darwin
 
           version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
           if [[ -z "$version" ]]; then
@@ -130,57 +123,81 @@ jobs:
             exit 1
           fi
 
-          binary_path="target/$TARGET/release/kindle-thing"
-          bundle_path="$PWD/dist/Kindle Thing.app"
-          rm -rf "$bundle_path"
-          mkdir -p "$bundle_path/Contents/MacOS" "$bundle_path/Contents/Resources"
-          cp "$binary_path" "$bundle_path/Contents/MacOS/kindle-thing"
-          cp assets/Info.plist "$bundle_path/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$bundle_path/Contents/Info.plist"
+          # Compile assets/AppIcon.icon once with preinstalled Xcode 26 on macos-15 so the bundle
+          # gets both the macOS 26 Liquid Glass Assets.car and backwards-compatible AppIcon.icns.
+          icon_dir="$PWD/target/macos-icon-resources"
+          rm -rf "$icon_dir"
+          mkdir -p "$icon_dir"
+          xcode26="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$xcode26" && -d "$xcode26/Contents/Developer" ]]; then
+            echo "Selecting $xcode26 for AppIcon.icon compilation"
+            sudo xcode-select -s "$xcode26/Contents/Developer"
+          fi
+          xcodebuild -version || true
           xcrun actool assets/AppIcon.icon \
-            --compile "$bundle_path/Contents/Resources" \
+            --compile "$icon_dir" \
             --platform macosx \
             --minimum-deployment-target 12.0 \
             --app-icon AppIcon \
             --output-partial-info-plist target/icon-info.plist || true
-          if [[ ! -s "$bundle_path/Contents/Resources/AppIcon.icns" ]]; then
+          if [[ ! -s "$icon_dir/AppIcon.icns" ]]; then
             echo "actool did not produce AppIcon.icns; falling back to assets/AppIcon.icns" >&2
-            cp assets/AppIcon.icns "$bundle_path/Contents/Resources/AppIcon.icns"
+            cp assets/AppIcon.icns "$icon_dir/AppIcon.icns"
           fi
-          if [[ ! -s "$bundle_path/Contents/Resources/Assets.car" ]]; then
-            /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$bundle_path/Contents/Info.plist" 2>/dev/null || true
-          fi
-          if [[ ! -s "$bundle_path/Contents/Resources/AppIcon.icns" ]]; then
-            echo "Error: AppIcon.icns is missing from $bundle_path/Contents/Resources" >&2
+          if [[ ! -s "$icon_dir/AppIcon.icns" ]]; then
+            echo "Error: AppIcon.icns is missing from $icon_dir" >&2
             exit 1
           fi
-          ls -lh "$bundle_path/Contents/Resources"
-          codesign --force --deep --sign - "$bundle_path"
-          codesign --verify --deep --strict "$bundle_path"
+          ls -lh "$icon_dir"
 
-          dmg_stage="$PWD/target/dmg-stage-${ARCH}"
-          rm -rf "$dmg_stage"
-          mkdir -p "$dmg_stage"
-          ditto "$bundle_path" "$dmg_stage/Kindle Thing.app"
-          ln -s /Applications "$dmg_stage/Applications"
+          mkdir -p "$PWD/dist"
+          for pair in "aarch64:aarch64-apple-darwin" "amd64:x86_64-apple-darwin"; do
+            arch="${pair%%:*}"
+            target="${pair#*:}"
+            binary_path="target/${target}/release/kindle-thing"
+            bundle_root="$PWD/target/macos-bundle-${arch}"
+            bundle_path="${bundle_root}/Kindle Thing.app"
+            rm -rf "$bundle_root"
+            mkdir -p "$bundle_path/Contents/MacOS" "$bundle_path/Contents/Resources"
+            cp "$binary_path" "$bundle_path/Contents/MacOS/kindle-thing"
+            cp assets/Info.plist "$bundle_path/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$bundle_path/Contents/Info.plist"
+            cp "$icon_dir/AppIcon.icns" "$bundle_path/Contents/Resources/AppIcon.icns"
+            if [[ -s "$icon_dir/Assets.car" ]]; then
+              cp "$icon_dir/Assets.car" "$bundle_path/Contents/Resources/Assets.car"
+            else
+              /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$bundle_path/Contents/Info.plist" 2>/dev/null || true
+            fi
+            ls -lh "$bundle_path/Contents/Resources"
+            codesign --force --deep --sign - "$bundle_path"
+            codesign --verify --deep --strict "$bundle_path"
 
-          dmg_path="$PWD/dist/Kindle-Thing-macos-${ARCH}.dmg"
-          rm -f "$dmg_path"
-          for attempt in 1 2 3; do
-            if hdiutil create \
-              -volname "Kindle Thing" \
-              -srcfolder "$dmg_stage" \
-              -ov \
-              -format UDZO \
-              "$dmg_path"; then
-              break
-            fi
-            if [[ "$attempt" -eq 3 ]]; then
-              echo "hdiutil create failed after 3 attempts" >&2
-              exit 1
-            fi
-            sleep 2
+            dmg_stage="$PWD/target/dmg-stage-${arch}"
+            rm -rf "$dmg_stage"
+            mkdir -p "$dmg_stage"
+            ditto "$bundle_path" "$dmg_stage/Kindle Thing.app"
+            ln -s /Applications "$dmg_stage/Applications"
+
+            dmg_path="$PWD/dist/Kindle-Thing-macos-${arch}.dmg"
+            rm -f "$dmg_path"
+            for attempt in 1 2 3; do
+              if hdiutil create \
+                -volname "Kindle Thing" \
+                -srcfolder "$dmg_stage" \
+                -ov \
+                -format UDZO \
+                "$dmg_path"; then
+                break
+              fi
+              if [[ "$attempt" -eq 3 ]]; then
+                echo "hdiutil create failed after 3 attempts for ${arch}" >&2
+                exit 1
+              fi
+              sleep 2
+            done
           done
+
+          ls -lh "$PWD/dist"/Kindle-Thing-macos-*.dmg
 
       - name: Package Windows executable
         if: matrix.os == 'windows'
