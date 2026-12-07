@@ -1786,10 +1786,9 @@ fn parse_css_font_size_mult(raw: &str) -> Option<f32> {
                 n.trim().parse::<f32>().ok()?
             } else if let Some(n) = s.strip_suffix("px") {
                 n.trim().parse::<f32>().ok()? / 16.0
-            } else if let Some(n) = s.strip_suffix("pt") {
-                n.trim().parse::<f32>().ok()? / 12.0
             } else {
-                return None;
+                let n = s.strip_suffix("pt")?;
+                n.trim().parse::<f32>().ok()? / 12.0
             }
         }
     };
@@ -1805,10 +1804,9 @@ fn parse_css_letter_spacing_em(raw: &str) -> Option<f32> {
         n.trim().parse::<f32>().ok()?
     } else if let Some(n) = s.strip_suffix("px") {
         n.trim().parse::<f32>().ok()? / 16.0
-    } else if let Some(n) = s.strip_suffix("pt") {
-        n.trim().parse::<f32>().ok()? / 12.0
     } else {
-        return None;
+        let n = s.strip_suffix("pt")?;
+        n.trim().parse::<f32>().ok()? / 12.0
     };
     em.is_finite().then_some(em.clamp(-0.04, 0.35))
 }

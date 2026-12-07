@@ -661,8 +661,8 @@ fn find_horizontal_margins<const CH: usize>(
             }
             let row_start = (y as usize) * row_stride + x_base;
             let strip = &raw[row_start..row_start + check_w * CH];
-            for (i, px) in strip.chunks_exact(CH).enumerate() {
-                if !is_margin_px(px) {
+            for (i, px) in strip.as_chunks::<CH>().0.iter().enumerate() {
+                if !is_margin_px(px.as_slice()) {
                     outliers[i] += 1;
                     if outliers[i] > max_col_outliers {
                         active_mask &= !(1u32 << i);
@@ -703,9 +703,9 @@ fn find_horizontal_margins<const CH: usize>(
             let start_i = strip_w - check_w;
             let row_start = (y as usize) * row_stride + (x_start + start_i) * CH;
             let strip = &raw[row_start..row_start + check_w * CH];
-            for (off_i, px) in strip.chunks_exact(CH).enumerate() {
+            for (off_i, px) in strip.as_chunks::<CH>().0.iter().enumerate() {
                 let idx = start_i + off_i;
-                if !is_margin_px(px) {
+                if !is_margin_px(px.as_slice()) {
                     outliers[idx] += 1;
                     if outliers[idx] > max_col_outliers {
                         active_mask &= !(1u32 << (strip_w - 1 - idx));

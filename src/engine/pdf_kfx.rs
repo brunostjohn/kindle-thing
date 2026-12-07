@@ -8012,7 +8012,7 @@ mod tests {
 
         // Embedded 120x90 Flate RGB figure XObject (obj 7)
         let mut rgb_raw = vec![0u8; 120 * 90 * 3];
-        for (idx, px) in rgb_raw.chunks_exact_mut(3).enumerate() {
+        for (idx, px) in rgb_raw.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             px[0] = (idx % 251) as u8;
             px[1] = 120;
             px[2] = 200;
