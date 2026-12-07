@@ -43,6 +43,8 @@ mtp-rs = "0.41"
 nusb = "0.2"
 gpui-updater-core = "0.4"
 ureq = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies", "gzip", "deflate", "stream", "http2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 regex = "1"

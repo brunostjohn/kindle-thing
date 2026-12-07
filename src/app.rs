@@ -6,6 +6,7 @@ mod components;
 mod cover_cache;
 mod events;
 mod metadata_modal;
+mod online_search_view;
 mod preset_window;
 mod preview_window;
 mod reader_notes_view;
@@ -14,12 +15,18 @@ mod window_vlist;
 
 use crate::{
     appearance,
-    engine::{Engine, Request, calibre::CalibreBookEntry},
+    engine::{
+        Engine, Request,
+        calibre::CalibreBookEntry,
+        comics_online::{ComicSeriesResult, ComicVolume},
+        downloads::DownloadedBookPrefill,
+        zlibrary::{ZlibBook, ZlibDomainProbe, ZlibSession},
+    },
     model::{Book, BookOverrides, Status},
     settings::{
         ComicPanelMode, ComicSharpen, DeviceFolderLayout, KindleModel, MAX_COMIC_GAMMA_PCT,
-        MIN_COMIC_GAMMA_PCT, PdfMode, SavedTypographyPreset, SeriesTitleFormat, Settings,
-        SpreadMode,
+        MAX_PARALLEL_DOWNLOADS, MIN_COMIC_GAMMA_PCT, MIN_PARALLEL_DOWNLOADS, PdfMode,
+        SavedTypographyPreset, SeriesTitleFormat, Settings, SpreadMode,
     },
     updater::{self, UpdateEvent, UpdateState},
 };
@@ -44,6 +51,7 @@ use metadata_modal::{
     BulkMetadataModalState, MetadataMatchModalState, MetadataModalTab,
     apply_bulk_metadata_to_books, apply_candidate_to_book,
 };
+use online_search_view::{OnlineDetailView, OnlineSearchState, OnlineSearchTab};
 use preset_window::PresetEditorWindow;
 use preview_window::{ComicPreviewInit, ComicPreviewWindow};
 #[allow(unused_imports)]
@@ -119,6 +127,7 @@ pub struct KindleThing {
     calibre_view: bool,
     settings_view: bool,
     reader_notes_view: bool,
+    online_search_view: bool,
     root: PathBuf,
     #[cfg(feature = "fake-ui")]
     fake_sample_seq: usize,
@@ -183,6 +192,19 @@ pub struct KindleThing {
     bulk_modal: Option<BulkMetadataModalState>,
     bulk_modal_subs: Vec<Subscription>,
     reader_notes: ReaderNotesState,
+    online_search: OnlineSearchState,
+    zlib_session: ZlibSession,
+    zlib_auth_busy: bool,
+    zlib_auth_error: Option<String>,
+    zlib_show_cookie_login: bool,
+    zlib_probing_domains: bool,
+    zlib_domain_probes: Vec<ZlibDomainProbe>,
+    zlib_domain_input: Entity<InputState>,
+    zlib_email_input: Entity<InputState>,
+    zlib_password_input: Entity<InputState>,
+    zlib_userid_input: Entity<InputState>,
+    zlib_userkey_input: Entity<InputState>,
+    pending_download_prefills: HashMap<PathBuf, DownloadedBookPrefill>,
     sdr_backups: Vec<crate::engine::sdr_backup::SdrBackupSummary>,
     sdr_busy: bool,
     book_toc_cache: HashMap<String, BookTocCacheEntry>,
@@ -380,6 +402,86 @@ impl KindleThing {
             },
         ));
         let reader_notes = ReaderNotesState::new(window, cx);
+        let online_search = OnlineSearchState::new(window, cx);
+        let zlib_session = ZlibSession::load(&root);
+        let initial_zlib_domain = if !settings.zlib_domain.trim().is_empty() {
+            settings.zlib_domain.clone()
+        } else {
+            zlib_session.domain.clone()
+        };
+        let initial_zlib_email = if !settings.zlib_email.trim().is_empty() {
+            settings.zlib_email.clone()
+        } else {
+            zlib_session.email.clone()
+        };
+        let zlib_domain_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder("Auto-detect or https://z-lib.sk");
+            if !initial_zlib_domain.is_empty() {
+                input.set_value(initial_zlib_domain, window, cx);
+            }
+            input
+        });
+        let zlib_email_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Email address");
+            if !initial_zlib_email.is_empty() {
+                input.set_value(initial_zlib_email, window, cx);
+            }
+            input
+        });
+        let zlib_password_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Password");
+            input.set_masked(true, window, cx);
+            input
+        });
+        let zlib_userid_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("remix_userid");
+            if !zlib_session.user_id.is_empty() {
+                input.set_value(zlib_session.user_id.clone(), window, cx);
+            }
+            input
+        });
+        let zlib_userkey_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("remix_userkey");
+            input.set_masked(true, window, cx);
+            input
+        });
+        subscriptions.push(cx.subscribe_in(
+            &online_search.search_input,
+            window,
+            |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_online_search(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &zlib_domain_input,
+            window,
+            |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_zlib_domain(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &zlib_password_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_zlib_login(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &zlib_userkey_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_zlib_session_keys(window, cx);
+                }
+            },
+        ));
         let initial_model_ix = KindleModel::all()
             .iter()
             .position(|&m| m == settings.kindle_model)
@@ -439,6 +541,7 @@ impl KindleThing {
             calibre_view: false,
             settings_view: false,
             reader_notes_view: false,
+            online_search_view: false,
             root,
             #[cfg(feature = "fake-ui")]
             fake_sample_seq: 0,
@@ -503,6 +606,19 @@ impl KindleThing {
             bulk_modal: None,
             bulk_modal_subs: Vec::new(),
             reader_notes,
+            online_search,
+            zlib_session,
+            zlib_auth_busy: false,
+            zlib_auth_error: None,
+            zlib_show_cookie_login: false,
+            zlib_probing_domains: false,
+            zlib_domain_probes: Vec::new(),
+            zlib_domain_input,
+            zlib_email_input,
+            zlib_password_input,
+            zlib_userid_input,
+            zlib_userkey_input,
+            pending_download_prefills: HashMap::new(),
             sdr_backups: Vec::new(),
             sdr_busy: false,
             book_toc_cache: HashMap::new(),
@@ -707,6 +823,7 @@ impl KindleThing {
             }
 
             self.cover_cache.clear(cx);
+            self.online_search.cover_cache.clear(cx);
             self.clear_remote_covers(cx);
 
             if book_win.is_some()
@@ -1110,21 +1227,74 @@ impl KindleThing {
         let mut last_target: Option<(String, bool)> = None;
         let mut added_any = false;
         let mut calibre_lib_to_open: Option<PathBuf> = None;
-        for source in paths {
-            let source = match source.canonicalize() {
+
+        // Expand folders that contain book files (or comic/Calibre subfolders) when they are not
+        // themselves a Calibre library root, Calibre book folder, or comic image folder.
+        let mut expanded_paths: Vec<PathBuf> = Vec::with_capacity(paths.len());
+        for raw_source in paths {
+            let source = match raw_source.canonicalize() {
                 Ok(source) => crate::platform::clean_path(source),
                 Err(error) => {
-                    self.notice = Some(format!("Couldn't read {}: {error}", source.display()));
+                    self.notice = Some(format!("Couldn't read {}: {error}", raw_source.display()));
                     continue;
                 }
             };
-            if source.is_dir()
-                && !crate::engine::calibre::is_calibre_book_folder(&source)
-                && crate::engine::calibre::is_calibre_library_root(&source)
-            {
-                calibre_lib_to_open = Some(source);
-                continue;
+            if source.is_dir() {
+                if !crate::engine::calibre::is_calibre_book_folder(&source)
+                    && crate::engine::calibre::is_calibre_library_root(&source)
+                {
+                    calibre_lib_to_open = Some(source);
+                    continue;
+                }
+                if !crate::engine::calibre::is_calibre_book_folder(&source)
+                    && crate::engine::images::image_paths(&source).is_err()
+                {
+                    let mut children: Vec<PathBuf> = std::fs::read_dir(&source)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            if p.is_file() {
+                                crate::platform::path_matches_allowed_suffixes(
+                                    p,
+                                    crate::platform::SUPPORTED_BOOK_SUFFIXES,
+                                )
+                            } else if p.is_dir() {
+                                crate::engine::calibre::is_calibre_book_folder(p)
+                                    || crate::engine::images::image_paths(p).is_ok()
+                            } else {
+                                false
+                            }
+                        })
+                        .collect();
+                    children.sort_by(|a, b| {
+                        a.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .cmp(
+                                &b.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_lowercase(),
+                            )
+                    });
+                    if !children.is_empty() {
+                        for child in children {
+                            if let Ok(canon) = child.canonicalize() {
+                                expanded_paths.push(crate::platform::clean_path(canon));
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
+            expanded_paths.push(source);
+        }
+
+        for source in expanded_paths {
             if self.queued_sources.contains(&source)
                 && let Some(existing) = self.books.iter().find(|book| book.source == source)
             {
@@ -1144,6 +1314,7 @@ impl KindleThing {
             self.device_view = false;
             self.calibre_view = false;
             self.reader_notes_view = false;
+            self.online_search_view = false;
             self.completed_view = !added_any && is_complete;
         } else if let Some(lib_root) = calibre_lib_to_open {
             self.scan_calibre_library(lib_root, window, cx);
@@ -1156,6 +1327,83 @@ impl KindleThing {
         cx.notify();
     }
 
+    pub(super) fn import_downloaded_book(
+        &mut self,
+        path: PathBuf,
+        prefill: Option<DownloadedBookPrefill>,
+        cx: &mut Context<Self>,
+    ) {
+        let source = match path.canonicalize() {
+            Ok(source) => crate::platform::clean_path(source),
+            Err(error) => {
+                self.notice = Some(format!(
+                    "Downloaded file couldn't be read ({}): {error}",
+                    path.display()
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(prefill) = prefill {
+            self.pending_download_prefills.insert(source.clone(), prefill);
+        }
+        if self.queued_sources.contains(&source) {
+            return;
+        }
+        let book = Book::new(source.clone());
+        let identity = book.id.clone();
+        self.queued_sources.insert(source.clone());
+        self.books.push(book);
+        self.enqueue_inspect(identity, source);
+        self.invalidate_book_caches();
+        self.persist();
+        cx.notify();
+    }
+
+    pub(super) fn pick_files_or_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            let rx = crate::platform::prompt_for_books_or_folders(
+                "Add",
+                true,
+                crate::platform::SUPPORTED_BOOK_SUFFIXES,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Some(paths)) = rx.recv().await
+                    && !paths.is_empty()
+                {
+                    let _ =
+                        this.update_in(cx, |view, window, cx| view.import_paths(paths, window, cx));
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let picker = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: true,
+                multiple: true,
+                prompt: Some("Add".into()),
+            });
+            cx.spawn_in(window, async move |this, cx| match picker.await {
+                Ok(Ok(Some(paths))) => {
+                    let _ =
+                        this.update_in(cx, |view, window, cx| view.import_paths(paths, window, cx));
+                }
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.notice = Some(error.to_string());
+                        cx.notify();
+                    });
+                }
+                _ => {}
+            })
+            .detach();
+        }
+    }
+
+    #[allow(dead_code)]
     fn pick(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         {
@@ -3037,6 +3285,7 @@ impl KindleThing {
             self.device_view = false;
             self.settings_view = false;
             self.reader_notes_view = false;
+            self.online_search_view = false;
             cx.notify();
             return;
         }
@@ -3120,6 +3369,7 @@ impl KindleThing {
         self.device_view = false;
         self.settings_view = false;
         self.reader_notes_view = false;
+        self.online_search_view = false;
         self.calibre_loading = true;
         self.calibre_books.clear();
         self.selected_calibre_dirs.clear();
@@ -4187,6 +4437,7 @@ impl KindleThing {
         self.calibre_view = false;
         self.settings_view = false;
         self.reader_notes_view = false;
+        self.online_search_view = false;
         self.selection_anchor = None;
         self.focused_row_index = None;
         self.refresh_sdr_backups(cx);
@@ -4202,6 +4453,7 @@ impl KindleThing {
         self.settings_view = false;
         self.calibre_view = false;
         self.device_view = false;
+        self.online_search_view = false;
         self.selection_anchor = None;
         self.focused_row_index = None;
         if self.is_device_online()
@@ -4214,6 +4466,334 @@ impl KindleThing {
             return;
         }
         cx.notify();
+    }
+
+    // ========================================================================
+    // Online Book & Comic Search, Downloads, and Z-Library Settings
+    // ========================================================================
+
+    pub(super) fn open_online_search(
+        &mut self,
+        tab: Option<OnlineSearchTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.online_search_view = true;
+        self.settings_view = false;
+        self.calibre_view = false;
+        self.device_view = false;
+        self.reader_notes_view = false;
+        self.selection_anchor = None;
+        self.focused_row_index = None;
+        if let Some(tab) = tab {
+            self.online_search.active_tab = tab;
+            if tab == OnlineSearchTab::Downloads {
+                self.online_search.detail = None;
+            }
+        }
+        if self.online_search.active_tab != OnlineSearchTab::Downloads
+            && self.online_search.detail.is_none()
+        {
+            self.online_search
+                .search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_online_search(&mut self, cx: &mut Context<Self>) {
+        let query = self
+            .online_search
+            .search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if query.is_empty() || !self.engine_ready() {
+            return;
+        }
+        self.online_search.search_gen = self.online_search.search_gen.wrapping_add(1);
+        let search_id = self.online_search.search_gen;
+        self.online_search.loading = true;
+        self.online_search.detail = None;
+        if self.online_search.active_tab == OnlineSearchTab::Downloads {
+            self.online_search.active_tab = OnlineSearchTab::All;
+        }
+        window_vlist::scroll_handle_to_top(&self.online_search.scroll_handle);
+        if !self.send(Request::OnlineSearch { search_id, query }) {
+            self.online_search.loading = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_online_comic_series(
+        &mut self,
+        series: ComicSeriesResult,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() {
+            return;
+        }
+        self.online_search.detail_gen = self.online_search.detail_gen.wrapping_add(1);
+        let request_id = self.online_search.detail_gen;
+        self.online_search.detail = Some(OnlineDetailView::ComicSeries {
+            series: series.clone(),
+            loading: true,
+            details: None,
+            error: None,
+            expanded_volume: None,
+        });
+        window_vlist::scroll_handle_to_top(&self.online_search.scroll_handle);
+        if !self.send(Request::LoadComicSeriesDetails { request_id, series })
+            && let Some(OnlineDetailView::ComicSeries { loading, error, .. }) =
+                self.online_search.detail.as_mut()
+        {
+            *loading = false;
+            *error = Some("The conversion engine is unavailable.".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_online_book_series(
+        &mut self,
+        series_name: String,
+        author: String,
+        language: String,
+        seed_books: Vec<ZlibBook>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() {
+            return;
+        }
+        self.online_search.detail_gen = self.online_search.detail_gen.wrapping_add(1);
+        let request_id = self.online_search.detail_gen;
+        self.online_search.detail = Some(OnlineDetailView::BookSeries {
+            series_name: series_name.clone(),
+            author: author.clone(),
+            language: language.clone(),
+            loading: true,
+            group: None,
+            error: None,
+        });
+        window_vlist::scroll_handle_to_top(&self.online_search.scroll_handle);
+        if !self.send(Request::LoadBookSeriesDetails {
+            request_id,
+            series_name,
+            author,
+            language,
+            seed_books,
+        }) && let Some(OnlineDetailView::BookSeries { loading, error, .. }) =
+            self.online_search.detail.as_mut()
+        {
+            *loading = false;
+            *error = Some("The conversion engine is unavailable.".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn enqueue_online_book(&mut self, book: ZlibBook, cx: &mut Context<Self>) {
+        if !self.engine_ready() {
+            return;
+        }
+        self.send(Request::DownloadBook { book });
+        cx.notify();
+    }
+
+    pub(super) fn enqueue_online_book_series(
+        &mut self,
+        series_name: String,
+        author: String,
+        language: String,
+        seed_books: Vec<ZlibBook>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() {
+            return;
+        }
+        self.notice = Some(format!("Resolving \"{series_name}\" books for download…"));
+        self.send(Request::DownloadBookSeries {
+            series_name,
+            author,
+            language,
+            seed_books,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn enqueue_online_comic_volume(
+        &mut self,
+        series: ComicSeriesResult,
+        volume: ComicVolume,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() {
+            return;
+        }
+        self.send(Request::DownloadComicVolume { series, volume });
+        cx.notify();
+    }
+
+    pub(super) fn enqueue_online_comic_series(
+        &mut self,
+        series: ComicSeriesResult,
+        volumes: Option<Vec<ComicVolume>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() {
+            return;
+        }
+        let title = series.title.clone();
+        if volumes.is_none() {
+            self.notice = Some(format!(
+                "Organizing \"{title}\" chapters into volumes and queueing downloads…"
+            ));
+        }
+        self.send(Request::DownloadComicSeries { series, volumes });
+        cx.notify();
+    }
+
+    pub(super) fn save_zlib_domain(&mut self, cx: &mut Context<Self>) {
+        let raw = self.zlib_domain_input.read(cx).value().trim().to_owned();
+        if !raw.is_empty() && crate::engine::zlibrary::normalize_domain(&raw).is_none() {
+            self.zlib_auth_error = Some(
+                "Invalid Z-Library URL. Enter a domain like https://z-lib.sk or leave blank for Auto."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let normalized = crate::engine::zlibrary::normalize_domain(&raw).unwrap_or_default();
+        self.zlib_auth_error = None;
+        self.settings.zlib_domain = normalized.clone();
+        self.persist_settings();
+        if self.engine_ready() {
+            self.send(Request::ZlibConfigure {
+                domain: normalized.clone(),
+                max_parallel_downloads: self.settings.max_parallel_downloads,
+            });
+        }
+        self.notice = Some(if normalized.is_empty() {
+            "Z-Library mirror set to automatic selection.".into()
+        } else {
+            format!("Z-Library mirror set to {normalized}.")
+        });
+        cx.notify();
+    }
+
+    pub(super) fn select_zlib_domain(
+        &mut self,
+        domain: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.zlib_domain_input
+            .update(cx, |input, cx| input.set_value(domain.clone(), window, cx));
+        self.save_zlib_domain(cx);
+    }
+
+    pub(super) fn submit_zlib_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zlib_auth_busy || !self.engine_ready() {
+            return;
+        }
+        let email = self.zlib_email_input.read(cx).value().trim().to_owned();
+        let password = self.zlib_password_input.read(cx).value().to_string();
+        let domain = self.zlib_domain_input.read(cx).value().trim().to_owned();
+        if email.is_empty() || password.is_empty() {
+            self.zlib_auth_error = Some("Enter both your Z-Library email and password.".into());
+            cx.notify();
+            return;
+        }
+        self.zlib_auth_busy = true;
+        self.zlib_auth_error = None;
+        self.settings.zlib_email = email.clone();
+        self.persist_settings();
+        // Clear plaintext password from the input immediately after handing it off to the engine.
+        self.zlib_password_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        if !self.send(Request::ZlibLogin {
+            email,
+            password,
+            domain,
+        }) {
+            self.zlib_auth_busy = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_zlib_session_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zlib_auth_busy || !self.engine_ready() {
+            return;
+        }
+        let user_id = self.zlib_userid_input.read(cx).value().trim().to_owned();
+        let user_key = self.zlib_userkey_input.read(cx).value().trim().to_owned();
+        let domain = self.zlib_domain_input.read(cx).value().trim().to_owned();
+        if user_id.is_empty() || user_key.is_empty() {
+            self.zlib_auth_error =
+                Some("Enter both remix_userid and remix_userkey from your browser cookies.".into());
+            cx.notify();
+            return;
+        }
+        self.zlib_auth_busy = true;
+        self.zlib_auth_error = None;
+        self.zlib_userkey_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        if !self.send(Request::ZlibLoginSessionKeys {
+            user_id,
+            user_key,
+            domain,
+        }) {
+            self.zlib_auth_busy = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn logout_zlib(&mut self, cx: &mut Context<Self>) {
+        if !self.engine_ready() {
+            return;
+        }
+        self.zlib_auth_busy = false;
+        self.zlib_auth_error = None;
+        self.send(Request::ZlibLogout);
+        cx.notify();
+    }
+
+    pub(super) fn refresh_zlib_profile(&mut self, cx: &mut Context<Self>) {
+        if self.zlib_auth_busy || !self.engine_ready() {
+            return;
+        }
+        self.zlib_auth_busy = true;
+        self.zlib_auth_error = None;
+        if !self.send(Request::ZlibRefreshProfile) {
+            self.zlib_auth_busy = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn probe_zlib_domains(&mut self, cx: &mut Context<Self>) {
+        if self.zlib_probing_domains || !self.engine_ready() {
+            return;
+        }
+        let custom_domain = self.zlib_domain_input.read(cx).value().trim().to_owned();
+        self.zlib_probing_domains = true;
+        if !self.send(Request::ZlibProbeDomains { custom_domain }) {
+            self.zlib_probing_domains = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_max_parallel_downloads(&mut self, n: usize, cx: &mut Context<Self>) {
+        let clamped = n.clamp(MIN_PARALLEL_DOWNLOADS, MAX_PARALLEL_DOWNLOADS);
+        if self.settings.max_parallel_downloads != clamped {
+            self.settings.max_parallel_downloads = clamped;
+            self.persist_settings();
+            if self.engine_ready() {
+                self.send(Request::ZlibConfigure {
+                    domain: self.settings.zlib_domain.clone(),
+                    max_parallel_downloads: clamped,
+                });
+            }
+            cx.notify();
+        }
     }
 
     pub(super) fn refresh_reader_notes(&mut self, cx: &mut Context<Self>) {
@@ -4404,7 +4984,7 @@ impl KindleThing {
     }
 
     pub(super) fn clear_current_selection(&mut self, cx: &mut Context<Self>) {
-        if self.settings_view || self.reader_notes_view {
+        if self.settings_view || self.reader_notes_view || self.online_search_view {
             return;
         }
         if self.device_view {
@@ -4421,7 +5001,12 @@ impl KindleThing {
     }
 
     pub(super) fn selected_active_book_ids(&self) -> Vec<String> {
-        if self.settings_view || self.device_view || self.calibre_view || self.reader_notes_view {
+        if self.settings_view
+            || self.device_view
+            || self.calibre_view
+            || self.reader_notes_view
+            || self.online_search_view
+        {
             return Vec::new();
         }
         let set = if self.completed_view {
@@ -4908,6 +5493,7 @@ impl KindleThing {
             && !self.calibre_view
             && !self.settings_view
             && !self.reader_notes_view
+            && !self.online_search_view
     }
 
     fn paste_cover_target_book_id(&mut self, cx: &App) -> Option<String> {
@@ -5074,6 +5660,7 @@ impl KindleThing {
                 self.device_view = false;
                 self.calibre_view = false;
                 self.reader_notes_view = false;
+                self.online_search_view = false;
                 self.completed_view = false;
                 self.selection_anchor = None;
                 self.focused_row_index = None;
@@ -5084,6 +5671,7 @@ impl KindleThing {
                 self.device_view = false;
                 self.calibre_view = false;
                 self.reader_notes_view = false;
+                self.online_search_view = false;
                 self.completed_view = true;
                 self.selection_anchor = None;
                 self.focused_row_index = None;
@@ -5094,6 +5682,7 @@ impl KindleThing {
             }
             PaletteAction::SwitchToCalibre => {
                 self.reader_notes_view = false;
+                self.online_search_view = false;
                 self.selection_anchor = None;
                 self.focused_row_index = None;
                 self.open_or_pick_calibre(window, cx);
@@ -5101,20 +5690,24 @@ impl KindleThing {
             PaletteAction::SwitchToReaderNotes => {
                 self.open_reader_notes_view(cx);
             }
+            PaletteAction::OpenOnlineSearch => {
+                self.open_online_search(Some(OnlineSearchTab::All), window, cx);
+            }
+            PaletteAction::OpenDownloadsQueue => {
+                self.open_online_search(Some(OnlineSearchTab::Downloads), window, cx);
+            }
             PaletteAction::OpenSettings => {
                 self.open_settings(cx);
             }
-            PaletteAction::AddBookFiles => {
-                self.pick(false, window, cx);
-            }
-            PaletteAction::AddComicFolder => {
-                self.pick(true, window, cx);
+            PaletteAction::AddFilesOrFolders => {
+                self.pick_files_or_folders(window, cx);
             }
             PaletteAction::ToggleWebUrlBar => {
                 self.settings_view = false;
                 self.device_view = false;
                 self.calibre_view = false;
                 self.reader_notes_view = false;
+                self.online_search_view = false;
                 self.completed_view = false;
                 self.toggle_url_bar(window, cx);
             }
@@ -5176,6 +5769,10 @@ impl KindleThing {
         } else if self.settings_view {
             self.preset_search_input
                 .update(cx, |input, cx| input.focus(window, cx));
+        } else if self.online_search_view {
+            self.online_search
+                .search_input
+                .update(cx, |input, cx| input.focus(window, cx));
         } else if self.reader_notes_view {
             self.reader_notes
                 .search_input
@@ -5202,6 +5799,7 @@ impl KindleThing {
             || self.bulk_modal.is_some()
             || self.settings_view
             || self.reader_notes_view
+            || self.online_search_view
         {
             return;
         }
@@ -5249,6 +5847,7 @@ impl KindleThing {
             || self.device_view
             || self.calibre_view
             || self.reader_notes_view
+            || self.online_search_view
         {
             return;
         }
@@ -5289,6 +5888,7 @@ impl KindleThing {
             || self.settings_view
             || self.calibre_view
             || self.reader_notes_view
+            || self.online_search_view
         {
             return;
         }
@@ -5375,6 +5975,15 @@ impl KindleThing {
             cx.notify();
             return;
         }
+        if self.online_search_view {
+            let step = px(80.);
+            window_vlist::scroll_handle_by(
+                &self.online_search.scroll_handle,
+                if delta < 0 { step } else { -step },
+            );
+            cx.notify();
+            return;
+        }
         let len = if self.device_view {
             self.ensure_device_cache(cx);
             self.device_cache.indices.len()
@@ -5429,6 +6038,8 @@ impl KindleThing {
         }
         if self.settings_view {
             self.presets_scroll.scroll_page(down);
+        } else if self.online_search_view {
+            window_vlist::scroll_handle_page(&self.online_search.scroll_handle, down);
         } else if self.reader_notes_view {
             window_vlist::scroll_handle_page(&self.reader_notes.scroll_handle, down);
         } else if self.device_view {
@@ -5452,6 +6063,12 @@ impl KindleThing {
                 self.presets_scroll.scroll_to_bottom();
             } else {
                 self.presets_scroll.scroll_to_top();
+            }
+        } else if self.online_search_view {
+            if to_bottom {
+                window_vlist::scroll_handle_to_bottom(&self.online_search.scroll_handle);
+            } else {
+                window_vlist::scroll_handle_to_top(&self.online_search.scroll_handle);
             }
         } else if self.reader_notes_view {
             if to_bottom {
@@ -5510,6 +6127,12 @@ impl KindleThing {
             &self.calibre_search_input,
             &self.preset_search_input,
             &self.reader_notes.search_input,
+            &self.online_search.search_input,
+            &self.zlib_domain_input,
+            &self.zlib_email_input,
+            &self.zlib_password_input,
+            &self.zlib_userid_input,
+            &self.zlib_userkey_input,
             &self.url_input,
         ]
         .iter()
@@ -5519,7 +6142,17 @@ impl KindleThing {
             cx.notify();
             return;
         }
-        let has_selection = if self.settings_view || self.reader_notes_view {
+        if self.online_search_view && self.online_search.detail.is_some() {
+            self.online_search.detail = None;
+            window_vlist::scroll_handle_to_top(&self.online_search.scroll_handle);
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let has_selection = if self.settings_view
+            || self.reader_notes_view
+            || self.online_search_view
+        {
             false
         } else if self.device_view {
             !self.selected_device_paths.is_empty()
@@ -5534,11 +6167,17 @@ impl KindleThing {
             self.clear_current_selection(cx);
             return;
         }
-        if self.reader_notes_view || self.settings_view || self.device_view || self.calibre_view {
+        if self.reader_notes_view
+            || self.settings_view
+            || self.device_view
+            || self.calibre_view
+            || self.online_search_view
+        {
             self.reader_notes_view = false;
             self.settings_view = false;
             self.device_view = false;
             self.calibre_view = false;
+            self.online_search_view = false;
             self.selection_anchor = None;
             self.focused_row_index = None;
             self.focus.focus(window, cx);
@@ -5566,6 +6205,7 @@ impl KindleThing {
             && !self.calibre_view
             && !self.settings_view
             && !self.reader_notes_view
+            && !self.online_search_view
             && !self.selected_queue_ids.is_empty()
         {
             let ids = self.selected_active_book_ids();

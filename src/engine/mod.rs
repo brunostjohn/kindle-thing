@@ -3,6 +3,7 @@ pub mod book_preview;
 pub mod books;
 pub mod calibre;
 pub mod clippings;
+pub mod comics_online;
 pub mod covers;
 pub mod device;
 pub mod dictionary;
@@ -10,6 +11,7 @@ pub mod doc_formats;
 pub mod doc_tech;
 pub mod doc_text;
 pub mod doc_xml;
+pub mod downloads;
 pub mod dual_reading;
 pub mod epub_kfx;
 pub mod epub_rich;
@@ -41,6 +43,7 @@ pub(crate) mod syntax;
 pub mod typography;
 pub mod vocab;
 pub mod web_article;
+pub mod zlibrary;
 
 use anyhow::{Context, Result, bail};
 use async_channel::{Receiver, Sender, unbounded};
@@ -237,6 +240,65 @@ pub enum Request {
         scan_id: u64,
         root: PathBuf,
     },
+    ZlibConfigure {
+        domain: String,
+        max_parallel_downloads: usize,
+    },
+    ZlibLogin {
+        email: String,
+        password: String,
+        domain: String,
+    },
+    ZlibLoginSessionKeys {
+        user_id: String,
+        user_key: String,
+        domain: String,
+    },
+    ZlibRefreshProfile,
+    ZlibLogout,
+    ZlibProbeDomains {
+        custom_domain: String,
+    },
+    OnlineSearch {
+        search_id: u64,
+        query: String,
+    },
+    LoadComicSeriesDetails {
+        request_id: u64,
+        series: comics_online::ComicSeriesResult,
+    },
+    LoadBookSeriesDetails {
+        request_id: u64,
+        series_name: String,
+        author: String,
+        language: String,
+        seed_books: Vec<zlibrary::ZlibBook>,
+    },
+    DownloadBook {
+        book: zlibrary::ZlibBook,
+    },
+    DownloadBookSeries {
+        series_name: String,
+        author: String,
+        language: String,
+        seed_books: Vec<zlibrary::ZlibBook>,
+    },
+    DownloadComicVolume {
+        series: comics_online::ComicSeriesResult,
+        volume: comics_online::ComicVolume,
+    },
+    DownloadComicSeries {
+        series: comics_online::ComicSeriesResult,
+        volumes: Option<Vec<comics_online::ComicVolume>>,
+    },
+    CancelOnlineDownload {
+        task_id: String,
+    },
+    CancelAllOnlineDownloads,
+    RetryOnlineDownload {
+        task_id: String,
+    },
+    ClearFinishedOnlineDownloads,
     Shutdown,
 }
 
@@ -399,6 +461,46 @@ pub enum Event {
         reset: bool,
         done: bool,
     },
+    ZlibSessionUpdated {
+        session: zlibrary::ZlibSession,
+        notice: Option<String>,
+    },
+    ZlibAuthError {
+        message: String,
+    },
+    ZlibDomainProbesReady {
+        probes: Vec<zlibrary::ZlibDomainProbe>,
+    },
+    OnlineSearchReady {
+        results: downloads::UnifiedSearchResults,
+    },
+    ComicSeriesDetailsReady {
+        request_id: u64,
+        details: comics_online::ComicSeriesDetails,
+    },
+    ComicSeriesDetailsError {
+        request_id: u64,
+        message: String,
+    },
+    BookSeriesDetailsReady {
+        request_id: u64,
+        series: zlibrary::BookSeriesGroup,
+    },
+    BookSeriesDetailsError {
+        request_id: u64,
+        message: String,
+    },
+    DownloadQueueUpdated {
+        snapshot: downloads::DownloadQueueSnapshot,
+    },
+    OnlineDownloadCompleted {
+        path: PathBuf,
+        prefill: Option<downloads::DownloadedBookPrefill>,
+        notice: String,
+    },
+    OnlineNotice {
+        message: String,
+    },
     Error {
         id: Option<String>,
         scope: ErrorScope,
@@ -414,6 +516,7 @@ struct FastLane {
     inspect_tx: Sender<(String, PathBuf)>,
     lookup_tx: Sender<MetadataLookupJob>,
     preview: Arc<PreviewMailbox>,
+    online: Arc<downloads::OnlineManager>,
 }
 
 pub struct Engine {
@@ -444,6 +547,14 @@ impl Engine {
         let log_lock = Arc::new(Mutex::new(()));
         let cancel_flags: CancelMap = Arc::new(Mutex::new(HashMap::new()));
         let preview = Arc::new(PreviewMailbox::new(evt_tx.clone()));
+        let saved_settings = crate::settings::Settings::load(&root).unwrap_or_default();
+        let online = downloads::OnlineManager::start(
+            root.clone(),
+            saved_settings.zlib_domain,
+            saved_settings.max_parallel_downloads,
+            evt_tx.clone(),
+        )
+        .context("Couldn't start the online search & download manager.")?;
         let lookup_tx = spawn_metadata_lookup_worker(evt_tx.clone());
         let inspect_tx = spawn_inspect_pool(
             root.clone(),
@@ -477,6 +588,7 @@ impl Engine {
                     inspect_tx,
                     lookup_tx,
                     preview,
+                    online,
                 }),
                 cancel_flags,
             },
@@ -681,6 +793,104 @@ impl Engine {
                 }
                 Request::ListSdrBackups => {
                     spawn_list_sdr_backups(&lane.root, &lane.events);
+                    return Ok(());
+                }
+                Request::ZlibConfigure {
+                    domain,
+                    max_parallel_downloads,
+                } => {
+                    lane.online.set_preferred_domain(domain);
+                    lane.online.set_max_parallel(max_parallel_downloads);
+                    return Ok(());
+                }
+                Request::ZlibLogin {
+                    email,
+                    password,
+                    domain,
+                } => {
+                    lane.online.login_password(email, password, domain);
+                    return Ok(());
+                }
+                Request::ZlibLoginSessionKeys {
+                    user_id,
+                    user_key,
+                    domain,
+                } => {
+                    lane.online.login_session_keys(user_id, user_key, domain);
+                    return Ok(());
+                }
+                Request::ZlibRefreshProfile => {
+                    lane.online.refresh_profile();
+                    return Ok(());
+                }
+                Request::ZlibLogout => {
+                    lane.online.logout();
+                    return Ok(());
+                }
+                Request::ZlibProbeDomains { custom_domain } => {
+                    lane.online.probe_domains(custom_domain);
+                    return Ok(());
+                }
+                Request::OnlineSearch { search_id, query } => {
+                    lane.online.search_unified(search_id, query);
+                    return Ok(());
+                }
+                Request::LoadComicSeriesDetails { request_id, series } => {
+                    lane.online.load_comic_details(request_id, series);
+                    return Ok(());
+                }
+                Request::LoadBookSeriesDetails {
+                    request_id,
+                    series_name,
+                    author,
+                    language,
+                    seed_books,
+                } => {
+                    lane.online.load_book_series_details(
+                        request_id,
+                        series_name,
+                        author,
+                        language,
+                        seed_books,
+                    );
+                    return Ok(());
+                }
+                Request::DownloadBook { book } => {
+                    lane.online.enqueue_book(book);
+                    return Ok(());
+                }
+                Request::DownloadBookSeries {
+                    series_name,
+                    author,
+                    language,
+                    seed_books,
+                } => {
+                    lane.online
+                        .enqueue_book_series(series_name, author, language, seed_books);
+                    return Ok(());
+                }
+                Request::DownloadComicVolume { series, volume } => {
+                    lane.online.enqueue_comic_volume(series, volume);
+                    return Ok(());
+                }
+                Request::DownloadComicSeries { series, volumes } => {
+                    lane.online.enqueue_comic_series(series, volumes);
+                    return Ok(());
+                }
+                Request::CancelOnlineDownload { task_id } => {
+                    lane.online.cancel_task(&task_id);
+                    return Ok(());
+                }
+                Request::CancelAllOnlineDownloads => {
+                    lane.online.cancel_all();
+                    return Ok(());
+                }
+                Request::RetryOnlineDownload { task_id } => {
+                    lane.online.retry_task(&task_id);
+                    return Ok(());
+                }
+                Request::ClearFinishedOnlineDownloads => {
+                    lane.online.clear_finished();
                     return Ok(());
                 }
                 other => {
@@ -2360,6 +2570,23 @@ fn run_worker(ctx: WorkerContext) {
                 Request::ScanCalibreLibrary { .. } => {
                     ("scan_calibre_library", None, ErrorScope::Calibre)
                 }
+                Request::ZlibConfigure { .. }
+                | Request::ZlibLogin { .. }
+                | Request::ZlibLoginSessionKeys { .. }
+                | Request::ZlibRefreshProfile
+                | Request::ZlibLogout
+                | Request::ZlibProbeDomains { .. }
+                | Request::OnlineSearch { .. }
+                | Request::LoadComicSeriesDetails { .. }
+                | Request::LoadBookSeriesDetails { .. }
+                | Request::DownloadBook { .. }
+                | Request::DownloadBookSeries { .. }
+                | Request::DownloadComicVolume { .. }
+                | Request::DownloadComicSeries { .. }
+                | Request::CancelOnlineDownload { .. }
+                | Request::CancelAllOnlineDownloads
+                | Request::RetryOnlineDownload { .. }
+                | Request::ClearFinishedOnlineDownloads => ("online", None, ErrorScope::General),
                 Request::Shutdown => unreachable!(),
             };
 
@@ -2876,6 +3103,23 @@ fn run_worker(ctx: WorkerContext) {
                 spawn_scan_calibre_library(&events, scan_id, lib_root);
                 Ok(())
             }
+            Request::ZlibConfigure { .. }
+            | Request::ZlibLogin { .. }
+            | Request::ZlibLoginSessionKeys { .. }
+            | Request::ZlibRefreshProfile
+            | Request::ZlibLogout
+            | Request::ZlibProbeDomains { .. }
+            | Request::OnlineSearch { .. }
+            | Request::LoadComicSeriesDetails { .. }
+            | Request::LoadBookSeriesDetails { .. }
+            | Request::DownloadBook { .. }
+            | Request::DownloadBookSeries { .. }
+            | Request::DownloadComicVolume { .. }
+            | Request::DownloadComicSeries { .. }
+            | Request::CancelOnlineDownload { .. }
+            | Request::CancelAllOnlineDownloads
+            | Request::RetryOnlineDownload { .. }
+            | Request::ClearFinishedOnlineDownloads => Ok(()),
             Request::Run {
                 job,
                 copy,

@@ -40,9 +40,10 @@ pub enum PaletteAction {
     SwitchToDevice,
     SwitchToCalibre,
     SwitchToReaderNotes,
+    OpenOnlineSearch,
+    OpenDownloadsQueue,
     OpenSettings,
-    AddBookFiles,
-    AddComicFolder,
+    AddFilesOrFolders,
     ToggleWebUrlBar,
     PasteFromClipboard,
     ConvertAndCopyAll,
@@ -246,18 +247,27 @@ pub fn build_palette_items(
     }
 
     items.push(PaletteItem {
-        title: "Add book files…".to_owned(),
-        subtitle: "Import EPUB, PDF, MOBI, AZW3, CBZ, FB2, DOCX, Markdown, and more".to_owned(),
-        category: "Import",
-        shortcut: Some(SHORTCUT_OPEN),
-        action: PaletteAction::AddBookFiles,
-    });
-    items.push(PaletteItem {
-        title: "Add comic or manga folder…".to_owned(),
-        subtitle: "Import a folder of comic or manga page images".to_owned(),
+        title: "Search books & comics online".to_owned(),
+        subtitle: "Search Z-Library books and online comics/manga with 1-click series downloads"
+            .to_owned(),
         category: "Import",
         shortcut: None,
-        action: PaletteAction::AddComicFolder,
+        action: PaletteAction::OpenOnlineSearch,
+    });
+    items.push(PaletteItem {
+        title: "Open online download queue".to_owned(),
+        subtitle: "View active, queued, and completed online book and comic downloads".to_owned(),
+        category: "Import",
+        shortcut: None,
+        action: PaletteAction::OpenDownloadsQueue,
+    });
+    items.push(PaletteItem {
+        title: "Add files or folders…".to_owned(),
+        subtitle: "Import EPUB, PDF, MOBI, AZW3, CBZ, FB2, DOCX, Markdown, or comic/book folders"
+            .to_owned(),
+        category: "Import",
+        shortcut: Some(SHORTCUT_OPEN),
+        action: PaletteAction::AddFilesOrFolders,
     });
     items.push(PaletteItem {
         title: "Import web article from URL".to_owned(),

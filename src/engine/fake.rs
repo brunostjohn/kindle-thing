@@ -2629,6 +2629,207 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     },
                 );
             }
+            Request::ZlibConfigure { .. }
+            | Request::ZlibRefreshProfile
+            | Request::CancelOnlineDownload { .. }
+            | Request::CancelAllOnlineDownloads
+            | Request::RetryOnlineDownload { .. }
+            | Request::ClearFinishedOnlineDownloads => {}
+            Request::ZlibLogin { email, domain, .. } => {
+                emit(
+                    &events,
+                    Event::ZlibSessionUpdated {
+                        session: super::zlibrary::ZlibSession {
+                            domain: if domain.trim().is_empty() {
+                                "https://z-lib.by".into()
+                            } else {
+                                domain
+                            },
+                            email: email.clone(),
+                            name: "Fake Reader".into(),
+                            user_id: "fake-123".into(),
+                            user_key: "fake-key".into(),
+                            daily_used: Some(2),
+                            daily_limit: Some(10),
+                            personal_domains: Vec::new(),
+                        },
+                        notice: Some(format!("Signed in to Z-Library as {email} (Fake UI)")),
+                    },
+                );
+            }
+            Request::ZlibLoginSessionKeys {
+                user_id,
+                user_key,
+                domain,
+            } => {
+                emit(
+                    &events,
+                    Event::ZlibSessionUpdated {
+                        session: super::zlibrary::ZlibSession {
+                            domain: if domain.trim().is_empty() {
+                                "https://z-lib.by".into()
+                            } else {
+                                domain
+                            },
+                            email: "session@example.com".into(),
+                            name: "Session User".into(),
+                            user_id,
+                            user_key,
+                            daily_used: Some(1),
+                            daily_limit: Some(10),
+                            personal_domains: Vec::new(),
+                        },
+                        notice: Some("Connected Z-Library session (Fake UI)".into()),
+                    },
+                );
+            }
+            Request::ZlibLogout => {
+                emit(
+                    &events,
+                    Event::ZlibSessionUpdated {
+                        session: super::zlibrary::ZlibSession::default(),
+                        notice: Some("Signed out of Z-Library.".into()),
+                    },
+                );
+            }
+            Request::ZlibProbeDomains { .. } => {
+                emit(
+                    &events,
+                    Event::ZlibDomainProbesReady {
+                        probes: vec![super::zlibrary::ZlibDomainProbe {
+                            domain: "https://z-lib.by".into(),
+                            healthy: true,
+                            detail: "EAPI reachable (Fake UI)".into(),
+                        }],
+                    },
+                );
+            }
+            Request::OnlineSearch { search_id, query } => {
+                let sample_books = vec![
+                    super::zlibrary::ZlibBook {
+                        id: "1001".into(),
+                        hash: "a1b2c3".into(),
+                        title: format!("{query} (Sample Book)"),
+                        author: "Frank Herbert".into(),
+                        series: "Dune Saga".into(),
+                        volume: "1".into(),
+                        year: "1965".into(),
+                        publisher: "Ace Books".into(),
+                        language: "English".into(),
+                        extension: "epub".into(),
+                        filesize_bytes: 1_900_000,
+                        filesize_label: "1.8 MB".into(),
+                        description: "Sample Z-Library search result in Fake UI mode.".into(),
+                        categories: vec!["Science Fiction".into()],
+                        rating: "5.0".into(),
+                        quality: "5.0".into(),
+                        ..Default::default()
+                    },
+                ];
+                let book_series = super::zlibrary::extract_book_series_groups(&sample_books);
+                let comics = vec![super::comics_online::ComicSeriesResult {
+                    id: "comic:fake:1".into(),
+                    title: format!("{query} (Sample Manga)"),
+                    author: "Kentaro Miura".into(),
+                    description: "Sample comic series result in Fake UI mode.".into(),
+                    year: "1989".into(),
+                    status: "Ongoing".into(),
+                    media_type: "Manga".into(),
+                    direction: "rtl".into(),
+                    language: "en".into(),
+                    tags: vec!["Action".into(), "Fantasy".into()],
+                    ..Default::default()
+                }];
+                emit(
+                    &events,
+                    Event::OnlineSearchReady {
+                        results: super::downloads::UnifiedSearchResults {
+                            search_id,
+                            query,
+                            books: sample_books,
+                            book_series,
+                            comics,
+                            zlib_notice: None,
+                            zlib_domain: Some("https://z-lib.by".into()),
+                        },
+                    },
+                );
+            }
+            Request::LoadComicSeriesDetails { request_id, series } => {
+                let volumes = vec![super::comics_online::ComicVolume {
+                    volume_number: "1".into(),
+                    title: format!("{} Vol. 1", series.title),
+                    chapter_range_label: "Ch. 1–10 · 11 chapters · incl. 1 extra".into(),
+                    is_estimated: false,
+                    cover_url: None,
+                    chapters: Vec::new(),
+                }];
+                emit(
+                    &events,
+                    Event::ComicSeriesDetailsReady {
+                        request_id,
+                        details: super::comics_online::ComicSeriesDetails {
+                            series,
+                            volumes,
+                            total_chapters: 11,
+                        },
+                    },
+                );
+            }
+            Request::LoadBookSeriesDetails {
+                request_id,
+                series_name,
+                author,
+                language,
+                seed_books,
+            } => {
+                emit(
+                    &events,
+                    Event::BookSeriesDetailsReady {
+                        request_id,
+                        series: super::zlibrary::BookSeriesGroup {
+                            series_name,
+                            author,
+                            cover_url: None,
+                            language,
+                            sample_count: seed_books.len(),
+                            books: seed_books,
+                        },
+                    },
+                );
+            }
+            Request::DownloadBook { book } => {
+                emit(
+                    &events,
+                    Event::OnlineNotice {
+                        message: format!("Queued \"{}\" (Fake UI)", book.title),
+                    },
+                );
+            }
+            Request::DownloadBookSeries { series_name, .. } => {
+                emit(
+                    &events,
+                    Event::OnlineNotice {
+                        message: format!("Queued book series \"{series_name}\" (Fake UI)"),
+                    },
+                );
+            }
+            Request::DownloadComicVolume { volume, .. } => {
+                emit(
+                    &events,
+                    Event::OnlineNotice {
+                        message: format!("Queued \"{}\" (Fake UI)", volume.title),
+                    },
+                );
+            }
+            Request::DownloadComicSeries { series, .. } => {
+                emit(
+                    &events,
+                    Event::OnlineNotice {
+                        message: format!("Queued comic series \"{}\" (Fake UI)", series.title),
+                    },
+                );
+            }
             Request::Run {
                 job,
                 copy,

@@ -144,8 +144,15 @@ fn default_gamma_pct() -> u16 {
     100
 }
 
+fn default_max_parallel_downloads() -> usize {
+    DEFAULT_MAX_PARALLEL_DOWNLOADS
+}
+
 pub const MIN_COMIC_GAMMA_PCT: u16 = 60;
 pub const MAX_COMIC_GAMMA_PCT: u16 = 180;
+pub const DEFAULT_MAX_PARALLEL_DOWNLOADS: usize = 3;
+pub const MIN_PARALLEL_DOWNLOADS: usize = 1;
+pub const MAX_PARALLEL_DOWNLOADS: usize = 6;
 
 /// Target Kindle screen profile used to tune image downscaling, DPI, and color preservation.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -541,6 +548,12 @@ pub struct Settings {
     pub typography_presets: Vec<SavedTypographyPreset>,
     #[serde(default)]
     pub calibre_library_path: Option<PathBuf>,
+    #[serde(default)]
+    pub zlib_domain: String,
+    #[serde(default)]
+    pub zlib_email: String,
+    #[serde(default = "default_max_parallel_downloads")]
+    pub max_parallel_downloads: usize,
 }
 
 impl Default for Settings {
@@ -569,6 +582,9 @@ impl Default for Settings {
             typography: crate::engine::typography::TypographyConfig::default(),
             typography_presets: Vec::new(),
             calibre_library_path: None,
+            zlib_domain: String::new(),
+            zlib_email: String::new(),
+            max_parallel_downloads: DEFAULT_MAX_PARALLEL_DOWNLOADS,
         }
     }
 }
@@ -701,6 +717,9 @@ mod tests {
                 ),
             )],
             calibre_library_path: Some(PathBuf::from("/tmp/Calibre Library")),
+            zlib_domain: "https://z-lib.by".to_owned(),
+            zlib_email: "reader@example.com".to_owned(),
+            max_parallel_downloads: 4,
         };
         updated.save(&root).unwrap();
         let reloaded = Settings::load(&root).unwrap();

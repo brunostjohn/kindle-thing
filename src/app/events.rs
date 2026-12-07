@@ -15,6 +15,10 @@ impl KindleThing {
         match event {
             Event::Hello => {
                 self.engine_state = EngineState::Ready;
+                self.send(Request::ZlibConfigure {
+                    domain: self.settings.zlib_domain.clone(),
+                    max_parallel_downloads: self.settings.max_parallel_downloads,
+                });
                 self.pump_inspects();
                 self.refresh_sdr_backups(cx);
                 if let Some(lib_root) = self.pending_calibre_scan.take() {
@@ -132,6 +136,53 @@ impl KindleThing {
                     }
                     if book.custom_cover.is_none() && info.custom_cover.is_some() {
                         book.custom_cover = info.custom_cover;
+                    }
+                    if let Some(prefill) = self.pending_download_prefills.remove(&book.source) {
+                        if book.title.trim().is_empty() && !prefill.title.trim().is_empty() {
+                            book.title = prefill.title;
+                        }
+                        if book.author.trim().is_empty() && !prefill.author.trim().is_empty() {
+                            book.author = prefill.author;
+                        }
+                        if book.series.trim().is_empty() && !prefill.series.trim().is_empty() {
+                            book.series = prefill.series;
+                        }
+                        if book.series_index.trim().is_empty()
+                            && !prefill.series_index.trim().is_empty()
+                        {
+                            book.series_index = prefill.series_index;
+                        }
+                        if book.isbn.trim().is_empty() && !prefill.isbn.trim().is_empty() {
+                            book.isbn = prefill.isbn;
+                        }
+                        if book.asin.trim().is_empty() && !prefill.asin.trim().is_empty() {
+                            book.asin = prefill.asin;
+                        }
+                        if book.description.trim().is_empty()
+                            && !prefill.description.trim().is_empty()
+                        {
+                            book.description = prefill.description;
+                        }
+                        if book.publisher.trim().is_empty() && !prefill.publisher.trim().is_empty() {
+                            book.publisher = prefill.publisher;
+                        }
+                        if book.pub_date.trim().is_empty() && !prefill.pub_date.trim().is_empty() {
+                            book.pub_date = prefill.pub_date;
+                        }
+                        if book.language.trim().is_empty() && !prefill.language.trim().is_empty() {
+                            book.language = prefill.language;
+                        }
+                        if book.tags.is_empty() && !prefill.tags.is_empty() {
+                            book.tags = prefill.tags;
+                        }
+                        if book.cover.is_none()
+                            && let Some(cov) = prefill.cover_path.filter(|p| p.is_file())
+                        {
+                            book.cover = Some(cov.clone());
+                            if book.custom_cover.is_none() {
+                                book.custom_cover = Some(cov);
+                            }
+                        }
                     }
                     book.status = Status::Queued;
                     book.message = "Ready when you are".into();
@@ -700,6 +751,108 @@ impl KindleThing {
                 }
                 self.invalidate_calibre_cache();
             }
+            Event::ZlibSessionUpdated { session, notice } => {
+                self.zlib_auth_busy = false;
+                self.zlib_auth_error = None;
+                let email = session.email.clone();
+                self.zlib_session = session;
+                if !email.is_empty() && self.settings.zlib_email != email {
+                    self.settings.zlib_email = email.clone();
+                    self.persist_settings();
+                    self.zlib_email_input
+                        .update(cx, |input, cx| input.set_value(email, window, cx));
+                }
+                if let Some(msg) = notice {
+                    self.notice = Some(msg);
+                }
+            }
+            Event::ZlibAuthError { message } => {
+                self.zlib_auth_busy = false;
+                self.zlib_auth_error = Some(message.clone());
+                self.notice = Some(message);
+            }
+            Event::ZlibDomainProbesReady { probes } => {
+                self.zlib_probing_domains = false;
+                self.zlib_domain_probes = probes;
+            }
+            Event::OnlineSearchReady { results } => {
+                if results.search_id == self.online_search.search_gen {
+                    self.online_search.loading = false;
+                    self.online_search.results = Some(results);
+                }
+            }
+            Event::ComicSeriesDetailsReady {
+                request_id,
+                details,
+            } => {
+                if request_id == self.online_search.detail_gen
+                    && let Some(OnlineDetailView::ComicSeries {
+                        series,
+                        loading,
+                        details: slot,
+                        error,
+                        ..
+                    }) = self.online_search.detail.as_mut()
+                {
+                    *loading = false;
+                    *error = None;
+                    *series = details.series.clone();
+                    *slot = Some(details);
+                }
+            }
+            Event::ComicSeriesDetailsError {
+                request_id,
+                message,
+            } => {
+                if request_id == self.online_search.detail_gen
+                    && let Some(OnlineDetailView::ComicSeries { loading, error, .. }) =
+                        self.online_search.detail.as_mut()
+                {
+                    *loading = false;
+                    *error = Some(message);
+                }
+            }
+            Event::BookSeriesDetailsReady { request_id, series } => {
+                if request_id == self.online_search.detail_gen
+                    && let Some(OnlineDetailView::BookSeries {
+                        loading,
+                        group,
+                        error,
+                        ..
+                    }) = self.online_search.detail.as_mut()
+                {
+                    *loading = false;
+                    *error = None;
+                    *group = Some(series);
+                }
+            }
+            Event::BookSeriesDetailsError {
+                request_id,
+                message,
+            } => {
+                if request_id == self.online_search.detail_gen
+                    && let Some(OnlineDetailView::BookSeries { loading, error, .. }) =
+                        self.online_search.detail.as_mut()
+                {
+                    *loading = false;
+                    *error = Some(message);
+                }
+            }
+            Event::DownloadQueueUpdated { snapshot } => {
+                self.online_search.downloads = snapshot;
+            }
+            Event::OnlineDownloadCompleted {
+                path,
+                prefill,
+                notice,
+            } => {
+                self.notice = Some(notice);
+                self.import_downloaded_book(path, prefill, cx);
+                dispatched = true;
+            }
+            Event::OnlineNotice { message } => {
+                self.notice = Some(message);
+            }
             Event::Error { id, scope, message } => {
                 match scope {
                     ErrorScope::UrlImport => {
@@ -821,6 +974,9 @@ impl KindleThing {
                 self.url_importing = false;
                 self.sdr_busy = false;
                 self.reader_notes.loading = false;
+                self.online_search.loading = false;
+                self.zlib_auth_busy = false;
+                self.zlib_probing_domains = false;
                 self.cancelling_id = None;
                 self.splitting_id = None;
                 self.pending_calibre_scan = None;

@@ -138,3 +138,25 @@ pub struct SetBookPdfModeAction {
     pub book_id: String,
     pub mode: Option<crate::settings::PdfMode>,
 }
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
+pub struct OpenOnlineSearchAction {
+    pub tab: u8,
+}
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
+pub struct OpenCalibreSourceAction;
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
+pub struct ToggleWebUrlSourceAction;
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
+pub struct PasteClipboardSourceAction;
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
+pub struct OpenZlibSettingsAction;

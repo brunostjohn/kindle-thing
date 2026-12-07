@@ -858,9 +858,26 @@ pub fn path_matches_allowed_suffixes(path: &Path, allowed_suffixes: &[&str]) -> 
         .any(|suffix| lower.ends_with(suffix))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn folder_contains_supported_books(path: &Path, allowed_suffixes: &[&str]) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .take(512)
+        .any(|entry| {
+            let p = entry.path();
+            p.is_file() && path_matches_allowed_suffixes(&p, allowed_suffixes)
+        })
+}
+
 #[cfg(target_os = "macos")]
 mod macos_picker {
-    use super::{FolderFilterKind, path_matches_allowed_suffixes, validate_folder_selection};
+    use super::{
+        FolderFilterKind, folder_contains_supported_books, path_matches_allowed_suffixes,
+        validate_folder_selection,
+    };
     use block2::RcBlock;
     use objc2::{
         DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -878,6 +895,7 @@ mod macos_picker {
     enum PickerFilter {
         Files(&'static [&'static str]),
         Folder(FolderFilterKind),
+        FilesOrFolders(&'static [&'static str]),
     }
 
     struct FilterIvars {
@@ -946,7 +964,7 @@ mod macos_picker {
                 return false;
             };
             match self.ivars().filter {
-                PickerFilter::Files(suffixes) => {
+                PickerFilter::Files(suffixes) | PickerFilter::FilesOrFolders(suffixes) => {
                     if path.is_dir() {
                         Self::is_browsable_directory(url, &path)
                     } else {
@@ -958,13 +976,37 @@ mod macos_picker {
         }
 
         fn validate_url(&self, url: &NSURL) -> Result<(), Retained<NSError>> {
-            let PickerFilter::Folder(kind) = self.ivars().filter else {
-                return Ok(());
-            };
-            let Some(path) = url.to_file_path() else {
-                return Err(make_ns_error("Please choose a local folder."));
-            };
-            validate_folder_selection(&path, kind).map_err(make_ns_error)
+            match self.ivars().filter {
+                PickerFilter::Files(_) => Ok(()),
+                PickerFilter::Folder(kind) => {
+                    let Some(path) = url.to_file_path() else {
+                        return Err(make_ns_error("Please choose a local folder."));
+                    };
+                    validate_folder_selection(&path, kind).map_err(make_ns_error)
+                }
+                PickerFilter::FilesOrFolders(suffixes) => {
+                    let Some(path) = url.to_file_path() else {
+                        return Err(make_ns_error("Please choose a local file or folder."));
+                    };
+                    if path.is_dir() {
+                        if validate_folder_selection(&path, FolderFilterKind::ComicFolder).is_ok()
+                            || validate_folder_selection(&path, FolderFilterKind::CalibreLibrary)
+                                .is_ok()
+                            || folder_contains_supported_books(&path, suffixes)
+                        {
+                            Ok(())
+                        } else {
+                            Err(make_ns_error(
+                                "Choose a supported book file, comic image folder, Calibre library, or folder of books.",
+                            ))
+                        }
+                    } else if path_matches_allowed_suffixes(&path, suffixes) {
+                        Ok(())
+                    } else {
+                        Err(make_ns_error("That file type isn't supported."))
+                    }
+                }
+            }
         }
     }
 
@@ -976,6 +1018,13 @@ mod macos_picker {
             let user_info = NSDictionary::from_slices(&[NSLocalizedDescriptionKey], &[desc_obj]);
             NSError::errorWithDomain_code_userInfo(NSCocoaErrorDomain, 256, Some(&user_info))
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ResultGuard {
+        Files(&'static [&'static str]),
+        Folders,
+        FilesOrFolders(&'static [&'static str]),
     }
 
     fn run_open_panel(
@@ -1001,9 +1050,10 @@ mod macos_picker {
             panel.setPrompt(Some(&NSString::from_str(prompt)));
         }
 
-        let suffixes_guard = match filter {
-            PickerFilter::Files(s) => Some(s),
-            PickerFilter::Folder(_) => None,
+        let guard = match filter {
+            PickerFilter::Files(s) => ResultGuard::Files(s),
+            PickerFilter::Folder(_) => ResultGuard::Folders,
+            PickerFilter::FilesOrFolders(s) => ResultGuard::FilesOrFolders(s),
         };
         let delegate = FileFilterDelegate::new(mtm, filter);
         // SAFETY: `delegate` is retained inside `handler` until the panel finishes and clears it.
@@ -1029,9 +1079,12 @@ mod macos_picker {
                     .iter()
                     .filter(|u| u.isFileURL())
                     .filter_map(|u| u.to_file_path())
-                    .filter(|p| match suffixes_guard {
-                        Some(s) => path_matches_allowed_suffixes(p, s),
-                        None => p.is_dir(),
+                    .filter(|p| match guard {
+                        ResultGuard::Files(s) => path_matches_allowed_suffixes(p, s),
+                        ResultGuard::Folders => p.is_dir(),
+                        ResultGuard::FilesOrFolders(s) => {
+                            p.is_dir() || path_matches_allowed_suffixes(p, s)
+                        }
                     })
                     .collect::<Vec<_>>()
             });
@@ -1063,10 +1116,26 @@ mod macos_picker {
     ) -> async_channel::Receiver<Option<Vec<PathBuf>>> {
         run_open_panel(prompt, multiple, false, true, PickerFilter::Folder(kind))
     }
+
+    pub fn prompt_for_books_or_folders(
+        prompt: &str,
+        multiple: bool,
+        allowed_suffixes: &'static [&'static str],
+    ) -> async_channel::Receiver<Option<Vec<PathBuf>>> {
+        run_open_panel(
+            prompt,
+            multiple,
+            true,
+            true,
+            PickerFilter::FilesOrFolders(allowed_suffixes),
+        )
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use macos_picker::{prompt_for_filtered_files, prompt_for_filtered_folders};
+pub use macos_picker::{
+    prompt_for_books_or_folders, prompt_for_filtered_files, prompt_for_filtered_folders,
+};
 
 /// Reveal a file or folder in the platform's file manager.
 pub fn reveal_path(path: &Path) {

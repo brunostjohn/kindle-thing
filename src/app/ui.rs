@@ -32,8 +32,8 @@ impl Render for KindleThing {
         let colors = cx.theme().colors;
         if self.settings_view {
             self.ensure_presets_cache(cx);
-        } else if self.reader_notes_view {
-            // Reader notes filters on demand without a virtual list cache.
+        } else if self.online_search_view || self.reader_notes_view {
+            // Online search and reader notes render directly without a virtual list cache.
         } else if self.device_view {
             self.ensure_device_cache(cx);
         } else if self.calibre_view {
@@ -61,7 +61,9 @@ impl Render for KindleThing {
             let main = main
                 .when_some(self.notice_banner(cx), |view, banner| view.child(banner))
                 .child(div().flex_1().min_h_0().overflow_hidden().flex().child(
-                    if self.reader_notes_view {
+                    if self.online_search_view {
+                        self.online_search_screen(cx)
+                    } else if self.reader_notes_view {
                         self.reader_notes_screen(cx)
                     } else if self.device_view {
                         self.device_manager_view(cx)
@@ -72,7 +74,10 @@ impl Render for KindleThing {
                     },
                 ))
                 .when(
-                    !self.device_view && !self.calibre_view && !self.reader_notes_view,
+                    !self.device_view
+                        && !self.calibre_view
+                        && !self.reader_notes_view
+                        && !self.online_search_view,
                     |view| view.child(self.footer(cx)),
                 );
 
@@ -95,7 +100,7 @@ impl Render for KindleThing {
             }))
             .on_action(cx.listener(|this, _: &crate::OpenBooks, window, cx| {
                 if !this.has_open_modal() {
-                    this.pick(false, window, cx);
+                    this.pick_files_or_folders(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::OpenSettings, _, cx| {
@@ -230,6 +235,41 @@ impl Render for KindleThing {
             )
             .on_action(cx.listener(|this, action: &RevealCalibreBookAction, _, _| {
                 this.reveal_calibre_book_by_dir(&action.book_dir);
+            }))
+            .on_action(
+                cx.listener(|this, action: &OpenOnlineSearchAction, window, cx| {
+                    let tab = match action.tab {
+                        1 => OnlineSearchTab::Books,
+                        2 => OnlineSearchTab::Comics,
+                        3 => OnlineSearchTab::Downloads,
+                        _ => OnlineSearchTab::All,
+                    };
+                    this.open_online_search(Some(tab), window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &OpenCalibreSourceAction, window, cx| {
+                    this.open_or_pick_calibre(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleWebUrlSourceAction, window, cx| {
+                    this.settings_view = false;
+                    this.device_view = false;
+                    this.calibre_view = false;
+                    this.reader_notes_view = false;
+                    this.online_search_view = false;
+                    this.completed_view = false;
+                    this.toggle_url_bar(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &PasteClipboardSourceAction, window, cx| {
+                    this.paste_from_clipboard(window, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &OpenZlibSettingsAction, _, cx| {
+                this.open_settings(cx);
             }))
             .child(
                 self.title_bar_view
@@ -386,7 +426,8 @@ impl KindleThing {
                                 !self.completed_view
                                     && !self.device_view
                                     && !self.calibre_view
-                                    && !self.reader_notes_view,
+                                    && !self.reader_notes_view
+                                    && !self.online_search_view,
                                 false,
                                 cx,
                             ))
@@ -397,7 +438,8 @@ impl KindleThing {
                                 self.completed_view
                                     && !self.device_view
                                     && !self.calibre_view
-                                    && !self.reader_notes_view,
+                                    && !self.reader_notes_view
+                                    && !self.online_search_view,
                                 true,
                                 cx,
                             )),
@@ -408,6 +450,9 @@ impl KindleThing {
                             .items_center()
                             .gap_2()
                             .min_w_0()
+                            .when_some(self.top_bar_downloads_pill(cx), |view, pill| {
+                                view.child(pill)
+                            })
                             .when_some(self.top_bar_update_button(cx), |view, button| {
                                 view.child(button)
                             })
@@ -596,6 +641,18 @@ impl KindleThing {
         self.settings.kindle_model.as_str().hash(&mut hasher);
         self.settings.series_title_format.as_str().hash(&mut hasher);
         self.settings.device_folder_layout.label().hash(&mut hasher);
+        self.zlib_session.is_authenticated().hash(&mut hasher);
+        self.zlib_session.domain.hash(&mut hasher);
+        self.zlib_session.email.hash(&mut hasher);
+        self.zlib_session.daily_used.hash(&mut hasher);
+        self.zlib_session.daily_limit.hash(&mut hasher);
+        self.zlib_auth_busy.hash(&mut hasher);
+        self.zlib_auth_error.is_some().hash(&mut hasher);
+        self.zlib_show_cookie_login.hash(&mut hasher);
+        self.zlib_probing_domains.hash(&mut hasher);
+        self.zlib_domain_probes.len().hash(&mut hasher);
+        self.settings.zlib_domain.hash(&mut hasher);
+        self.settings.max_parallel_downloads.hash(&mut hasher);
         let before_layout_key = hasher.finish();
 
         let page = sticky_virtual_page(
@@ -621,7 +678,7 @@ impl KindleThing {
         .before_blocks(
             cx.entity().clone(),
             before_layout_key,
-            6,
+            7,
             px(20.),
             if total_presets > 0 { px(4.) } else { px(0.) },
             |this, block_ix, _window, cx| this.settings_before_block(block_ix, cx),
@@ -837,7 +894,8 @@ impl KindleThing {
                 )
                 .into_any_element()
             }
-            2 => {
+            2 => self.zlib_settings_card(cx),
+            3 => {
                 let spread_option = |id: &'static str, label: &'static str, mode: SpreadMode| {
                     let active = self.settings.spread_mode == mode;
                     div()
@@ -1015,7 +1073,7 @@ impl KindleThing {
                 )
                 .into_any_element()
             }
-            3 => {
+            4 => {
                 let panel_option = |id: &'static str, mode: ComicPanelMode| {
                     let active = self.settings.panel_mode == mode;
                     div()
@@ -1104,7 +1162,7 @@ impl KindleThing {
                 )
                 .into_any_element()
             }
-            4 => SectionCard::new(
+            5 => SectionCard::new(
                 "Documents & PDF",
                 div()
                     .rounded_lg()
@@ -1218,6 +1276,453 @@ impl KindleThing {
                     .into_any_element()
             }
         }
+    }
+
+    fn zlib_settings_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let engine_ready = self.engine_ready();
+        let auth_busy = self.zlib_auth_busy;
+        let signed_in = self.zlib_session.is_authenticated();
+        let max_parallel = self.settings.max_parallel_downloads;
+
+        let account_section: AnyElement = if signed_in {
+            let identity_label = if !self.zlib_session.name.trim().is_empty()
+                && !self.zlib_session.email.trim().is_empty()
+            {
+                format!("{} ({})", self.zlib_session.name, self.zlib_session.email)
+            } else if !self.zlib_session.email.trim().is_empty() {
+                self.zlib_session.email.clone()
+            } else {
+                format!("User #{}", self.zlib_session.user_id)
+            };
+            let mut detail_parts = Vec::new();
+            if let Some(quota) = self.zlib_session.quota_summary() {
+                detail_parts.push(quota);
+            }
+            if !self.zlib_session.domain.trim().is_empty() {
+                detail_parts.push(format!(
+                    "Mirror: {}",
+                    self.zlib_session.domain.trim_start_matches("https://")
+                ));
+            }
+            let detail_line = if detail_parts.is_empty() {
+                "Signed in and ready for Z-Library downloads.".to_owned()
+            } else {
+                detail_parts.join(" · ")
+            };
+
+            div()
+                .w_full()
+                .px_4()
+                .py_3p5()
+                .border_b_1()
+                .border_color(colors.border)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .size_2()
+                                                .rounded_full()
+                                                .bg(colors.success)
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .truncate()
+                                                .child(format!("Z-Library · {identity_label}")),
+                                        ),
+                                )
+                                .child(muted(detail_line, cx)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new("zlib-refresh-profile")
+                                        .outline()
+                                        .small()
+                                        .icon(I::RotateCw)
+                                        .label(if auth_busy { "Checking…" } else { "Refresh" })
+                                        .disabled(auth_busy || !engine_ready)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_zlib_profile(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("zlib-sign-out")
+                                        .outline()
+                                        .small()
+                                        .label("Sign out")
+                                        .disabled(auth_busy || !engine_ready)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.logout_zlib(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .px_4()
+                .py_3p5()
+                .border_b_1()
+                .border_color(colors.border)
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Z-Library account"),
+                        )
+                        .child(muted(
+                            "Search works without signing in. Sign in with your Z-Library account to download books and unlock higher daily limits.",
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.zlib_email_input)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.zlib_password_input).mask_toggle()),
+                        )
+                        .child(
+                            Button::new("zlib-sign-in")
+                                .primary()
+                                .small()
+                                .label(if auth_busy { "Signing in…" } else { "Sign in" })
+                                .disabled(auth_busy || !engine_ready)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_zlib_login(window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            Button::new("zlib-toggle-cookie-login")
+                                .ghost()
+                                .small()
+                                .label(if self.zlib_show_cookie_login {
+                                    "Hide browser session cookie login"
+                                } else {
+                                    "Or sign in with browser cookies (remix_userid / remix_userkey)…"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.zlib_show_cookie_login = !this.zlib_show_cookie_login;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when(self.zlib_show_cookie_login, |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .p_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.secondary)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(muted(
+                                "If email/password login is rejected by Z-Library, sign in via your browser and paste the remix_userid and remix_userkey cookie values below.",
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(170.))
+                                            .flex_shrink_0()
+                                            .child(Input::new(&self.zlib_userid_input)),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.zlib_userkey_input).mask_toggle(),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("zlib-save-cookies")
+                                            .outline()
+                                            .small()
+                                            .label(if auth_busy {
+                                                "Verifying…"
+                                            } else {
+                                                "Use cookies"
+                                            })
+                                            .disabled(auth_busy || !engine_ready)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_zlib_session_keys(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                })
+                .into_any_element()
+        };
+
+        let parallel_stepper = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("setting-parallel-dec")
+                    .outline()
+                    .small()
+                    .icon(I::Minus)
+                    .tooltip("Fewer simultaneous downloads")
+                    .disabled(max_parallel <= MIN_PARALLEL_DOWNLOADS)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = this
+                            .settings
+                            .max_parallel_downloads
+                            .saturating_sub(1)
+                            .max(MIN_PARALLEL_DOWNLOADS);
+                        this.set_max_parallel_downloads(next, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .min_w(px(36.))
+                    .text_center()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(max_parallel.to_string()),
+            )
+            .child(
+                Button::new("setting-parallel-inc")
+                    .outline()
+                    .small()
+                    .icon(I::Plus)
+                    .tooltip("More simultaneous downloads")
+                    .disabled(max_parallel >= MAX_PARALLEL_DOWNLOADS)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = this
+                            .settings
+                            .max_parallel_downloads
+                            .saturating_add(1)
+                            .min(MAX_PARALLEL_DOWNLOADS);
+                        this.set_max_parallel_downloads(next, cx);
+                    })),
+            );
+
+        SectionCard::new(
+            "Z-Library & online downloads",
+            div()
+                .rounded_lg()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.background)
+                .flex()
+                .flex_col()
+                .child(account_section)
+                .when_some(self.zlib_auth_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .border_b_1()
+                            .border_color(colors.border)
+                            .bg(colors.warning.opacity(0.08))
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(Icon::new(I::Info).size_4().text_color(colors.warning).mt_0p5())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(colors.foreground)
+                                    .child(err),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .px_4()
+                        .py_3p5()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("Z-Library mirror URL"),
+                                )
+                                .child(muted(
+                                    "Leave blank to auto-select the fastest reachable official mirror, or specify a mirror such as https://z-lib.sk.",
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.zlib_domain_input).cleanable(true)),
+                                )
+                                .child(
+                                    Button::new("zlib-save-domain")
+                                        .outline()
+                                        .small()
+                                        .label("Save")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_zlib_domain(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("zlib-probe-domains")
+                                        .outline()
+                                        .small()
+                                        .icon(I::RotateCw)
+                                        .label(if self.zlib_probing_domains {
+                                            "Testing…"
+                                        } else {
+                                            "Test mirrors"
+                                        })
+                                        .disabled(self.zlib_probing_domains || !engine_ready)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.probe_zlib_domains(cx);
+                                        })),
+                                ),
+                        )
+                        .when(!self.zlib_domain_probes.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .children(self.zlib_domain_probes.iter().enumerate().map(
+                                        |(ix, probe)| {
+                                            let dom = probe.domain.clone();
+                                            let short = probe
+                                                .domain
+                                                .trim_start_matches("https://")
+                                                .to_owned();
+                                            let label = format!("{short} · {}", probe.detail);
+                                            let dot_color = if probe.healthy {
+                                                colors.success
+                                            } else {
+                                                colors.muted_foreground
+                                            };
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "zlib-probe-pill-{ix}"
+                                                )))
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .bg(colors.secondary)
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .text_color(if probe.healthy {
+                                                    colors.foreground
+                                                } else {
+                                                    colors.muted_foreground
+                                                })
+                                                .when(probe.healthy, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(move |s| s.bg(colors.accent))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.select_zlib_domain(
+                                                                    dom.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .size_1p5()
+                                                        .rounded_full()
+                                                        .bg(dot_color),
+                                                )
+                                                .child(label)
+                                        },
+                                    )),
+                            )
+                        }),
+                )
+                .child(
+                    SettingRow::new(
+                        "Max parallel downloads",
+                        "Maximum number of simultaneous online book or comic volume downloads",
+                        parallel_stepper,
+                    )
+                    .last(),
+                ),
+        )
+        .into_any_element()
     }
 
     fn show_preset_context_menu(
@@ -1599,6 +2104,64 @@ impl KindleThing {
             .into_any_element()
     }
 
+    fn top_bar_downloads_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let active = self.online_search.active_download_count();
+        let failed = self.online_search.downloads.failed_count;
+        if active == 0 && failed == 0 {
+            return None;
+        }
+        let colors = cx.theme().colors;
+        let on_downloads = self.online_search_view
+            && self.online_search.active_tab == OnlineSearchTab::Downloads
+            && self.online_search.detail.is_none();
+        let label = if active > 0 {
+            format!("Downloading ({active})")
+        } else {
+            format!("{failed} download failed")
+        };
+        let dot_color = if active > 0 {
+            colors.primary
+        } else {
+            colors.warning
+        };
+        Some(
+            div()
+                .id("top-bar-downloads-pill")
+                .h_8()
+                .px_2p5()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(if on_downloads {
+                    colors.ring
+                } else {
+                    colors.border
+                })
+                .bg(if on_downloads {
+                    colors.accent
+                } else {
+                    colors.secondary
+                })
+                .cursor_pointer()
+                .hover(move |s| s.bg(colors.secondary_hover))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_online_search(Some(OnlineSearchTab::Downloads), window, cx);
+                }))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_0()
+                .child(div().size_2().rounded_full().bg(dot_color))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.foreground)
+                        .child(label),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn top_bar_update_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let UpdateState::ReadyToRestart { version } = &self.update_state else {
             return None;
@@ -1778,11 +2341,13 @@ impl KindleThing {
                     || this.device_view
                     || this.calibre_view
                     || this.reader_notes_view
+                    || this.online_search_view
                 {
                     this.completed_view = target_completed;
                     this.device_view = false;
                     this.calibre_view = false;
                     this.reader_notes_view = false;
+                    this.online_search_view = false;
                     this.selection_anchor = None;
                     this.focused_row_index = None;
                     cx.notify();
@@ -3561,13 +4126,71 @@ impl KindleThing {
         self.wrap_page_with_bottom_selection_bar(page, bulk_bar, bar_id, cx)
     }
 
+    fn show_sources_menu(
+        &self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        let active_dl = self.online_search.active_download_count();
+        let dl_label = if active_dl > 0 {
+            format!("Online download queue ({active_dl} active)")
+        } else {
+            "Online download queue".to_owned()
+        };
+        NativeMenu::new()
+            .menu_with_icon(
+                "Search books & comics…",
+                Icon::new(I::Search),
+                Box::new(OpenOnlineSearchAction { tab: 0 }),
+            )
+            .menu_with_icon(
+                "Z-Library books…",
+                Icon::new(I::BookOpen),
+                Box::new(OpenOnlineSearchAction { tab: 1 }),
+            )
+            .menu_with_icon(
+                dl_label,
+                Icon::new(I::Download),
+                Box::new(OpenOnlineSearchAction { tab: 3 }),
+            )
+            .separator()
+            .menu_with_icon(
+                "Calibre library…",
+                Icon::new(I::FolderOpen),
+                Box::new(OpenCalibreSourceAction),
+            )
+            .menu_with_icon(
+                if self.url_bar_open {
+                    "Hide web article URL bar"
+                } else {
+                    "Web article URL…"
+                },
+                Icon::new(I::Globe),
+                Box::new(ToggleWebUrlSourceAction),
+            )
+            .menu_with_icon(
+                "Paste from clipboard",
+                Icon::new(I::Copy),
+                Box::new(PasteClipboardSourceAction),
+            )
+            .separator()
+            .menu_with_icon(
+                "Z-Library settings…",
+                Icon::new(I::Settings),
+                Box::new(OpenZlibSettingsAction),
+            )
+            .show(position, window, cx);
+    }
+
     fn drop_zone(&self, large: bool, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         if large {
             return div()
                 .id("drop-zone")
                 .w_full()
-                .max_w(px(500.))
+                .max_w(px(520.))
                 .py(px(48.))
                 .px_8()
                 .rounded_xl()
@@ -3613,45 +4236,34 @@ impl KindleThing {
                         .justify_center()
                         .gap_2()
                         .child(
-                            Button::new("add-comics")
+                            Button::new("add-files-or-folders-empty")
                                 .outline()
                                 .icon(I::FolderPlus)
-                                .label("Comic folder")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.pick(true, window, cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("add-books")
-                                .outline()
-                                .icon(I::FilePlus)
-                                .label("Book files")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.pick(false, window, cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("add-calibre-empty")
-                                .outline()
-                                .icon(I::BookOpen)
-                                .label("Calibre")
+                                .label("Add files or folders")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_or_pick_calibre(window, cx)
+                                    this.pick_files_or_folders(window, cx)
                                 })),
                         )
-                        .child({
-                            let btn = Button::new("add-web-url-empty")
-                                .icon(I::Globe)
-                                .label("Web URL")
+                        .child(
+                            Button::new("open-online-search-empty")
+                                .primary()
+                                .icon(I::Search)
+                                .label("Search")
+                                .tooltip("Search Z-Library books & comics online")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_url_bar(window, cx)
-                                }));
-                            if self.url_bar_open {
-                                btn.primary()
-                            } else {
-                                btn.outline()
-                            }
-                        }),
+                                    this.open_online_search(Some(OnlineSearchTab::All), window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("sources-dropdown-empty")
+                                .outline()
+                                .icon(I::ChevronDown)
+                                .label("Sources")
+                                .tooltip("Z-Library, Calibre, Web URL, Clipboard…")
+                                .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                                    this.show_sources_menu(ev.position(), window, cx)
+                                })),
+                        ),
                 )
                 .when(self.url_bar_open, |zone| {
                     zone.child(self.web_url_bar(cx))
@@ -3735,49 +4347,41 @@ impl KindleThing {
                                         })),
                                 )
                             })
-                            .child({
-                                let btn = Button::new("add-web-url")
-                                    .small()
-                                    .icon(I::Globe)
-                                    .label("Web URL")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_url_bar(window, cx)
-                                    }));
-                                if self.url_bar_open {
-                                    btn.primary()
-                                } else {
-                                    btn.outline()
-                                }
-                            })
                             .child(
-                                Button::new("add-calibre")
-                                    .outline()
+                                Button::new("open-online-search")
+                                    .primary()
                                     .small()
-                                    .icon(I::BookOpen)
-                                    .label("Calibre")
+                                    .icon(I::Search)
+                                    .label("Search")
+                                    .tooltip("Search Z-Library books & comics online")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_or_pick_calibre(window, cx)
+                                        this.open_online_search(
+                                            Some(OnlineSearchTab::All),
+                                            window,
+                                            cx,
+                                        )
                                     })),
                             )
                             .child(
-                                Button::new("add-comics")
+                                Button::new("sources-dropdown")
+                                    .outline()
+                                    .small()
+                                    .icon(I::ChevronDown)
+                                    .label("Sources")
+                                    .tooltip("Z-Library, Calibre, Web URL, Clipboard…")
+                                    .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                                        this.show_sources_menu(ev.position(), window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-files-or-folders")
                                     .outline()
                                     .small()
                                     .icon(I::FolderPlus)
-                                    .label("Comic folder")
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.pick(true, window, cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("add-books")
-                                    .outline()
-                                    .small()
-                                    .icon(I::FilePlus)
-                                    .label("Book files")
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.pick(false, window, cx)),
-                                    ),
+                                    .label("Add files or folders")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_files_or_folders(window, cx)
+                                    })),
                             ),
                     ),
             )
