@@ -225,7 +225,7 @@ impl TypographyConfig {
             && self.custom_css.trim().is_empty()
     }
 
-    fn effective_line_height_pct(&self) -> Option<u16> {
+    pub(crate) fn effective_line_height_pct(&self) -> Option<u16> {
         if self.line_height_pct == 0 {
             None
         } else {
@@ -236,20 +236,20 @@ impl TypographyConfig {
         }
     }
 
-    fn effective_paragraph_spacing_pct(&self) -> u16 {
+    pub(crate) fn effective_paragraph_spacing_pct(&self) -> u16 {
         self.paragraph_spacing_pct.min(MAX_PARAGRAPH_SPACING_PCT)
     }
 
-    fn effective_paragraph_indent_pct(&self) -> u16 {
+    pub(crate) fn effective_paragraph_indent_pct(&self) -> u16 {
         self.paragraph_indent_pct.min(MAX_PARAGRAPH_INDENT_PCT)
     }
 
-    fn effective_letter_spacing_milli_em(&self) -> u16 {
+    pub(crate) fn effective_letter_spacing_milli_em(&self) -> u16 {
         self.letter_spacing_milli_em
             .min(MAX_LETTER_SPACING_MILLI_EM)
     }
 
-    fn effective_code_scale_pct(&self) -> u16 {
+    pub(crate) fn effective_code_scale_pct(&self) -> u16 {
         self.code_font_scale_pct
             .clamp(MIN_CODE_SCALE_PCT, MAX_CODE_SCALE_PCT)
     }
@@ -1508,19 +1508,19 @@ pub struct TocEntry {
 }
 
 #[derive(Clone, Copy)]
-struct LivePalette {
-    paper: Rgb<u8>,
-    ink: Rgb<u8>,
-    muted: Rgb<u8>,
-    code_bg: Rgb<u8>,
-    border: Rgb<u8>,
-    para_bg: Option<Rgb<u8>>,
-    heading_ink: Rgb<u8>,
-    code_ink: Rgb<u8>,
+pub(crate) struct LivePalette {
+    pub(crate) paper: Rgb<u8>,
+    pub(crate) ink: Rgb<u8>,
+    pub(crate) muted: Rgb<u8>,
+    pub(crate) code_bg: Rgb<u8>,
+    pub(crate) border: Rgb<u8>,
+    pub(crate) para_bg: Option<Rgb<u8>>,
+    pub(crate) heading_ink: Rgb<u8>,
+    pub(crate) code_ink: Rgb<u8>,
 }
 
 impl LivePalette {
-    const fn from_theme(theme: PreviewTheme) -> Self {
+    pub(crate) const fn from_theme(theme: PreviewTheme) -> Self {
         match theme {
             PreviewTheme::EInkLight => Self {
                 paper: Rgb([0xF4, 0xF3, 0xEE]),
@@ -1557,7 +1557,7 @@ impl LivePalette {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LiveTextAlign {
+pub(crate) enum LiveTextAlign {
     Left,
     Right,
     Center,
@@ -1565,14 +1565,14 @@ enum LiveTextAlign {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum CssLength {
+pub(crate) enum CssLength {
     Em(f32),
     Px(f32),
     Pct(f32),
 }
 
 impl CssLength {
-    fn to_px(self, base_em_px: f32, container_w: f32) -> f32 {
+    pub(crate) fn to_px(self, base_em_px: f32, container_w: f32) -> f32 {
         match self {
             Self::Em(v) => v * base_em_px,
             Self::Px(px) => px,
@@ -1582,24 +1582,24 @@ impl CssLength {
 }
 
 #[derive(Default)]
-struct CustomCssOverrides {
-    line_height: Option<f32>,
-    text_indent: Option<CssLength>,
-    margin_bottom: Option<CssLength>,
-    text_align: Option<LiveTextAlign>,
-    letter_spacing_em: Option<f32>,
-    font_size_mult: Option<f32>,
-    body_color: Option<Rgb<u8>>,
-    para_color: Option<Rgb<u8>>,
-    body_bg: Option<Rgb<u8>>,
-    para_bg: Option<Rgb<u8>>,
-    margin_left: Option<CssLength>,
-    margin_right: Option<CssLength>,
-    heading_align: Option<LiveTextAlign>,
-    heading_color: Option<Rgb<u8>>,
-    code_font_size_mult: Option<f32>,
-    code_bg: Option<Rgb<u8>>,
-    code_color: Option<Rgb<u8>>,
+pub(crate) struct CustomCssOverrides {
+    pub(crate) line_height: Option<f32>,
+    pub(crate) text_indent: Option<CssLength>,
+    pub(crate) margin_bottom: Option<CssLength>,
+    pub(crate) text_align: Option<LiveTextAlign>,
+    pub(crate) letter_spacing_em: Option<f32>,
+    pub(crate) font_size_mult: Option<f32>,
+    pub(crate) body_color: Option<Rgb<u8>>,
+    pub(crate) para_color: Option<Rgb<u8>>,
+    pub(crate) body_bg: Option<Rgb<u8>>,
+    pub(crate) para_bg: Option<Rgb<u8>>,
+    pub(crate) margin_left: Option<CssLength>,
+    pub(crate) margin_right: Option<CssLength>,
+    pub(crate) heading_align: Option<LiveTextAlign>,
+    pub(crate) heading_color: Option<Rgb<u8>>,
+    pub(crate) code_font_size_mult: Option<f32>,
+    pub(crate) code_bg: Option<Rgb<u8>>,
+    pub(crate) code_color: Option<Rgb<u8>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2013,7 +2013,7 @@ fn parse_css_blocks_inner(css: &str, out: &mut CustomCssOverrides, depth: usize)
     }
 }
 
-fn parse_custom_css_overrides(raw: &str) -> CustomCssOverrides {
+pub(crate) fn parse_custom_css_overrides(raw: &str) -> CustomCssOverrides {
     let sanitized = sanitize_custom_css(raw);
     if sanitized.is_empty() {
         return CustomCssOverrides::default();
@@ -2024,7 +2024,7 @@ fn parse_custom_css_overrides(raw: &str) -> CustomCssOverrides {
     overrides
 }
 
-fn default_live_excerpt() -> LiveBookExcerpt {
+pub(crate) fn default_live_excerpt() -> LiveBookExcerpt {
     LiveBookExcerpt {
         book_title: "The Art of Readable Type".to_owned(),
         chapter_title: "Chapter I — On Quiet Pages".to_owned(),
@@ -2043,6 +2043,7 @@ fn default_live_excerpt() -> LiveBookExcerpt {
 /// Render a fast pure-Rust live Kindle-viewport page preview visualizing the active
 /// [`TypographyConfig`], viewport profile, E-Ink theme, font scale, custom CSS overrides,
 /// and optional real book excerpt.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_live_typography_preview(
     config: &TypographyConfig,
     opts: &PreviewRenderOptions,
@@ -2529,7 +2530,7 @@ impl FloatSub for f32 {
     }
 }
 
-fn mix_rgb(a: Rgb<u8>, b: Rgb<u8>, weight_a: f32) -> Rgb<u8> {
+pub(crate) fn mix_rgb(a: Rgb<u8>, b: Rgb<u8>, weight_a: f32) -> Rgb<u8> {
     let wa = weight_a.clamp(0.0, 1.0);
     let wb = 1.0 - wa;
     Rgb([
@@ -2539,7 +2540,7 @@ fn mix_rgb(a: Rgb<u8>, b: Rgb<u8>, weight_a: f32) -> Rgb<u8> {
     ])
 }
 
-fn split_drop_cap_char(para: &str) -> (Option<char>, &str) {
+pub(crate) fn split_drop_cap_char(para: &str) -> (Option<char>, &str) {
     let trimmed = para.trim_start();
     for (idx, ch) in trimmed.char_indices() {
         if ch.is_alphanumeric() {

@@ -4469,14 +4469,17 @@ mod tests {
     }
 
     #[test]
-    fn high_res_western_comic_defaults_stay_monolithic_with_valid_entity_dependencies_and_symbols()
-    {
+    fn high_res_western_comic_monolithic_mode_keeps_valid_entity_dependencies_and_symbols() {
         let dir = std::env::temp_dir().join(format!("kindle-comic-scribe-cs-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let out = dir.join("western.kfx");
 
-        let settings = crate::settings::Settings::default();
-        assert!(!settings.hdv_tiles);
+        let mut settings = crate::settings::Settings::default();
+        assert!(settings.hdv_tiles);
+        assert!(settings.webtoon_scroll);
+        assert!(settings.auto_contrast);
+        settings.hdv_tiles = false;
+        settings.webtoon_scroll = false;
         let opts = ComicKfxOptions::from_settings(&settings, settings.panel_mode);
 
         // Standard Western digital comic dimensions (>1920px) + DPS + odd page count

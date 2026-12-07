@@ -1460,11 +1460,15 @@ where
                 comic_info.tags
             }
         };
-        let facing = job.facing_pages && !job.webtoon_scroll;
+        let has_tall_webtoon_strips = pages
+            .iter()
+            .any(|p| p.width >= 64 && (p.height as f32) / (p.width as f32) >= 2.0);
+        let effective_webtoon_scroll = job.webtoon_scroll && has_tall_webtoon_strips;
+        let facing = job.facing_pages && !effective_webtoon_scroll;
         let comic_opts = ComicKfxOptions {
             panel_mode: job.panel_mode,
             facing_pages: facing,
-            webtoon_scroll: job.webtoon_scroll,
+            webtoon_scroll: effective_webtoon_scroll,
             hdv_tiles: job.hdv_tiles,
             thumbnails: job.thumbnails,
             auto_crop: job.crop_margins,

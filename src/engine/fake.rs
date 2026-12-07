@@ -125,6 +125,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
     let c2 = generate_fake_cover(&covers_dir.join("bakemonogatari.jpg"), 3);
     let c3 = generate_fake_cover(&covers_dir.join("protected.jpg"), 2);
     let c4 = generate_fake_cover(&covers_dir.join("hail-mary.jpg"), 5);
+    let c5 = generate_fake_cover(&covers_dir.join("ddia-pdf.jpg"), 1);
 
     let ready_id = Uuid::new_v4().to_string();
     let ready_dir = root.join("books").join(&ready_id);
@@ -372,6 +373,53 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             isbn_pending_lookup: false,
             manual_lookup: false,
             cached_source_ext: None,
+        },
+        Book {
+            id: Uuid::new_v4().to_string(),
+            source: make_src("Designing Data-Intensive Applications.pdf", false),
+            kind: "book".into(),
+            title: "Designing Data-Intensive Applications".into(),
+            author: "Martin Kleppmann".into(),
+            series: String::new(),
+            series_index: String::new(),
+            isbn: "9781449373320".into(),
+            asin: String::new(),
+            description: "Sample technical PDF demonstrating per-book Print Replica vs. Reflowable PDF conversion mode.".into(),
+            publisher: "O'Reilly Media".into(),
+            pub_date: "2017-03-16".into(),
+            language: "en".into(),
+            tags: vec![
+                "Distributed Systems".into(),
+                "Databases".into(),
+                "Engineering".into(),
+            ],
+            sort_title: "Designing Data-Intensive Applications".into(),
+            author_sort: "Kleppmann, Martin".into(),
+            direction: "ltr".into(),
+            compress: true,
+            panel_mode: None,
+            typography_preset_id: None,
+            overrides: BookOverrides::default(),
+            trim_leading_pages: 0,
+            trim_trailing_pages: 0,
+            pdf_detected_comic: false,
+            pages: 0,
+            source_bytes: 18_454_937,
+            output_bytes: 0,
+            output: None,
+            cover: c5,
+            custom_cover: None,
+            status: Status::Queued,
+            progress: 0.0,
+            message: "Ready when you are".into(),
+            lookup_pending: false,
+            author_edited: false,
+            series_edited: false,
+            isbn_edited: false,
+            asin_edited: false,
+            isbn_pending_lookup: false,
+            manual_lookup: false,
+            cached_source_ext: Some("pdf".into()),
         },
     ];
 

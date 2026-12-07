@@ -11,7 +11,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 #[cfg(target_os = "macos")]
 const SHORTCUT_OPEN: &str = "⌘O";
@@ -72,6 +72,7 @@ pub type PaletteExecuteCallback = Rc<dyn Fn(PaletteAction, &mut Window, &mut App
 
 pub struct CommandPaletteState {
     pub open: bool,
+    pub open_generation: u64,
     pub selected_index: usize,
     pub search_input: Entity<InputState>,
     pub scroll_handle: ScrollHandle,
@@ -83,6 +84,7 @@ impl CommandPaletteState {
             .new(|cx| InputState::new(window, cx).placeholder("Type a command or jump to a book…"));
         Self {
             open: false,
+            open_generation: 0,
             selected_index: 0,
             search_input,
             scroll_handle: ScrollHandle::new(),
@@ -91,6 +93,7 @@ impl CommandPaletteState {
 
     pub fn open_and_focus(&mut self, window: &mut Window, cx: &mut App) {
         self.open = true;
+        self.open_generation = self.open_generation.wrapping_add(1);
         self.selected_index = 0;
         scroll_handle_to_top(&self.scroll_handle);
         self.search_input.update(cx, |input, cx| {
@@ -441,12 +444,7 @@ pub fn render_command_palette(
     let selected = state.clamped_selection(items.len());
     let on_close_backdrop = on_close.clone();
     let on_close_esc = on_close;
-
-    let count_label = if items.len() == 1 {
-        "1 command".to_owned()
-    } else {
-        format!("{} commands", items.len())
-    };
+    let open_gen = state.open_generation;
 
     let list_scroll: AnyElement = if items.is_empty() {
         div()
@@ -589,11 +587,78 @@ pub fn render_command_palette(
             .into_any_element()
     };
 
+    let card = div()
+        .id("command-palette-card")
+        .key_context("CommandPalette")
+        .w(px(560.))
+        .max_w_full()
+        .max_h_full()
+        .rounded_xl()
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.background)
+        .shadow_lg()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .p_3()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(colors.border)
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&state.search_input)
+                            .prefix(
+                                Icon::new(I::Command)
+                                    .size_4()
+                                    .text_color(colors.muted_foreground),
+                            )
+                            .cleanable(true),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("command-palette-esc-badge")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.secondary)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.muted_foreground)
+                        .cursor_pointer()
+                        .hover(move |style| {
+                            style
+                                .bg(colors.secondary_hover)
+                                .text_color(colors.foreground)
+                        })
+                        .on_click(move |_, window, cx| on_close_esc(window, cx))
+                        .child("Esc"),
+                ),
+        )
+        .child(list_scroll)
+        .with_animation(
+            ("command-palette-card-anim", open_gen),
+            Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+            |el, delta| {
+                let t = delta.clamp(0.0, 1.0);
+                el.mt(px(-14.0 * (1.0 - t))).opacity(t)
+            },
+        );
+
     div()
         .id("command-palette-backdrop")
         .absolute()
         .inset_0()
-        .bg(hsla(0., 0., 0., 0.45))
         .occlude()
         .px_4()
         .pt(px(56.))
@@ -604,91 +669,11 @@ pub fn render_command_palette(
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             on_close_backdrop(window, cx);
         })
-        .child(
-            div()
-                .id("command-palette-card")
-                .key_context("CommandPalette")
-                .w(px(560.))
-                .max_w_full()
-                .max_h_full()
-                .rounded_xl()
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.background)
-                .shadow_lg()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .p_3()
-                        .flex_shrink_0()
-                        .border_b_1()
-                        .border_color(colors.border)
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&state.search_input)
-                                    .prefix(
-                                        Icon::new(I::Command)
-                                            .size_4()
-                                            .text_color(colors.muted_foreground),
-                                    )
-                                    .cleanable(true),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .id("command-palette-esc-badge")
-                                .flex_shrink_0()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(colors.border)
-                                .bg(colors.secondary)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors.muted_foreground)
-                                .cursor_pointer()
-                                .hover(move |style| {
-                                    style
-                                        .bg(colors.secondary_hover)
-                                        .text_color(colors.foreground)
-                                })
-                                .on_click(move |_, window, cx| on_close_esc(window, cx))
-                                .child("Esc"),
-                        ),
-                )
-                .child(list_scroll)
-                .child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .flex_shrink_0()
-                        .border_t_1()
-                        .border_color(colors.border)
-                        .bg(colors.secondary)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child("↑↓ Navigate · ↵ Run · Esc Close"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(count_label),
-                        ),
-                ),
+        .child(card)
+        .with_animation(
+            ("command-palette-backdrop-anim", open_gen),
+            Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+            |el, delta| el.bg(hsla(0., 0., 0., 0.45 * delta.clamp(0.0, 1.0))),
         )
         .into_any_element()
 }

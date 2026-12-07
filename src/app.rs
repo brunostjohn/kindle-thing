@@ -27,12 +27,13 @@ use book_window::{BookDetailsSnapshot, BookDetailsWindow, BookMetadataEdit};
 use command_palette::{
     CommandPaletteState, PaletteAction, PaletteItem, build_palette_items, filter_palette_items,
 };
-use components::{CachedSettingsHeaderView, CachedTitleBarView};
+use components::{CachedSettingsHeaderView, CachedTitleBarView, SettingsKindleModelItem};
 use cover_cache::CoverThumbCache;
 use gpui_kit::{
     component::{
-        TitleBar,
+        IndexPath, TitleBar,
         input::{InputEvent, InputState},
+        select::{SearchableVec, SelectEvent, SelectState},
     },
     *,
 };
@@ -146,6 +147,7 @@ pub struct KindleThing {
     queue_search_input: Entity<InputState>,
     completed_search_input: Entity<InputState>,
     preset_search_input: Entity<InputState>,
+    kindle_model_select: Entity<SelectState<SearchableVec<SettingsKindleModelItem>>>,
     queue_scroll: StickyScrollHandle,
     completed_scroll: StickyScrollHandle,
     device_scroll: StickyScrollHandle,
@@ -372,6 +374,27 @@ impl KindleThing {
             },
         ));
         let reader_notes = ReaderNotesState::new(window, cx);
+        let initial_model_ix = KindleModel::all()
+            .iter()
+            .position(|&m| m == settings.kindle_model)
+            .map(|row| IndexPath::default().row(row));
+        let kindle_model_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(SettingsKindleModelItem::all()),
+                initial_model_ix,
+                window,
+                cx,
+            )
+        });
+        subscriptions.push(cx.subscribe_in(
+            &kindle_model_select,
+            window,
+            |this, _, event, _, cx| {
+                if let SelectEvent::Confirm(Some(model)) = event {
+                    this.set_kindle_model(*model, cx);
+                }
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &reader_notes.search_input,
             window,
@@ -442,6 +465,7 @@ impl KindleThing {
             queue_search_input,
             completed_search_input,
             preset_search_input,
+            kindle_model_select,
             queue_scroll: StickyScrollHandle::new(),
             completed_scroll: StickyScrollHandle::new(),
             device_scroll: StickyScrollHandle::new(),

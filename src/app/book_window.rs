@@ -2,8 +2,9 @@ use super::{
     KindleThing,
     actions::{AssignBookPresetAction, OpenNewPresetAction},
     components::{
-        CachedBookCoverView, CachedWindowTitleBar, MutedText, ProgressMeter, SectionCard,
-        SegmentedGroup, SettingRow,
+        BookLanguageItem, CachedBookCoverView, CachedWindowTitleBar, MutedText,
+        OverrideKindleModelItem, ProgressMeter, SectionCard, SegmentedGroup, SettingRow,
+        canonical_language_code, format_language_display,
     },
 };
 use crate::{
@@ -18,11 +19,12 @@ use crate::{
 use gpui_kit::{
     assets::IconName as I,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState, Input, InputEvent, InputState},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
         native_menu::NativeMenu,
         scroll::Scrollbar,
+        select::{SearchableVec, Select, SelectEvent, SelectState},
         switch::Switch,
     },
     prelude::FluentBuilder,
@@ -32,16 +34,6 @@ use std::{rc::Rc, time::Duration};
 
 const MAX_TOC_ENTRIES: usize = 60;
 const GAMMA_STEP_PCT: u16 = 5;
-
-const OVERRIDE_KINDLE_MODELS: [(&str, KindleModel); 7] = [
-    ("book-win-ovr-model-pw12", KindleModel::Paperwhite12),
-    ("book-win-ovr-model-pw11", KindleModel::Paperwhite11),
-    ("book-win-ovr-model-colorsoft", KindleModel::Colorsoft),
-    ("book-win-ovr-model-scribe", KindleModel::Scribe),
-    ("book-win-ovr-model-scribe-cs", KindleModel::ScribeColorsoft),
-    ("book-win-ovr-model-basic", KindleModel::Basic),
-    ("book-win-ovr-model-oasis", KindleModel::Oasis),
-];
 
 const SPLIT_MODES: [(&str, &str, SplitMode); 4] = [
     ("book-win-split-size", "3.5 GB", SplitMode::MaxSizeMb(3500)),
@@ -178,10 +170,11 @@ pub struct BookDetailsWindow {
     series_index_input: Entity<InputState>,
     isbn_input: Entity<InputState>,
     asin_input: Entity<InputState>,
-    description_editor: Entity<EditorState>,
+    description_textarea: Entity<TextareaState>,
     publisher_input: Entity<InputState>,
     pub_date_input: Entity<InputState>,
-    language_input: Entity<InputState>,
+    language_select: Entity<SelectState<SearchableVec<BookLanguageItem>>>,
+    override_model_select: Entity<SelectState<SearchableVec<OverrideKindleModelItem>>>,
     tags_input: Entity<InputState>,
     sort_title_input: Entity<InputState>,
     author_sort_input: Entity<InputState>,
@@ -250,10 +243,9 @@ impl BookDetailsWindow {
             s.set_value(book.asin.clone(), window, cx);
             s
         });
-        let description_editor = cx.new(|cx| {
-            let mut s = EditorState::new(window, cx)
-                .line_number(false)
-                .soft_wrap(true)
+        let description_textarea = cx.new(|cx| {
+            let mut s = TextareaState::new(window, cx)
+                .rows(4)
                 .placeholder("Book synopsis or description (optional)");
             if !book.description.is_empty() {
                 s.set_value(book.description.clone(), window, cx);
@@ -270,10 +262,32 @@ impl BookDetailsWindow {
             s.set_value(book.pub_date.clone(), window, cx);
             s
         });
-        let language_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("en, ja, fr…");
-            s.set_value(book.language.clone(), window, cx);
-            s
+        let lang_items = BookLanguageItem::catalog_for(&book.language);
+        let canonical_lang = canonical_language_code(&book.language);
+        let initial_lang_ix = (!canonical_lang.is_empty())
+            .then(|| {
+                lang_items
+                    .iter()
+                    .position(|item| item.code.eq_ignore_ascii_case(&canonical_lang))
+                    .map(|row| IndexPath::default().row(row))
+            })
+            .flatten();
+        let language_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(lang_items), initial_lang_ix, window, cx)
+                .searchable(true)
+        });
+        let ovr_model_items = OverrideKindleModelItem::all();
+        let initial_ovr_model_ix = ovr_model_items
+            .iter()
+            .position(|item| item.model == book.overrides.kindle_model)
+            .map(|row| IndexPath::default().row(row));
+        let override_model_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(ovr_model_items),
+                initial_ovr_model_ix,
+                window,
+                cx,
+            )
         });
         let tags_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("sci-fi, classic, manga");
@@ -306,7 +320,6 @@ impl BookDetailsWindow {
             &asin_input,
             &publisher_input,
             &pub_date_input,
-            &language_input,
             &tags_input,
             &sort_title_input,
             &author_sort_input,
@@ -329,7 +342,7 @@ impl BookDetailsWindow {
         .collect();
 
         subscriptions.push(cx.subscribe_in(
-            &description_editor,
+            &description_textarea,
             window,
             |this, _, event, window, cx| {
                 if this.syncing_inputs {
@@ -339,6 +352,30 @@ impl BookDetailsWindow {
                     InputEvent::Change => this.save_metadata(false, window, cx),
                     InputEvent::Blur => this.save_metadata(true, window, cx),
                     InputEvent::Focus | InputEvent::PressEnter { .. } => {}
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &language_select,
+            window,
+            |this, _, event, window, cx| {
+                if this.syncing_inputs {
+                    return;
+                }
+                let SelectEvent::Confirm(_) = event;
+                this.save_metadata(true, window, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &override_model_select,
+            window,
+            |this, _, event, _, cx| {
+                if this.syncing_inputs {
+                    return;
+                }
+                if let SelectEvent::Confirm(Some(model)) = event {
+                    let chosen = *model;
+                    this.update_overrides(cx, |o| o.kindle_model = chosen);
                 }
             },
         ));
@@ -384,10 +421,11 @@ impl BookDetailsWindow {
             series_index_input,
             isbn_input,
             asin_input,
-            description_editor,
+            description_textarea,
             publisher_input,
             pub_date_input,
-            language_input,
+            language_select,
+            override_model_select,
             tags_input,
             sort_title_input,
             author_sort_input,
@@ -435,10 +473,15 @@ impl BookDetailsWindow {
         let isbn = crate::engine::metadata::normalize_isbn(&raw_isbn).unwrap_or(raw_isbn);
         let raw_asin = self.asin_input.read(cx).value().to_string();
         let asin = crate::engine::metadata::normalize_asin(&raw_asin).unwrap_or(raw_asin);
-        let description = self.description_editor.read(cx).value().to_string();
+        let description = self.description_textarea.read(cx).value().to_string();
         let publisher = self.publisher_input.read(cx).value().to_string();
         let pub_date = self.pub_date_input.read(cx).value().to_string();
-        let language = self.language_input.read(cx).value().to_string();
+        let language = self
+            .language_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_default();
         let tags = parse_tags(&self.tags_input.read(cx).value());
         let sort_title = self.sort_title_input.read(cx).value().to_string();
         let author_sort = self.author_sort_input.read(cx).value().to_string();
@@ -543,6 +586,8 @@ impl BookDetailsWindow {
             if !had_extra_meta && has_extra_metadata(&book) {
                 self.more_meta_open = true;
             }
+        } else {
+            self.sync_override_model_select(book.overrides.kindle_model, window, cx);
         }
         self.sync_window_title(&book.title, window, cx);
         cx.notify();
@@ -579,6 +624,19 @@ impl BookDetailsWindow {
         cx.notify();
     }
 
+    fn sync_override_model_select(
+        &mut self,
+        model: Option<KindleModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_sync = self.syncing_inputs;
+        self.syncing_inputs = true;
+        self.override_model_select
+            .update(cx, |sel, cx| sel.set_selected_value(&model, window, cx));
+        self.syncing_inputs = prev_sync;
+    }
+
     fn sync_fields_from_book(&mut self, book: &Book, window: &mut Window, cx: &mut Context<Self>) {
         self.syncing_inputs = true;
         self.title_input
@@ -594,15 +652,26 @@ impl BookDetailsWindow {
             .update(cx, |i, cx| i.set_value(book.isbn.clone(), window, cx));
         self.asin_input
             .update(cx, |i, cx| i.set_value(book.asin.clone(), window, cx));
-        self.description_editor.update(cx, |e, cx| {
+        self.description_textarea.update(cx, |e, cx| {
             e.set_value(book.description.clone(), window, cx)
         });
         self.publisher_input
             .update(cx, |i, cx| i.set_value(book.publisher.clone(), window, cx));
         self.pub_date_input
             .update(cx, |i, cx| i.set_value(book.pub_date.clone(), window, cx));
-        self.language_input
-            .update(cx, |i, cx| i.set_value(book.language.clone(), window, cx));
+        let lang_items = BookLanguageItem::catalog_for(&book.language);
+        let canonical_lang = canonical_language_code(&book.language);
+        self.language_select.update(cx, |sel, cx| {
+            sel.set_items(SearchableVec::new(lang_items), window, cx);
+            if canonical_lang.is_empty() {
+                sel.set_selected_index(None, window, cx);
+            } else {
+                sel.set_selected_value(&canonical_lang, window, cx);
+            }
+        });
+        let ovr_model = book.overrides.kindle_model;
+        self.override_model_select
+            .update(cx, |sel, cx| sel.set_selected_value(&ovr_model, window, cx));
         self.tags_input
             .update(cx, |i, cx| i.set_value(book.tags.join(", "), window, cx));
         self.sort_title_input
@@ -628,10 +697,15 @@ impl BookDetailsWindow {
         let series_index = self.series_index_input.read(cx).value().to_string();
         let mut isbn = self.isbn_input.read(cx).value().to_string();
         let mut asin = self.asin_input.read(cx).value().to_string();
-        let description = self.description_editor.read(cx).value().to_string();
+        let description = self.description_textarea.read(cx).value().to_string();
         let publisher = self.publisher_input.read(cx).value().to_string();
         let pub_date = self.pub_date_input.read(cx).value().to_string();
-        let language = self.language_input.read(cx).value().to_string();
+        let language = self
+            .language_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_default();
         let tags = parse_tags(&self.tags_input.read(cx).value());
         let sort_title = self.sort_title_input.read(cx).value().to_string();
         let author_sort = self.author_sort_input.read(cx).value().to_string();
@@ -1490,10 +1564,9 @@ impl BookDetailsWindow {
                                             .gap_1()
                                             .child(field_label("Description / Synopsis"))
                                             .child(if editable {
-                                                Editor::new(&self.description_editor)
-                                                    .h(px(84.))
+                                                Textarea::new(&self.description_textarea)
+                                                    .h(px(92.))
                                                     .w_full()
-                                                    .overflow_hidden()
                                                     .bordered(true)
                                                     .aria_label("Description")
                                                     .into_any_element()
@@ -1560,17 +1633,25 @@ impl BookDetailsWindow {
                                             .gap_3()
                                             .child(
                                                 div()
-                                                    .w(px(120.))
+                                                    .w(px(195.))
                                                     .flex_shrink_0()
                                                     .flex()
                                                     .flex_col()
                                                     .gap_1()
                                                     .child(field_label("Language"))
                                                     .child(if editable {
-                                                        Input::new(&self.language_input)
+                                                        Select::new(&self.language_select)
+                                                            .small()
+                                                            .cleanable(true)
+                                                            .placeholder("Select language…")
+                                                            .search_placeholder("Search language…")
+                                                            .menu_width(px(260.))
+                                                            .accessibility_label("Language")
                                                             .into_any_element()
                                                     } else {
-                                                        readonly_value(&book.language)
+                                                        let formatted =
+                                                            format_language_display(&book.language);
+                                                        readonly_value(&formatted)
                                                             .into_any_element()
                                                     }),
                                             )
@@ -2516,28 +2597,6 @@ impl BookDetailsWindow {
             )
         };
 
-        let mut model_pills = Vec::with_capacity(OVERRIDE_KINDLE_MODELS.len() + 1);
-        model_pills.push(Self::render_pill(
-            "book-win-ovr-model-global",
-            "Global",
-            overrides.kindle_model.is_none(),
-            editable,
-            Box::new(|this, cx| this.update_overrides(cx, |o| o.kindle_model = None)),
-            cx,
-        ));
-        for (id, model) in OVERRIDE_KINDLE_MODELS {
-            model_pills.push(Self::render_pill(
-                id,
-                model.short_label(),
-                overrides.kindle_model == Some(model),
-                editable,
-                Box::new(move |this, cx| {
-                    this.update_overrides(cx, |o| o.kindle_model = Some(model))
-                }),
-                cx,
-            ));
-        }
-
         SectionCard::new(
             "Per-book overrides",
             div()
@@ -2608,7 +2667,8 @@ impl BookDetailsWindow {
                                             .tooltip(
                                                 "Reset all per-book overrides to global defaults",
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.sync_override_model_select(None, window, cx);
                                                 this.update_overrides(cx, BookOverrides::clear);
                                             })),
                                     )
@@ -2636,36 +2696,29 @@ impl BookDetailsWindow {
                         ),
                 )
                 .when(self.overrides_open, |card| {
+                    let model_row = SettingRow::new(
+                        "Target Kindle model",
+                        model_subtitle,
+                        div().w(px(220.)).child(
+                            Select::new(&self.override_model_select)
+                                .small()
+                                .menu_width(px(290.))
+                                .disabled(!editable)
+                                .accessibility_label("Target Kindle model"),
+                        ),
+                    );
+                    let model_row = if has_more_override_rows {
+                        model_row
+                    } else {
+                        model_row.last()
+                    };
                     card.child(
                         div()
                             .border_t_1()
                             .border_color(colors.border)
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .p_4()
-                                    .when(has_more_override_rows, |el| {
-                                        el.border_b_1().border_color(colors.border)
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2p5()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child("Target Kindle model"),
-                                            )
-                                            .child(MutedText::new(model_subtitle)),
-                                    )
-                                    .child(SegmentedGroup::new(model_pills).wrap()),
-                            )
+                            .child(model_row)
                             .when(comic, |col| {
                                 let spread_pills = [
                                     Self::render_pill(
@@ -3326,20 +3379,23 @@ impl Render for BookDetailsWindow {
             )
             .child(
                 div()
-                    .px_6()
+                    .px_5()
                     .py_3()
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(colors.border)
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap_x_3()
+                    .gap_y_2()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .flex_shrink_0()
                             .child(
                                 Icon::new(match book.status {
                                     Status::Complete => I::CircleCheck,
@@ -3364,8 +3420,10 @@ impl Render for BookDetailsWindow {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .flex_shrink_0()
+                            .justify_end()
+                            .min_w_0()
                             .gap_1p5()
                             .when(book.output.is_some(), |row| {
                                 row.child(

@@ -1,31 +1,32 @@
 use super::{
     KindleThing,
     components::{
-        CachedTypographyPreviewView, CachedWindowTitleBar, MutedText, SegmentedGroup, SettingRow,
-        rgb_to_render_image,
+        CachedTypographyPreviewView, CachedWindowTitleBar, MutedText, ReadingPresetItem,
+        SegmentedGroup, SettingRow,
     },
 };
 use crate::{
     appearance,
     engine::typography::{
         LiveBookExcerpt, PreviewRenderOptions, PreviewTheme, PreviewViewport, ReadingPreset,
-        TypographyConfig, render_live_typography_preview,
+        TypographyConfig,
     },
     settings::SavedTypographyPreset,
 };
 use gpui_kit::{
     assets::IconName as I,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
         scroll::Scrollbar,
+        select::{SearchableVec, Select, SelectEvent, SelectState},
         switch::Switch,
     },
     prelude::FluentBuilder,
     *,
 };
-use std::{rc::Rc, time::Duration};
+use std::rc::Rc;
 
 pub struct PresetEditorWindow {
     parent: WeakEntity<KindleThing>,
@@ -44,10 +45,10 @@ pub struct PresetEditorWindow {
     dirty: bool,
     discarding: bool,
     saved_once: bool,
-    preview_gen: u64,
     last_window_title: String,
     title_bar_view: Entity<CachedWindowTitleBar>,
     name_input: Entity<InputState>,
+    template_select: Entity<SelectState<SearchableVec<ReadingPresetItem>>>,
     css_editor: Entity<EditorState>,
     preview_view: Entity<CachedTypographyPreviewView>,
     editor_scroll: ScrollHandle,
@@ -118,6 +119,18 @@ impl PresetEditorWindow {
             }
             state
         });
+        let initial_template_ix = ReadingPreset::all()
+            .iter()
+            .position(|&p| p == config.preset)
+            .map(|row| IndexPath::default().row(row));
+        let template_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(ReadingPresetItem::all()),
+                initial_template_ix,
+                window,
+                cx,
+            )
+        });
         let initial_css = config.custom_css.clone();
         let css_editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -145,6 +158,16 @@ impl PresetEditorWindow {
             }),
         );
         subscriptions.push(
+            cx.subscribe_in(&template_select, window, |this, _, event, _, cx| {
+                if this.syncing_inputs {
+                    return;
+                }
+                if let SelectEvent::Confirm(Some(preset)) = event {
+                    this.set_template(*preset, cx);
+                }
+            }),
+        );
+        subscriptions.push(
             cx.subscribe_in(&css_editor, window, |this, _, event, _, cx| {
                 if this.syncing_inputs {
                     return;
@@ -155,8 +178,7 @@ impl PresetEditorWindow {
                         let was_noop = this.config.is_noop();
                         this.config.custom_css = raw;
                         this.dirty = true;
-                        let debounce = matches!(event, InputEvent::Change);
-                        this.schedule_preview_render(debounce, cx);
+                        this.refresh_preview(cx);
                         if was_noop != this.config.is_noop() {
                             cx.notify();
                         }
@@ -207,10 +229,10 @@ impl PresetEditorWindow {
             dirty: false,
             discarding: false,
             saved_once: false,
-            preview_gen: 0,
             last_window_title: initial_title,
             title_bar_view,
             name_input,
+            template_select,
             css_editor,
             preview_view,
             editor_scroll: ScrollHandle::new(),
@@ -218,15 +240,11 @@ impl PresetEditorWindow {
             focus,
             _subscriptions: subscriptions,
         };
-        win.schedule_preview_render(false, cx);
+        win.refresh_preview(cx);
         win
     }
 
-    pub fn clear_resources(&mut self, cx: &mut Context<Self>) {
-        self.preview_gen = self.preview_gen.wrapping_add(1);
-        self.preview_view
-            .update(cx, |view, cx| view.set_image(None, cx));
-    }
+    pub fn clear_resources(&mut self, _cx: &mut Context<Self>) {}
 
     fn notify_parent_closed(&self, cx: &mut Context<Self>) {
         let _ = self.parent.update(cx, |app, _| {
@@ -304,13 +322,17 @@ impl PresetEditorWindow {
         super::window_vlist::scroll_handle_to_top(&self.editor_scroll);
         super::window_vlist::scroll_handle_to_top(&self.preview_scroll);
         let css = self.config.custom_css.clone();
+        let preset_val = self.config.preset;
         self.syncing_inputs = true;
         self.name_input
             .update(cx, |input, cx| input.set_value(name, window, cx));
+        self.template_select.update(cx, |sel, cx| {
+            sel.set_selected_value(&preset_val, window, cx)
+        });
         self.css_editor
             .update(cx, |editor, cx| editor.set_value(css, window, cx));
         self.syncing_inputs = false;
-        self.schedule_preview_render(false, cx);
+        self.refresh_preview(cx);
         self.sync_window_title(window, cx);
         if self.is_new {
             self.name_input
@@ -337,9 +359,7 @@ impl PresetEditorWindow {
         }
     }
 
-    fn schedule_preview_render(&mut self, debounce: bool, cx: &mut Context<Self>) {
-        self.preview_gen = self.preview_gen.wrapping_add(1);
-        let generation = self.preview_gen;
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
         let cfg = self.config.clone();
         let opts = PreviewRenderOptions {
             viewport: self.viewport,
@@ -351,39 +371,8 @@ impl PresetEditorWindow {
                 None
             },
         };
-        cx.spawn(async move |this, cx| {
-            if debounce {
-                cx.background_executor()
-                    .timer(Duration::from_millis(45))
-                    .await;
-                let still_current = this
-                    .read_with(cx, |win, _| win.preview_gen == generation)
-                    .unwrap_or(false);
-                if !still_current {
-                    return;
-                }
-            }
-            let image = cx
-                .background_executor()
-                .spawn(async move {
-                    let rgb = render_live_typography_preview(&cfg, &opts);
-                    rgb_to_render_image(&rgb)
-                })
-                .await;
-            let _ = this.update(cx, |win, cx| {
-                if win.preview_gen != generation {
-                    cx.drop_image(image, None);
-                    return;
-                }
-                win.preview_view
-                    .update(cx, |view, cx| view.set_image(Some(image), cx));
-            });
-        })
-        .detach();
-    }
-
-    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
-        self.schedule_preview_render(false, cx);
+        self.preview_view
+            .update(cx, |view, cx| view.set_preview(cfg, opts, cx));
     }
 
     fn resolved_name(&self, cx: &App) -> String {
@@ -526,7 +515,11 @@ impl PresetEditorWindow {
 
     fn reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config = TypographyConfig::default();
+        let preset_val = self.config.preset;
         self.syncing_inputs = true;
+        self.template_select.update(cx, |sel, cx| {
+            sel.set_selected_value(&preset_val, window, cx)
+        });
         self.css_editor
             .update(cx, |editor, cx| editor.set_value(String::new(), window, cx));
         self.syncing_inputs = false;
@@ -611,27 +604,6 @@ impl Render for PresetEditorWindow {
                 .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
                 .child(label)
         };
-
-        let template_pills: Vec<_> = ReadingPreset::all()
-            .iter()
-            .copied()
-            .map(|preset| {
-                let id: &'static str = match preset {
-                    ReadingPreset::Publisher => "pe-tpl-publisher",
-                    ReadingPreset::Novel => "pe-tpl-novel",
-                    ReadingPreset::Modern => "pe-tpl-modern",
-                    ReadingPreset::Compact => "pe-tpl-compact",
-                    ReadingPreset::Accessible => "pe-tpl-accessible",
-                    ReadingPreset::Technical => "pe-tpl-technical",
-                };
-                pill(
-                    id,
-                    preset.label().into(),
-                    active_preset == preset,
-                    Box::new(move |this, cx| this.set_template(preset, cx)),
-                )
-            })
-            .collect();
 
         let align_pills = [
             pill(
@@ -1060,7 +1032,17 @@ impl Render for PresetEditorWindow {
                                                             .child("Starting template"),
                                                     )
                                                     .child(
-                                                        SegmentedGroup::new(template_pills).wrap(),
+                                                        div()
+                                                            .w(px(240.))
+                                                            .max_w_full()
+                                                            .child(
+                                                                Select::new(&self.template_select)
+                                                                    .small()
+                                                                    .menu_width(px(300.))
+                                                                    .accessibility_label(
+                                                                        "Starting template",
+                                                                    ),
+                                                            ),
                                                     )
                                                     .child(MutedText::new(
                                                         active_preset.description(),
@@ -1081,10 +1063,10 @@ impl Render for PresetEditorWindow {
                                                 "Vertical spacing between lines of body text",
                                                 SegmentedGroup::new(lh_pills).wrap(),
                                             ))
-                                            .child(SettingRow::new(
+                                            .child(stacked_row(
                                                 "Paragraph alignment",
                                                 "Override book justification or keep publisher style",
-                                                SegmentedGroup::new(align_pills),
+                                                SegmentedGroup::new(align_pills).wrap(),
                                             ))
                                             .child(stacked_row(
                                                 "Paragraph indent",

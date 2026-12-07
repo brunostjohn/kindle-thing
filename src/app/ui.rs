@@ -8,7 +8,9 @@ use crate::model::human_bytes;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     assets::IconName as I,
-    component::{button::*, input::Input, native_menu::NativeMenu, switch::Switch, *},
+    component::{
+        button::*, input::Input, native_menu::NativeMenu, select::Select, switch::Switch, *,
+    },
 };
 use std::hash::{Hash, Hasher};
 
@@ -160,6 +162,9 @@ impl Render for KindleThing {
             .on_action(cx.listener(|this, action: &AssignBookPresetAction, _, cx| {
                 this.assign_book_typography_preset(&action.book_id, action.preset_id.clone(), cx);
             }))
+            .on_action(cx.listener(|this, action: &SetBookPdfModeAction, _, cx| {
+                this.set_book_pdf_mode(&action.book_id, action.mode, cx);
+            }))
             .on_action(cx.listener(|this, action: &OpenNewPresetAction, _, cx| {
                 this.open_preset_editor_window(None, action.assign_to_book_id.clone(), cx);
             }))
@@ -272,37 +277,17 @@ impl KindleThing {
             None if self.device_detected => self.device_name.clone().into(),
             None => "No Kindle".into(),
         };
-        let model_tag = self
-            .detected_kindle_model
-            .filter(|m| {
-                *m != KindleModel::Auto
-                    && !self
-                        .device_name
-                        .to_ascii_lowercase()
-                        .contains(&m.short_label().to_ascii_lowercase())
-            })
-            .map(KindleModel::short_label);
         let device_sub: Option<String> = match self.device_action {
-            None if self.connected => {
-                let base = if let Some(free) = self.device_free_bytes {
-                    format!("{} free", human_bytes(free))
-                } else {
-                    "Connected".into()
-                };
-                Some(match model_tag {
-                    Some(tag) => format!("{tag} · {base}"),
-                    None => base,
-                })
-            }
+            None if self.connected => Some(if let Some(free) = self.device_free_bytes {
+                format!("{} free", human_bytes(free))
+            } else {
+                "Connected".into()
+            }),
             None if self.device_detected && !self.device_ejected => {
-                let base = if let Some(free) = self.device_free_bytes {
+                Some(if let Some(free) = self.device_free_bytes {
                     format!("{} free", human_bytes(free))
                 } else {
                     "Ready".into()
-                };
-                Some(match model_tag {
-                    Some(tag) => format!("{tag} · {base}"),
-                    None => base,
                 })
             }
             _ => None,
@@ -692,41 +677,6 @@ impl KindleThing {
                     let (w, h) = self.settings.kindle_model.dimensions();
                     format!("{} ({w}×{h})", self.settings.kindle_model.label())
                 };
-                let model_pills: Vec<_> = KindleModel::all()
-                    .iter()
-                    .copied()
-                    .map(|model| {
-                        let active = self.settings.kindle_model == model;
-                        div()
-                            .id(SharedString::from(format!(
-                                "setting-kindle-model-{}",
-                                model.as_str()
-                            )))
-                            .h(px(26.))
-                            .px_2p5()
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .when(!busy, |el| el.cursor_pointer())
-                            .when(active, |el| {
-                                el.bg(colors.background).text_color(colors.foreground)
-                            })
-                            .when(!active, |el| {
-                                el.text_color(colors.muted_foreground).when(!busy, |el| {
-                                    el.hover(move |s| s.text_color(colors.foreground))
-                                })
-                            })
-                            .when(!busy, |el| {
-                                el.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_kindle_model(model, cx);
-                                }))
-                            })
-                            .child(model.short_label())
-                    })
-                    .collect();
-
                 let layout_pills: Vec<_> = DeviceFolderLayout::all()
                     .iter()
                     .copied()
@@ -769,29 +719,17 @@ impl KindleThing {
                         .bg(colors.background)
                         .flex()
                         .flex_col()
-                        .child(
-                            div()
-                                .p_4()
-                                .border_b_1()
-                                .border_color(colors.border)
-                                .flex()
-                                .flex_col()
-                                .gap_2p5()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child("Target Kindle model"),
-                                        )
-                                        .child(MutedText::new(model_subtitle)),
-                                )
-                                .child(SegmentedGroup::new(model_pills).wrap()),
-                        )
+                        .child(SettingRow::new(
+                            "Target Kindle model",
+                            model_subtitle,
+                            div().w(px(230.)).child(
+                                Select::new(&self.kindle_model_select)
+                                    .small()
+                                    .menu_width(px(300.))
+                                    .disabled(busy)
+                                    .accessibility_label("Target Kindle model"),
+                            ),
+                        ))
                         .child(
                             SettingRow::new(
                                 "On-device folder organization",
@@ -1045,8 +983,8 @@ impl KindleThing {
                         ))
                         .child(toggle_row(
                             "setting-hdv-tiles",
-                            "HDV tiled high-res images (experimental)",
-                            "Split >1920px pages into HDV tiles; off by default for Kindle Scribe & Colorsoft compatibility",
+                            "HDV tiled high-res images",
+                            "Split >1920px comic pages into high-resolution 512px HDV tiles for sharper zoom",
                             self.settings.hdv_tiles,
                             false,
                             KindleThing::toggle_hdv_tiles,
@@ -1082,7 +1020,7 @@ impl KindleThing {
                     .child(toggle_row(
                         "setting-pdf-reflow",
                         "Reflowable PDF mode",
-                        "Extract PDF text & chapters into reflowable KFX with X-Ray & Word Wise instead of Print Replica",
+                        "Default for PDFs: extract text & chapters into reflowable KFX instead of Print Replica (can also be toggled per PDF)",
                         self.settings.pdf_reflow,
                         false,
                         KindleThing::toggle_pdf_reflow,
@@ -1282,6 +1220,50 @@ impl KindleThing {
                 }),
             );
             menu = menu.submenu("Reading preset", preset_menu);
+        }
+
+        if editable && book_is_pdf(book) {
+            let is_auto = book.overrides.pdf_mode.is_none() && book.overrides.pdf_reflow.is_none();
+            let is_replica = book.overrides.pdf_mode == Some(PdfMode::PrintReplica)
+                || (book.overrides.pdf_mode.is_none() && book.overrides.pdf_reflow == Some(false));
+            let is_reflow = book.overrides.pdf_mode == Some(PdfMode::Reflow)
+                || (book.overrides.pdf_mode.is_none() && book.overrides.pdf_reflow == Some(true));
+            let is_comic_pdf = book.overrides.pdf_mode == Some(PdfMode::Comic);
+            let pdf_menu = NativeMenu::new()
+                .menu_with_check(
+                    "Auto (Global default)",
+                    is_auto,
+                    Box::new(SetBookPdfModeAction {
+                        book_id: id.clone(),
+                        mode: None,
+                    }),
+                )
+                .separator()
+                .menu_with_check(
+                    "Print Replica (fixed pages)",
+                    is_replica,
+                    Box::new(SetBookPdfModeAction {
+                        book_id: id.clone(),
+                        mode: Some(PdfMode::PrintReplica),
+                    }),
+                )
+                .menu_with_check(
+                    "Reflowable (extract text)",
+                    is_reflow,
+                    Box::new(SetBookPdfModeAction {
+                        book_id: id.clone(),
+                        mode: Some(PdfMode::Reflow),
+                    }),
+                )
+                .menu_with_check(
+                    "Comic (image panels)",
+                    is_comic_pdf,
+                    Box::new(SetBookPdfModeAction {
+                        book_id: id.clone(),
+                        mode: Some(PdfMode::Comic),
+                    }),
+                );
+            menu = menu.submenu("PDF mode", pdf_menu);
         }
 
         if editable {
@@ -2290,6 +2272,7 @@ impl KindleThing {
             .when(is_first, |r| r.pt(px(11.)).border_t_1().rounded_t_lg())
             .when(!is_first, |r| r.pt(px(12.)))
             .when(is_last, |r| r.rounded_b_lg())
+            .cursor_pointer()
             .hover(move |s| {
                 s.bg(if is_selected {
                     colors.accent.opacity(0.75)
@@ -2298,13 +2281,7 @@ impl KindleThing {
                 })
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                let mods = ev.modifiers();
-                if mods.shift || mods.platform || mods.control {
-                    this.toggle_device_selection(row_ix, key_click.clone(), mods, cx);
-                } else {
-                    this.focused_row_index = Some(row_ix);
-                    cx.notify();
-                }
+                this.toggle_device_selection(row_ix, key_click.clone(), ev.modifiers(), cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -2322,15 +2299,6 @@ impl KindleThing {
                         .show(ev.position, window, cx);
                 }),
             )
-            .when(is_selected || is_focused, |row| {
-                row.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(
-                    if is_selected {
-                        colors.ring
-                    } else {
-                        colors.muted_foreground.opacity(0.5)
-                    },
-                ))
-            })
             .flex()
             .items_center()
             .justify_between()
@@ -2796,6 +2764,7 @@ impl KindleThing {
             .when(is_first, |row| row.pt(px(11.)).border_t_1().rounded_t_lg())
             .when(!is_first, |row| row.pt(px(12.)))
             .when(is_last, |row| row.rounded_b_lg())
+            .cursor_pointer()
             .hover(move |s| {
                 s.bg(if is_selected {
                     colors.accent.opacity(0.75)
@@ -2804,13 +2773,7 @@ impl KindleThing {
                 })
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                let mods = ev.modifiers();
-                if mods.shift || mods.platform || mods.control {
-                    this.toggle_calibre_selection(row_ix, book_dir_click.clone(), mods, cx);
-                } else {
-                    this.focused_row_index = Some(row_ix);
-                    cx.notify();
-                }
+                this.toggle_calibre_selection(row_ix, book_dir_click.clone(), ev.modifiers(), cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -2839,15 +2802,6 @@ impl KindleThing {
                         .show(ev.position, window, cx);
                 }),
             )
-            .when(is_selected || is_focused, |row| {
-                row.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(
-                    if is_selected {
-                        colors.ring
-                    } else {
-                        colors.muted_foreground.opacity(0.5)
-                    },
-                ))
-            })
             .flex()
             .items_center()
             .justify_between()
@@ -3818,10 +3772,21 @@ impl KindleThing {
         let override_count = book.overrides.count();
         let is_trimmed =
             book.kind == "comic" && (book.trim_leading_pages > 0 || book.trim_trailing_pages > 0);
+        let is_pdf = book_is_pdf(book);
+        let pdf_editable =
+            is_pdf && book.editable() && self.active.as_deref() != Some(book.id.as_str());
+        let effective_pdf_mode = is_pdf.then(|| book.effective_pdf_mode(&self.settings));
+        let pdf_is_auto = book.overrides.pdf_mode.is_none() && book.overrides.pdf_reflow.is_none();
+        let pdf_is_replica = book.overrides.pdf_mode == Some(PdfMode::PrintReplica)
+            || (book.overrides.pdf_mode.is_none() && book.overrides.pdf_reflow == Some(false));
+        let pdf_is_reflow = book.overrides.pdf_mode == Some(PdfMode::Reflow)
+            || (book.overrides.pdf_mode.is_none() && book.overrides.pdf_reflow == Some(true));
+        let pdf_is_comic = book.overrides.pdf_mode == Some(PdfMode::Comic);
         let id = book.id.clone();
         let id_check = id.clone();
         let id_click = id.clone();
         let id_ctx = id.clone();
+        let id_pdf = id.clone();
         let color = match book.status {
             Status::Complete => colors.success,
             Status::Failed => colors.warning,
@@ -3902,15 +3867,6 @@ impl KindleThing {
                     this.show_book_context_menu(&id_ctx, event.position, window, cx);
                 }),
             )
-            .when(is_selected || is_focused, |row| {
-                row.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(
-                    if is_selected {
-                        colors.ring
-                    } else {
-                        colors.muted_foreground.opacity(0.5)
-                    },
-                ))
-            })
             .child(
                 div()
                     .flex()
@@ -3997,6 +3953,115 @@ impl KindleThing {
                                                 .text_color(colors.success)
                                                 .child("On Kindle"),
                                         )
+                                    })
+                                    .when_some(effective_pdf_mode, |row, mode| {
+                                        let badge_label = match mode {
+                                            PdfMode::PrintReplica => "Print Replica",
+                                            PdfMode::Reflow => "Reflowable",
+                                            PdfMode::Comic => "Comic PDF",
+                                        };
+                                        let id_pdf_menu = id_pdf.clone();
+                                        let pill = div()
+                                            .id(SharedString::from(format!("pdf-mode-pill-{id}")))
+                                            .flex_shrink_0()
+                                            .h(px(18.))
+                                            .px_1p5()
+                                            .rounded_sm()
+                                            .border_1()
+                                            .border_color(if !pdf_is_auto {
+                                                colors.ring.opacity(0.55)
+                                            } else {
+                                                colors.border
+                                            })
+                                            .bg(colors.secondary)
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if !pdf_is_auto {
+                                                colors.foreground
+                                            } else {
+                                                colors.muted_foreground
+                                            })
+                                            .when(pdf_editable, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(move |s| {
+                                                        s.bg(colors.secondary_hover)
+                                                            .text_color(colors.foreground)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            move |this,
+                                                                  ev: &MouseDownEvent,
+                                                                  window,
+                                                                  cx| {
+                                                                cx.stop_propagation();
+                                                                this.focus.focus(window, cx);
+                                                                NativeMenu::new()
+                                                                    .menu_with_check(
+                                                                        "Auto (Global default)",
+                                                                        pdf_is_auto,
+                                                                        Box::new(
+                                                                            SetBookPdfModeAction {
+                                                                                book_id: id_pdf_menu
+                                                                                    .clone(),
+                                                                                mode: None,
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                    .separator()
+                                                                    .menu_with_check(
+                                                                        "Print Replica (fixed pages)",
+                                                                        pdf_is_replica,
+                                                                        Box::new(
+                                                                            SetBookPdfModeAction {
+                                                                                book_id: id_pdf_menu
+                                                                                    .clone(),
+                                                                                mode: Some(
+                                                                                    PdfMode::PrintReplica,
+                                                                                ),
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                    .menu_with_check(
+                                                                        "Reflowable (extract text)",
+                                                                        pdf_is_reflow,
+                                                                        Box::new(
+                                                                            SetBookPdfModeAction {
+                                                                                book_id: id_pdf_menu
+                                                                                    .clone(),
+                                                                                mode: Some(
+                                                                                    PdfMode::Reflow,
+                                                                                ),
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                    .menu_with_check(
+                                                                        "Comic (image panels)",
+                                                                        pdf_is_comic,
+                                                                        Box::new(
+                                                                            SetBookPdfModeAction {
+                                                                                book_id: id_pdf_menu
+                                                                                    .clone(),
+                                                                                mode: Some(
+                                                                                    PdfMode::Comic,
+                                                                                ),
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                    .show(ev.position, window, cx);
+                                                            },
+                                                        ),
+                                                    )
+                                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                            })
+                                            .child(badge_label)
+                                            .when(pdf_editable, |el| {
+                                                el.child(Icon::new(I::ChevronDown).size_3())
+                                            });
+                                        row.child(pill)
                                     })
                                     .when(override_count > 0, |row| {
                                         row.child(

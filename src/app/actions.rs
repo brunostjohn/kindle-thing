@@ -131,3 +131,10 @@ pub struct CancelBookAction {
 pub struct BulkAssignPresetAction {
     pub preset_id: Option<String>,
 }
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
+pub struct SetBookPdfModeAction {
+    pub book_id: String,
+    pub mode: Option<crate::settings::PdfMode>,
+}

@@ -4616,7 +4616,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
     fn fake_engine_seeds_books_and_simulates_usb_and_transfers() {
         let root = temp_dir("fake-ui");
         let seeded = fake::seed_sample_books(&root);
-        assert_eq!(seeded.len(), 5);
+        assert_eq!(seeded.len(), 6);
         for book in &seeded {
             assert!(
                 book.cover.as_ref().is_some_and(|p| p.is_file()),
@@ -10014,6 +10014,72 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
             rf_events
                 .iter()
                 .any(|(_, m, _)| m.contains("Streaming KFX"))
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn webtoon_scroll_default_applies_only_to_tall_webtoon_strips() {
+        use crate::engine::{ion::IonValue, kfx::KfxContainer};
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let root = temp_dir("webtoon-scroll-default-scope");
+        let manga_dir = root.join("normal-manga");
+        let webtoon_dir = root.join("tall-webtoon");
+        fs::create_dir_all(&manga_dir).unwrap();
+        fs::create_dir_all(&webtoon_dir).unwrap();
+
+        let write_jpg = |path: &Path, w: u32, h: u32, rgb: [u8; 3]| {
+            let img = RgbImage::from_pixel(w, h, Rgb(rgb));
+            let mut buf = Vec::new();
+            img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Jpeg)
+                .unwrap();
+            fs::write(path, buf).unwrap();
+        };
+        write_jpg(&manga_dir.join("01.jpg"), 800, 1200, [240, 240, 240]);
+        write_jpg(&manga_dir.join("02.jpg"), 800, 1200, [235, 235, 235]);
+        write_jpg(&webtoon_dir.join("01.jpg"), 800, 2400, [240, 220, 200]);
+        write_jpg(&webtoon_dir.join("02.jpg"), 800, 2400, [200, 220, 240]);
+
+        let settings = crate::settings::Settings::default();
+        assert!(settings.webtoon_scroll);
+        assert!(settings.hdv_tiles);
+        assert!(settings.auto_contrast);
+
+        let has_scroll_feature = |kfx_path: &Path| -> bool {
+            let c = KfxContainer::deserialize(&fs::read(kfx_path).unwrap()).unwrap();
+            c.root_ion(585)
+                .and_then(|v| v.field(590))
+                .and_then(IonValue::as_list)
+                .is_some_and(|list| {
+                    list.iter().any(|entry| {
+                        entry.field(492).and_then(IonValue::as_str)
+                            == Some("yj_forced_continuous_scroll")
+                    })
+                })
+        };
+
+        let mut manga_book = crate::model::Book::new(manga_dir);
+        manga_book.kind = "comic".into();
+        manga_book.title = "Normal Manga".into();
+        let manga_job = manga_book.to_convert_job_for_model(&settings, None);
+        let manga_res = convert(&manga_job, &root.join("manga-out"), |_, _, _| {}).unwrap();
+        assert!(
+            !has_scroll_feature(Path::new(&manga_res.output)),
+            "normal 2:3 comic must not be forced into vertical continuous scroll"
+        );
+
+        let mut webtoon_book = crate::model::Book::new(webtoon_dir);
+        webtoon_book.kind = "comic".into();
+        webtoon_book.title = "Tall Webtoon".into();
+        webtoon_book.direction = "ltr".into();
+        let webtoon_job = webtoon_book.to_convert_job_for_model(&settings, None);
+        let webtoon_res = convert(&webtoon_job, &root.join("webtoon-out"), |_, _, _| {}).unwrap();
+        assert!(
+            has_scroll_feature(Path::new(&webtoon_res.output)),
+            "tall vertical webtoon strip must automatically enable native vertical scroll"
         );
 
         let _ = fs::remove_dir_all(root);

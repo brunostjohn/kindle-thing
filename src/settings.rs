@@ -204,19 +204,6 @@ impl KindleModel {
         }
     }
 
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::Paperwhite11 => "PW 11",
-            Self::Paperwhite12 => "PW 12",
-            Self::Colorsoft => "Colorsoft",
-            Self::Scribe => "Scribe",
-            Self::ScribeColorsoft => "Scribe CS",
-            Self::Basic => "Basic",
-            Self::Oasis => "Oasis",
-        }
-    }
-
     /// Native portrait pixel dimensions `(width, height)` for the target device.
     pub const fn dimensions(self) -> (u32, u32) {
         match self {
@@ -436,7 +423,7 @@ impl ComicSharpen {
     }
 }
 
-const CURRENT_SETTINGS_VERSION: u32 = 1;
+const CURRENT_SETTINGS_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Settings {
@@ -456,13 +443,13 @@ pub struct Settings {
     pub panel_mode: ComicPanelMode,
     #[serde(default = "default_true")]
     pub facing_pages: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub webtoon_scroll: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub hdv_tiles: bool,
     #[serde(default = "default_true")]
     pub thumbnails: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_contrast: bool,
     #[serde(default)]
     pub comic_sharpen: ComicSharpen,
@@ -497,10 +484,10 @@ impl Default for Settings {
             clean_scans: true,
             panel_mode: ComicPanelMode::VirtualPanels,
             facing_pages: true,
-            webtoon_scroll: false,
-            hdv_tiles: false,
+            webtoon_scroll: true,
+            hdv_tiles: true,
             thumbnails: true,
-            auto_contrast: false,
+            auto_contrast: true,
             comic_sharpen: ComicSharpen::Off,
             comic_gamma_pct: default_gamma_pct(),
             kindle_model: KindleModel::Auto,
@@ -538,10 +525,11 @@ impl Settings {
         }
         let mut settings: Self = serde_json::from_slice(&std::fs::read(path)?)?;
         if settings.settings_version < CURRENT_SETTINGS_VERSION {
-            // Migrate v0.2.0 configs where hdv_tiles defaulted to true: fixed-layout KFX comics
-            // use monolithic $165 JPEGs under yj_non_pdf_fixed_layout (HDV tiling hard-locks
-            // Kindle Scribe Colorsoft on >1920px pages).
-            settings.hdv_tiles = false;
+            // Migrate v0/v1 configs to v2 defaults: native webtoon scroll, HDV tiles, and
+            // auto-contrast hint are now enabled by default.
+            settings.webtoon_scroll = true;
+            settings.hdv_tiles = true;
+            settings.auto_contrast = true;
             settings.settings_version = CURRENT_SETTINGS_VERSION;
         }
         Ok(settings)
@@ -651,10 +639,10 @@ mod tests {
         );
         assert!(reloaded.typography_for_preset(None).is_noop());
 
-        // Legacy v0.2.0 settings.json (including persisted hdv_tiles: true) migrates hdv_tiles -> false.
+        // Legacy v0/v1 settings.json migrates webtoon_scroll, hdv_tiles, and auto_contrast to true.
         std::fs::write(
             root.join("settings.json"),
-            r#"{"spread_mode":"rotate","crop_margins":false,"hdv_tiles":true}"#,
+            r#"{"spread_mode":"rotate","crop_margins":false,"hdv_tiles":false,"webtoon_scroll":false,"auto_contrast":false}"#,
         )
         .unwrap();
         let legacy = Settings::load(&root).unwrap();
@@ -662,14 +650,27 @@ mod tests {
         assert!(!legacy.crop_margins);
         assert_eq!(legacy.panel_mode, ComicPanelMode::VirtualPanels);
         assert!(legacy.facing_pages);
-        assert!(!legacy.webtoon_scroll);
-        assert!(!legacy.hdv_tiles);
+        assert!(legacy.webtoon_scroll);
+        assert!(legacy.hdv_tiles);
         assert_eq!(legacy.settings_version, CURRENT_SETTINGS_VERSION);
         assert!(legacy.thumbnails);
-        assert!(!legacy.auto_contrast);
+        assert!(legacy.auto_contrast);
         assert!(legacy.clean_scans);
         assert!(legacy.auto_detect_pdf_comics);
         assert!(legacy.typography.is_noop());
+
+        // Current-version settings preserve explicit false choices.
+        let explicit_off = Settings {
+            webtoon_scroll: false,
+            hdv_tiles: false,
+            auto_contrast: false,
+            ..Settings::default()
+        };
+        explicit_off.save(&root).unwrap();
+        let reloaded_off = Settings::load(&root).unwrap();
+        assert!(!reloaded_off.webtoon_scroll);
+        assert!(!reloaded_off.hdv_tiles);
+        assert!(!reloaded_off.auto_contrast);
 
         // Scribe Colorsoft detection must not be misclassified as 7" Colorsoft.
         assert_eq!(
