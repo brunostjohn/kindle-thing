@@ -456,6 +456,7 @@ fn has_supported_image_ext(name: &str) -> bool {
             || ext.eq_ignore_ascii_case("jpeg")
             || ext.eq_ignore_ascii_case("png")
             || ext.eq_ignore_ascii_case("webp")
+            || ext.eq_ignore_ascii_case("gif")
     })
 }
 

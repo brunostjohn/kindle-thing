@@ -537,7 +537,7 @@ fn resolve_latex_image(
     if let Some(h) = register_local_or_data_image(raw, base_dir, images) {
         return Some(h);
     }
-    for ext in ["png", "jpg", "jpeg", "webp"] {
+    for ext in ["png", "jpg", "jpeg", "webp", "gif"] {
         let candidate = format!("{raw}.{ext}");
         if let Some(h) = register_local_or_data_image(&candidate, base_dir, images) {
             return Some(h);

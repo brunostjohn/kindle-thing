@@ -56,6 +56,7 @@ fn has_supported_image_ext(name: &str) -> bool {
             || ext.eq_ignore_ascii_case("jpeg")
             || ext.eq_ignore_ascii_case("png")
             || ext.eq_ignore_ascii_case("webp")
+            || ext.eq_ignore_ascii_case("gif")
     })
 }
 
@@ -1074,7 +1075,7 @@ fn page_ext(name: &str) -> &str {
         .filter(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png" | "webp"
+                "jpg" | "jpeg" | "png" | "webp" | "gif"
             )
         })
         .unwrap_or("jpg")

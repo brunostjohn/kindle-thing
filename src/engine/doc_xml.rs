@@ -1579,13 +1579,25 @@ pub fn parse_docx_file(path: &Path, fallback_title: &str) -> Result<NormalizedBo
                     cur_html.push_str(&format!(
                         "<blockquote><p{align_css}>{inner}</p></blockquote>\n"
                     ));
-                } else if !chapter_has_lead && !inner.starts_with("<img ") {
-                    cur_html.push_str(&format!(
-                        "<p class=\"chapter-lead\"{align_css}>{inner}</p>\n"
-                    ));
-                    chapter_has_lead = true;
                 } else {
-                    cur_html.push_str(&format!("<p{align_css}>{inner}</p>\n"));
+                    let plain_text = node_text(child);
+                    let plain_trimmed = plain_text.trim();
+                    let is_centered_or_right =
+                        align_css.contains("center") || align_css.contains("right");
+                    let unsuitable_lead = inner.starts_with("<img ")
+                        || is_centered_or_right
+                        || plain_trimmed.ends_with(':')
+                        || plain_trimmed.starts_with("Figure ")
+                        || plain_trimmed.starts_with("Fig. ")
+                        || plain_trimmed.starts_with("Table ");
+                    if !chapter_has_lead && !unsuitable_lead {
+                        cur_html.push_str(&format!(
+                            "<p class=\"chapter-lead\"{align_css}>{inner}</p>\n"
+                        ));
+                        chapter_has_lead = true;
+                    } else {
+                        cur_html.push_str(&format!("<p{align_css}>{inner}</p>\n"));
+                    }
                 }
             }
             "tbl" => {
@@ -1888,7 +1900,16 @@ fn render_docx_table(
     endnote_ids: &HashMap<String, String>,
     out: &mut String,
 ) {
-    out.push_str("<table>\n");
+    struct DocxCell {
+        cell_tag: &'static str,
+        colspan: u16,
+        rowspan: u16,
+        html: String,
+    }
+    let mut grid_rows: Vec<Vec<DocxCell>> = Vec::new();
+    // Map logical column index -> (origin_row_idx, origin_cell_idx_in_row)
+    let mut active_vmerge: HashMap<usize, (usize, usize)> = HashMap::new();
+
     for (r_idx, tr) in tbl
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "tr")
@@ -1900,21 +1921,37 @@ fn render_docx_table(
             .is_some_and(|p| p.children().any(|c| c.tag_name().name() == "tblHeader"))
             || r_idx == 0;
         let cell_tag = if is_header { "th" } else { "td" };
-        out.push_str("  <tr>");
+        let mut row_cells: Vec<DocxCell> = Vec::new();
+        let mut col_cursor = 0usize;
+
         for tc in tr
             .children()
             .filter(|n| n.is_element() && n.tag_name().name() == "tc")
         {
-            let colspan = tc
-                .children()
-                .find(|c| c.tag_name().name() == "tcPr")
+            let tc_pr = tc.children().find(|c| c.tag_name().name() == "tcPr");
+            let colspan = tc_pr
                 .and_then(|p| p.children().find(|c| c.tag_name().name() == "gridSpan"))
                 .and_then(|g| attr_local(g, "val"))
                 .and_then(|v| v.parse::<u16>().ok())
-                .filter(|&v| v > 1);
-            let cs_attr = colspan
-                .map(|v| format!(" colspan=\"{v}\""))
-                .unwrap_or_default();
+                .unwrap_or(1)
+                .max(1);
+            let vmerge_node =
+                tc_pr.and_then(|p| p.children().find(|c| c.tag_name().name() == "vMerge"));
+            let vmerge_val = vmerge_node.map(|vm| attr_local(vm, "val").unwrap_or("continue"));
+            let span_width = colspan as usize;
+
+            if matches!(vmerge_val, Some(v) if !v.eq_ignore_ascii_case("restart")) {
+                // Continuation of an active vertical merge above: extend origin cell's rowspan
+                if let Some(&(orig_r, orig_c)) = active_vmerge.get(&col_cursor)
+                    && let Some(orig_cell) =
+                        grid_rows.get_mut(orig_r).and_then(|r| r.get_mut(orig_c))
+                {
+                    orig_cell.rowspan = orig_cell.rowspan.saturating_add(1);
+                }
+                col_cursor += span_width;
+                continue;
+            }
+
             let mut cell_parts = Vec::new();
             for p in tc
                 .children()
@@ -1925,9 +1962,45 @@ fn render_docx_table(
                     cell_parts.push(inner);
                 }
             }
+            let cell_idx = row_cells.len();
+            row_cells.push(DocxCell {
+                cell_tag,
+                colspan,
+                rowspan: 1,
+                html: cell_parts.join("<br/>"),
+            });
+            if matches!(vmerge_val, Some(v) if v.eq_ignore_ascii_case("restart")) {
+                for c in col_cursor..col_cursor + span_width {
+                    active_vmerge.insert(c, (r_idx, cell_idx));
+                }
+            } else {
+                for c in col_cursor..col_cursor + span_width {
+                    active_vmerge.remove(&c);
+                }
+            }
+            col_cursor += span_width;
+        }
+        grid_rows.push(row_cells);
+    }
+
+    out.push_str("<table>\n");
+    for row in grid_rows {
+        out.push_str("  <tr>");
+        for cell in row {
+            let cs_attr = if cell.colspan > 1 {
+                format!(" colspan=\"{}\"", cell.colspan)
+            } else {
+                String::new()
+            };
+            let rs_attr = if cell.rowspan > 1 {
+                format!(" rowspan=\"{}\"", cell.rowspan)
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "<{cell_tag}{cs_attr}>{}</{cell_tag}>",
-                cell_parts.join("<br/>")
+                "<{tag}{cs_attr}{rs_attr}>{}</{tag}>",
+                cell.html,
+                tag = cell.cell_tag
             ));
         }
         out.push_str("</tr>\n");
@@ -2234,7 +2307,13 @@ pub fn parse_odt_file(path: &Path, fallback_title: &str) -> Result<NormalizedBoo
                     continue;
                 }
                 let wrapped = apply_odt_style(inner, st);
-                if !chapter_has_lead && !wrapped.starts_with("<img ") {
+                let is_caption_or_styled = st.is_some_and(|s| {
+                    s.italic || s.bold || matches!(s.align, Some("center" | "right"))
+                }) || wrapped.starts_with("<img ")
+                    || wrapped.starts_with("Figure ")
+                    || wrapped.starts_with("Fig. ")
+                    || wrapped.starts_with("Table ");
+                if !chapter_has_lead && !is_caption_or_styled {
                     cur_html.push_str(&format!(
                         "<p class=\"chapter-lead\"{align_css}>{wrapped}</p>\n"
                     ));
@@ -2615,7 +2694,7 @@ mod tests {
             z.start_file("word/footnotes.xml", opt).unwrap();
             z.write_all(br#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:t>Foot note body.</w:t></w:r></w:p></w:footnote></w:footnotes>"#).unwrap();
             z.start_file("word/document.xml", opt).unwrap();
-            z.write_all(br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter One</w:t></w:r></w:p><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Hello</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:p><w:r><w:drawing><a:blip r:embed="rImg1"/></w:drawing></w:r></w:p><w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Wide Header</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#).unwrap();
+            z.write_all(br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter One</w:t></w:r></w:p><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Hello</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:p><w:r><w:drawing><a:blip r:embed="rImg1"/></w:drawing></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Col1</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Wide Header</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Rowspan Cell</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>R1C2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>R1C3</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:p><w:r><w:t>R2C2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>R2C3</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#).unwrap();
             z.finish().unwrap();
         }
         let book = parse_docx_file(&docx_path, "Fallback").unwrap();
@@ -2624,6 +2703,16 @@ mod tests {
         assert_eq!(book.images.len(), 1);
         assert_eq!(book.footnotes.len(), 1);
         assert!(book.chapters[0].body_xhtml.contains("colspan=\"2\""));
+        assert!(
+            book.chapters[0]
+                .body_xhtml
+                .contains("<td rowspan=\"2\">Rowspan Cell</td>")
+        );
+        assert!(
+            !book.chapters[0]
+                .body_xhtml
+                .contains("<tr><td></td><td>R2C2")
+        );
         assert!(book.chapters[0].body_xhtml.contains("notes.xhtml#fn_1"));
         let _ = fs::remove_dir_all(dir);
     }

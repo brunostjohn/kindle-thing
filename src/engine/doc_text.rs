@@ -1449,6 +1449,87 @@ impl Default for RtfState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RtfInlineStyle {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    small_caps: bool,
+    sup: bool,
+    sub: bool,
+}
+
+impl RtfInlineStyle {
+    fn from_state(state: &RtfState) -> Self {
+        Self {
+            bold: state.bold,
+            italic: state.italic,
+            underline: state.underline,
+            strike: state.strike,
+            small_caps: state.small_caps,
+            sup: state.sup,
+            sub: state.sub,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RtfParaBuf {
+    html: String,
+    run_style: RtfInlineStyle,
+    run_text: String,
+}
+
+impl RtfParaBuf {
+    fn flush_run(&mut self) {
+        if self.run_text.is_empty() {
+            return;
+        }
+        let mut s = xml_escape(&self.run_text);
+        self.run_text.clear();
+        if self.run_style.small_caps {
+            s = format!("<span class=\"scaps\">{s}</span>");
+        }
+        if self.run_style.underline {
+            s = format!("<u>{s}</u>");
+        }
+        if self.run_style.strike {
+            s = format!("<s>{s}</s>");
+        }
+        if self.run_style.italic {
+            s = format!("<em>{s}</em>");
+        }
+        if self.run_style.bold {
+            s = format!("<strong>{s}</strong>");
+        }
+        if self.run_style.sup {
+            s = format!("<sup>{s}</sup>");
+        } else if self.run_style.sub {
+            s = format!("<sub>{s}</sub>");
+        }
+        self.html.push_str(&s);
+    }
+
+    fn push_char(&mut self, ch: char, style: RtfInlineStyle) {
+        if !self.run_text.is_empty() && self.run_style != style {
+            self.flush_run();
+        }
+        self.run_style = style;
+        self.run_text.push(ch);
+    }
+
+    fn push_raw_html(&mut self, raw: &str) {
+        self.flush_run();
+        self.html.push_str(raw);
+    }
+
+    fn take_html(&mut self) -> String {
+        self.flush_run();
+        std::mem::take(&mut self.html)
+    }
+}
+
 pub fn parse_rtf_file(path: &Path, fallback_title: &str) -> Result<NormalizedBook> {
     let raw = fs::read(path).with_context(|| format!("Couldn't read {}", path.display()))?;
     parse_rtf_bytes(&raw, fallback_title)
@@ -1467,30 +1548,38 @@ fn parse_rtf_bytes(raw: &[u8], fallback_title: &str) -> Result<NormalizedBook> {
     let mut pict_hex = String::new();
     let mut pict_valid = false;
 
-    let mut cur_para = String::new();
+    let mut cur_para = RtfParaBuf::default();
     let mut cur_para_max_fs = 0u16;
     let mut cur_para_align: Option<&'static str> = None;
     let mut fn_buf = String::new();
 
     let mut blocks: Vec<(u8, Option<&'static str>, String)> = Vec::new(); // (heading_lvl 0=p, align, html)
 
-    let flush_para = |cur_para: &mut String,
+    let flush_para = |cur_para: &mut RtfParaBuf,
                       max_fs: &mut u16,
                       align: &mut Option<&'static str>,
                       blocks: &mut Vec<(u8, Option<&'static str>, String)>| {
-        let trimmed = cur_para.trim().to_owned();
+        let html = cur_para.take_html();
+        let trimmed = html.trim().to_owned();
         if !trimmed.is_empty() {
-            let plain_len = trimmed.len();
-            let heading = if *max_fs >= 36 && plain_len < 180 {
-                1
-            } else if *max_fs >= 30 && plain_len < 180 {
-                2
-            } else {
-                0
-            };
+            let plain = strip_html_tags(&trimmed);
+            let plain_len = plain.chars().count();
+            let upper = plain.trim().to_ascii_uppercase();
+            let is_chapter_label = upper.starts_with("CHAPTER ")
+                || upper.starts_with("PART ")
+                || upper.starts_with("BOOK ")
+                || upper == "PROLOGUE"
+                || upper == "EPILOGUE";
+            let heading =
+                if (*max_fs >= 36 || (*max_fs >= 30 && is_chapter_label)) && plain_len < 180 {
+                    1
+                } else if *max_fs >= 30 && plain_len < 180 {
+                    2
+                } else {
+                    0
+                };
             blocks.push((heading, *align, trimmed));
         }
-        cur_para.clear();
         *max_fs = 0;
         *align = None;
     };
@@ -1540,7 +1629,7 @@ fn parse_rtf_bytes(raw: &[u8], fallback_title: &str) -> Result<NormalizedBook> {
                                 id: id.clone(),
                                 body_xhtml: format!("<p><strong>{num}.</strong> {ftext}</p>"),
                             });
-                            cur_para.push_str(&format!(
+                            cur_para.push_raw_html(&format!(
                                 "<a epub:type=\"noteref\" href=\"notes.xhtml#{id}\"><sup>{num}</sup></a>"
                             ));
                         }
@@ -1559,7 +1648,7 @@ fn parse_rtf_bytes(raw: &[u8], fallback_title: &str) -> Result<NormalizedBook> {
                                 mime: mime.to_owned(),
                                 bytes: img_bytes,
                             });
-                            cur_para.push_str(&format!("<img src=\"{href}\" alt=\"\"/>"));
+                            cur_para.push_raw_html(&format!("<img src=\"{href}\" alt=\"\"/>"));
                         }
                         pict_hex.clear();
                         pict_valid = false;
@@ -1813,7 +1902,9 @@ fn parse_rtf_bytes(raw: &[u8], fallback_title: &str) -> Result<NormalizedBook> {
                                     &mut blocks,
                                 );
                             }
-                            "line" if state.dest == RtfDest::Body => cur_para.push_str("<br/>"),
+                            "line" if state.dest == RtfDest::Body => {
+                                cur_para.push_raw_html("<br/>")
+                            }
                             "tab" => push_rtf_char(
                                 ' ',
                                 &state,
@@ -1954,7 +2045,7 @@ fn push_rtf_char(
     state: &RtfState,
     info_buf: &mut String,
     fn_buf: &mut String,
-    cur_para: &mut String,
+    cur_para: &mut RtfParaBuf,
     cur_para_max_fs: &mut u16,
 ) {
     if state.skip_group {
@@ -1967,28 +2058,7 @@ fn push_rtf_char(
             if !ch.is_whitespace() {
                 *cur_para_max_fs = (*cur_para_max_fs).max(state.font_size_hp);
             }
-            let mut s = xml_escape(&ch.to_string());
-            if state.small_caps {
-                s = format!("<span class=\"scaps\">{s}</span>");
-            }
-            if state.underline {
-                s = format!("<u>{s}</u>");
-            }
-            if state.strike {
-                s = format!("<s>{s}</s>");
-            }
-            if state.italic {
-                s = format!("<em>{s}</em>");
-            }
-            if state.bold {
-                s = format!("<strong>{s}</strong>");
-            }
-            if state.sup {
-                s = format!("<sup>{s}</sup>");
-            } else if state.sub {
-                s = format!("<sub>{s}</sub>");
-            }
-            cur_para.push_str(&s);
+            cur_para.push_char(ch, RtfInlineStyle::from_state(state));
         }
         RtfDest::Info | RtfDest::Pict => {}
     }
@@ -2038,32 +2108,41 @@ pub(crate) fn parse_txt_str(input: &str, fallback_title: &str) -> Result<Normali
             break;
         }
     }
+    let apply_txt_header_line = |line: &str, book: &mut NormalizedBook| -> bool {
+        if let Some(v) = line.strip_prefix("Title:") {
+            let t = v.trim();
+            if !t.is_empty() {
+                book.title = t.to_owned();
+            }
+            true
+        } else if let Some(v) = line.strip_prefix("Author:") {
+            let a = v.trim();
+            if !a.is_empty() && !book.authors.iter().any(|x| x == a) {
+                book.authors.push(a.to_owned());
+            }
+            true
+        } else if let Some(v) = line.strip_prefix("Language:") {
+            let l = v.trim().to_ascii_lowercase();
+            if l.starts_with("en") {
+                book.language = "en".into();
+            } else if l.starts_with("fr") {
+                book.language = "fr".into();
+            } else if l.starts_with("de") {
+                book.language = "de".into();
+            } else if l.starts_with("es") {
+                book.language = "es".into();
+            } else if !l.is_empty() {
+                book.language = l;
+            }
+            true
+        } else {
+            false
+        }
+    };
+
     if start_line > 0 {
         for line in &lines[..start_line] {
-            if let Some(v) = line.strip_prefix("Title:") {
-                let t = v.trim();
-                if !t.is_empty() {
-                    book.title = t.to_owned();
-                }
-            } else if let Some(v) = line.strip_prefix("Author:") {
-                let a = v.trim();
-                if !a.is_empty() && !book.authors.iter().any(|x| x == a) {
-                    book.authors.push(a.to_owned());
-                }
-            } else if let Some(v) = line.strip_prefix("Language:") {
-                let l = v.trim().to_ascii_lowercase();
-                if l.starts_with("en") {
-                    book.language = "en".into();
-                } else if l.starts_with("fr") {
-                    book.language = "fr".into();
-                } else if l.starts_with("de") {
-                    book.language = "de".into();
-                } else if l.starts_with("es") {
-                    book.language = "es".into();
-                } else if !l.is_empty() {
-                    book.language = l;
-                }
-            }
+            apply_txt_header_line(line, &mut book);
         }
         for (idx, line) in lines.iter().enumerate().skip(start_line) {
             let up = line.trim().to_ascii_uppercase();
@@ -2071,6 +2150,30 @@ pub(crate) fn parse_txt_str(input: &str, fallback_title: &str) -> Result<Normali
                 end_line = idx;
                 break;
             }
+        }
+    } else {
+        // Also extract standalone leading `Title:` / `Author:` / `Language:` metadata blocks
+        // (before the first blank line) in plain-text manuscripts without a Gutenberg banner.
+        let mut first_non_empty = 0usize;
+        while first_non_empty < lines.len() && lines[first_non_empty].trim().is_empty() {
+            first_non_empty += 1;
+        }
+        let mut block_end = first_non_empty;
+        while block_end < lines.len() && !lines[block_end].trim().is_empty() {
+            block_end += 1;
+        }
+        let block = &lines[first_non_empty..block_end];
+        let is_meta_header = !block.is_empty()
+            && block.len() <= 6
+            && block.iter().all(|l| {
+                let t = l.trim();
+                t.starts_with("Title:") || t.starts_with("Author:") || t.starts_with("Language:")
+            });
+        if is_meta_header && block_end < lines.len() {
+            for line in block {
+                apply_txt_header_line(line.trim(), &mut book);
+            }
+            start_line = block_end + 1;
         }
     }
 
@@ -2221,15 +2324,48 @@ Energy satisfies $E = \frac{1}{2} m v^2$ as shown[^e1].
 
     #[test]
     fn parses_rtf_info_formatting_unicode_and_footnotes() {
-        let rtf = br#"{\rtf1\ansi{\info{\title RTF Novel}{\author Jane Doe}}{\fs36 Chapter One}\par Hello \b world\b0 \u8212?{\*\footnote RTF popup note.}\par}"#;
+        let rtf = br#"{\rtf1\ansi{\info{\title RTF Novel}{\author Jane Doe}}\pard\fs36\b Chapter 1: Unicode Escapes in RTF\b0\fs24\par Hello \b world\b0 \u8212?{\*\footnote RTF popup note.}\par\pard\fs32\b Chapter 2: Typographic Verification\b0\fs24\par Smart quotes \u8220?like these\u8221?.\par}"#;
         let book = parse_rtf_bytes(rtf, "Fallback").unwrap();
         assert_eq!(book.title, "RTF Novel");
         assert_eq!(book.authors, vec!["Jane Doe"]);
         assert_eq!(book.footnotes.len(), 1);
-        assert!(book.chapters[0].body_xhtml.contains("<h1>"));
-        assert!(book.chapters[0].body_xhtml.contains("<strong>"));
+        assert_eq!(book.chapters.len(), 2);
+        assert!(
+            book.chapters[0]
+                .body_xhtml
+                .contains("<h1><strong>Chapter 1: Unicode Escapes in RTF</strong></h1>"),
+            "bold RTF H1 must be detected via plain char length and coalesced: {}",
+            book.chapters[0].body_xhtml
+        );
+        assert!(
+            book.chapters[1]
+                .body_xhtml
+                .contains("<h1><strong>Chapter 2: Typographic Verification</strong></h1>"),
+            "RTF Chapter 2 heading at \\fs32 must promote to H1 chapter boundary: {}",
+            book.chapters[1].body_xhtml
+        );
+        assert!(
+            book.chapters[0]
+                .body_xhtml
+                .contains("<strong>world</strong>")
+        );
         assert!(book.chapters[0].body_xhtml.contains('\u{2014}'));
         assert!(book.chapters[0].body_xhtml.contains("notes.xhtml#rtf_fn_1"));
+    }
+
+    #[test]
+    fn parses_plain_txt_leading_metadata_headers_without_gutenberg_banner() {
+        let txt = "Title: Dune & The Art of \"Testing\"\nAuthor: Sanitization QA\n\nCHAPTER I\n\nBody paragraph here.\n";
+        let book = parse_txt_str(txt, "Fallback").unwrap();
+        assert_eq!(book.title, "Dune & The Art of \"Testing\"");
+        assert_eq!(book.authors, vec!["Sanitization QA"]);
+        assert_eq!(book.chapters.len(), 1);
+        assert!(
+            !book.chapters[0]
+                .body_xhtml
+                .contains("Author: Sanitization QA")
+        );
+        assert!(book.chapters[0].body_xhtml.contains("<h1>CHAPTER I</h1>"));
     }
 
     #[test]

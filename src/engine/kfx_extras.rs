@@ -653,6 +653,132 @@ pub fn rasterize_gradient_jpeg(grad: &CssGradient, width: u32, height: u32) -> O
     crate::engine::images::encode_opaque_jpeg_rgb(&rgb, 90).ok()
 }
 
+/// Map a CSS gradient to Amazon's native KFX `$263 gradient` `$109 gradient_type` symbol
+/// supported by Kindle `libYJR` `SkiaGradient` (`$322 horizontal`, `$323 vertical`, `$327 radial`),
+/// plus whether stops must be reversed (for right-to-left or bottom-to-top CSS directions).
+/// Returns `None` for `conic-gradient` (which has no native `SkiaGradient` mode and must keep
+/// the raster `$479 background_image` fallback).
+pub fn native_kfx_gradient_type(grad: &CssGradient) -> Option<(u32, bool)> {
+    if grad.stops.len() < 2 {
+        return None;
+    }
+    match grad.kind {
+        GradientKind::Conic => None,
+        GradientKind::Radial => Some((327, false)), // $327 radial
+        GradientKind::Linear => {
+            if grad.is_conic {
+                return None;
+            }
+            let deg = grad
+                .angle_deg
+                .map(|d| d as f64)
+                .or_else(|| {
+                    grad.direction_sid.map(|sid| match sid {
+                        809 => 0.0,   // to top
+                        811 => 45.0,  // to top right
+                        807 => 90.0,  // to right
+                        813 => 135.0, // to bottom right
+                        810 => 180.0, // to bottom
+                        814 => 225.0, // to bottom left
+                        808 => 270.0, // to left
+                        812 => 315.0, // to top left
+                        _ => 180.0,
+                    })
+                })
+                .unwrap_or(180.0);
+            let rad = deg.to_radians();
+            let vx = rad.sin();
+            let vy = -rad.cos();
+            // Favor `$322 horizontal` for horizontal & 45°/135° diagonal gradients (landscape cards)
+            // and `$323 vertical` for vertical-dominant directions.
+            if vx.abs() + 1e-6 >= vy.abs() {
+                Some((322, vx < 0.0)) // $322 horizontal (left->right; reverse if pointing left)
+            } else {
+                Some((323, vy < 0.0)) // $323 vertical (top->bottom; reverse if pointing up)
+            }
+        }
+    }
+}
+
+/// Serialize a CSS linear or radial gradient into a native KFX `$263 gradient` entity payload:
+/// `{ $177 gradient_name: grad_sid, $109 gradient_type: $322|$323|$327, $110 gradient_stops: [
+///     { $111 gradient_stop: Decimal(0.0..=1.0), $70 fill_color: Int(argb), [$72 fill_opacity: Decimal] }, ...
+/// ] }` matching Amazon `libYJSDK` `GradientParserHandler` / `Gradient::getStops` and `libYJR`
+/// `SkiaGradient`, which natively clips to `$459..$462 border_radius_*` alongside borders & `$496`.
+pub fn native_gradient_to_ion(grad: &CssGradient, grad_sid: u32) -> Option<IonValue> {
+    let (grad_type_sid, reverse) = native_kfx_gradient_type(grad)?;
+    let n = grad.stops.len();
+    let mut positions: Vec<Option<f64>> = grad
+        .stops
+        .iter()
+        .map(|s| s.position_pct.map(|p| (p as f64 / 100.0).clamp(0.0, 1.0)))
+        .collect();
+    if positions[0].is_none() {
+        positions[0] = Some(0.0);
+    }
+    if n > 1 && positions[n - 1].is_none() {
+        positions[n - 1] = Some(1.0);
+    }
+    let mut i = 0usize;
+    while i < n {
+        if positions[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let start_idx = i - 1;
+        let start_pos = positions[start_idx].unwrap_or(0.0);
+        let mut end_idx = i;
+        while end_idx < n && positions[end_idx].is_none() {
+            end_idx += 1;
+        }
+        let end_pos = positions.get(end_idx).and_then(|p| *p).unwrap_or(1.0);
+        let span = (end_idx - start_idx) as f64;
+        for (k, slot) in positions[start_idx + 1..end_idx].iter_mut().enumerate() {
+            *slot = Some(start_pos + (end_pos - start_pos) * ((k + 1) as f64 / span));
+        }
+        i = end_idx + 1;
+    }
+
+    let mut resolved: Vec<(f64, u32)> = Vec::with_capacity(n);
+    let mut prev_pos = 0.0f64;
+    for (stop, pos_opt) in grad.stops.iter().zip(positions) {
+        let pos = pos_opt.unwrap_or(prev_pos).max(prev_pos).clamp(0.0, 1.0);
+        prev_pos = pos;
+        resolved.push((pos, stop.color_argb));
+    }
+    if reverse {
+        resolved.reverse();
+        let mut prev = 0.0f64;
+        for (pos, _) in &mut resolved {
+            *pos = (1.0 - *pos).max(prev).clamp(0.0, 1.0);
+            prev = *pos;
+        }
+    }
+
+    let stops_ion: Vec<IonValue> = resolved
+        .into_iter()
+        .map(|(pos, argb)| {
+            let alpha = (argb >> 24) & 0xFF;
+            let opaque_argb = argb | 0xFF00_0000;
+            let mut st = vec![
+                (111, IonValue::dec_from_f64((pos * 1000.0).round() / 1000.0)),
+                (70, IonValue::Int(opaque_argb as i128)),
+            ];
+            if alpha < 0xFF {
+                let op = ((alpha as f64 / 255.0) * 1000.0).round() / 1000.0;
+                st.push((72, IonValue::dec_from_f64(op)));
+            }
+            IonValue::Struct(st)
+        })
+        .collect();
+
+    Some(IonValue::Struct(vec![
+        (177, IonValue::Symbol(grad_sid)),
+        (109, IonValue::Symbol(grad_type_sid)),
+        (110, IonValue::List(stops_ion)),
+    ]))
+}
+
 #[allow(dead_code)]
 pub fn gradient_to_ion(grad: &CssGradient) -> IonValue {
     let mut fields = vec![(
@@ -993,6 +1119,45 @@ mod tests {
             center[1] > corner[1] + 80,
             "radial center {center:?} should be much brighter yellow than corner {corner:?}"
         );
+
+        // Verify native KFX `$263 gradient` mapping & Ion schema:
+        assert_eq!(native_kfx_gradient_type(&g), Some((322, false)));
+        assert_eq!(native_kfx_gradient_type(&linear3), Some((322, false)));
+        assert_eq!(native_kfx_gradient_type(&radial), Some((327, false)));
+        assert_eq!(native_kfx_gradient_type(&conic), None);
+        let v_down = parse_css_gradient("linear-gradient(180deg, #111111, #eeeeee)").unwrap();
+        assert_eq!(native_kfx_gradient_type(&v_down), Some((323, false)));
+        let v_up = parse_css_gradient("linear-gradient(to top, #111111, #eeeeee)").unwrap();
+        assert_eq!(native_kfx_gradient_type(&v_up), Some((323, true)));
+        let h_left =
+            parse_css_gradient("linear-gradient(270deg, #ff0000 20%, #0000ff 80%)").unwrap();
+        assert_eq!(native_kfx_gradient_type(&h_left), Some((322, true)));
+        let h_left_ion = native_gradient_to_ion(&h_left, 900).unwrap();
+        assert_eq!(
+            h_left_ion.field(177).and_then(IonValue::as_symbol),
+            Some(900)
+        );
+        assert_eq!(
+            h_left_ion.field(109).and_then(IonValue::as_symbol),
+            Some(322)
+        );
+        let rev_stops = h_left_ion.field(110).and_then(IonValue::as_list).unwrap();
+        assert_eq!(rev_stops.len(), 2);
+        assert_eq!(
+            rev_stops[0].field(70).and_then(IonValue::as_i64),
+            Some(0xFF00_00FF)
+        );
+        assert_eq!(
+            rev_stops[1].field(70).and_then(IonValue::as_i64),
+            Some(0xFFFF_0000)
+        );
+        let alpha_g =
+            parse_css_gradient("linear-gradient(to right, rgba(37, 99, 235, 0.5), #ffffff)")
+                .unwrap();
+        let alpha_ion = native_gradient_to_ion(&alpha_g, 901).unwrap();
+        let alpha_stops = alpha_ion.field(110).and_then(IonValue::as_list).unwrap();
+        assert!(alpha_stops[0].field(72).is_some());
+        assert!(alpha_stops[1].field(72).is_none());
 
         let mut tf = TextFlowExtras::default();
         parse_text_flow_css("text-decoration", "overline", &mut tf);

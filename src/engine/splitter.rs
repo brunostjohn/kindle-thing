@@ -112,6 +112,7 @@ fn has_supported_image_ext(name: &str) -> bool {
             || ext.eq_ignore_ascii_case("jpeg")
             || ext.eq_ignore_ascii_case("png")
             || ext.eq_ignore_ascii_case("webp")
+            || ext.eq_ignore_ascii_case("gif")
     })
 }
 
@@ -1068,7 +1069,7 @@ fn clean_zip_entry_name(raw_rel: &str, local_idx: usize, used: &mut HashSet<Stri
         .filter(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png" | "webp"
+                "jpg" | "jpeg" | "png" | "webp" | "gif"
             )
         })
         .unwrap_or("jpg");

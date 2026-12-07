@@ -1160,6 +1160,7 @@ pub struct RichCssProps {
     pub list_style_position_sid: Option<u32>, // $552 inside, $553 outside
     pub text_flow: crate::engine::kfx_extras::TextFlowExtras,
     pub bg_gradient: Option<crate::engine::kfx_extras::CssGradient>,
+    pub bg_gradient_name: Option<String>,
     pub background_image_href: Option<String>,
     pub bg_image_res: Option<String>,
     pub bg_cover: Option<bool>,
@@ -1208,6 +1209,7 @@ impl RichCssProps {
             && self.list_style_position_sid.is_none()
             && self.text_flow.is_empty()
             && self.bg_gradient.is_none()
+            && self.bg_gradient_name.is_none()
             && self.background_image_href.is_none()
             && self.bg_image_res.is_none()
             && self.bg_cover.is_none()
@@ -1937,6 +1939,7 @@ pub fn merge_rich_css(dst: &mut RichCssProps, src: &RichCssProps) {
     opt!(list_style_type);
     opt!(list_style_position_sid);
     opt!(bg_gradient);
+    opt!(bg_gradient_name);
     opt!(background_image_href);
     opt!(bg_image_res);
     opt!(bg_cover);

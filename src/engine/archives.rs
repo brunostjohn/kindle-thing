@@ -18,7 +18,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
 };
 
-const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ARCHIVE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 20_000;
@@ -2277,6 +2277,44 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gif_comic_archive_pages_are_recognized_and_indexed() {
+        let dir = std::env::temp_dir().join(format!("kindle-gif-cbt-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cbt = dir.join("mixed.cbt");
+        {
+            let mut tar_bytes = Vec::new();
+            let push_entry = |out: &mut Vec<u8>, name: &str, data: &[u8]| {
+                let mut hdr = [0u8; 512];
+                hdr[..name.len()].copy_from_slice(name.as_bytes());
+                let size_oct = format!("{:011o}\0", data.len());
+                hdr[124..136].copy_from_slice(size_oct.as_bytes());
+                hdr[156] = b'0';
+                hdr[257..263].copy_from_slice(b"ustar\0");
+                hdr[148..156].fill(b' ');
+                let csum: u32 = hdr.iter().map(|&b| b as u32).sum();
+                let csum_str = format!("{csum:06o}\0 ");
+                hdr[148..156].copy_from_slice(csum_str.as_bytes());
+                out.extend_from_slice(&hdr);
+                out.extend_from_slice(data);
+                let pad = (512 - (data.len() % 512)) % 512;
+                out.resize(out.len() + pad, 0);
+            };
+            push_entry(&mut tar_bytes, "01.jpg", &[0xFF, 0xD8, 0xFF, 0xD9]);
+            push_entry(
+                &mut tar_bytes,
+                "02.gif",
+                b"GIF89a\x01\x00\x01\x00\x00\x00\x00;",
+            );
+            tar_bytes.resize(tar_bytes.len() + 1024, 0);
+            fs::write(&cbt, tar_bytes).unwrap();
+        }
+        let idx = CbtArchiveIndex::open(&cbt).unwrap();
+        let entries = idx.image_entries().unwrap();
+        assert_eq!(entries, vec!["01.jpg", "02.gif"]);
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -28,7 +28,8 @@ use crate::engine::{
         build_illustrated_range_condition, build_illustrated_template_style,
         build_plain_storyline_template, conditional_structure_feature_entry,
         gradient_fallback_argb, illustrated_layout_feature_entry, list_style_from_html_type,
-        list_style_kfx_symbol, rasterize_gradient_jpeg,
+        list_style_kfx_symbol, native_gradient_to_ion, native_kfx_gradient_type,
+        rasterize_gradient_jpeg,
     },
     kvg::{
         KvgDrawing, MathMlBlock, PathBundleBuilder, compile_mathml_dom, compile_svg_dom,
@@ -133,6 +134,7 @@ impl StyleKey {
             r.box_shadow.is_some()
                 || r.text_shadow.is_some()
                 || r.bg_image_res.is_some()
+                || r.bg_gradient_name.is_some()
                 || r.border_radius_pt_x10.is_some_and(|rad| rad > 0)
                 || r.border_all.is_some()
                 || r.border_top.is_some()
@@ -143,7 +145,12 @@ impl StyleKey {
         })
     }
 
-    fn to_ion(&self, self_sid: u32, res_sid_map: &FxHashMap<String, u32>) -> IonValue {
+    fn to_ion(
+        &self,
+        self_sid: u32,
+        res_sid_map: &FxHashMap<String, u32>,
+        grad_sid_map: &FxHashMap<String, u32>,
+    ) -> IonValue {
         let mut fields = Vec::new();
         let dec_milli = |m: i32| IonValue::dec_from_f64(m as f64 / 1000.0);
         let dec_pt_x10 = |p: u16| IonValue::dec_from_f64(p as f64 / 10.0);
@@ -172,13 +179,26 @@ impl StyleKey {
             if let Some(c) = r.text_color {
                 fields.push((19, IonValue::Int(c as i128)));
             }
+            let native_grad_sid = if !self.is_inline {
+                r.bg_gradient_name
+                    .as_ref()
+                    .and_then(|name| grad_sid_map.get(name).copied())
+            } else {
+                None
+            };
             let has_bg_image = !self.is_inline
                 && r.bg_image_res
                     .as_ref()
                     .is_some_and(|bg_res| res_sid_map.contains_key(bg_res));
-            let effective_bg = if has_bg_image {
+            if let Some(grad_sid) = native_grad_sid {
+                // Native KFX `$71 fill_gradient` referencing a top-level `$263 gradient` entity:
+                // Kindle KRF4 (`YJGeometryUtil::fillRectangleGradient`) natively clips `$71` to
+                // `$459..$462 border_radius_*` alongside borders (`$83..$97`) and `$496 box_shadow`.
+                fields.push((71, IonValue::Symbol(grad_sid)));
+            }
+            let effective_bg = if has_bg_image || native_grad_sid.is_some() {
                 // Amazon KP3 3.107.0 never emits `$70 fill_color` alongside `$479 background_image`
-                // on the same `$157` style (verified in `bg-border.kpf` `s8`/`sD`).
+                // or `$71 fill_gradient` on the same `$157` style.
                 None
             } else {
                 r.bg_color.or_else(|| {
@@ -1201,6 +1221,7 @@ struct ChapterSection {
     items: Vec<StoryItem>,
     used_resources: BTreeSet<String>,
     illustrated_triggers: Vec<IllustratedTrigger>,
+    body_writing_mode_sid: Option<u32>,
 }
 
 struct ImageAsset {
@@ -1802,6 +1823,7 @@ where
             }],
             used_resources: used,
             illustrated_triggers: Vec::new(),
+            body_writing_mode_sid: None,
         });
         cover_res_name = Some(res_name);
         cover_template_eid = Some(tpl_eid);
@@ -2207,6 +2229,8 @@ struct EpubBuilder<'a> {
     images: Vec<ImageAsset>,
     image_by_path: FxHashMap<String, (String, u32, u32)>,
     gradient_by_key: FxHashMap<CssGradient, String>,
+    native_gradients: Vec<(String, CssGradient)>,
+    native_gradient_by_key: FxHashMap<CssGradient, String>,
     targets: TargetMap,
     headings: Vec<HeadingEntry>,
     path_bundle: PathBundleBuilder,
@@ -2273,6 +2297,8 @@ impl<'a> EpubBuilder<'a> {
             images: Vec::new(),
             image_by_path: FxHashMap::default(),
             gradient_by_key: FxHashMap::default(),
+            native_gradients: Vec::new(),
+            native_gradient_by_key: FxHashMap::default(),
             targets: FxHashMap::default(),
             headings: Vec::new(),
             path_bundle: PathBundleBuilder::default(),
@@ -2405,6 +2431,19 @@ impl<'a> EpubBuilder<'a> {
         });
         self.gradient_by_key.insert(grad.clone(), res_name.clone());
         Some(res_name)
+    }
+
+    fn register_native_gradient(&mut self, grad: &CssGradient) -> Option<String> {
+        native_kfx_gradient_type(grad)?;
+        if let Some(existing) = self.native_gradient_by_key.get(grad) {
+            return Some(existing.clone());
+        }
+        let grad_idx = self.native_gradients.len();
+        let name = format!("g_{grad_idx}");
+        self.native_gradients.push((name.clone(), grad.clone()));
+        self.native_gradient_by_key
+            .insert(grad.clone(), name.clone());
+        Some(name)
     }
 }
 
@@ -2585,6 +2624,7 @@ struct DraftChapter {
     chapter_heading: Option<String>,
     has_vertical_writing: bool,
     has_horizontal_writing: bool,
+    body_writing_mode_sid: Option<u32>,
     has_mathml: bool,
     has_ruby: bool,
     has_footnotes: bool,
@@ -2602,6 +2642,7 @@ struct DraftWalkState<'a> {
     just_saw_heading: bool,
     has_vertical_writing: bool,
     has_horizontal_writing: bool,
+    body_writing_mode_sid: Option<u32>,
     has_mathml: bool,
     has_ruby: bool,
     has_footnotes: bool,
@@ -2666,6 +2707,7 @@ fn parse_chapter_draft(
         just_saw_heading: false,
         has_vertical_writing: false,
         has_horizontal_writing: false,
+        body_writing_mode_sid: None,
         has_mathml: false,
         has_ruby: false,
         has_footnotes: false,
@@ -2682,6 +2724,7 @@ fn parse_chapter_draft(
         chapter_heading: doc_state.chapter_heading,
         has_vertical_writing: doc_state.has_vertical_writing,
         has_horizontal_writing: doc_state.has_horizontal_writing,
+        body_writing_mode_sid: doc_state.body_writing_mode_sid,
         has_mathml: doc_state.has_mathml,
         has_ruby: doc_state.has_ruby,
         has_footnotes: doc_state.has_footnotes,
@@ -2785,7 +2828,10 @@ impl<'a, 'b> FinalizeState<'a, 'b> {
             return;
         };
         if let Some(ref grad) = r.bg_gradient {
-            if let Some(res_name) = self.builder.register_gradient_image(grad) {
+            if let Some(grad_name) = self.builder.register_native_gradient(grad) {
+                r.bg_gradient_name = Some(grad_name);
+                r.bg_image_res = None;
+            } else if let Some(res_name) = self.builder.register_gradient_image(grad) {
                 self.used_resources.insert(res_name.clone());
                 r.bg_image_res = Some(res_name);
             }
@@ -3308,6 +3354,7 @@ fn finalize_draft_chapter(
         items,
         used_resources,
         illustrated_triggers,
+        body_writing_mode_sid: draft.body_writing_mode_sid,
     });
 }
 
@@ -3563,6 +3610,7 @@ fn has_box_styling(css: &CssProps) -> bool {
         || r.float_sid.is_some()
         || r.clear_sid.is_some()
         || r.direction_sid.is_some()
+        || r.writing_mode_sid.is_some()
 }
 
 fn propagate_inheritable_css(css: &CssProps, ctx: &mut BlockContext) {
@@ -3953,6 +4001,13 @@ fn walk_dom_blocks(root: &Handle, state: &mut DraftWalkState<'_>, root_ctx: Bloc
                             "html" | "body" | "figure" | "nav" | "dl" => {
                                 if let Some(id_val) = id_attr.filter(|s| !s.is_empty()) {
                                     state.items.push(DraftItem::PendingId(id_val.to_owned()));
+                                }
+                                if let Some(wm) =
+                                    css.rich.as_deref().and_then(|r| r.writing_mode_sid)
+                                    && (tag == "body"
+                                        || (tag == "html" && state.body_writing_mode_sid.is_none()))
+                                {
+                                    state.body_writing_mode_sid = Some(wm);
                                 }
                                 let mut child_ctx = local_ctx;
                                 if tag == "figure" {
@@ -5181,6 +5236,41 @@ fn emit_assembled_text_and_images(
         }
         if heading_level.is_none() {
             promote_full_block_span(&mut style, &mut spans, &text);
+        }
+
+        // Typographic drop-cap sanity guard: prevent 3-line drop caps from breaking layout on
+        // captions, centered/right-aligned blocks, all-bold/all-italic lines, colon lead-ins
+        // preceding tables/figures, metadata prefixes, or short 1-2 line paragraphs that overflow
+        // into adjacent elements on Kindle KRF4.
+        if style
+            .rich
+            .as_deref()
+            .and_then(|r| r.dropcap_lines)
+            .is_some()
+        {
+            let trimmed = text.trim();
+            let first_ok = trimmed.chars().next().is_some_and(char::is_alphabetic);
+            let is_prefix = trimmed.starts_with("Figure ")
+                || trimmed.starts_with("Fig. ")
+                || trimmed.starts_with("Table ")
+                || trimmed.starts_with("Listing ")
+                || trimmed.starts_with("Title:")
+                || trimmed.starts_with("Author:");
+            let too_short = !state.auto_drop_caps && trimmed.chars().count() < 140;
+            if is_caption
+                || heading_level.is_some()
+                || matches!(style.align, 2 | 3)
+                || style.italic
+                || style.bold >= 2
+                || trimmed.ends_with(':')
+                || !first_ok
+                || is_prefix
+                || too_short
+            {
+                let r = style.rich_mut();
+                r.dropcap_lines = None;
+                r.dropcap_chars = None;
+            }
         }
 
         state.note_plain_text(&text, heading_level);
@@ -6854,6 +6944,20 @@ fn build_reflowable_container(
         ]));
     }
 
+    // Intern native KFX `$263 gradient` entities so `$157` styles can resolve `$71 fill_gradient` SIDs.
+    let mut grad_sid_map: FxHashMap<String, u32> = FxHashMap::default();
+    for (grad_name, grad) in builder.native_gradients {
+        let grad_sid = symtab.intern(&grad_name);
+        if let Some(payload) = native_gradient_to_ion(&grad, grad_sid) {
+            grad_sid_map.insert(grad_name, grad_sid);
+            entities.push(KfxEntity {
+                ftype: 263,
+                fid: Some(grad_sid),
+                payload: EntityPayload::Ion(payload),
+            });
+        }
+    }
+
     // Style table deduplication
     let mut style_sids: FxHashMap<StyleKey, u32> = FxHashMap::default();
     let mut style_defs: Vec<(u32, IonValue)> = Vec::new();
@@ -6867,7 +6971,7 @@ fn build_reflowable_container(
         }
         let name = format!("s{}", style_defs.len());
         let sid = symtab.intern(&name);
-        let ion = key.to_ion(sid, &res_sid_map);
+        let ion = key.to_ion(sid, &res_sid_map, &grad_sid_map);
         style_sids.insert(key.clone(), sid);
         style_defs.push((sid, ion));
         sid
@@ -6978,6 +7082,7 @@ fn build_reflowable_container(
     // Per Amazon's KFX spec (`kfxlib/yj_structure.py`: `$262` is in `ROOT_FRAGMENT_TYPES`),
     // published `.kfx` `$262` font fragments MUST have `fid: None` (empty/root entity ID)
     // and are omitted from `$419` `contains` and `entity_dependencies`.
+    let has_embedded_fonts = !embedded_fonts.is_empty();
     for font in embedded_fonts {
         let font_raw_sid = symtab.intern(&font.kfx_location);
         entities.push(KfxEntity {
@@ -6998,6 +7103,9 @@ fn build_reflowable_container(
     }
 
     // Build sections ($260), storylines ($259), aux data ($597), position map ($264), offsets ($265), locations ($550)
+    let doc_is_jp_vertical =
+        (rtl && language.to_ascii_lowercase().starts_with("ja")) || builder.has_vertical_writing;
+    let doc_writing_mode_sid: u32 = if doc_is_jp_vertical { 559 } else { 557 };
     let first_section_template_eid = builder.sections.first().map(|s| s.template_eid);
     let mut has_tables = false;
     let mut section_sids: Vec<u32> = Vec::with_capacity(builder.sections.len());
@@ -7014,11 +7122,48 @@ fn build_reflowable_container(
     let mut max_section_pid_count: i64 = 0;
     let mut next_loc_pid: i64 = 0;
 
-    for section in builder.sections {
+    for mut section in builder.sections {
         let sec_sid = symtab.intern(&section.sec_name);
         let story_sid = symtab.intern(&section.story_name);
         let ad_sid = symtab.intern(&format!("{}-ad", section.sec_name));
         section_sids.push(sec_sid);
+
+        // When a chapter explicitly overrides `writing-mode` on `<body>` relative to the book's
+        // document-level `$538` writing mode (e.g. a `writing-mode: horizontal-tb` appendix inside
+        // a `vertical-rl` Japanese book), attach `$560` on BOTH the section `$141` page template
+        // and a top-level `$270` wrapper container so KRF4 paginates and flows all headings and
+        // paragraphs in the chapter's declared writing mode.
+        let sec_wm_override_sid = if section.cover_dims.is_none()
+            && let Some(sec_wm) = section.body_writing_mode_sid
+            && sec_wm != doc_writing_mode_sid
+        {
+            let mut wm_style = StyleKey {
+                font_size_milli: 1000,
+                line_height_milli: 1000,
+                ..Default::default()
+            };
+            {
+                let r = wm_style.rich_mut();
+                r.writing_mode_sid = Some(sec_wm);
+                if sec_wm == 557 {
+                    r.direction_sid = Some(376);
+                }
+            }
+            let wm_style_sid = intern_style(&mut symtab, &wm_style);
+            if !section.items.is_empty() {
+                let inner_items = std::mem::take(&mut section.items);
+                section.items = vec![StoryItem::Container {
+                    eid: alloc_extra_eid(),
+                    style: wm_style,
+                    is_sidebar: false,
+                    footnote_role: None,
+                    items: inner_items,
+                }];
+            }
+            Some(wm_style_sid)
+        } else {
+            None
+        };
 
         // Section page templates ($141): cover, reflowable, or authentic Amazon Illustrated Layout
         // full-bleed `$270 ($156: $324, $157: s_il_N, $645) -> $146: [{ $159: $269, $176, $639..$642: 100 }]`.
@@ -7051,11 +7196,13 @@ fn build_reflowable_container(
             }
             if valid_trigs.is_empty() {
                 initial_tpl_eids.push(section.template_eid);
-                vec![build_plain_storyline_template(
-                    section.template_eid,
-                    story_sid,
-                    None,
-                )]
+                let mut tpl = build_plain_storyline_template(section.template_eid, story_sid, None);
+                if let Some(wm_sid) = sec_wm_override_sid
+                    && let IonValue::Struct(ref mut fields) = tpl
+                {
+                    fields.push((157, IonValue::Symbol(wm_sid)));
+                }
+                vec![tpl]
             } else {
                 let il_body_style_sid = *illustrated_body_style_sid.get_or_insert_with(|| {
                     let sid = symtab.intern("s_il_body");
@@ -7431,12 +7578,23 @@ fn build_reflowable_container(
         landmark_units.push(make_landmark_unit(233, "cover-nav-unit", cov_eid));
     }
     for lm in landmarks {
-        if lm.kind == LandmarkKind::EndOfContent || !emitted_landmark_kinds.insert(lm.kind) {
+        if lm.kind == LandmarkKind::EndOfContent || emitted_landmark_kinds.contains(&lm.kind) {
             continue;
         }
         if let Some(eid) = resolve_target_eid(&builder.targets, &lm.href) {
+            emitted_landmark_kinds.insert(lm.kind);
             if let Some(sym) = lm.kind.kfx_symbol() {
-                landmark_units.push(make_landmark_unit(sym, &lm.label, eid));
+                let extra_entries = match lm.kind {
+                    LandmarkKind::ListOfIllustrations => std::mem::take(&mut loi_units),
+                    LandmarkKind::ListOfTables => std::mem::take(&mut lot_units),
+                    _ => Vec::new(),
+                };
+                landmark_units.push(make_landmark_unit_with_entries(
+                    sym,
+                    &lm.label,
+                    eid,
+                    extra_entries,
+                ));
             } else {
                 landmark_units.push(make_simple_nav_unit(&lm.label, eid));
             }
@@ -7451,26 +7609,11 @@ fn build_reflowable_container(
         });
         if let Some(eid) = first_eid {
             emitted_landmark_kinds.insert(LandmarkKind::ListOfIllustrations);
-            landmark_units.push(IonValue::Annotated(
-                vec![393],
-                Box::new(IonValue::Struct(vec![
-                    (238, IonValue::Symbol(400)),
-                    (
-                        241,
-                        IonValue::Struct(vec![(
-                            244,
-                            IonValue::String("List of Illustrations".into()),
-                        )]),
-                    ),
-                    (
-                        246,
-                        IonValue::Struct(vec![
-                            (155, IonValue::Int(eid as i128)),
-                            (143, IonValue::Int(0)),
-                        ]),
-                    ),
-                    (247, IonValue::List(loi_units)),
-                ])),
+            landmark_units.push(make_landmark_unit_with_entries(
+                400,
+                "List of Illustrations",
+                eid,
+                loi_units,
             ));
         }
     }
@@ -7482,23 +7625,11 @@ fn build_reflowable_container(
         });
         if let Some(eid) = first_eid {
             emitted_landmark_kinds.insert(LandmarkKind::ListOfTables);
-            landmark_units.push(IonValue::Annotated(
-                vec![393],
-                Box::new(IonValue::Struct(vec![
-                    (238, IonValue::Symbol(401)),
-                    (
-                        241,
-                        IonValue::Struct(vec![(244, IonValue::String("List of Tables".into()))]),
-                    ),
-                    (
-                        246,
-                        IonValue::Struct(vec![
-                            (155, IonValue::Int(eid as i128)),
-                            (143, IonValue::Int(0)),
-                        ]),
-                    ),
-                    (247, IonValue::List(lot_units)),
-                ])),
+            landmark_units.push(make_landmark_unit_with_entries(
+                401,
+                "List of Tables",
+                eid,
+                lot_units,
             ));
         }
     }
@@ -7624,7 +7755,7 @@ fn build_reflowable_container(
         kv("content_id", IonValue::String(effective_id)),
         kv("is_sample", IonValue::Bool(false)),
         kv("language", IonValue::String(language.into())),
-        kv("override_kindle_font", IonValue::Bool(false)),
+        kv("override_kindle_font", IonValue::Bool(has_embedded_fonts)),
         kv("title", IonValue::String(title.into())),
     ];
     if let Some(cov_res) = cover_res_name {
@@ -8797,23 +8928,33 @@ fn make_simple_nav_unit(label: &str, eid: i64) -> IonValue {
 }
 
 fn make_landmark_unit(landmark_sid: u32, label: &str, eid: i64) -> IonValue {
-    IonValue::Annotated(
-        vec![393],
-        Box::new(IonValue::Struct(vec![
-            (238, IonValue::Symbol(landmark_sid)),
-            (
-                241,
-                IonValue::Struct(vec![(244, IonValue::String(label.to_owned()))]),
-            ),
-            (
-                246,
-                IonValue::Struct(vec![
-                    (155, IonValue::Int(eid as i128)),
-                    (143, IonValue::Int(0)),
-                ]),
-            ),
-        ])),
-    )
+    make_landmark_unit_with_entries(landmark_sid, label, eid, Vec::new())
+}
+
+fn make_landmark_unit_with_entries(
+    landmark_sid: u32,
+    label: &str,
+    eid: i64,
+    entries: Vec<IonValue>,
+) -> IonValue {
+    let mut fields = vec![
+        (238, IonValue::Symbol(landmark_sid)),
+        (
+            241,
+            IonValue::Struct(vec![(244, IonValue::String(label.to_owned()))]),
+        ),
+        (
+            246,
+            IonValue::Struct(vec![
+                (155, IonValue::Int(eid as i128)),
+                (143, IonValue::Int(0)),
+            ]),
+        ),
+    ];
+    if !entries.is_empty() {
+        fields.push((247, IonValue::List(entries)));
+    }
+    IonValue::Annotated(vec![393], Box::new(IonValue::Struct(fields)))
 }
 
 fn build_nav_link_units(entries: &[NavLinkEntry], targets: &TargetMap) -> Vec<IonValue> {
@@ -9083,7 +9224,7 @@ mod tests {
             rich: Some(Box::new(rich)),
             ..Default::default()
         };
-        let ion = key.to_ion(1000, &FxHashMap::default());
+        let ion = key.to_ion(1000, &FxHashMap::default(), &FxHashMap::default());
 
         // KP3 3.107.0 encodes $496 and $497 as single IonValue::Struct (NOT IonValue::List)
         let box_shadow = ion.field(496).unwrap();
@@ -9597,6 +9738,7 @@ mod tests {
             })],
             used_resources: BTreeSet::from(["e0".to_string()]),
             illustrated_triggers: Vec::new(),
+            body_writing_mode_sid: None,
         });
         builder.next_eid = 1002;
 
@@ -9687,6 +9829,7 @@ mod tests {
             })],
             used_resources: BTreeSet::from(["e0".to_string()]),
             illustrated_triggers: Vec::new(),
+            body_writing_mode_sid: None,
         });
         builder2.next_eid = 1002;
 
@@ -9899,31 +10042,77 @@ mod tests {
             })
             .collect();
 
-        // Zero $71 fill_gradient on $157 styles; never mix `$70` or borders/radius/shadow on a `$479`
-        // style (gradient boxes with borders/shadows split into Outer frame `$270` -> Inner `$479`
-        // opaque JPEG `$270`), `<section data-kindle-bg>` lives on the `$141` full-bleed page
-        // template (`s_il_0` with `$639..$642: -100` + `s_il_body` with `$639..$642: 100`), and
-        // plain `.bg-url` uses `100% auto` (no `$483`).
+        // Linear & radial gradients emit native KFX `$263 gradient` entities (`g_0..g_2`)
+        // referenced via `$71 fill_gradient` on a single `$270` container alongside native
+        // `$459..$462 border_radius_*`, borders, and `$496 box_shadow`. Only `conic-gradient`
+        // falls back to opaque baseline JPEG `$479 background_image` (`e_grad_0`), and never
+        // mixes `$70` or borders/radius/shadow on a `$479` style. `<section data-kindle-bg>`
+        // lives on the `$141` full-bleed page template (`s_il_0` with `$639..$642: -100` +
+        // `s_il_body` with `$639..$642: 100`), and plain `.bg-url` uses `100% auto` (no `$483`).
         assert!(container.symtab.lookup("s_il_body").is_some());
-        for i in 0..4 {
-            let gsid = container.symtab.lookup(&format!("e_grad_{i}")).unwrap();
-            let res = container
+        for i in 0..3 {
+            let gsid = container
+                .symtab
+                .lookup(&format!("g_{i}"))
+                .unwrap_or_else(|| panic!("missing native $263 gradient g_{i}"));
+            let grad_ent = container
                 .entities
                 .iter()
-                .find(|e| e.ftype == 164 && e.fid == Some(gsid))
-                .expect("missing $164 for gradient");
-            let EntityPayload::Ion(ion) = &res.payload else {
-                panic!("$164 must be Ion");
+                .find(|e| e.ftype == 263 && e.fid == Some(gsid))
+                .expect("missing $263 gradient entity");
+            let EntityPayload::Ion(ion) = &grad_ent.payload else {
+                panic!("$263 must be Ion");
             };
-            assert_eq!(
-                ion.field(161).and_then(IonValue::as_symbol),
-                Some(285),
-                "gradient $164 must be opaque baseline JPEG ($285), not PNG ($284)"
+            assert_eq!(ion.field(177).and_then(IonValue::as_symbol), Some(gsid));
+            let gtype = ion.field(109).and_then(IonValue::as_symbol).unwrap();
+            assert!(
+                matches!(gtype, 322 | 323 | 327),
+                "native $263 gradient_type must be $322/$323/$327, got {gtype}"
+            );
+            let stops = ion.field(110).and_then(IonValue::as_list).unwrap();
+            assert!(stops.len() >= 2);
+        }
+        let conic_gsid = container
+            .symtab
+            .lookup("e_grad_0")
+            .expect("missing e_grad_0 conic fallback");
+        assert!(
+            container.symtab.lookup("e_grad_1").is_none(),
+            "only conic-gradient should rasterize to $479 e_grad_*"
+        );
+        let conic_res = container
+            .entities
+            .iter()
+            .find(|e| e.ftype == 164 && e.fid == Some(conic_gsid))
+            .expect("missing $164 for conic gradient");
+        let EntityPayload::Ion(conic_ion) = &conic_res.payload else {
+            panic!("$164 must be Ion");
+        };
+        assert_eq!(
+            conic_ion.field(161).and_then(IonValue::as_symbol),
+            Some(285),
+            "gradient $164 must be opaque baseline JPEG ($285), not PNG ($284)"
+        );
+        let native_grad_styles: Vec<&&IonValue> =
+            styles.values().filter(|s| s.field(71).is_some()).collect();
+        assert_eq!(
+            native_grad_styles.len(),
+            3,
+            "expected 3 styles with native $71 fill_gradient (linear 135deg, dir, radial)"
+        );
+        for st in &native_grad_styles {
+            assert!(
+                st.field(70).is_none() && st.field(479).is_none(),
+                "native $71 style must not mix $70 or $479"
+            );
+            assert!(
+                st.field(459).is_some(),
+                "native $71 style must preserve $459..$462 border-radius"
             );
         }
         assert!(
-            styles.values().all(|s| s.field(71).is_none()),
-            "must NOT emit $71 on $157"
+            native_grad_styles.iter().any(|s| s.field(496).is_some()),
+            "linear-gradient card must keep $496 box_shadow on the same $157 style as $71"
         );
         for st in styles.values() {
             if st.field(479).is_some() {
@@ -9952,8 +10141,8 @@ mod tests {
             .collect();
         assert_eq!(
             stretched_grad_styles.len(),
-            4,
-            "expected 4 stretched gradient styles with $479/$482/$483/$484, got {}",
+            1,
+            "expected 1 stretched raster gradient style (conic fallback) with $479/$482/$483/$484, got {}",
             stretched_grad_styles.len()
         );
         let cover_bg_styles: Vec<&&IonValue> = styles
@@ -9990,15 +10179,8 @@ mod tests {
             aspect_bg_styles.len()
         );
 
-        // Verify 4 rasterized gradient JPEG $164 resources (e_grad_0..e_grad_3) are in $419 dependencies
-        let grad_sids: Vec<u32> = (0..4)
-            .map(|i| {
-                container
-                    .symtab
-                    .lookup(&format!("e_grad_{i}"))
-                    .unwrap_or_else(|| panic!("missing e_grad_{i} resource"))
-            })
-            .collect();
+        // Verify conic fallback JPEG $164 resource (`e_grad_0`) is in $419 dependencies
+        // and native `$263 gradient` entities (`g_0..g_2`) are in `$419` `contains`.
         let ent_map = container
             .entities
             .iter()
@@ -10020,10 +10202,22 @@ mod tests {
             .iter()
             .filter_map(IonValue::as_symbol)
             .collect();
-        for gsid in &grad_sids {
+        assert!(
+            sec_dep_list.contains(&conic_gsid),
+            "section $419 deps missing rasterized conic gradient sid {conic_gsid}"
+        );
+        let em_contains: Vec<u32> = em_ion.field(252).and_then(IonValue::as_list).unwrap()[0]
+            .field(181)
+            .and_then(IonValue::as_list)
+            .unwrap()
+            .iter()
+            .filter_map(IonValue::as_symbol)
+            .collect();
+        for i in 0..3 {
+            let gsid = container.symtab.lookup(&format!("g_{i}")).unwrap();
             assert!(
-                sec_dep_list.contains(gsid),
-                "section $419 deps missing rasterized gradient sid {gsid}"
+                em_contains.contains(&gsid),
+                "$419 contains missing native gradient sid g_{i} ({gsid})"
             );
         }
 
@@ -10075,8 +10269,8 @@ mod tests {
             &mut sidebar_texts,
         );
         assert!(
-            containers >= 9,
-            "expected >= 9 $270 containers (section + 7 styled boxes + li box), got {containers}"
+            containers >= 8,
+            "expected >= 8 $270 containers (7 styled boxes + li box; native $71 gradients stay single $270), got {containers}"
         );
         assert_eq!(sidebar_boxes, 1, "sidebar $270 box must carry $615: $280");
         assert_eq!(
@@ -10487,15 +10681,23 @@ mod tests {
                 Some(1)
             );
             // Book 32 uses whole-section backdrops -> unconditional full-bleed `$141` templates
-            // (with `$56: 100%`, `$57: 100%`, `s_il_0`, `s_il_body`) and opaque JPEG `$479` gradients.
+            // (with `$56: 100%`, `$57: 100%`, `s_il_0`, `s_il_body`), native `$263`/`$71` linear
+            // and radial gradients, and opaque JPEG `$479` fallback for conic gradients.
             assert!(c.symtab.lookup("e_grad_0").is_some());
             assert!(c.symtab.lookup("s_il_0").is_some());
             assert!(c.symtab.lookup("s_il_body").is_some());
+            assert!(
+                c.entities.iter().any(|e| e.ftype == 263),
+                "Book 32 must emit native $263 gradient entities for linear/radial CSS gradients"
+            );
+            let mut saw_fill_gradient = false;
             for e in &c.entities {
                 if e.ftype == 157
                     && let EntityPayload::Ion(ion) = &e.payload
                 {
-                    assert!(ion.field(71).is_none(), "Book 32 style must not emit $71");
+                    if ion.field(71).is_some() {
+                        saw_fill_gradient = true;
+                    }
                     assert!(ion.field(716).is_none(), "Book 32 style must not emit $716");
                     if ion.field(479).is_some() {
                         assert!(
@@ -10511,6 +10713,10 @@ mod tests {
                     }
                 }
             }
+            assert!(
+                saw_fill_gradient,
+                "Book 32 must emit native $71 fill_gradient on $157 styles"
+            );
         }
 
         let md21_src =
@@ -10892,6 +11098,216 @@ mod tests {
             "hintless Rust <pre><code> must auto-detect and emit Keyword color #6B21A8"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mixed_writing_mode_body_override_and_dropcap_hygiene_guard() {
+        let tmp_dir = std::env::temp_dir().join(format!("kindle-mixed-dc-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Mixed writing-mode EPUB: ja-JP RTL book with Ch1 vertical-rl and Ch2 horizontal-tb
+        let epub = tmp_dir.join("mixed.epub");
+        {
+            let f = std::fs::File::create(&epub).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default();
+            z.start_file("META-INF/container.xml", opt).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("OEBPS/style.css", opt).unwrap();
+            z.write_all(
+                br#"
+                body.v { writing-mode: vertical-rl; }
+                body.h { writing-mode: horizontal-tb; }
+                p.chapter-lead::first-letter { float: left; font-size: 2.8em; }
+                p.cap { text-align: center; font-style: italic; }
+                "#,
+            )
+            .unwrap();
+            z.start_file("OEBPS/ch1.xhtml", opt).unwrap();
+            z.write_all(r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head><body class="v"><h1>第一章</h1><p>縦書きの本文です。</p></body></html>"#.as_bytes()).unwrap();
+            z.start_file("OEBPS/ch2.xhtml", opt).unwrap();
+            z.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head><body class="h"><h1>Appendix</h1><p class="chapter-lead">Below is a short colon lead-in:</p><p class="chapter-lead cap">Figure 1: Centered italic caption.</p><p class="chapter-lead">Short two-line opener under 140 chars.</p><p class="chapter-lead">This substantial literary opening paragraph easily exceeds one hundred and forty characters so that Kindle Enhanced Typesetting can wrap three full body lines cleanly beside the decorative drop cap without spilling into the following element.</p></body></html>"#).unwrap();
+            z.start_file("OEBPS/content.opf", opt).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0" xml:lang="ja-JP"><metadata><dc:title>Mixed</dc:title><dc:language>ja-JP</dc:language></metadata><manifest><item id="css" href="style.css" media-type="text/css"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/></manifest><spine page-progression-direction="rtl"><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#).unwrap();
+            z.finish().unwrap();
+        }
+        let out = tmp_dir.join("mixed.kfx");
+        let id = Uuid::new_v4().to_string();
+        compile_epub_to_kfx_with_overrides(
+            &epub,
+            &out,
+            "Mixed",
+            "Author",
+            &id,
+            None,
+            &EpubCompileOverrides::default(),
+            |_, _| {},
+        )
+        .unwrap();
+        let c = KfxContainer::deserialize(&std::fs::read(&out).unwrap()).unwrap();
+        // Document-level $538 is vertical_rl ($559)
+        assert_eq!(
+            c.root_ion(538)
+                .unwrap()
+                .field(560)
+                .and_then(IonValue::as_symbol),
+            Some(559)
+        );
+        // Style lookup map
+        let mut styles: FxHashMap<u32, &IonValue> = FxHashMap::default();
+        for e in &c.entities {
+            if e.ftype == 157
+                && let (Some(fid), EntityPayload::Ion(ion)) = (e.fid, &e.payload)
+            {
+                styles.insert(fid, ion);
+            }
+        }
+        // Ch 2 section ($260) must carry a $157 style with $560: $557 (horizontal_tb) on its $141 page_template
+        let mut found_horiz_template = false;
+        for e in &c.entities {
+            if e.ftype == 260
+                && let EntityPayload::Ion(ion) = &e.payload
+                && let Some(tpls) = ion.field(141).and_then(IonValue::as_list)
+            {
+                for tpl in tpls {
+                    if let Some(sid) = tpl.field(157).and_then(IonValue::as_symbol)
+                        && let Some(st) = styles.get(&sid)
+                        && st.field(560).and_then(IonValue::as_symbol) == Some(557)
+                    {
+                        found_horiz_template = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            found_horiz_template,
+            "Chapter 2 with body.horizontal must attach $560:$557 on its $260/$141 page template"
+        );
+        // Only the long prose paragraph should receive a drop cap ($125), NOT the colon lead-in, caption, or short opener
+        let mut dropcap_block_count = 0usize;
+        fn count_dropcaps(node: &IonValue, styles: &FxHashMap<u32, &IonValue>, n: &mut usize) {
+            if node.field(159).and_then(IonValue::as_symbol) == Some(269)
+                && let Some(sid) = node.field(157).and_then(IonValue::as_symbol)
+                && let Some(st) = styles.get(&sid)
+                && st.field(125).is_some()
+            {
+                *n += 1;
+            }
+            if let Some(children) = node.field(146).and_then(IonValue::as_list) {
+                for ch in children {
+                    count_dropcaps(ch, styles, n);
+                }
+            }
+        }
+        for e in &c.entities {
+            if e.ftype == 259
+                && let EntityPayload::Ion(ion) = &e.payload
+            {
+                count_dropcaps(ion, &styles, &mut dropcap_block_count);
+            }
+        }
+        assert_eq!(
+            dropcap_block_count, 1,
+            "only the long prose opener should receive a drop cap, got {dropcap_block_count}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn preserves_loi_and_lot_entries_when_landmarks_also_reference_them() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("kt-loi-lot-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let epub_path = tmp_dir.join("nav.epub");
+        let f = std::fs::File::create(&epub_path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("mimetype", opts).unwrap();
+        z.write_all(b"application/epub+zip").unwrap();
+        z.start_file("META-INF/container.xml", opts).unwrap();
+        z.write_all(
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+        )
+        .unwrap();
+        z.start_file("OEBPS/content.opf", opts).unwrap();
+        z.write_all(
+            br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Nav Test</dc:title><dc:creator>QA</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
+        )
+        .unwrap();
+        z.start_file("OEBPS/nav.xhtml", opts).unwrap();
+        z.write_all(
+            br#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="c1.xhtml#c1">Chapter 1</a></li></ol></nav><nav epub:type="landmarks"><ol><li><a epub:type="loi" href="c1.xhtml#fig1">List of Illustrations</a></li><li><a epub:type="lot" href="c1.xhtml#tbl1">List of Tables</a></li></ol></nav><nav epub:type="loi"><ol><li><a href="c1.xhtml#fig1">Figure 1: Alpha</a></li><li><a href="c1.xhtml#fig2">Figure 2: Beta</a></li></ol></nav><nav epub:type="lot"><ol><li><a href="c1.xhtml#tbl1">Table 1: Metrics</a></li></ol></nav></body></html>"#,
+        )
+        .unwrap();
+        z.start_file("OEBPS/c1.xhtml", opts).unwrap();
+        z.write_all(
+            br#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1 id="c1">Chapter 1</h1><p id="fig1">Figure one placeholder.</p><p id="fig2">Figure two placeholder.</p><table id="tbl1"><tr><th>K</th><th>V</th></tr><tr><td>A</td><td>1</td></tr></table></body></html>"#,
+        )
+        .unwrap();
+        z.finish().unwrap();
+
+        let out_kfx = tmp_dir.join("out.kfx");
+        let id = Uuid::new_v4().to_string();
+        compile_epub_to_kfx_with_overrides(
+            &epub_path,
+            &out_kfx,
+            "Nav Test",
+            "QA",
+            &id,
+            None,
+            &EpubCompileOverrides::default(),
+            |_, _| {},
+        )
+        .unwrap();
+        let bytes = std::fs::read(&out_kfx).unwrap();
+        let c = crate::engine::kfx::KfxContainer::deserialize(&bytes).unwrap();
+        fn unwrap_ann(v: &IonValue) -> &IonValue {
+            match v {
+                IonValue::Annotated(_, inner) => unwrap_ann(inner),
+                other => other,
+            }
+        }
+        let mut loi_children: Vec<String> = Vec::new();
+        let mut lot_children: Vec<String> = Vec::new();
+        for e in &c.entities {
+            if e.ftype == 389
+                && let EntityPayload::Ion(IonValue::List(ros)) = &e.payload
+            {
+                for ro in ros {
+                    if let Some(ctrs) = ro.field(392).and_then(IonValue::as_list) {
+                        for ctr in ctrs {
+                            let inner = unwrap_ann(ctr);
+                            if inner.field(235).and_then(IonValue::as_symbol) == Some(236)
+                                && let Some(units) = inner.field(247).and_then(IonValue::as_list)
+                            {
+                                for u in units {
+                                    let ui = unwrap_ann(u);
+                                    let ltype = ui.field(238).and_then(IonValue::as_symbol);
+                                    if let Some(kids) = ui.field(247).and_then(IonValue::as_list) {
+                                        for k in kids {
+                                            if let Some(lbl) = unwrap_ann(k)
+                                                .field(241)
+                                                .and_then(|r| r.field(244))
+                                                .and_then(IonValue::as_str)
+                                            {
+                                                if ltype == Some(400) {
+                                                    loi_children.push(lbl.to_owned());
+                                                } else if ltype == Some(401) {
+                                                    lot_children.push(lbl.to_owned());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(loi_children, vec!["Figure 1: Alpha", "Figure 2: Beta"]);
+        assert_eq!(lot_children, vec!["Table 1: Metrics"]);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

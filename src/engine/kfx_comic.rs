@@ -721,6 +721,42 @@ fn render_popup_card_jpeg(popup: &ComicTextPopup) -> Option<(Vec<u8>, u32, u32)>
     Some((jpg, card_w, card_h))
 }
 
+/// Crop a `DetectedPanel` from a fixed-layout page image into a standalone crisp framed JPEG card
+/// (`e_panel_{n}`) for `PopupPanelReadingViewController` (`TEXT_POPUP_EXPERIENCE`).
+///
+/// Kindle's `PopupPanelPageViewController` (`YJPageInflater::inflatePanelsToViews`) renders each
+/// `$439` popup overlay with positive `(0, 0)` inner image offsets and mispositions or clips away
+/// negative `top`/`left` crop offsets on lower panels. Pre-cropping panel cards with `(0, 0)` inner
+/// offsets guarantees every image panel pops up dead-centered and unclipped alongside text popups.
+fn crop_panel_popup_jpeg(page_rgb: &RgbImage, rect: PanelRect) -> Option<(Vec<u8>, u32, u32)> {
+    let (pw, ph) = page_rgb.dimensions();
+    if pw == 0 || ph == 0 || rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let x0 = rect.x.min(pw.saturating_sub(1));
+    let y0 = rect.y.min(ph.saturating_sub(1));
+    let cw = rect.width.min(pw.saturating_sub(x0)).max(1);
+    let ch = rect.height.min(ph.saturating_sub(y0)).max(1);
+    let border = 4u32;
+    let out_w = cw + border * 2;
+    let out_h = ch + border * 2;
+    let mut framed = RgbImage::from_pixel(out_w, out_h, image::Rgb([30, 41, 59]));
+    let src_raw = page_rgb.as_raw();
+    let dst_raw: &mut [u8] = framed.as_mut();
+    let src_stride = (pw as usize) * 3;
+    let dst_stride = (out_w as usize) * 3;
+    let row_bytes = (cw as usize) * 3;
+    let x0_bytes = (x0 as usize) * 3;
+    let bx_bytes = (border as usize) * 3;
+    for dy in 0..(ch as usize) {
+        let s_off = ((y0 as usize) + dy) * src_stride + x0_bytes;
+        let d_off = ((border as usize) + dy) * dst_stride + bx_bytes;
+        dst_raw[d_off..d_off + row_bytes].copy_from_slice(&src_raw[s_off..s_off + row_bytes]);
+    }
+    let jpg = encode_opaque_jpeg_rgb(&framed, 92).ok()?;
+    Some((jpg, out_w, out_h))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct HdvTiledPage {
     pub(crate) tile_w: u32,
@@ -1722,6 +1758,62 @@ where
             )
         };
 
+    // When `has_text_popups` is active (`PopupPanelReadingViewController`), pre-crop each image
+    // panel (`e_panel_{n}`) BEFORE `pages[index].blob` is moved into `$417` raw media so every
+    // `$439` image panel target renders with `(0, 0)` inner offsets (dead-centered & unclipped).
+    let mut panel_card_resources: FxHashMap<(usize, usize), (u32, u32, u32)> = FxHashMap::default();
+    if has_text_popups {
+        let mut panel_res_counter: usize = 0;
+        let mut cached_spool_file: Option<(std::path::PathBuf, std::fs::File)> = None;
+        for (page_idx, d) in derived.iter().enumerate() {
+            if d.panels.is_empty() {
+                continue;
+            }
+            let Ok(raw_bytes) = pages[page_idx]
+                .blob
+                .read_cow_with_cache(&mut cached_spool_file)
+            else {
+                continue;
+            };
+            let Ok(decoded) = image::load_from_memory(&raw_bytes) else {
+                continue;
+            };
+            let rgb = decoded.into_rgb8();
+            for (panel_idx, panel) in d.panels.iter().enumerate() {
+                if let Some((card_jpg, card_w, card_h)) = crop_panel_popup_jpeg(&rgb, panel.rect) {
+                    let p_res_sid = symtab.intern(&format!("e_panel_{panel_res_counter}"));
+                    let p_loc = format!("resource/rsrc_panel_{panel_res_counter}.jpg");
+                    let p_raw_sid = symtab.intern(&p_loc);
+                    panel_res_counter += 1;
+                    entities.push(KfxEntity {
+                        ftype: 164,
+                        fid: Some(p_res_sid),
+                        payload: EntityPayload::Ion(IonValue::Struct(vec![
+                            (161, IonValue::Symbol(285)),
+                            (162, IonValue::String("image/jpg".into())),
+                            (165, IonValue::String(p_loc)),
+                            (422, IonValue::dec_int(card_w as i128)),
+                            (423, IonValue::dec_int(card_h as i128)),
+                            (175, IonValue::Symbol(p_res_sid)),
+                        ])),
+                    });
+                    entities.push(KfxEntity {
+                        ftype: SID_RAW_MEDIA,
+                        fid: Some(p_raw_sid),
+                        payload: EntityPayload::RawBlob(MediaBlob::Memory(card_jpg)),
+                    });
+                    contains.push(IonValue::Symbol(p_res_sid));
+                    contains.push(IonValue::Symbol(p_raw_sid));
+                    dependencies.push(IonValue::Struct(vec![
+                        (155, IonValue::Symbol(p_res_sid)),
+                        (254, IonValue::List(vec![IonValue::Symbol(p_raw_sid)])),
+                    ]));
+                    panel_card_resources.insert((page_idx, panel_idx), (p_res_sid, card_w, card_h));
+                }
+            }
+        }
+    }
+
     // Emit each page's $164 external_resource (+ optional HDV $635 variant w/ 512x512 tiles + optional $214 thumbnail)
     let mut pack_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
     for (index, page) in pages.iter_mut().enumerate() {
@@ -2146,10 +2238,17 @@ where
         }
         let idx = backdrop_style_map.len();
         let sid = symtab.intern(&format!("s_backdrop_{idx}"));
+        // Kindle `libYJR` treats `fill_opacity <= 0.0` as unset and falls back to its default 0.70
+        // dimming mask; use `0.001` (`> 0.0`, rounds to alpha 0) when transparent (`opacity_pct == 0`).
+        let opacity_f = if opacity_pct == 0 {
+            0.001
+        } else {
+            (opacity_pct as f64) / 100.0
+        };
         let style_fields = vec![
             (173, IonValue::Symbol(sid)),
             (70, IonValue::Int(opaque_bg as i128)),
-            (72, IonValue::dec_from_f64((opacity_pct as f64) / 100.0)),
+            (72, IonValue::dec_from_f64(opacity_f)),
         ];
         entities.push(KfxEntity {
             ftype: 157,
@@ -2389,14 +2488,27 @@ where
 
             // Pass 2: build all full-page 3-level `$439 zoom_target` nodes and allocate their
             // EIDs sequentially in exact `$146` traversal order.
-            let bg_style_sid = intern_backdrop_style(
-                derived[page_idx].backdrop_argb,
-                derived[page_idx].backdrop_opacity_pct,
-                symtab,
-                entities,
-                contains,
-                backdrop_style_map,
-            );
+            // In `TEXT_POPUP_EXPERIENCE` (`PopupPanelReadingViewController`), `KPPMainAppV2`'s
+            // `YJPageInflater::inflatePanelsToViews` derives the `PopupPanelView` backdrop frame
+            // strictly from `$439.children[0]` in unscaled 1:1 page pixels (painting an unscaled
+            // dark-gray scrim rectangle in the top-left of the viewport), while `visitContentDFS`
+            // renders all `$439` children with the full page-to-screen scale transform. Placing a
+            // zero-sized (`0x0`) leading placeholder container as `children[0]` collapses that
+            // unscaled scrim to 0×0 pixels so centered framed popup & image panel cards render
+            // cleanly with zero gray overlay artifacts. Pure comic `GUIDED_VIEW_EXPERIENCE` keeps
+            // the full-page opaque backdrop & `$429` dimming style.
+            let bg_style_sid = if has_text_popups {
+                None
+            } else {
+                Some(intern_backdrop_style(
+                    derived[page_idx].backdrop_argb,
+                    derived[page_idx].backdrop_opacity_pct,
+                    symtab,
+                    entities,
+                    contains,
+                    backdrop_style_map,
+                ))
+            };
             let target_style_sid = intern_gv_style(
                 GvStyleKey {
                     top: 0,
@@ -2415,10 +2527,14 @@ where
                 GvStyleKey {
                     top: 0,
                     left: 0,
-                    width: w as i64,
-                    height: h as i64,
+                    width: if has_text_popups { 0 } else { w as i64 },
+                    height: if has_text_popups { 0 } else { h as i64 },
                     clip: false,
-                    fill: Some((0, 100)),
+                    fill: if has_text_popups {
+                        None
+                    } else {
+                        Some((0, 100))
+                    },
                 },
                 symtab,
                 entities,
@@ -2431,20 +2547,22 @@ where
 
             for act in &activations {
                 let target_eid = alloc_eid();
-                let backdrop_eid = alloc_eid();
                 target_eids.push(target_eid);
                 sec_eid_lens.push((target_eid, 1));
+                let backdrop_eid = alloc_eid();
                 sec_eid_lens.push((backdrop_eid, 1));
-
-                let backdrop_child = IonValue::Struct(vec![
+                let mut backdrop_fields = vec![
                     (155, IonValue::Int(backdrop_eid as i128)),
                     (159, IonValue::Symbol(270)),
                     (157, IonValue::Symbol(backdrop_frame_style_sid)),
-                    (
+                ];
+                if let Some(bg_sid) = bg_style_sid {
+                    backdrop_fields.push((
                         429,
-                        IonValue::Annotated(vec![157], Box::new(IonValue::Symbol(bg_style_sid))),
-                    ),
-                ]);
+                        IonValue::Annotated(vec![157], Box::new(IonValue::Symbol(bg_sid))),
+                    ));
+                }
+                let backdrop_child_opt = Some(IonValue::Struct(backdrop_fields));
 
                 match act.kind {
                     PageActivationKind::Panel(panel) => {
@@ -2453,74 +2571,144 @@ where
                         sec_eid_lens.push((clip_eid, 1));
                         sec_eid_lens.push((inner_img_eid, 1));
 
-                        let zoom_x = (w as f64) / (panel.rect.width.max(1) as f64);
-                        let zoom_y = (h as f64) / (panel.rect.height.max(1) as f64);
-                        let zoom = zoom_x.min(zoom_y).clamp(1.0, 2.5);
-                        let zoomed_w =
-                            ((panel.rect.width as f64) * zoom).round().min(w as f64) as i64;
-                        let zoomed_h =
-                            ((panel.rect.height as f64) * zoom).round().min(h as f64) as i64;
-                        let clip_left = (w as i64 - zoomed_w) / 2;
-                        let clip_top = (h as i64 - zoomed_h) / 2;
-                        let scaled_page_w = ((w as f64) * zoom).round() as i64;
-                        let scaled_page_h = ((h as f64) * zoom).round() as i64;
-                        let crop_left = -(((panel.rect.x as f64) * zoom).round() as i64);
-                        let crop_top = -(((panel.rect.y as f64) * zoom).round() as i64);
+                        if let Some(&(card_res_sid, card_w, card_h)) =
+                            panel_card_resources.get(&(page_idx, act.orig_idx))
+                        {
+                            sec_res_deps.push(IonValue::Symbol(card_res_sid));
+                            let max_disp_w = ((w as f64) * 0.90).round().clamp(240.0, w as f64);
+                            let max_disp_h = ((h as f64) * 0.85).round().clamp(180.0, h as f64);
+                            let aspect = (card_w.max(1) as f64) / (card_h.max(1) as f64);
+                            let (disp_w_f, disp_h_f) = if max_disp_w / aspect <= max_disp_h {
+                                (max_disp_w, max_disp_w / aspect)
+                            } else {
+                                (max_disp_h * aspect, max_disp_h)
+                            };
+                            let disp_w = disp_w_f.round().clamp(1.0, w as f64) as i64;
+                            let disp_h = disp_h_f.round().clamp(1.0, h as f64) as i64;
+                            let clip_left = (w as i64 - disp_w) / 2;
+                            let clip_top = (h as i64 - disp_h) / 2;
 
-                        let clip_style_sid = intern_gv_style(
-                            GvStyleKey {
-                                top: clip_top,
-                                left: clip_left,
-                                width: zoomed_w,
-                                height: zoomed_h,
-                                clip: true,
-                                fill: None,
-                            },
-                            symtab,
-                            entities,
-                            contains,
-                            gv_style_map,
-                        );
-                        let zoomed_img_style_sid = intern_gv_style(
-                            GvStyleKey {
-                                top: crop_top,
-                                left: crop_left,
-                                width: scaled_page_w,
-                                height: scaled_page_h,
-                                clip: false,
-                                fill: None,
-                            },
-                            symtab,
-                            entities,
-                            contains,
-                            gv_style_map,
-                        );
+                            let clip_style_sid = intern_gv_style(
+                                GvStyleKey {
+                                    top: clip_top,
+                                    left: clip_left,
+                                    width: disp_w,
+                                    height: disp_h,
+                                    clip: true,
+                                    fill: None,
+                                },
+                                symtab,
+                                entities,
+                                contains,
+                                gv_style_map,
+                            );
+                            let card_img_style_sid = intern_gv_style(
+                                GvStyleKey {
+                                    top: 0,
+                                    left: 0,
+                                    width: disp_w,
+                                    height: disp_h,
+                                    clip: false,
+                                    fill: None,
+                                },
+                                symtab,
+                                entities,
+                                contains,
+                                gv_style_map,
+                            );
+                            let mut children = Vec::with_capacity(2);
+                            if let Some(bg_child) = backdrop_child_opt {
+                                children.push(bg_child);
+                            }
+                            children.push(IonValue::Struct(vec![
+                                (155, IonValue::Int(clip_eid as i128)),
+                                (159, IonValue::Symbol(270)),
+                                (157, IonValue::Symbol(clip_style_sid)),
+                                (
+                                    146,
+                                    IonValue::List(vec![IonValue::Struct(vec![
+                                        (155, IonValue::Int(inner_img_eid as i128)),
+                                        (159, IonValue::Symbol(271)),
+                                        (175, IonValue::Symbol(card_res_sid)),
+                                        (157, IonValue::Symbol(card_img_style_sid)),
+                                    ])]),
+                                ),
+                            ]));
+                            target_nodes.push(IonValue::Struct(vec![
+                                (155, IonValue::Int(target_eid as i128)),
+                                (159, IonValue::Symbol(439)), // zoom_target
+                                (157, IonValue::Symbol(target_style_sid)),
+                                (146, IonValue::List(children)),
+                            ]));
+                        } else {
+                            let zoom_x = (w as f64) / (panel.rect.width.max(1) as f64);
+                            let zoom_y = (h as f64) / (panel.rect.height.max(1) as f64);
+                            let zoom = zoom_x.min(zoom_y).clamp(1.0, 2.5);
+                            let zoomed_w =
+                                ((panel.rect.width as f64) * zoom).round().min(w as f64) as i64;
+                            let zoomed_h =
+                                ((panel.rect.height as f64) * zoom).round().min(h as f64) as i64;
+                            let clip_left = (w as i64 - zoomed_w) / 2;
+                            let clip_top = (h as i64 - zoomed_h) / 2;
+                            let scaled_page_w = ((w as f64) * zoom).round() as i64;
+                            let scaled_page_h = ((h as f64) * zoom).round() as i64;
+                            let crop_left = -(((panel.rect.x as f64) * zoom).round() as i64);
+                            let crop_top = -(((panel.rect.y as f64) * zoom).round() as i64);
 
-                        target_nodes.push(IonValue::Struct(vec![
-                            (155, IonValue::Int(target_eid as i128)),
-                            (159, IonValue::Symbol(439)), // zoom_target
-                            (157, IonValue::Symbol(target_style_sid)),
-                            (
-                                146,
-                                IonValue::List(vec![
-                                    backdrop_child,
-                                    IonValue::Struct(vec![
-                                        (155, IonValue::Int(clip_eid as i128)),
-                                        (159, IonValue::Symbol(270)),
-                                        (157, IonValue::Symbol(clip_style_sid)),
-                                        (
-                                            146,
-                                            IonValue::List(vec![IonValue::Struct(vec![
-                                                (155, IonValue::Int(inner_img_eid as i128)),
-                                                (159, IonValue::Symbol(271)),
-                                                (175, IonValue::Symbol(resource)),
-                                                (157, IonValue::Symbol(zoomed_img_style_sid)),
-                                            ])]),
-                                        ),
-                                    ]),
-                                ]),
-                            ),
-                        ]));
+                            let clip_style_sid = intern_gv_style(
+                                GvStyleKey {
+                                    top: clip_top,
+                                    left: clip_left,
+                                    width: zoomed_w,
+                                    height: zoomed_h,
+                                    clip: true,
+                                    fill: None,
+                                },
+                                symtab,
+                                entities,
+                                contains,
+                                gv_style_map,
+                            );
+                            let zoomed_img_style_sid = intern_gv_style(
+                                GvStyleKey {
+                                    top: crop_top,
+                                    left: crop_left,
+                                    width: scaled_page_w,
+                                    height: scaled_page_h,
+                                    clip: false,
+                                    fill: None,
+                                },
+                                symtab,
+                                entities,
+                                contains,
+                                gv_style_map,
+                            );
+
+                            let mut children = Vec::with_capacity(2);
+                            if let Some(bg_child) = backdrop_child_opt {
+                                children.push(bg_child);
+                            }
+                            children.push(IonValue::Struct(vec![
+                                (155, IonValue::Int(clip_eid as i128)),
+                                (159, IonValue::Symbol(270)),
+                                (157, IonValue::Symbol(clip_style_sid)),
+                                (
+                                    146,
+                                    IonValue::List(vec![IonValue::Struct(vec![
+                                        (155, IonValue::Int(inner_img_eid as i128)),
+                                        (159, IonValue::Symbol(271)),
+                                        (175, IonValue::Symbol(resource)),
+                                        (157, IonValue::Symbol(zoomed_img_style_sid)),
+                                    ])]),
+                                ),
+                            ]));
+                            target_nodes.push(IonValue::Struct(vec![
+                                (155, IonValue::Int(target_eid as i128)),
+                                (159, IonValue::Symbol(439)), // zoom_target
+                                (157, IonValue::Symbol(target_style_sid)),
+                                (146, IonValue::List(children)),
+                            ]));
+                        }
                     }
                     PageActivationKind::Popup {
                         card_res_sid,
@@ -2528,10 +2716,9 @@ where
                         card_h,
                         ..
                     } => {
-                        // Emit rasterized editorial STIX Two popup card using the exact 3-level
-                        // `$439 -> [$270 backdrop ($429), $270 clip ($476: true) -> $271(e_popup_N)]`
-                        // tree required by KRF4 `OrdinalPageStateSet::parseRegion` +
-                        // `PopupPanelPageViewController` (`YJPageInflater::inflatePanelsToViews`).
+                        // Emit rasterized editorial STIX Two popup card inside `$439 -> [$270 clip -> $271(e_popup_N)]`
+                        // (omitting `$429` backdrop child in `TEXT_POPUP_EXPERIENCE` because `PopupPanelPageViewController`
+                        // paints `$429` as an unscaled 1:1 pixel box in the top-left corner).
                         sec_res_deps.push(IonValue::Symbol(card_res_sid));
                         let clip_eid = alloc_eid();
                         let card_img_eid = alloc_eid();
@@ -2580,30 +2767,29 @@ where
                             gv_style_map,
                         );
 
+                        let mut children = Vec::with_capacity(2);
+                        if let Some(bg_child) = backdrop_child_opt {
+                            children.push(bg_child);
+                        }
+                        children.push(IonValue::Struct(vec![
+                            (155, IonValue::Int(clip_eid as i128)),
+                            (159, IonValue::Symbol(270)),
+                            (157, IonValue::Symbol(clip_style_sid)),
+                            (
+                                146,
+                                IonValue::List(vec![IonValue::Struct(vec![
+                                    (155, IonValue::Int(card_img_eid as i128)),
+                                    (159, IonValue::Symbol(271)),
+                                    (175, IonValue::Symbol(card_res_sid)),
+                                    (157, IonValue::Symbol(card_img_style_sid)),
+                                ])]),
+                            ),
+                        ]));
                         target_nodes.push(IonValue::Struct(vec![
                             (155, IonValue::Int(target_eid as i128)),
                             (159, IonValue::Symbol(439)), // zoom_target
                             (157, IonValue::Symbol(target_style_sid)),
-                            (
-                                146,
-                                IonValue::List(vec![
-                                    backdrop_child,
-                                    IonValue::Struct(vec![
-                                        (155, IonValue::Int(clip_eid as i128)),
-                                        (159, IonValue::Symbol(270)),
-                                        (157, IonValue::Symbol(clip_style_sid)),
-                                        (
-                                            146,
-                                            IonValue::List(vec![IonValue::Struct(vec![
-                                                (155, IonValue::Int(card_img_eid as i128)),
-                                                (159, IonValue::Symbol(271)),
-                                                (175, IonValue::Symbol(card_res_sid)),
-                                                (157, IonValue::Symbol(card_img_style_sid)),
-                                            ])]),
-                                        ),
-                                    ]),
-                                ]),
-                            ),
+                            (146, IonValue::List(children)),
                         ]));
                     }
                 }
@@ -3049,12 +3235,29 @@ where
     // $490 book_metadata
     let kv =
         |k: &str, v: IonValue| IonValue::Struct(vec![(492, IonValue::String(k.into())), (307, v)]);
-    let mut cap_entries = vec![kv("yj_fixed_layout", IonValue::Int(1))];
+    // On Kindle firmware 5.20.x (`KPPMainAppV2` `KUXRenderingInterface` + `ReadingViewControllerFactory`),
+    // emitting `yj_fixed_layout = 1` alongside `yj_has_text_popups = 1` forces `EnabledReadingFeatures[2] = 1`
+    // and routes the book to `GenericFixedFormatViewController` (generic pan-zoom only, disabling BOTH
+    // text popups and image panel zoom). Likewise, `WebtoonsReadingViewController` (selected when
+    // `libYJR` `getIntCapability("yj_forced_continuous_scroll")` returns `1`) is preempted by
+    // `GenericFixedFormatViewController` and `GuidedViewController` if `yj_fixed_layout` or
+    // `yj_publisher_panels` are set.
+    let mut cap_entries = Vec::new();
     if has_text_popups {
         cap_entries.push(kv("yj_has_text_popups", IonValue::Int(1)));
+        cap_entries.push(kv("has_text_popups", IonValue::Int(1)));
         cap_entries.push(kv("continuous_popup_progression", IonValue::Int(1)));
-    } else if has_guided_view_panels {
-        cap_entries.push(kv("yj_publisher_panels", IonValue::Int(1)));
+    } else if options.webtoon_scroll {
+        cap_entries.push(kv(
+            "yj_default_navigation_mode",
+            IonValue::String("swipe_and_scroll".into()),
+        ));
+        cap_entries.push(kv("yj_forced_continuous_scroll", IonValue::Int(1)));
+    } else {
+        cap_entries.push(kv("yj_fixed_layout", IonValue::Int(1)));
+        if has_guided_view_panels {
+            cap_entries.push(kv("yj_publisher_panels", IonValue::Int(1)));
+        }
     }
     if has_facing_spread {
         cap_entries.push(kv("yj_facing_page", IonValue::Int(1)));
@@ -3062,15 +3265,12 @@ where
     if has_dps {
         cap_entries.push(kv("yj_double_page_spread", IonValue::Int(1)));
     }
-    if options.webtoon_scroll {
+    if options.webtoon_scroll && has_text_popups {
         cap_entries.push(kv(
             "yj_default_navigation_mode",
             IonValue::String("swipe_and_scroll".into()),
         ));
-        cap_entries.push(kv(
-            "yj_forced_continuous_scroll",
-            IonValue::String("vertical".into()),
-        ));
+        cap_entries.push(kv("yj_forced_continuous_scroll", IonValue::Int(1)));
     }
 
     let language = options
@@ -3633,6 +3833,7 @@ mod tests {
             chapter: chapter.map(str::to_owned),
             source_page_index: 0,
             was_split: false,
+            was_webtoon_sliced: false,
             has_rst_marker: false,
         }
     }
@@ -3891,7 +4092,7 @@ mod tests {
         assert!(
             cap_meta
                 .iter()
-                .any(|(k, v)| k == "yj_forced_continuous_scroll" && v.as_str() == Some("vertical"))
+                .any(|(k, v)| k == "yj_forced_continuous_scroll" && v.as_i64() == Some(1))
         );
         assert!(
             cap_meta
@@ -4141,12 +4342,22 @@ mod tests {
                     2,
                     "$439 must contain 2 children: [$270 backdrop ($429), $270 clip ($476) -> $271]"
                 );
-                // Child 0: backdrop box carrying `$429: $157::bg_style`
+                // Child 0: zero-sized `$270` placeholder in TEXT_POPUP_EXPERIENCE (omitting `$429`)
+                // so KPPMainAppV2's `PopupPanelView` does not paint an unscaled gray scrim box.
                 assert_eq!(
                     children[0].field(159).and_then(IonValue::as_symbol),
                     Some(270)
                 );
-                assert!(children[0].field(429).is_some());
+                assert!(children[0].field(429).is_none());
+                let (_, ph_st) = lookup_gv_style(&children[0], "$439 zero-sized placeholder");
+                assert_eq!(
+                    ph_st.field(56).and_then(|v| v.field(307)),
+                    Some(&IonValue::dec_int(0))
+                );
+                assert_eq!(
+                    ph_st.field(57).and_then(|v| v.field(307)),
+                    Some(&IonValue::dec_int(0))
+                );
                 // Child 1: clipped `$270` holding `$271` image (`e1` panel crop or `e_popup_0` card)
                 let clip_box = &children[1];
                 assert_eq!(clip_box.field(159).and_then(IonValue::as_symbol), Some(270));
@@ -4299,8 +4510,22 @@ mod tests {
         assert_eq!(e1_hd.field(638).and_then(IonValue::as_i64), Some(512));
         assert_eq!(e1_hd.field(797).and_then(IonValue::as_i64), Some(4));
 
-        // 3-level `$439` targets in TEXT_POPUP_EXPERIENCE emit `$429` `s_backdrop_0` styles
-        assert!(c.symtab.lookup("s_backdrop_0").is_some());
+        // In `TEXT_POPUP_EXPERIENCE` (`has_text_popups`), `$490` MUST omit `yj_fixed_layout`
+        // (so Kindle 5.20.3 instantiates `PopupPanelReadingViewController` instead of
+        // `GenericFixedFormatViewController`), omit `$429` `s_backdrop_0`, and emit pre-cropped
+        // `e_panel_0` resources for image panel targets alongside `e_popup_0`.
+        assert!(
+            !cap_meta.iter().any(|(k, _)| k == "yj_fixed_layout"),
+            "TEXT_POPUP_EXPERIENCE must omit yj_fixed_layout from $490"
+        );
+        assert!(
+            c.symtab.lookup("s_backdrop_0").is_none(),
+            "TEXT_POPUP_EXPERIENCE must omit s_backdrop_0"
+        );
+        assert!(
+            c.symtab.lookup("e_panel_0").is_some(),
+            "TEXT_POPUP_EXPERIENCE must pre-crop image panels into e_panel_0"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -4380,6 +4605,7 @@ mod tests {
                 chapter: None,
                 source_page_index: 1,
                 was_split: false,
+                was_webtoon_sliced: false,
                 has_rst_marker: false,
             },
             make_page(600, 900, false, None), // odd trailing portrait page => stays clean standalone scale_fit
@@ -4683,6 +4909,7 @@ mod tests {
                 chapter: None,
                 source_page_index: 0,
                 was_split: false,
+                was_webtoon_sliced: false,
                 has_rst_marker: false,
             },
             // Intentionally EMPTY blob: proves Stage 2 skipped decoding page 1 completely!
@@ -4698,6 +4925,7 @@ mod tests {
                 chapter: None,
                 source_page_index: 1,
                 was_split: false,
+                was_webtoon_sliced: false,
                 has_rst_marker: false,
             },
         ];
@@ -5214,6 +5442,93 @@ mod tests {
             let _ = assert_page_exclusive_and_valid_eids(&c, 351, 3);
         }
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn webtoon_scroll_emits_int_capability_without_fixed_layout_preemption() {
+        let dir = std::env::temp_dir().join(format!("kindle-wt-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("webtoon.kfx");
+        let jpg =
+            crate::engine::images::encode_opaque_jpeg_rgb(&RgbImage::new(800, 1200), 80).unwrap();
+        let mut pages = vec![
+            PreparedPage {
+                blob: MediaBlob::Memory(jpg.clone()),
+                width: 800,
+                height: 1200,
+                source_bytes: jpg.len() as u64,
+                bytes: jpg.len() as u64,
+                color: true,
+                format: "jpg".into(),
+                psnr: 99.0,
+                chapter: None,
+                source_page_index: 0,
+                was_split: false,
+                was_webtoon_sliced: false,
+                has_rst_marker: false,
+            },
+            PreparedPage {
+                blob: MediaBlob::Memory(jpg.clone()),
+                width: 800,
+                height: 1200,
+                source_bytes: jpg.len() as u64,
+                bytes: jpg.len() as u64,
+                color: true,
+                format: "jpg".into(),
+                psnr: 99.0,
+                chapter: None,
+                source_page_index: 1,
+                was_split: false,
+                was_webtoon_sliced: false,
+                has_rst_marker: false,
+            },
+        ];
+        let opts = ComicKfxOptions {
+            webtoon_scroll: true,
+            panel_mode: ComicPanelMode::GuidedView,
+            ..Default::default()
+        };
+        write_comic_kfx_with_options(
+            &mut pages,
+            &out,
+            "Webtoon Strip",
+            "Author",
+            "ltr",
+            &Uuid::new_v4().to_string(),
+            None,
+            &opts,
+            |_, _| {},
+        )
+        .unwrap();
+        let c = KfxContainer::deserialize(&fs::read(&out).unwrap()).unwrap();
+        let bm = c.root_ion(490).unwrap();
+        let cap_entries: Vec<(String, IonValue)> = bm
+            .field(491)
+            .and_then(IonValue::as_list)
+            .unwrap()
+            .iter()
+            .find(|g| g.field(495).and_then(IonValue::as_str) == Some("kindle_capability_metadata"))
+            .and_then(|g| g.field(258))
+            .and_then(IonValue::as_list)
+            .unwrap()
+            .iter()
+            .filter_map(|kv| Some((kv.field(492)?.as_str()?.to_owned(), kv.field(307)?.clone())))
+            .collect();
+        assert!(
+            cap_entries
+                .iter()
+                .any(|(k, v)| k == "yj_forced_continuous_scroll" && v.as_i64() == Some(1)),
+            "WebtoonsReadingViewController requires integer capability yj_forced_continuous_scroll=1"
+        );
+        assert!(
+            !cap_entries.iter().any(|(k, _)| k == "yj_fixed_layout"),
+            "yj_fixed_layout must be omitted so GenericFixedFormatViewController does not preempt WebtoonsReadingViewController"
+        );
+        assert!(
+            !cap_entries.iter().any(|(k, _)| k == "yj_publisher_panels"),
+            "yj_publisher_panels must be omitted so GuidedViewController does not preempt WebtoonsReadingViewController"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

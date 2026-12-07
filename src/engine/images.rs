@@ -43,7 +43,7 @@ use zune_jpeg::{
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
 };
 
-const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 pub(crate) const MAX_INFLIGHT_DECODE_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_SPOOL_THRESHOLD: u64 = 64 * 1024 * 1024;
 pub const CANCELLED_ERROR_MARKER: &str = "Conversion cancelled.";
@@ -237,6 +237,8 @@ pub struct PreparedPage {
     pub source_page_index: usize,
     /// `true` when this page was produced by splitting a spread or slicing a webtoon strip.
     pub was_split: bool,
+    /// `true` when this page was produced by slicing a tall vertical webtoon strip (`h/w >= 2.0`).
+    pub was_webtoon_sliced: bool,
     /// `true` when the encoded/passthrough JPEG scan contains restart markers (`DRI`/`RST0..7`).
     pub has_rst_marker: bool,
 }
@@ -800,6 +802,7 @@ struct LumaSubpageCtx<'a> {
     chapter: Option<String>,
     source_page_index: usize,
     was_split: bool,
+    was_webtoon_sliced: bool,
     options: &'a ImageOptions,
     cleaned_scan: bool,
     resized: bool,
@@ -827,6 +830,7 @@ fn finish_luma_subpage(
         chapter,
         source_page_index,
         was_split,
+        was_webtoon_sliced,
         options,
         cleaned_scan,
         resized,
@@ -879,6 +883,7 @@ fn finish_luma_subpage(
                 chapter,
                 source_page_index,
                 was_split,
+                was_webtoon_sliced,
                 has_rst_marker: false,
             },
             pre,
@@ -934,6 +939,7 @@ fn finish_luma_subpage(
             chapter,
             source_page_index,
             was_split,
+            was_webtoon_sliced,
             has_rst_marker: false,
         },
         pre,
@@ -965,10 +971,12 @@ fn prepare_decoded_luma_pages(
 
     // 2. Webtoon / vertical strip slicing (native 1-channel)
     let mut sub_pages: Vec<GrayImage> = Vec::with_capacity(spread_pages.len());
+    let mut was_webtoon_sliced = false;
     for page_img in spread_pages {
         if options.slice_webtoons {
             let (slices, sliced) = slice_webtoon_strip_luma(page_img);
             transformed |= sliced;
+            was_webtoon_sliced |= sliced;
             sub_pages.extend(slices);
         } else {
             sub_pages.push(page_img);
@@ -1049,6 +1057,7 @@ fn prepare_decoded_luma_pages(
                 chapter: chapter_slot.take(),
                 source_page_index,
                 was_split,
+                was_webtoon_sliced,
                 options,
                 cleaned_scan,
                 resized,
@@ -1100,6 +1109,7 @@ fn prepare_decoded_rgb_pages(
 
     // 2. Webtoon / vertical strip slicing (skip normal covers; allow ultra-tall strip even at index 0)
     let mut sub_pages: Vec<RgbImage> = Vec::with_capacity(spread_pages.len());
+    let mut was_webtoon_sliced = false;
     for page_img in spread_pages {
         let allow_slice = options.slice_webtoons
             && (index > 0
@@ -1108,6 +1118,7 @@ fn prepare_decoded_rgb_pages(
         if allow_slice {
             let (slices, sliced) = slice_webtoon_strip(page_img);
             transformed |= sliced;
+            was_webtoon_sliced |= sliced;
             sub_pages.extend(slices);
         } else {
             sub_pages.push(page_img);
@@ -1192,6 +1203,7 @@ fn prepare_decoded_rgb_pages(
                     chapter: chapter_slot.take(),
                     source_page_index,
                     was_split,
+                    was_webtoon_sliced,
                     options,
                     cleaned_scan,
                     resized,
@@ -1243,6 +1255,7 @@ fn prepare_decoded_rgb_pages(
                     chapter: chapter_slot.take(),
                     source_page_index,
                     was_split,
+                    was_webtoon_sliced,
                     has_rst_marker: false,
                 });
                 out_pre.push(pre);
@@ -1260,6 +1273,7 @@ fn prepare_decoded_rgb_pages(
                         chapter: chapter_slot.take(),
                         source_page_index,
                         was_split,
+                        was_webtoon_sliced,
                         options,
                         cleaned_scan: false,
                         resized: false,
@@ -1313,6 +1327,7 @@ fn prepare_decoded_rgb_pages(
                     chapter: chapter_slot.take(),
                     source_page_index,
                     was_split,
+                    was_webtoon_sliced,
                     has_rst_marker: false,
                 });
                 out_pre.push(pre);
@@ -1331,6 +1346,7 @@ fn prepare_decoded_rgb_pages(
                     chapter: chapter_slot.take(),
                     source_page_index,
                     was_split,
+                    was_webtoon_sliced,
                     options,
                     cleaned_scan,
                     resized,
@@ -1400,6 +1416,7 @@ fn prepare_decoded_rgb_pages(
                 chapter: chapter_slot.take(),
                 source_page_index,
                 was_split,
+                was_webtoon_sliced,
                 has_rst_marker: false,
             });
             out_pre.push(pre);
@@ -1709,6 +1726,7 @@ fn prepare_single_page_bytes(
                 chapter,
                 source_page_index: index.saturating_add(options.trim_leading_pages),
                 was_split: false,
+                was_webtoon_sliced: false,
                 has_rst_marker: false,
             }],
             vec![pre],

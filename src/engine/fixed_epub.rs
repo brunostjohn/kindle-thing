@@ -393,6 +393,8 @@ where
         .to_owned();
 
     let mut manifest_by_id: FxHashMap<String, String> = FxHashMap::default();
+    let mut nav_zip_path: Option<String> = None;
+    let mut ncx_zip_path: Option<String> = None;
     if let Some(manifest) = opf_doc
         .descendants()
         .find(|n| n.tag_name().name() == "manifest")
@@ -402,7 +404,98 @@ where
             .filter(|n| n.is_element() && n.tag_name().name() == "item")
         {
             if let (Some(id), Some(href)) = (item.attribute("id"), item.attribute("href")) {
-                manifest_by_id.insert(id.to_owned(), resolve_zip_relative(&opf_path, href));
+                let resolved = resolve_zip_relative(&opf_path, href);
+                if nav_zip_path.is_none()
+                    && item
+                        .attribute("properties")
+                        .is_some_and(|p| p.split_whitespace().any(|tok| tok == "nav"))
+                {
+                    nav_zip_path = Some(resolved.clone());
+                }
+                if ncx_zip_path.is_none()
+                    && item.attribute("media-type") == Some("application/x-dtbncx+xml")
+                {
+                    ncx_zip_path = Some(resolved.clone());
+                }
+                manifest_by_id.insert(id.to_owned(), resolved);
+            }
+        }
+    }
+
+    // Parse EPUB3 `nav.xhtml` (or fallback EPUB2 `toc.ncx`) to attach chapter titles to spine pages
+    // so Kindle builds a working `$389` Table of Contents instead of logging "Could not get table of contents".
+    let mut toc_by_doc_path: FxHashMap<String, String> = FxHashMap::default();
+    if let Some(ref nav_path) = nav_zip_path
+        && let Some(nav_bytes) = read_zip_entry(&mut archive, nav_path)
+        && let Ok(nav_dom) = parse_document(RcDom::default(), ParseOpts::default())
+            .from_utf8()
+            .read_from(&mut Cursor::new(nav_bytes.as_slice()))
+    {
+        let mut stack = vec![(nav_dom.document.clone(), false)];
+        while let Some((node, in_toc)) = stack.pop() {
+            let mut next_in_toc = in_toc;
+            if let NodeData::Element { name, attrs, .. } = &node.data {
+                let tag = name.local.as_ref();
+                if tag.eq_ignore_ascii_case("nav") {
+                    let is_toc_nav = attrs.borrow().iter().any(|a| {
+                        let local = a.name.local.as_ref();
+                        (local.eq_ignore_ascii_case("epub:type")
+                            || local.eq_ignore_ascii_case("type")
+                            || local
+                                .rsplit_once(':')
+                                .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case("type")))
+                            && a.value
+                                .split_whitespace()
+                                .any(|tok| tok.eq_ignore_ascii_case("toc"))
+                    });
+                    if is_toc_nav {
+                        next_in_toc = true;
+                    }
+                } else if in_toc
+                    && tag.eq_ignore_ascii_case("a")
+                    && let Some(href) = dom_attr(&node, "href")
+                {
+                    let target = resolve_zip_relative(nav_path, &href);
+                    let label = dom_text_collapsed(&node);
+                    if !label.is_empty() {
+                        toc_by_doc_path.entry(target).or_insert(label);
+                    }
+                }
+            }
+            for ch in node.children.borrow().iter().rev() {
+                stack.push((ch.clone(), next_in_toc));
+            }
+        }
+    }
+    if toc_by_doc_path.is_empty()
+        && let Some(ref ncx_path) = ncx_zip_path
+        && let Some(ncx_bytes) = read_zip_entry(&mut archive, ncx_path)
+        && let Ok(ncx_str) = std::str::from_utf8(&ncx_bytes)
+        && let Ok(ncx_doc) = roxmltree::Document::parse(ncx_str)
+    {
+        for np in ncx_doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "navPoint")
+        {
+            let label = np
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "navLabel")
+                .and_then(|nl| {
+                    nl.descendants()
+                        .find(|t| t.is_element() && t.tag_name().name() == "text")
+                })
+                .and_then(|t| t.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let src = np
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "content")
+                .and_then(|c| c.attribute("src"));
+            if let (Some(lbl), Some(href)) = (label, src) {
+                let target = resolve_zip_relative(ncx_path, href);
+                toc_by_doc_path
+                    .entry(target)
+                    .or_insert_with(|| lbl.to_owned());
             }
         }
     }
@@ -519,9 +612,10 @@ where
                 color: orig_color != ImgColorType::L8,
                 format: "jpg".into(),
                 psnr: 48.0,
-                chapter: None,
+                chapter: toc_by_doc_path.get(doc_path).cloned(),
                 source_page_index: 0,
                 was_split: false,
+                was_webtoon_sliced: false,
                 has_rst_marker: false,
             },
             ComicPageAnnotations {
@@ -764,12 +858,14 @@ mod tests {
             zip.start_file("META-INF/container.xml", opts).unwrap();
             zip.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
             zip.start_file("OEBPS/content.opf", opts).unwrap();
-            zip.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0"><metadata><dc:title>Picture Book</dc:title><dc:language>en</dc:language><meta property="rendition:layout">pre-paginated</meta></metadata><manifest><item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/><item id="p2" href="p2.xhtml" media-type="application/xhtml+xml"/><item id="i1" href="p1.jpg" media-type="image/jpeg"/></manifest><spine page-progression-direction="ltr"><itemref idref="p1"/><itemref idref="p2" properties="page-spread-left"/></spine></package>"#).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0"><metadata><dc:title>Picture Book</dc:title><dc:language>en</dc:language><meta property="rendition:layout">pre-paginated</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/><item id="p2" href="p2.xhtml" media-type="application/xhtml+xml"/><item id="i1" href="p1.jpg" media-type="image/jpeg"/></manifest><spine page-progression-direction="ltr"><itemref idref="p1"/><itemref idref="p2" properties="page-spread-left"/></spine></package>"#).unwrap();
+            zip.start_file("OEBPS/nav.xhtml", opts).unwrap();
+            zip.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="p1.xhtml">Plate 1: Cover</a></li><li><a href="p2.xhtml">Plate 2: Spread</a></li></ol></nav></body></html>"#).unwrap();
             zip.start_file("OEBPS/p1.xhtml", opts).unwrap();
             zip.write_all(br#"<html><body><img src="p1.jpg"/><p>Cover text</p></body></html>"#)
                 .unwrap();
             zip.start_file("OEBPS/p2.xhtml", opts).unwrap();
-            zip.write_all(br#"<html><body><img src="p1.jpg"/><a class="app-amzn-magnify" style="left:10%;top:10%;width:40%;height:30%;" data-app-amzn-magnify='{"targetId":"pop1","ordinal":1}'></a><div id="pop1" style="left:5%;top:5%;width:60%;height:40%;">Magnified popup narration!</div></body></html>"#).unwrap();
+            zip.write_all(br#"<html><body><img src="p1.jpg"/><a class="app-amzn-magnify" style="left:5%;top:5%;width:40%;height:30%;" data-app-amzn-magnify='{"targetId":"pan1","ordinal":1}'></a><div id="pan1" style="left:5%;top:5%;width:40%;height:30%;"></div><a class="app-amzn-magnify" style="left:50%;top:10%;width:40%;height:30%;" data-app-amzn-magnify='{"targetId":"pop1","ordinal":2}'></a><div id="pop1" style="left:50%;top:10%;width:40%;height:30%;">Magnified popup narration!</div></body></html>"#).unwrap();
             zip.start_file("OEBPS/p1.jpg", opts).unwrap();
             zip.write_all(&jpg).unwrap();
             zip.finish().unwrap();
@@ -811,8 +907,12 @@ mod tests {
             "fixed-layout EPUB text popup must emit rasterized e_popup_0 card resource"
         );
         assert!(
-            kfx.symtab.lookup("s_backdrop_0").is_some(),
-            "fixed-layout EPUB 3-level $439 must emit s_backdrop_0 backdrop style"
+            kfx.symtab.lookup("e_panel_0").is_some(),
+            "fixed-layout EPUB image panel target must emit pre-cropped e_panel_0 card resource"
+        );
+        assert!(
+            kfx.symtab.lookup("s_backdrop_0").is_none(),
+            "TEXT_POPUP_EXPERIENCE omits s_backdrop_0 so KPPMainAppV2 does not draw an unscaled gray overlay"
         );
         // Regular PDOC/EBOK fixed-layout EPUBs must emit a single `$351` reading order containing
         // the illustrated plates (never `$701`/`$702` magazine dual reading orders).
@@ -872,6 +972,35 @@ mod tests {
             .and_then(|v| v.as_list())
             .map(<[crate::engine::ion::IonValue]>::len);
         assert_eq!(page_list_len, Some(2));
+        let toc_labels: Vec<&str> = nav_orders[0]
+            .field(392)
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|nc| match nc {
+                crate::engine::ion::IonValue::Annotated(_, b) => b.as_ref(),
+                other => other,
+            })
+            .find(|nc| nc.field(235).and_then(|v| v.as_symbol()) == Some(212))
+            .and_then(|nc| nc.field(247))
+            .and_then(|v| v.as_list())
+            .map(|units| {
+                units
+                    .iter()
+                    .filter_map(|u| {
+                        let ui = match u {
+                            crate::engine::ion::IonValue::Annotated(_, b) => b.as_ref(),
+                            other => other,
+                        };
+                        ui.field(241)
+                            .and_then(|r| r.field(244))
+                            .and_then(|v| v.as_str())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(toc_labels, vec!["Plate 1: Cover", "Plate 2: Spread"]);
         let ebook_meta = kfx
             .root_ion(490)
             .unwrap()
@@ -1005,7 +1134,8 @@ mod tests {
         assert!(!feats.contains(&"yj_publisher_panels".to_owned()));
         assert!(kfx.root_ion(538).unwrap().field(665).is_none());
         assert!(kfx.symtab.lookup("e_popup_0").is_some());
-        assert!(kfx.symtab.lookup("s_backdrop_0").is_some());
+        assert!(kfx.symtab.lookup("e_panel_0").is_some());
+        assert!(kfx.symtab.lookup("s_backdrop_0").is_none());
 
         let _ = std::fs::remove_dir_all(dir);
     }

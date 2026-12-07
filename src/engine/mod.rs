@@ -5448,8 +5448,12 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             "missing $479/$482/$483/$484:$487 rasterized gradient background_image style"
         );
         assert!(
-            !styles.iter().any(|s| ion_has_field(s, 71)),
-            "$71 fill_gradient must not be emitted on $157 styles"
+            styles.iter().any(|s| ion_has_field(s, 71)),
+            "expected native $71 fill_gradient on $157 style for linear/radial CSS gradient"
+        );
+        assert!(
+            kfx.entities.iter().any(|e| e.ftype == 263),
+            "expected top-level $263 gradient entity"
         );
         assert!(
             styles

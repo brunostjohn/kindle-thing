@@ -274,8 +274,9 @@ fn ensure_sort_fields(info: &mut InspectedSource) {
 fn apply_filename_fallback_and_sorts(info: &mut InspectedSource, raw_stem: &str) {
     let raw_trimmed = raw_stem.trim();
     let title_trimmed = info.title.trim();
-    let title_is_raw = title_trimmed.is_empty() || title_trimmed == raw_trimmed;
     let title_has_tags = title_has_rip_tags(title_trimmed);
+    let title_is_raw =
+        title_trimmed.is_empty() || (title_trimmed == raw_trimmed && info.author.trim().is_empty());
 
     let parse_input = if !title_is_raw && title_has_tags {
         title_trimmed
@@ -1276,7 +1277,12 @@ where
             direction: job.direction.clone(),
             spread_mode: job.spread_mode,
             crop_margins: job.crop_margins,
-            slice_webtoons: job.slice_webtoons && !job.webtoon_scroll,
+            // Slice tall vertical webtoon strips (`h/w >= 2.0`) into screen-proportional segments
+            // even when native `webtoon_scroll` is active: Kindle's `WebtoonsReadingViewController`
+            // scales each KFX section to fit the viewport height before stitching sections into a
+            // continuous vertical scroll, so unsliced `800×4400` pages render as a skinny ~24%-wide
+            // column whereas sliced `800×1100` segments fill 100% viewport width seamlessly.
+            slice_webtoons: job.slice_webtoons || job.webtoon_scroll,
             rainbow_eraser: job.rainbow_eraser,
             clean_scans: job.clean_scans,
             comic_sharpen: job.comic_sharpen,
@@ -1532,9 +1538,9 @@ where
                 comic_info.tags
             }
         };
-        let has_tall_webtoon_strips = pages
-            .iter()
-            .any(|p| p.width >= 64 && (p.height as f32) / (p.width as f32) >= 2.0);
+        let has_tall_webtoon_strips = pages.iter().any(|p| {
+            p.was_webtoon_sliced || (p.width >= 64 && (p.height as f32) / (p.width as f32) >= 2.0)
+        });
         let effective_webtoon_scroll = job.webtoon_scroll && has_tall_webtoon_strips;
         let facing = job.facing_pages && !effective_webtoon_scroll;
         let comic_opts = ComicKfxOptions {
@@ -3473,4 +3479,39 @@ fn inspect_kfx(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata> 
         direction: "ltr".into(),
         cover,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_embedded_title_with_emdash_when_author_is_known() {
+        let raw_stem = r#"Dune & The Art of "Testing" — Special Chars"#;
+        let mut info = InspectedSource {
+            kind: "book".into(),
+            title: raw_stem.into(),
+            author: "Sanitization QA".into(),
+            series: String::new(),
+            series_index: String::new(),
+            isbn: String::new(),
+            asin: String::new(),
+            description: String::new(),
+            publisher: String::new(),
+            pub_date: String::new(),
+            language: "en".into(),
+            tags: Vec::new(),
+            sort_title: String::new(),
+            author_sort: String::new(),
+            direction: "ltr".into(),
+            pages: 0,
+            source_bytes: 0,
+            cover: String::new(),
+            custom_cover: None,
+            pdf_detected_comic: false,
+        };
+        apply_filename_fallback_and_sorts(&mut info, raw_stem);
+        assert_eq!(info.title, raw_stem);
+        assert_eq!(info.author, "Sanitization QA");
+    }
 }

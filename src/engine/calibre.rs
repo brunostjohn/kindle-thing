@@ -22,7 +22,7 @@ const MAX_ROOT_PROBE_DIRS: usize = 32;
 const MAX_VISITED_DIRS: usize = 100_000;
 
 const COVER_FILENAMES: &[&str] = &["cover.jpg", "cover.jpeg", "cover.png", "cover.webp"];
-const COVER_IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+const COVER_IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalibreBookEntry {
