@@ -16,42 +16,85 @@ pub mod epub_rich;
 pub mod fake;
 pub mod filters;
 pub mod fixed_epub;
+pub(crate) mod gpu;
 pub mod images;
 pub mod ion;
 pub mod kfx;
 pub mod kfx_comic;
 pub mod kfx_extras;
 pub mod kvg;
+pub(crate) mod kvg_math_font;
 pub mod merger;
 pub mod metadata;
 pub mod mobi_kfx;
 pub mod panels;
+pub mod pdf_comic;
 pub mod pdf_kfx;
 pub mod preview;
+pub mod sdr_backup;
 pub mod sidecars;
+pub mod splitter;
+pub(crate) mod syntax;
 pub mod typography;
+pub mod vocab;
 pub mod web_article;
 
 use anyhow::{Context, Result, bail};
 use async_channel::{Receiver, Sender, unbounded};
-use books::{ConvertJob, InspectedSource, convert, export_book_bundle, inspect_source};
+use books::{
+    ConvertJob, InspectedSource, apply_custom_cover_bytes, convert_cancellable, export_book_bundle,
+    inspect_source,
+};
 use device::{
-    KindleDevice, RemoteBookEntry, is_kindle_usb_device, kindle_device_name,
+    CopyOptions, KindleDevice, RemoteBookEntry, is_kindle_usb_device, kindle_device_name,
     scan_connected_kindles, scan_mounted_kindle_volumes, volume_storage_info,
 };
 use futures::{StreamExt as _, future::Either};
-use nusb::hotplug::HotplugEvent;
+use nusb::{MaybeFuture as _, hotplug::HotplugEvent};
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 use uuid::Uuid;
 
 const MAX_LOG_BYTES: u64 = 512 * 1024;
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+const LARGE_INSPECT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+const USB_COPY_QUEUE_CAPACITY: usize = 2;
 
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+type CancelMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+type PreviewGenMap = Arc<Mutex<HashMap<String, u64>>>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ErrorScope {
+    #[default]
+    General,
+    Book,
+    Device,
+    Calibre,
+    UrlImport,
+    Merge,
+    Split,
+    Sdr,
+    ReaderNotes,
+    Metadata,
+    Cover,
+    Sidecar,
+    Toc,
+}
+
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Request {
     Connect,
@@ -77,7 +120,73 @@ pub enum Request {
     Run {
         job: ConvertJob,
         copy: bool,
+        folder_layout: crate::settings::DeviceFolderLayout,
     },
+    Cancel {
+        id: String,
+    },
+    SearchMetadata {
+        id: String,
+        search_id: u64,
+        query: metadata::MetadataSearchQuery,
+    },
+    FetchCoverCandidates {
+        id: String,
+        search_id: u64,
+        title: String,
+        author: String,
+        isbn: String,
+        is_comic: bool,
+    },
+    ApplyCoverUrl {
+        id: String,
+        url: String,
+        crop_to_kindle: bool,
+    },
+    ApplyCoverBytes {
+        id: String,
+        bytes: Vec<u8>,
+        crop_to_kindle: bool,
+    },
+    SetComicPageAsCover {
+        id: String,
+        source: PathBuf,
+        page_index: usize,
+        crop_to_kindle: bool,
+    },
+    WriteMetadataSidecar {
+        id: String,
+        source: PathBuf,
+        is_comic: bool,
+        meta: metadata::SidecarMetadata,
+    },
+    SplitComicVolume {
+        id: String,
+        source: PathBuf,
+        dest_dir: PathBuf,
+        base_name: String,
+        mode: splitter::SplitMode,
+        trim_leading: usize,
+        trim_trailing: usize,
+    },
+    InspectBookToc {
+        id: String,
+        source: PathBuf,
+    },
+    LoadClippingsAndVocab,
+    ExportVocab {
+        entries: Vec<vocab::VocabEntry>,
+        dest_dir: PathBuf,
+    },
+    ExportClippingsData {
+        books: Vec<clippings::BookClippings>,
+        dest_dir: PathBuf,
+    },
+    BackupDeviceSdrs,
+    RestoreDeviceSdrs {
+        backup_dir: PathBuf,
+    },
+    ListSdrBackups,
     ExportBook {
         id: String,
         output: PathBuf,
@@ -98,12 +207,16 @@ pub enum Request {
     },
     PreviewComicPage {
         book_id: String,
+        request_id: u64,
         source: PathBuf,
         request: preview::ComicPreviewRequest,
     },
     ListDeviceBooks,
     DeleteDeviceBook {
         filename: String,
+    },
+    DeleteDeviceBooks {
+        filenames: Vec<String>,
     },
     InstallDeviceFonts {
         paths: Vec<PathBuf>,
@@ -112,6 +225,7 @@ pub enum Request {
         dest_dir: PathBuf,
     },
     ScanCalibreLibrary {
+        scan_id: u64,
         root: PathBuf,
     },
     Shutdown,
@@ -134,6 +248,7 @@ impl Stage {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Event {
     Hello,
@@ -144,6 +259,7 @@ pub enum Event {
         released: bool,
         free_bytes: Option<u64>,
         total_bytes: Option<u64>,
+        detected_model: Option<crate::settings::KindleModel>,
     },
     Inspected {
         id: String,
@@ -176,6 +292,48 @@ pub enum Event {
         id: String,
         copied: bool,
     },
+    Cancelled {
+        id: String,
+    },
+    MetadataSearchResults {
+        id: String,
+        search_id: u64,
+        candidates: Vec<metadata::MetadataCandidate>,
+    },
+    CoverCandidatesReady {
+        id: String,
+        search_id: u64,
+        candidates: Vec<metadata::CoverCandidate>,
+    },
+    SidecarWritten {
+        id: String,
+        path: PathBuf,
+    },
+    SplitFinished {
+        id: String,
+        output_paths: Vec<PathBuf>,
+        part_page_counts: Vec<usize>,
+    },
+    BookTocReady {
+        id: String,
+        toc: Vec<typography::TocEntry>,
+        excerpt: Option<typography::LiveBookExcerpt>,
+    },
+    ReaderNotesLoaded {
+        clippings: Vec<clippings::BookClippings>,
+        vocab: Vec<vocab::VocabEntry>,
+    },
+    VocabExported {
+        count: usize,
+        dest_dir: PathBuf,
+    },
+    SdrBackupFinished {
+        summary: sdr_backup::SdrBackupSummary,
+        all_backups: Vec<sdr_backup::SdrBackupSummary>,
+    },
+    SdrBackupsListed {
+        backups: Vec<sdr_backup::SdrBackupSummary>,
+    },
     ExportFinished {
         exported_path: PathBuf,
     },
@@ -185,9 +343,15 @@ pub enum Event {
     },
     ComicPreviewReady {
         book_id: String,
+        request_id: u64,
         page_index: usize,
         total_pages: usize,
-        preview_path: PathBuf,
+        preview_jpeg: Vec<u8>,
+    },
+    ComicPreviewError {
+        book_id: String,
+        request_id: u64,
+        message: String,
     },
     DeviceBooksBatch {
         books: Vec<RemoteBookEntry>,
@@ -205,6 +369,7 @@ pub enum Event {
         dest_dir: PathBuf,
     },
     CalibreLibraryBatch {
+        scan_id: u64,
         root: PathBuf,
         books: Vec<calibre::CalibreBookEntry>,
         total_candidates: usize,
@@ -213,6 +378,7 @@ pub enum Event {
     },
     Error {
         id: Option<String>,
+        scope: ErrorScope,
         message: String,
     },
     Closed,
@@ -224,17 +390,25 @@ struct FastLane {
     events: Sender<Event>,
     inspect_tx: Sender<(String, PathBuf)>,
     lookup_tx: Sender<MetadataLookupJob>,
+    preview: Arc<PreviewMailbox>,
 }
 
 pub struct Engine {
     input: mpsc::Sender<Request>,
     #[cfg_attr(feature = "fake-ui", allow(dead_code))]
     fast_lane: Option<FastLane>,
+    #[cfg_attr(feature = "fake-ui", allow(dead_code))]
+    cancel_flags: CancelMap,
 }
 
 impl Engine {
     #[cfg_attr(feature = "fake-ui", allow(dead_code))]
     pub fn start(root: &Path) -> Result<(Self, Receiver<Event>)> {
+        Self::start_with_device(root, KindleDevice::new())
+    }
+
+    #[cfg_attr(feature = "fake-ui", allow(dead_code))]
+    fn start_with_device(root: &Path, device: KindleDevice) -> Result<(Self, Receiver<Event>)> {
         let root = root.to_path_buf();
         fs::create_dir_all(&root)?;
         fs::create_dir_all(root.join("books"))?;
@@ -243,6 +417,8 @@ impl Engine {
         let (evt_tx, evt_rx) = unbounded::<Event>();
         let watcher_tx = req_tx.clone();
         let log_lock = Arc::new(Mutex::new(()));
+        let cancel_flags: CancelMap = Arc::new(Mutex::new(HashMap::new()));
+        let preview = Arc::new(PreviewMailbox::new(evt_tx.clone()));
         let lookup_tx = spawn_metadata_lookup_worker(evt_tx.clone());
         let inspect_tx = spawn_inspect_pool(
             root.clone(),
@@ -251,21 +427,20 @@ impl Engine {
             Arc::clone(&log_lock),
         );
 
-        let worker_root = root.clone();
-        let worker_events = evt_tx.clone();
-        let worker_lookup = lookup_tx.clone();
+        let worker_ctx = WorkerContext {
+            root: root.clone(),
+            device,
+            requests: req_rx,
+            notify_tx: watcher_tx,
+            events: evt_tx.clone(),
+            lookup_tx: lookup_tx.clone(),
+            log_lock,
+            cancel_flags: Arc::clone(&cancel_flags),
+            preview: Arc::clone(&preview),
+        };
         std::thread::Builder::new()
             .name("kindle-thing-engine".into())
-            .spawn(move || {
-                run_worker(
-                    worker_root,
-                    req_rx,
-                    watcher_tx,
-                    worker_events,
-                    worker_lookup,
-                    log_lock,
-                )
-            })
+            .spawn(move || run_worker(worker_ctx))
             .context("Couldn't start the conversion engine thread.")?;
 
         Ok((
@@ -276,7 +451,9 @@ impl Engine {
                     events: evt_tx,
                     inspect_tx,
                     lookup_tx,
+                    preview,
                 }),
+                cancel_flags,
             },
             evt_rx,
         ))
@@ -300,17 +477,31 @@ impl Engine {
             Self {
                 input: req_tx,
                 fast_lane: None,
+                cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             },
             evt_rx,
         ))
     }
 
     pub fn send(&self, request: Request) -> Result<()> {
-        // Route non-device, independent background requests (Inspect, Metadata Lookup,
-        // Comic Preview, Calibre Scan, Cover Fetch, Web Import, Merge) straight to their
-        // concurrent pools so they never stall behind an active conversion or USB transfer.
+        // Route non-device, independent background requests (Inspect, Metadata Lookup/Search,
+        // Cover Gallery/Apply, Sidecar Write, TOC Inspect, Comic Preview, Calibre Scan,
+        // Vocab/Clippings Export, SDR Backup Listing, Cancel) straight to their concurrent pools
+        // so they never stall behind an active conversion or USB transfer.
         if let Some(lane) = self.fast_lane.as_ref() {
             match request {
+                Request::Cancel { id } => {
+                    // Only signal an already-registered in-flight or queued job. Never insert a
+                    // tombstone for a finished/missing job, which would poison a future retry.
+                    let map = self
+                        .cancel_flags
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(flag) = map.get(&id) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(());
+                }
                 Request::Inspect { id, source } => {
                     lane.inspect_tx
                         .send_blocking((id, source))
@@ -349,25 +540,138 @@ impl Engine {
                 }
                 Request::PreviewComicPage {
                     book_id,
+                    request_id,
                     source,
                     request,
                 } => {
-                    spawn_preview_comic_page(&lane.root, &lane.events, book_id, source, request);
+                    lane.preview.submit(PreviewJob {
+                        book_id,
+                        request_id,
+                        source,
+                        request,
+                    });
                     return Ok(());
                 }
-                Request::ScanCalibreLibrary { root } => {
-                    spawn_scan_calibre_library(&lane.events, root);
+                Request::ScanCalibreLibrary { scan_id, root } => {
+                    spawn_scan_calibre_library(&lane.events, scan_id, root);
                     return Ok(());
                 }
                 Request::FetchOpenLibraryCover { id, isbn } => {
                     spawn_fetch_open_library_cover(&lane.root, &lane.events, id, isbn);
                     return Ok(());
                 }
+                Request::SearchMetadata {
+                    id,
+                    search_id,
+                    query,
+                } => {
+                    spawn_search_metadata(&lane.events, id, search_id, query);
+                    return Ok(());
+                }
+                Request::FetchCoverCandidates {
+                    id,
+                    search_id,
+                    title,
+                    author,
+                    isbn,
+                    is_comic,
+                } => {
+                    spawn_fetch_cover_candidates(
+                        &lane.events,
+                        id,
+                        search_id,
+                        title,
+                        author,
+                        isbn,
+                        is_comic,
+                    );
+                    return Ok(());
+                }
+                Request::ApplyCoverUrl {
+                    id,
+                    url,
+                    crop_to_kindle,
+                } => {
+                    spawn_apply_cover_url(&lane.root, &lane.events, id, url, crop_to_kindle);
+                    return Ok(());
+                }
+                Request::ApplyCoverBytes {
+                    id,
+                    bytes,
+                    crop_to_kindle,
+                } => {
+                    spawn_apply_cover_bytes(&lane.root, &lane.events, id, bytes, crop_to_kindle);
+                    return Ok(());
+                }
+                Request::SetComicPageAsCover {
+                    id,
+                    source,
+                    page_index,
+                    crop_to_kindle,
+                } => {
+                    spawn_set_comic_page_as_cover(
+                        &lane.root,
+                        &lane.events,
+                        id,
+                        source,
+                        page_index,
+                        crop_to_kindle,
+                    );
+                    return Ok(());
+                }
+                Request::WriteMetadataSidecar {
+                    id,
+                    source,
+                    is_comic,
+                    meta,
+                } => {
+                    spawn_write_metadata_sidecar(&lane.events, id, source, is_comic, meta);
+                    return Ok(());
+                }
+                Request::InspectBookToc { id, source } => {
+                    spawn_inspect_book_toc(&lane.events, id, source);
+                    return Ok(());
+                }
+                Request::ExportVocab { entries, dest_dir } => {
+                    spawn_export_vocab(&lane.events, entries, dest_dir);
+                    return Ok(());
+                }
+                Request::ExportClippingsData { books, dest_dir } => {
+                    spawn_export_clippings_data(&lane.events, books, dest_dir);
+                    return Ok(());
+                }
+                Request::ListSdrBackups => {
+                    spawn_list_sdr_backups(&lane.root, &lane.events);
+                    return Ok(());
+                }
                 other => {
-                    return self
-                        .input
-                        .send(other)
-                        .map_err(|_| anyhow::anyhow!("The conversion engine is unavailable."));
+                    let cancellable_id = match &other {
+                        Request::Run { job, .. } => Some(job.id.clone()),
+                        Request::SplitComicVolume { id, .. } => Some(id.clone()),
+                        _ => None,
+                    };
+                    let registered_flag = cancellable_id.as_ref().map(|job_id| {
+                        let flag = Arc::new(AtomicBool::new(false));
+                        let mut map = self
+                            .cancel_flags
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        map.insert(job_id.clone(), Arc::clone(&flag));
+                        flag
+                    });
+                    if self.input.send(other).is_err() {
+                        if let (Some(job_id), Some(flag)) = (cancellable_id, registered_flag) {
+                            let mut map = self
+                                .cancel_flags
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if map.get(&job_id).is_some_and(|cur| Arc::ptr_eq(cur, &flag)) {
+                                map.remove(&job_id);
+                            }
+                        }
+                        bail!("The conversion engine is unavailable.");
+                    }
+                    return Ok(());
                 }
             }
         }
@@ -379,7 +683,9 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.fast_lane = None;
+        if let Some(lane) = self.fast_lane.take() {
+            lane.preview.close();
+        }
         let _ = self.input.send(Request::Shutdown);
     }
 }
@@ -480,14 +786,64 @@ fn spawn_usb_watcher(
         });
 }
 
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn detect_passive_kindle_model(
+    volumes: &[(PathBuf, String)],
+    kindles: &[(nusb::DeviceId, String)],
+) -> Option<crate::settings::KindleModel> {
+    let version_txt = volumes.first().and_then(|(vol_path, _)| {
+        fs::read_to_string(vol_path.join("system").join("version.txt")).ok()
+    });
+    if let Some((_, vol_name)) = volumes.first()
+        && let Some(model) = crate::settings::KindleModel::detect_from_device_info(
+            vol_name,
+            version_txt.as_deref(),
+            None,
+        )
+    {
+        return Some(model);
+    }
+    if let Ok(list) = nusb::list_devices().wait() {
+        for dev in list {
+            if is_kindle_usb_device(&dev) {
+                let product = kindle_device_name(&dev);
+                if let Some(model) = crate::settings::KindleModel::detect_from_device_info(
+                    &product,
+                    version_txt.as_deref(),
+                    Some(dev.product_id()),
+                ) {
+                    return Some(model);
+                }
+            }
+        }
+    }
+    kindles.first().and_then(|(_, usb_name)| {
+        crate::settings::KindleModel::detect_from_device_info(
+            usb_name,
+            version_txt.as_deref(),
+            None,
+        )
+    })
+}
+
 fn emit_usb_state(
     device: &KindleDevice,
     kindles: &[(nusb::DeviceId, String)],
     events: &Sender<Event>,
     released: bool,
 ) {
-    let info = device.info();
     let volumes = scan_mounted_kindle_volumes();
+    emit_usb_state_with_volumes(device, kindles, &volumes, events, released);
+}
+
+fn emit_usb_state_with_volumes(
+    device: &KindleDevice,
+    kindles: &[(nusb::DeviceId, String)],
+    volumes: &[(PathBuf, String)],
+    events: &Sender<Event>,
+    released: bool,
+) {
+    let info = device.info();
     let detected = !kindles.is_empty() || !volumes.is_empty() || info.connected;
     let name = if info.connected {
         info.name
@@ -506,6 +862,13 @@ fn emit_usb_state(
     } else {
         (None, None)
     };
+    let detected_model = if info.connected {
+        info.detected_model
+    } else if detected && !released {
+        detect_passive_kindle_model(volumes, kindles)
+    } else {
+        None
+    };
     emit(
         events,
         Event::Device {
@@ -515,6 +878,7 @@ fn emit_usb_state(
             released,
             free_bytes,
             total_bytes,
+            detected_model,
         },
     );
 }
@@ -555,8 +919,57 @@ fn spawn_metadata_lookup_worker(events: Sender<Event>) -> Sender<MetadataLookupJ
     tx
 }
 
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+struct LightweightSemaphore {
+    available: Mutex<usize>,
+    cv: Condvar,
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+struct SemaphorePermit<'a> {
+    sem: &'a LightweightSemaphore,
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+impl LightweightSemaphore {
+    fn new(permits: usize) -> Self {
+        Self {
+            available: Mutex::new(permits),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> SemaphorePermit<'_> {
+        let mut avail = self
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *avail == 0 {
+            avail = self
+                .cv
+                .wait(avail)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *avail -= 1;
+        SemaphorePermit { sem: self }
+    }
+}
+
+impl Drop for SemaphorePermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self
+            .sem
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *avail += 1;
+        self.sem.cv.notify_one();
+    }
+}
+
 /// Bounded parallel worker pool for `Request::Inspect` so bulk imports inspect 2-4 books
-/// concurrently without stalling behind conversions or USB transfers, while bounding RAM.
+/// concurrently without stalling behind conversions or USB transfers, while gating large
+/// files (`>= 32 MiB`) via a lightweight semaphore to bound peak RAM.
 fn spawn_inspect_pool(
     root: PathBuf,
     events: Sender<Event>,
@@ -568,6 +981,8 @@ fn spawn_inspect_pool(
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(2)
         .clamp(2, 4);
+    let max_large = if workers >= 4 { 2 } else { 1 };
+    let large_sem = Arc::new(LightweightSemaphore::new(max_large));
 
     for worker_idx in 0..workers {
         let rx_w = rx.clone();
@@ -575,6 +990,7 @@ fn spawn_inspect_pool(
         let events_w = events.clone();
         let lookup_w = lookup_tx.clone();
         let log_lock_w = Arc::clone(&log_lock);
+        let large_sem_w = Arc::clone(&large_sem);
         let log_path = root.join("engine.log");
         let _ = std::thread::Builder::new()
             .name(format!("kindle-thing-inspect-{worker_idx}"))
@@ -583,7 +999,13 @@ fn spawn_inspect_pool(
                     let res = (|| -> Result<()> {
                         Uuid::parse_str(&id).context("Invalid book identity.")?;
                         let folder = root_w.join("books").join(&id);
-                        let info = inspect_source(&source, &folder)?;
+                        let is_large = fs::metadata(&source)
+                            .map(|m| m.is_file() && m.len() >= LARGE_INSPECT_FILE_BYTES)
+                            .unwrap_or(false);
+                        let info = {
+                            let _large_permit = is_large.then(|| large_sem_w.acquire());
+                            inspect_source(&source, &folder)?
+                        };
                         let should_lookup = !info.title.trim().is_empty()
                             && (info.isbn.is_empty() || info.asin.is_empty());
                         let lookup_job = should_lookup.then(|| MetadataLookupJob {
@@ -628,6 +1050,7 @@ fn spawn_inspect_pool(
                             &events_w,
                             Event::Error {
                                 id: Some(id),
+                                scope: ErrorScope::Book,
                                 message: error.to_string(),
                             },
                         );
@@ -640,94 +1063,208 @@ fn spawn_inspect_pool(
 
 fn spawn_fetch_open_library_cover(root: &Path, events: &Sender<Event>, id: String, isbn: String) {
     let events_bg = events.clone();
-    let folder = root.join("books").join(&id);
+    let root_bg = root.to_path_buf();
     let _ = std::thread::Builder::new()
         .name("kindle-thing-cover".into())
-        .spawn(move || match covers::fetch_open_library_cover_jpeg(&isbn) {
-            Some(bytes) => {
-                let _ = fs::create_dir_all(&folder);
-                let dest = folder.join("fetched-cover.jpg");
-                if fs::write(&dest, bytes).is_ok() {
-                    emit(
-                        &events_bg,
-                        Event::CoverFetched {
-                            id,
-                            cover_path: dest,
-                        },
-                    );
-                }
-            }
-            None => {
-                emit(
-                    &events_bg,
-                    Event::Error {
-                        id: None,
-                        message: format!(
-                            "No cover image was found on Open Library for ISBN {isbn}."
-                        ),
-                    },
-                );
-            }
-        });
-}
-
-fn spawn_preview_comic_page(
-    root: &Path,
-    events: &Sender<Event>,
-    book_id: String,
-    source: PathBuf,
-    request: preview::ComicPreviewRequest,
-) {
-    let events_bg = events.clone();
-    let preview_dir = root.join("books").join(&book_id);
-    let _ = std::thread::Builder::new()
-        .name("kindle-thing-preview".into())
-        .spawn(
-            move || match preview::render_comic_page_preview(&source, &request) {
-                Ok(out) => {
-                    let _ = fs::create_dir_all(&preview_dir);
-                    // Use unique filename so GPUI's image cache reloads immediately on page/toggle change
-                    let preview_path = preview_dir.join(format!(
-                        "preview-{}.jpg",
-                        &Uuid::new_v4().simple().to_string()[..8]
-                    ));
-                    // Clean up prior preview-*.jpg files in this book folder
-                    if let Ok(rd) = fs::read_dir(&preview_dir) {
-                        for e in rd.flatten() {
-                            if e.file_name()
-                                .to_str()
-                                .is_some_and(|n| n.starts_with("preview-") && n.ends_with(".jpg"))
-                            {
-                                let _ = fs::remove_file(e.path());
-                            }
-                        }
-                    }
-                    if fs::write(&preview_path, &out.preview_jpeg).is_ok() {
-                        emit(
-                            &events_bg,
-                            Event::ComicPreviewReady {
-                                book_id,
-                                page_index: out.page_index,
-                                total_pages: out.total_pages,
-                                preview_path,
-                            },
-                        );
-                    }
-                }
+        .spawn(move || {
+            let folder = match safe_book_folder(&root_bg, &id) {
+                Ok(folder) => folder,
                 Err(err) => {
                     emit(
                         &events_bg,
                         Event::Error {
                             id: None,
+                            scope: ErrorScope::Cover,
                             message: err.to_string(),
                         },
                     );
+                    return;
                 }
-            },
-        );
+            };
+            match covers::fetch_open_library_cover_jpeg(&isbn) {
+                Some(bytes) => match apply_custom_cover_bytes(&folder, &bytes, false) {
+                    Ok(cover_path) => emit(&events_bg, Event::CoverFetched { id, cover_path }),
+                    Err(err) => emit(
+                        &events_bg,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Cover,
+                            message: err.to_string(),
+                        },
+                    ),
+                },
+                None => {
+                    emit(
+                        &events_bg,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Cover,
+                            message: format!(
+                                "No cover image was found on Open Library for ISBN {isbn}."
+                            ),
+                        },
+                    );
+                }
+            }
+        });
 }
 
-fn spawn_scan_calibre_library(events: &Sender<Event>, lib_root: PathBuf) {
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+struct PreviewJob {
+    book_id: String,
+    request_id: u64,
+    source: PathBuf,
+    request: preview::ComicPreviewRequest,
+}
+
+/// Single lazily-spawned live preview worker fed by a 1-slot coalescing "latest request wins"
+/// mailbox (`Arc<(Mutex<Option<PreviewJob>>, Condvar)>`), eliminating unbounded per-tick thread
+/// spawning while preserving per-book generation/staleness filtering.
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+struct PreviewMailbox {
+    slot: Arc<(Mutex<Option<PreviewJob>>, Condvar)>,
+    closed: Arc<AtomicBool>,
+    spawned: Mutex<bool>,
+    latest: PreviewGenMap,
+    events: Sender<Event>,
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+impl PreviewMailbox {
+    fn new(events: Sender<Event>) -> Self {
+        Self {
+            slot: Arc::new((Mutex::new(None), Condvar::new())),
+            closed: Arc::new(AtomicBool::new(false)),
+            spawned: Mutex::new(false),
+            latest: Arc::new(Mutex::new(HashMap::new())),
+            events,
+        }
+    }
+
+    fn ensure_worker_spawned(&self) {
+        let mut spawned = self
+            .spawned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *spawned || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let slot = Arc::clone(&self.slot);
+        let closed = Arc::clone(&self.closed);
+        let latest = Arc::clone(&self.latest);
+        let events = self.events.clone();
+        if std::thread::Builder::new()
+            .name("kindle-thing-preview".into())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let (lock, cv) = &*slot;
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        loop {
+                            if let Some(job) = guard.take() {
+                                break job;
+                            }
+                            if closed.load(Ordering::Acquire) {
+                                return;
+                            }
+                            guard = cv
+                                .wait(guard)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    };
+
+                    let is_stale = || {
+                        latest
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&job.book_id)
+                            .is_some_and(|&newest| job.request_id < newest)
+                    };
+                    if is_stale() {
+                        continue;
+                    }
+                    match preview::render_comic_page_preview(&job.source, &job.request) {
+                        Ok(out) => {
+                            if is_stale() {
+                                continue;
+                            }
+                            emit(
+                                &events,
+                                Event::ComicPreviewReady {
+                                    book_id: job.book_id,
+                                    request_id: job.request_id,
+                                    page_index: out.page_index,
+                                    total_pages: out.total_pages,
+                                    preview_jpeg: out.preview_jpeg,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            if is_stale() {
+                                continue;
+                            }
+                            emit(
+                                &events,
+                                Event::ComicPreviewError {
+                                    book_id: job.book_id,
+                                    request_id: job.request_id,
+                                    message: err.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+            })
+            .is_ok()
+        {
+            *spawned = true;
+        }
+    }
+
+    fn submit(&self, job: PreviewJob) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut latest = self
+                .latest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = latest.entry(job.book_id.clone()).or_insert(0);
+            if job.request_id > *entry {
+                *entry = job.request_id;
+            } else if job.request_id < *entry {
+                return;
+            }
+        }
+        self.ensure_worker_spawned();
+        let (lock, cv) = &*self.slot;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        // Latest request overwrites any unstarted stale frame in the 1-slot mailbox.
+        *guard = Some(job);
+        cv.notify_one();
+    }
+
+    fn close(&self) {
+        let (lock, cv) = &*self.slot;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.closed.store(true, Ordering::Release);
+        *guard = None;
+        drop(guard);
+        cv.notify_all();
+    }
+}
+
+fn spawn_scan_calibre_library(events: &Sender<Event>, scan_id: u64, lib_root: PathBuf) {
     let events_bg = events.clone();
     let _ = std::thread::Builder::new()
         .name("kindle-thing-calibre".into())
@@ -743,6 +1280,7 @@ fn spawn_scan_calibre_library(events: &Sender<Event>, lib_root: PathBuf) {
                     emit(
                         &events_bg,
                         Event::CalibreLibraryBatch {
+                            scan_id,
                             root: root_for_batches.clone(),
                             books: batch,
                             total_candidates,
@@ -757,6 +1295,7 @@ fn spawn_scan_calibre_library(events: &Sender<Event>, lib_root: PathBuf) {
                     &events_bg,
                     Event::Error {
                         id: None,
+                        scope: ErrorScope::Calibre,
                         message: err.to_string(),
                     },
                 );
@@ -764,16 +1303,814 @@ fn spawn_scan_calibre_library(events: &Sender<Event>, lib_root: PathBuf) {
         });
 }
 
-fn run_worker(
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn safe_book_folder(root: &Path, id: &str) -> Result<PathBuf> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains('\0')
+    {
+        bail!("Invalid book identity.");
+    }
+    Ok(root.join("books").join(id))
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+struct CancelFlagGuard {
+    map: CancelMap,
+    id: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for CancelFlagGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(&self.id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flag))
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn acquire_cancel_flag(
+    cancel_flags: &CancelMap,
+    id: &str,
+) -> Option<(Arc<AtomicBool>, CancelFlagGuard)> {
+    let mut map = cancel_flags
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map
+        .get(id)
+        .is_some_and(|existing| existing.load(Ordering::Relaxed))
+    {
+        map.remove(id);
+        return None;
+    }
+    let flag = map
+        .entry(id.to_owned())
+        .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+        .clone();
+    Some((
+        Arc::clone(&flag),
+        CancelFlagGuard {
+            map: Arc::clone(cancel_flags),
+            id: id.to_owned(),
+            flag,
+        },
+    ))
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn is_cancelled_error(error: &anyhow::Error, cancel_flag: &AtomicBool) -> bool {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return true;
+    }
+    let msg = error.to_string();
+    msg.contains(images::CANCELLED_ERROR_MARKER) || msg.contains("Transfer cancelled.")
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn emit_connected_device(events: &Sender<Event>, info: device::DeviceInfoState) {
+    emit(
+        events,
+        Event::Device {
+            detected: true,
+            connected: info.connected,
+            name: info.name,
+            released: false,
+            free_bytes: info.free_bytes,
+            total_bytes: info.total_bytes,
+            detected_model: info.detected_model,
+        },
+    );
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn spawn_search_metadata(
+    events: &Sender<Event>,
+    id: String,
+    search_id: u64,
+    query: metadata::MetadataSearchQuery,
+) {
+    let events_bg = events.clone();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-meta-search".into())
+        .spawn(move || {
+            let candidates = metadata::search_metadata_candidates(&query);
+            emit(
+                &events_bg,
+                Event::MetadataSearchResults {
+                    id,
+                    search_id,
+                    candidates,
+                },
+            );
+        });
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn spawn_fetch_cover_candidates(
+    events: &Sender<Event>,
+    id: String,
+    search_id: u64,
+    title: String,
+    author: String,
+    isbn: String,
+    is_comic: bool,
+) {
+    let events_bg = events.clone();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-cover-search".into())
+        .spawn(move || {
+            let candidates = metadata::fetch_cover_candidates(&title, &author, &isbn, is_comic);
+            emit(
+                &events_bg,
+                Event::CoverCandidatesReady {
+                    id,
+                    search_id,
+                    candidates,
+                },
+            );
+        });
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn spawn_apply_cover_url(
+    root: &Path,
+    events: &Sender<Event>,
+    id: String,
+    url: String,
+    crop_to_kindle: bool,
+) {
+    let events_bg = events.clone();
+    let root_bg = root.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-apply-cover-url".into())
+        .spawn(move || {
+            let res = (|| -> Result<PathBuf> {
+                let folder = safe_book_folder(&root_bg, &id)?;
+                let raw_bytes = metadata::download_cover_image(&url)?;
+                apply_custom_cover_bytes(&folder, &raw_bytes, crop_to_kindle)
+            })();
+            match res {
+                Ok(cover_path) => emit(&events_bg, Event::CoverFetched { id, cover_path }),
+                Err(err) => emit(
+                    &events_bg,
+                    Event::Error {
+                        id: None,
+                        scope: ErrorScope::Cover,
+                        message: err.to_string(),
+                    },
+                ),
+            }
+        });
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn spawn_apply_cover_bytes(
+    root: &Path,
+    events: &Sender<Event>,
+    id: String,
+    bytes: Vec<u8>,
+    crop_to_kindle: bool,
+) {
+    let events_bg = events.clone();
+    let root_bg = root.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-apply-cover-bytes".into())
+        .spawn(move || {
+            let res = (|| -> Result<PathBuf> {
+                let folder = safe_book_folder(&root_bg, &id)?;
+                apply_custom_cover_bytes(&folder, &bytes, crop_to_kindle)
+            })();
+            match res {
+                Ok(cover_path) => emit(&events_bg, Event::CoverFetched { id, cover_path }),
+                Err(err) => emit(
+                    &events_bg,
+                    Event::Error {
+                        id: None,
+                        scope: ErrorScope::Cover,
+                        message: err.to_string(),
+                    },
+                ),
+            }
+        });
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn spawn_set_comic_page_as_cover(
+    root: &Path,
+    events: &Sender<Event>,
+    id: String,
+    source: PathBuf,
+    page_index: usize,
+    crop_to_kindle: bool,
+) {
+    let events_bg = events.clone();
+    let root_bg = root.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-page-cover".into())
+        .spawn(move || {
+            let res = (|| -> Result<PathBuf> {
+                let folder = safe_book_folder(&root_bg, &id)?;
+                let raw_bytes = preview::extract_comic_page_as_cover_jpeg(&source, page_index)?;
+                apply_custom_cover_bytes(&folder, &raw_bytes, crop_to_kindle)
+            })();
+            match res {
+                Ok(cover_path) => emit(&events_bg, Event::CoverFetched { id, cover_path }),
+                Err(err) => emit(
+                    &events_bg,
+                    Event::Error {
+                        id: None,
+                        scope: ErrorScope::Cover,
+                        message: err.to_string(),
+                    },
+                ),
+            }
+        });
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn spawn_write_metadata_sidecar(
+    events: &Sender<Event>,
+    id: String,
+    source: PathBuf,
+    is_comic: bool,
+    meta: metadata::SidecarMetadata,
+) {
+    let events_bg = events.clone();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-sidecar".into())
+        .spawn(
+            move || match metadata::write_metadata_sidecar(&source, is_comic, &meta) {
+                Ok(path) => {
+                    emit(&events_bg, Event::SidecarWritten { id, path });
+                }
+                Err(err) => emit(
+                    &events_bg,
+                    Event::Error {
+                        id: None,
+                        scope: ErrorScope::Sidecar,
+                        message: err.to_string(),
+                    },
+                ),
+            },
+        );
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn spawn_inspect_book_toc(events: &Sender<Event>, id: String, source: PathBuf) {
+    let events_bg = events.clone();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-toc".into())
+        .spawn(move || {
+            let target = if source.is_dir() && calibre::is_calibre_book_folder(&source) {
+                calibre::parse_calibre_book_folder(&source)
+                    .map(|entry| entry.primary_file)
+                    .unwrap_or(source)
+            } else {
+                source
+            };
+            let is_epub = target
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("epub"));
+            if !is_epub {
+                emit(
+                    &events_bg,
+                    Event::BookTocReady {
+                        id,
+                        toc: Vec::new(),
+                        excerpt: None,
+                    },
+                );
+                return;
+            }
+            match typography::inspect_epub_toc_and_excerpt(&target) {
+                Ok((toc, excerpt)) => {
+                    emit(&events_bg, Event::BookTocReady { id, toc, excerpt });
+                }
+                Err(err) => emit(
+                    &events_bg,
+                    Event::Error {
+                        id: None,
+                        scope: ErrorScope::Toc,
+                        message: err.to_string(),
+                    },
+                ),
+            }
+        });
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn spawn_export_vocab(events: &Sender<Event>, entries: Vec<vocab::VocabEntry>, dest_dir: PathBuf) {
+    let events_bg = events.clone();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-export-vocab".into())
+        .spawn(
+            move || match vocab::export_vocab_bundle_to_dir(&entries, &dest_dir) {
+                Ok(_) => emit(
+                    &events_bg,
+                    Event::VocabExported {
+                        count: entries.len(),
+                        dest_dir,
+                    },
+                ),
+                Err(err) => emit(
+                    &events_bg,
+                    Event::Error {
+                        id: None,
+                        scope: ErrorScope::ReaderNotes,
+                        message: err.to_string(),
+                    },
+                ),
+            },
+        );
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn spawn_export_clippings_data(
+    events: &Sender<Event>,
+    books: Vec<clippings::BookClippings>,
+    dest_dir: PathBuf,
+) {
+    let events_bg = events.clone();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-export-clippings".into())
+        .spawn(move || {
+            let count: usize = books.iter().map(|b| b.entries.len()).sum();
+            let book_count = books.len();
+            match clippings::export_clippings_to_dir(&books, &dest_dir) {
+                Ok(_) => emit(
+                    &events_bg,
+                    Event::ClippingsExported {
+                        count,
+                        book_count,
+                        dest_dir,
+                    },
+                ),
+                Err(err) => emit(
+                    &events_bg,
+                    Event::Error {
+                        id: None,
+                        scope: ErrorScope::ReaderNotes,
+                        message: err.to_string(),
+                    },
+                ),
+            }
+        });
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn spawn_list_sdr_backups(root: &Path, events: &Sender<Event>) {
+    let events_bg = events.clone();
+    let backups_root = root.join("sdr-backups");
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-list-sdrs".into())
+        .spawn(move || {
+            let backups = sdr_backup::list_sdr_backups(&backups_root);
+            emit(&events_bg, Event::SdrBackupsListed { backups });
+        });
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+struct UsbCopyJob {
+    id: String,
+    folder: PathBuf,
+    output: PathBuf,
+    sha256: String,
+    bytes: u64,
+    cached: bool,
+    title: String,
+    author: String,
+    series: String,
+    folder_layout: crate::settings::DeviceFolderLayout,
+    cancel_flag: Arc<AtomicBool>,
+    _cancel_guard: CancelFlagGuard,
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+enum UsbCommand {
+    UsbChanged,
+    Connect,
+    Disconnect,
+    LoadClippingsAndVocab,
+    BackupDeviceSdrs,
+    RestoreDeviceSdrs { backup_dir: PathBuf },
+    ListDeviceBooks,
+    DeleteDeviceBook { filename: String },
+    DeleteDeviceBooks { filenames: Vec<String> },
+    InstallDeviceFonts { paths: Vec<PathBuf> },
+    ExtractDeviceClippings { dest_dir: PathBuf },
+    Copy(Box<UsbCopyJob>),
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+struct WorkerContext {
     root: PathBuf,
+    device: KindleDevice,
     requests: mpsc::Receiver<Request>,
     notify_tx: mpsc::Sender<Request>,
     events: Sender<Event>,
     lookup_tx: Sender<MetadataLookupJob>,
     log_lock: Arc<Mutex<()>>,
+    cancel_flags: CancelMap,
+    preview: Arc<PreviewMailbox>,
+}
+
+/// Dedicated single-owner USB I/O & copy worker fed by a bounded channel (capacity 2) so
+/// CPU-heavy conversion of Book N+1 overlaps USB copying of Book N while all MTP/UMS
+/// operations (copy, list, delete, fonts, clippings/vocab, SDR backup/restore, connect/eject)
+/// execute strictly serialized with zero concurrent USB collisions.
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn spawn_usb_worker(
+    root: PathBuf,
+    mut device: KindleDevice,
+    events: Sender<Event>,
+    log_lock: Arc<Mutex<()>>,
+) -> (
+    mpsc::SyncSender<UsbCommand>,
+    Option<std::thread::JoinHandle<()>>,
 ) {
+    let (tx, rx) = mpsc::sync_channel::<UsbCommand>(USB_COPY_QUEUE_CAPACITY);
     let log_path = root.join("engine.log");
-    let mut device = KindleDevice::new();
+    let handle = std::thread::Builder::new()
+        .name("kindle-thing-usb-copy".into())
+        .spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                let (op_name, book_id, error_scope): (&'static str, Option<String>, ErrorScope) =
+                    match &cmd {
+                        UsbCommand::UsbChanged => ("usb_changed", None, ErrorScope::Device),
+                        UsbCommand::Connect => ("connect", None, ErrorScope::Device),
+                        UsbCommand::Disconnect => ("disconnect", None, ErrorScope::Device),
+                        UsbCommand::LoadClippingsAndVocab => {
+                            ("load_clippings_and_vocab", None, ErrorScope::ReaderNotes)
+                        }
+                        UsbCommand::BackupDeviceSdrs => ("backup_device_sdrs", None, ErrorScope::Sdr),
+                        UsbCommand::RestoreDeviceSdrs { .. } => {
+                            ("restore_device_sdrs", None, ErrorScope::Sdr)
+                        }
+                        UsbCommand::ListDeviceBooks => {
+                            ("list_device_books", None, ErrorScope::Device)
+                        }
+                        UsbCommand::DeleteDeviceBook { .. } => {
+                            ("delete_device_book", None, ErrorScope::Device)
+                        }
+                        UsbCommand::DeleteDeviceBooks { .. } => {
+                            ("delete_device_books", None, ErrorScope::Device)
+                        }
+                        UsbCommand::InstallDeviceFonts { .. } => {
+                            ("install_device_fonts", None, ErrorScope::Device)
+                        }
+                        UsbCommand::ExtractDeviceClippings { .. } => {
+                            ("extract_device_clippings", None, ErrorScope::Device)
+                        }
+                        UsbCommand::Copy(job) => ("run", Some(job.id.clone()), ErrorScope::Book),
+                    };
+
+                let result: Result<()> = (|| match cmd {
+                    UsbCommand::UsbChanged => {
+                        let kindles = scan_connected_kindles();
+                        let volumes = scan_mounted_kindle_volumes();
+                        if device.info().connected
+                            && ((kindles.is_empty() && volumes.is_empty())
+                                || !device.is_session_alive())
+                        {
+                            let _ = device.disconnect();
+                        }
+                        emit_usb_state_with_volumes(&device, &kindles, &volumes, &events, false);
+                        Ok(())
+                    }
+                    UsbCommand::Connect => {
+                        let info = device.connect()?;
+                        emit_connected_device(&events, info);
+                        Ok(())
+                    }
+                    UsbCommand::Disconnect => {
+                        let _ = device.eject();
+                        let kindles = scan_connected_kindles();
+                        emit_usb_state(&device, &kindles, &events, true);
+                        Ok(())
+                    }
+                    UsbCommand::LoadClippingsAndVocab => {
+                        let info = device.connect()?;
+                        emit_connected_device(&events, info);
+                        let clippings = match device.read_clippings_text()? {
+                            Some(raw) => clippings::parse_clippings(&raw),
+                            None => Vec::new(),
+                        };
+                        let vocab = match device.read_vocab_db_with_wal()? {
+                            Some((bytes, wal_bytes)) => {
+                                match vocab::parse_vocab_db_bytes_with_wal(
+                                    &bytes,
+                                    wal_bytes.as_deref(),
+                                ) {
+                                    Ok(entries) => entries,
+                                    Err(err) => {
+                                        append_log(
+                                            &log_lock,
+                                            &log_path,
+                                            &format!("Warning: couldn't parse vocab.db: {err:#}"),
+                                        );
+                                        Vec::new()
+                                    }
+                                }
+                            }
+                            None => Vec::new(),
+                        };
+                        emit(&events, Event::ReaderNotesLoaded { clippings, vocab });
+                        Ok(())
+                    }
+                    UsbCommand::BackupDeviceSdrs => {
+                        let backups_root = root.join("sdr-backups");
+                        let summary =
+                            sdr_backup::backup_device_sdrs(&mut device, &backups_root, |_, _| {})?;
+                        emit_connected_device(&events, device.info());
+                        let all_backups = sdr_backup::list_sdr_backups(&backups_root);
+                        emit(
+                            &events,
+                            Event::SdrBackupFinished {
+                                summary,
+                                all_backups,
+                            },
+                        );
+                        Ok(())
+                    }
+                    UsbCommand::RestoreDeviceSdrs { backup_dir } => {
+                        device.set_defer_sync(true);
+                        let restore_res =
+                            sdr_backup::restore_device_sdrs(&mut device, &backup_dir, |_, _| {});
+                        let flush_res = device.flush_writes();
+                        device.set_defer_sync(false);
+                        let (book_count, file_count) = restore_res?;
+                        flush_res?;
+                        emit_connected_device(&events, device.info());
+                        emit(
+                            &events,
+                            Event::DeviceActionDone {
+                                message: if file_count == 0 {
+                                    "That backup did not contain any reading-state files to restore."
+                                        .into()
+                                } else {
+                                    format!(
+                                        "Restored reading state for {book_count} book{} ({file_count} file{}) onto your Kindle.",
+                                        if book_count == 1 { "" } else { "s" },
+                                        if file_count == 1 { "" } else { "s" },
+                                    )
+                                },
+                            },
+                        );
+                        Ok(())
+                    }
+                    UsbCommand::ListDeviceBooks => {
+                        let books = device.list_books()?;
+                        let info = device.info();
+                        let (free_bytes, total_bytes) = (info.free_bytes, info.total_bytes);
+                        emit_connected_device(&events, info);
+                        emit_device_books_batched(&events, books, free_bytes, total_bytes);
+                        Ok(())
+                    }
+                    UsbCommand::DeleteDeviceBook { filename } => {
+                        device.delete_book(&filename)?;
+                        let books = device.list_books()?;
+                        let info = device.info();
+                        let (free_bytes, total_bytes) = (info.free_bytes, info.total_bytes);
+                        emit_connected_device(&events, info);
+                        emit_device_books_batched(&events, books, free_bytes, total_bytes);
+                        emit(
+                            &events,
+                            Event::DeviceActionDone {
+                                message: format!("Removed \"{filename}\" from your Kindle."),
+                            },
+                        );
+                        Ok(())
+                    }
+                    UsbCommand::DeleteDeviceBooks { filenames } => {
+                        let removed = device.delete_books(&filenames)?;
+                        let books = device.list_books()?;
+                        let info = device.info();
+                        let (free_bytes, total_bytes) = (info.free_bytes, info.total_bytes);
+                        emit_connected_device(&events, info);
+                        emit_device_books_batched(&events, books, free_bytes, total_bytes);
+                        emit(
+                            &events,
+                            Event::DeviceActionDone {
+                                message: if removed == 1 {
+                                    "Removed 1 book from your Kindle.".into()
+                                } else {
+                                    format!("Removed {removed} books from your Kindle.")
+                                },
+                            },
+                        );
+                        Ok(())
+                    }
+                    UsbCommand::InstallDeviceFonts { paths } => {
+                        let count = device.install_fonts(&paths)?;
+                        emit_connected_device(&events, device.info());
+                        emit(
+                            &events,
+                            Event::DeviceActionDone {
+                                message: if count == 0 {
+                                    "No new TTF/OTF fonts were installed (already on Kindle or unsupported)."
+                                        .into()
+                                } else {
+                                    format!(
+                                        "Installed {count} custom font{} into your Kindle fonts/ folder.",
+                                        if count == 1 { "" } else { "s" }
+                                    )
+                                },
+                            },
+                        );
+                        Ok(())
+                    }
+                    UsbCommand::ExtractDeviceClippings { dest_dir } => {
+                        let Some(raw) = device.read_clippings_text()? else {
+                            bail!(
+                                "No My Clippings.txt file was found in your Kindle's documents/ folder."
+                            );
+                        };
+                        let parsed = clippings::parse_clippings(&raw);
+                        if parsed.is_empty() {
+                            bail!("My Clippings.txt didn't contain any highlights or notes.");
+                        }
+                        clippings::export_clippings_to_dir(&parsed, &dest_dir)?;
+                        let total_entries: usize = parsed.iter().map(|b| b.entries.len()).sum();
+                        emit(
+                            &events,
+                            Event::ClippingsExported {
+                                count: total_entries,
+                                book_count: parsed.len(),
+                                dest_dir,
+                            },
+                        );
+                        Ok(())
+                    }
+                    UsbCommand::Copy(job) => {
+                        let UsbCopyJob {
+                            id,
+                            folder,
+                            output,
+                            sha256,
+                            bytes,
+                            cached,
+                            title,
+                            author,
+                            series,
+                            folder_layout,
+                            cancel_flag,
+                            _cancel_guard,
+                        } = *job;
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            emit(&events, Event::Cancelled { id });
+                            return Ok(());
+                        }
+                        let copy_start = if cached { 0.03 } else { 0.70 };
+                        let mut copy_last = copy_start;
+                        if !device.info().connected {
+                            emit(
+                                &events,
+                                Event::Progress {
+                                    id: id.clone(),
+                                    stage: Stage::Copying,
+                                    message: "Connecting to Kindle over USB…".into(),
+                                    progress: copy_start,
+                                },
+                            );
+                        }
+                        if let Err(err) = device.connect() {
+                            if is_cancelled_error(&err, &cancel_flag) {
+                                emit(&events, Event::Cancelled { id });
+                                return Ok(());
+                            }
+                            return Err(err);
+                        }
+                        emit_connected_device(&events, device.info());
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            emit(&events, Event::Cancelled { id });
+                            return Ok(());
+                        }
+                        let copy_opts = CopyOptions {
+                            folder_layout,
+                            author: &author,
+                            series: &series,
+                            cancel: Some(cancel_flag.as_ref()),
+                        };
+                        let receipt = {
+                            let events_cb = events.clone();
+                            let id_cb = id.clone();
+                            let cancel_cb = Arc::clone(&cancel_flag);
+                            match device.copy_with_options(
+                                &output,
+                                &sha256,
+                                bytes,
+                                &title,
+                                copy_opts,
+                                move |stage, message, fraction| {
+                                    if cancel_cb.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    let scaled = copy_start
+                                        + (1.0 - copy_start) * fraction.clamp(0.0, 1.0);
+                                    let clamped = scaled.max(copy_last).min(1.0);
+                                    copy_last = clamped;
+                                    emit(
+                                        &events_cb,
+                                        Event::Progress {
+                                            id: id_cb.clone(),
+                                            stage: Stage::from_label(stage),
+                                            message: message.to_owned(),
+                                            progress: clamped,
+                                        },
+                                    );
+                                },
+                            ) {
+                                Ok(receipt) => receipt,
+                                Err(err) if is_cancelled_error(&err, &cancel_flag) => {
+                                    let kindles = scan_connected_kindles();
+                                    emit_usb_state(&device, &kindles, &events, false);
+                                    emit(&events, Event::Cancelled { id });
+                                    return Ok(());
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        };
+                        let tmp_receipt = folder.join(format!(
+                            "transfer.{}.tmp",
+                            &Uuid::new_v4().simple().to_string()[..8]
+                        ));
+                        let receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
+                        let write_res = (|| -> std::io::Result<()> {
+                            let mut file = fs::File::create(&tmp_receipt)?;
+                            file.write_all(&receipt_bytes)?;
+                            file.sync_all()?;
+                            Ok(())
+                        })();
+                        if let Err(err) = write_res {
+                            let _ = fs::remove_file(&tmp_receipt);
+                            return Err(err.into());
+                        }
+                        if let Err(err) = crate::platform::replace_file(
+                            &tmp_receipt,
+                            &folder.join("transfer.json"),
+                        ) {
+                            let _ = fs::remove_file(&tmp_receipt);
+                            return Err(err.into());
+                        }
+
+                        emit(&events, Event::Finished { id, copied: true });
+                        Ok(())
+                    }
+                })();
+
+                if let Err(error) = result {
+                    append_log(
+                        &log_lock,
+                        &log_path,
+                        &format!(
+                            "Error during '{op_name}' (id={}): {error:#}",
+                            book_id.as_deref().unwrap_or("")
+                        ),
+                    );
+                    let kindles = scan_connected_kindles();
+                    emit_usb_state(&device, &kindles, &events, false);
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: book_id,
+                            scope: error_scope,
+                            message: error.to_string(),
+                        },
+                    );
+                }
+            }
+            let _ = device.disconnect();
+        })
+        .ok();
+    (tx, handle)
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+fn run_worker(ctx: WorkerContext) {
+    let WorkerContext {
+        root,
+        device,
+        requests,
+        notify_tx,
+        events,
+        lookup_tx,
+        log_lock,
+        cancel_flags,
+        preview,
+    } = ctx;
+    let log_path = root.join("engine.log");
 
     append_log(
         &log_lock,
@@ -788,69 +2125,118 @@ fn run_worker(
     let (_stop_tx, stop_rx) = unbounded::<()>();
     spawn_usb_watcher(initial_kindles, notify_tx, stop_rx);
 
+    let (usb_tx, usb_handle) =
+        spawn_usb_worker(root.clone(), device, events.clone(), Arc::clone(&log_lock));
+    let send_usb = |cmd: UsbCommand| -> Result<()> {
+        usb_tx
+            .send(cmd)
+            .map_err(|_| anyhow::anyhow!("The Kindle USB transfer worker is unavailable."))
+    };
+
     while let Ok(request) = requests.recv() {
         if matches!(request, Request::Shutdown) {
             break;
         }
 
-        let (op_name, book_id): (&'static str, Option<String>) = match &request {
-            Request::Connect => ("connect", None),
-            Request::Disconnect => ("disconnect", None),
-            Request::UsbChanged => ("usb_changed", None),
-            #[cfg(feature = "fake-ui")]
-            Request::FakeSetPlugged(_) => ("fake_set_plugged", None),
-            Request::Inspect { id, .. } => ("inspect", Some(id.clone())),
-            Request::LookupMetadata { id, .. } => ("lookup_metadata", Some(id.clone())),
-            Request::FetchOpenLibraryCover { id, .. } => ("fetch_cover", Some(id.clone())),
-            Request::Run { job, .. } => ("run", Some(job.id.clone())),
-            Request::ExportBook { id, .. } => ("export", Some(id.clone())),
-            Request::ImportWebArticle { .. } => ("import_web_article", None),
-            Request::MergeBooks { .. } => ("merge_books", None),
-            Request::PreviewComicPage { .. } => ("preview_comic_page", None),
-            Request::ListDeviceBooks => ("list_device_books", None),
-            Request::DeleteDeviceBook { .. } => ("delete_device_book", None),
-            Request::InstallDeviceFonts { .. } => ("install_device_fonts", None),
-            Request::ExtractDeviceClippings { .. } => ("extract_device_clippings", None),
-            Request::ScanCalibreLibrary { .. } => ("scan_calibre_library", None),
-            Request::Shutdown => unreachable!(),
-        };
+        let (op_name, book_id, error_scope): (&'static str, Option<String>, ErrorScope) =
+            match &request {
+                Request::Connect => ("connect", None, ErrorScope::Device),
+                Request::Disconnect => ("disconnect", None, ErrorScope::Device),
+                Request::UsbChanged => ("usb_changed", None, ErrorScope::Device),
+                #[cfg(feature = "fake-ui")]
+                Request::FakeSetPlugged(_) => ("fake_set_plugged", None, ErrorScope::Device),
+                Request::Inspect { id, .. } => ("inspect", Some(id.clone()), ErrorScope::Book),
+                Request::LookupMetadata { id, .. } => {
+                    ("lookup_metadata", Some(id.clone()), ErrorScope::Metadata)
+                }
+                Request::FetchOpenLibraryCover { id, .. } => {
+                    ("fetch_cover", Some(id.clone()), ErrorScope::Cover)
+                }
+                Request::Run { job, .. } => ("run", Some(job.id.clone()), ErrorScope::Book),
+                Request::Cancel { id } => ("cancel", Some(id.clone()), ErrorScope::Book),
+                Request::SearchMetadata { id, .. } => {
+                    ("search_metadata", Some(id.clone()), ErrorScope::Metadata)
+                }
+                Request::FetchCoverCandidates { id, .. } => (
+                    "fetch_cover_candidates",
+                    Some(id.clone()),
+                    ErrorScope::Cover,
+                ),
+                Request::ApplyCoverUrl { id, .. } => {
+                    ("apply_cover_url", Some(id.clone()), ErrorScope::Cover)
+                }
+                Request::ApplyCoverBytes { id, .. } => {
+                    ("apply_cover_bytes", Some(id.clone()), ErrorScope::Cover)
+                }
+                Request::SetComicPageAsCover { id, .. } => (
+                    "set_comic_page_as_cover",
+                    Some(id.clone()),
+                    ErrorScope::Cover,
+                ),
+                Request::WriteMetadataSidecar { id, .. } => (
+                    "write_metadata_sidecar",
+                    Some(id.clone()),
+                    ErrorScope::Sidecar,
+                ),
+                Request::SplitComicVolume { id, .. } => {
+                    ("split_comic_volume", Some(id.clone()), ErrorScope::Split)
+                }
+                Request::InspectBookToc { id, .. } => {
+                    ("inspect_book_toc", Some(id.clone()), ErrorScope::Toc)
+                }
+                Request::LoadClippingsAndVocab => {
+                    ("load_clippings_and_vocab", None, ErrorScope::ReaderNotes)
+                }
+                Request::ExportVocab { .. } => ("export_vocab", None, ErrorScope::ReaderNotes),
+                Request::ExportClippingsData { .. } => {
+                    ("export_clippings_data", None, ErrorScope::ReaderNotes)
+                }
+                Request::BackupDeviceSdrs => ("backup_device_sdrs", None, ErrorScope::Sdr),
+                Request::RestoreDeviceSdrs { .. } => ("restore_device_sdrs", None, ErrorScope::Sdr),
+                Request::ListSdrBackups => ("list_sdr_backups", None, ErrorScope::Sdr),
+                Request::ExportBook { id, .. } => ("export", Some(id.clone()), ErrorScope::Book),
+                Request::ImportWebArticle { .. } => {
+                    ("import_web_article", None, ErrorScope::UrlImport)
+                }
+                Request::MergeBooks { .. } => ("merge_books", None, ErrorScope::Merge),
+                Request::PreviewComicPage { .. } => {
+                    ("preview_comic_page", None, ErrorScope::General)
+                }
+                Request::ListDeviceBooks => ("list_device_books", None, ErrorScope::Device),
+                Request::DeleteDeviceBook { .. } => {
+                    ("delete_device_book", None, ErrorScope::Device)
+                }
+                Request::DeleteDeviceBooks { .. } => {
+                    ("delete_device_books", None, ErrorScope::Device)
+                }
+                Request::InstallDeviceFonts { .. } => {
+                    ("install_device_fonts", None, ErrorScope::Device)
+                }
+                Request::ExtractDeviceClippings { .. } => {
+                    ("extract_device_clippings", None, ErrorScope::Device)
+                }
+                Request::ScanCalibreLibrary { .. } => {
+                    ("scan_calibre_library", None, ErrorScope::Calibre)
+                }
+                Request::Shutdown => unreachable!(),
+            };
 
         let result: Result<()> = (|| match request {
             Request::Shutdown => Ok(()),
             #[cfg(feature = "fake-ui")]
             Request::FakeSetPlugged(_) => Ok(()),
-            Request::UsbChanged => {
-                let kindles = scan_connected_kindles();
-                let volumes = scan_mounted_kindle_volumes();
-                if device.info().connected
-                    && ((kindles.is_empty() && volumes.is_empty()) || !device.is_session_alive())
-                {
-                    let _ = device.disconnect();
+            Request::Cancel { id } => {
+                let map = cancel_flags
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(flag) = map.get(&id) {
+                    flag.store(true, Ordering::Relaxed);
                 }
-                emit_usb_state(&device, &kindles, &events, false);
                 Ok(())
             }
-            Request::Connect => {
-                let info = device.connect()?;
-                emit(
-                    &events,
-                    Event::Device {
-                        detected: true,
-                        connected: info.connected,
-                        name: info.name,
-                        released: false,
-                        free_bytes: info.free_bytes,
-                        total_bytes: info.total_bytes,
-                    },
-                );
-                Ok(())
-            }
-            Request::Disconnect => {
-                let _ = device.eject();
-                let kindles = scan_connected_kindles();
-                emit_usb_state(&device, &kindles, &events, true);
-                Ok(())
-            }
+            Request::UsbChanged => send_usb(UsbCommand::UsbChanged),
+            Request::Connect => send_usb(UsbCommand::Connect),
+            Request::Disconnect => send_usb(UsbCommand::Disconnect),
             Request::Inspect { id, source } => {
                 Uuid::parse_str(&id).context("Invalid book identity.")?;
                 let folder = root.join("books").join(&id);
@@ -922,14 +2308,187 @@ fn run_worker(
                 spawn_fetch_open_library_cover(&root, &events, id, isbn);
                 Ok(())
             }
+            Request::SearchMetadata {
+                id,
+                search_id,
+                query,
+            } => {
+                spawn_search_metadata(&events, id, search_id, query);
+                Ok(())
+            }
+            Request::FetchCoverCandidates {
+                id,
+                search_id,
+                title,
+                author,
+                isbn,
+                is_comic,
+            } => {
+                spawn_fetch_cover_candidates(&events, id, search_id, title, author, isbn, is_comic);
+                Ok(())
+            }
+            Request::ApplyCoverUrl {
+                id,
+                url,
+                crop_to_kindle,
+            } => {
+                spawn_apply_cover_url(&root, &events, id, url, crop_to_kindle);
+                Ok(())
+            }
+            Request::ApplyCoverBytes {
+                id,
+                bytes,
+                crop_to_kindle,
+            } => {
+                spawn_apply_cover_bytes(&root, &events, id, bytes, crop_to_kindle);
+                Ok(())
+            }
+            Request::SetComicPageAsCover {
+                id,
+                source,
+                page_index,
+                crop_to_kindle,
+            } => {
+                spawn_set_comic_page_as_cover(
+                    &root,
+                    &events,
+                    id,
+                    source,
+                    page_index,
+                    crop_to_kindle,
+                );
+                Ok(())
+            }
+            Request::WriteMetadataSidecar {
+                id,
+                source,
+                is_comic,
+                meta,
+            } => {
+                spawn_write_metadata_sidecar(&events, id, source, is_comic, meta);
+                Ok(())
+            }
+            Request::InspectBookToc { id, source } => {
+                spawn_inspect_book_toc(&events, id, source);
+                Ok(())
+            }
+            Request::ExportVocab { entries, dest_dir } => {
+                spawn_export_vocab(&events, entries, dest_dir);
+                Ok(())
+            }
+            Request::ExportClippingsData { books, dest_dir } => {
+                spawn_export_clippings_data(&events, books, dest_dir);
+                Ok(())
+            }
+            Request::ListSdrBackups => {
+                spawn_list_sdr_backups(&root, &events);
+                Ok(())
+            }
+            Request::SplitComicVolume {
+                id,
+                source,
+                dest_dir,
+                base_name,
+                mode,
+                trim_leading,
+                trim_trailing,
+            } => {
+                let Some((cancel_flag, cancel_guard)) = acquire_cancel_flag(&cancel_flags, &id)
+                else {
+                    emit(&events, Event::Cancelled { id });
+                    return Ok(());
+                };
+                let events_bg = events.clone();
+                let log_lock_bg = Arc::clone(&log_lock);
+                let log_path_bg = log_path.clone();
+                std::thread::Builder::new()
+                    .name("kindle-thing-split".into())
+                    .spawn(move || {
+                        let _cancel_guard = cancel_guard;
+                        match splitter::split_comic_into_cbz_volumes(
+                            &source,
+                            &dest_dir,
+                            &base_name,
+                            mode,
+                            trim_leading,
+                            trim_trailing,
+                            Some(cancel_flag.as_ref()),
+                            |_, _| {},
+                        ) {
+                            Ok(split) => {
+                                emit(
+                                    &events_bg,
+                                    Event::SplitFinished {
+                                        id,
+                                        output_paths: split.output_paths,
+                                        part_page_counts: split.part_page_counts,
+                                    },
+                                );
+                            }
+                            Err(err) if is_cancelled_error(&err, &cancel_flag) => {
+                                emit(&events_bg, Event::Cancelled { id });
+                            }
+                            Err(err) => {
+                                append_log(
+                                    &log_lock_bg,
+                                    &log_path_bg,
+                                    &format!(
+                                        "Error during 'split_comic_volume' (id={id}): {err:#}"
+                                    ),
+                                );
+                                emit(
+                                    &events_bg,
+                                    Event::Error {
+                                        id: Some(id),
+                                        scope: ErrorScope::Split,
+                                        message: err.to_string(),
+                                    },
+                                );
+                            }
+                        }
+                    })
+                    .context("Couldn't start comic volume splitter thread.")?;
+                Ok(())
+            }
+            Request::LoadClippingsAndVocab => send_usb(UsbCommand::LoadClippingsAndVocab),
+            Request::BackupDeviceSdrs => send_usb(UsbCommand::BackupDeviceSdrs),
+            Request::RestoreDeviceSdrs { backup_dir } => {
+                send_usb(UsbCommand::RestoreDeviceSdrs { backup_dir })
+            }
             Request::ExportBook {
+                id,
                 output,
                 dest_dir,
                 title,
-                ..
             } => {
-                let exported_path = export_book_bundle(&output, &dest_dir, &title)?;
-                emit(&events, Event::ExportFinished { exported_path });
+                let events_bg = events.clone();
+                let log_lock_bg = Arc::clone(&log_lock);
+                let log_path_bg = log_path.clone();
+                std::thread::Builder::new()
+                    .name("kindle-thing-export".into())
+                    .spawn(
+                        move || match export_book_bundle(&output, &dest_dir, &title) {
+                            Ok(exported_path) => {
+                                emit(&events_bg, Event::ExportFinished { exported_path });
+                            }
+                            Err(err) => {
+                                append_log(
+                                    &log_lock_bg,
+                                    &log_path_bg,
+                                    &format!("Error during 'export' (id={id}): {err:#}"),
+                                );
+                                emit(
+                                    &events_bg,
+                                    Event::Error {
+                                        id: Some(id),
+                                        scope: ErrorScope::Book,
+                                        message: err.to_string(),
+                                    },
+                                );
+                            }
+                        },
+                    )
+                    .context("Couldn't start book export thread.")?;
                 Ok(())
             }
             Request::ImportWebArticle { url } => {
@@ -974,6 +2533,7 @@ fn run_worker(
                                     &events_bg,
                                     Event::Error {
                                         id: None,
+                                        scope: ErrorScope::UrlImport,
                                         message: err.to_string(),
                                     },
                                 );
@@ -1066,6 +2626,7 @@ fn run_worker(
                                     &events_bg,
                                     Event::Error {
                                         id: None,
+                                        scope: ErrorScope::Merge,
                                         message: err.to_string(),
                                     },
                                 );
@@ -1076,119 +2637,60 @@ fn run_worker(
             }
             Request::PreviewComicPage {
                 book_id,
+                request_id,
                 source,
                 request,
             } => {
-                spawn_preview_comic_page(&root, &events, book_id, source, request);
+                preview.submit(PreviewJob {
+                    book_id,
+                    request_id,
+                    source,
+                    request,
+                });
                 Ok(())
             }
-            Request::ListDeviceBooks => {
-                let books = device.list_books()?;
-                let info = device.info();
-                emit(
-                    &events,
-                    Event::Device {
-                        detected: true,
-                        connected: info.connected,
-                        name: info.name,
-                        released: false,
-                        free_bytes: info.free_bytes,
-                        total_bytes: info.total_bytes,
-                    },
-                );
-                emit_device_books_batched(&events, books, info.free_bytes, info.total_bytes);
-                Ok(())
-            }
+            Request::ListDeviceBooks => send_usb(UsbCommand::ListDeviceBooks),
             Request::DeleteDeviceBook { filename } => {
-                device.delete_book(&filename)?;
-                let books = device.list_books()?;
-                let info = device.info();
-                emit(
-                    &events,
-                    Event::Device {
-                        detected: true,
-                        connected: info.connected,
-                        name: info.name,
-                        released: false,
-                        free_bytes: info.free_bytes,
-                        total_bytes: info.total_bytes,
-                    },
-                );
-                emit_device_books_batched(&events, books, info.free_bytes, info.total_bytes);
-                emit(
-                    &events,
-                    Event::DeviceActionDone {
-                        message: format!("Removed \"{filename}\" from your Kindle."),
-                    },
-                );
-                Ok(())
+                send_usb(UsbCommand::DeleteDeviceBook { filename })
+            }
+            Request::DeleteDeviceBooks { filenames } => {
+                send_usb(UsbCommand::DeleteDeviceBooks { filenames })
             }
             Request::InstallDeviceFonts { paths } => {
-                let count = device.install_fonts(&paths)?;
-                let info = device.info();
-                emit(
-                    &events,
-                    Event::Device {
-                        detected: true,
-                        connected: info.connected,
-                        name: info.name,
-                        released: false,
-                        free_bytes: info.free_bytes,
-                        total_bytes: info.total_bytes,
-                    },
-                );
-                emit(
-                    &events,
-                    Event::DeviceActionDone {
-                        message: if count == 0 {
-                            "No new TTF/OTF fonts were installed (already on Kindle or unsupported).".into()
-                        } else {
-                            format!(
-                                "Installed {count} custom font{} into your Kindle fonts/ folder.",
-                                if count == 1 { "" } else { "s" }
-                            )
-                        },
-                    },
-                );
-                Ok(())
+                send_usb(UsbCommand::InstallDeviceFonts { paths })
             }
             Request::ExtractDeviceClippings { dest_dir } => {
-                let Some(raw) = device.read_clippings_text()? else {
-                    bail!("No My Clippings.txt file was found in your Kindle's documents/ folder.");
-                };
-                let parsed = clippings::parse_clippings(&raw);
-                if parsed.is_empty() {
-                    bail!("My Clippings.txt didn't contain any highlights or notes.");
-                }
-                fs::create_dir_all(&dest_dir)?;
-                let md = clippings::export_clippings_markdown(&parsed);
-                let json = clippings::export_clippings_json(&parsed)?;
-                fs::write(dest_dir.join("kindle-clippings.md"), md)?;
-                fs::write(dest_dir.join("kindle-clippings.json"), json)?;
-                let total_entries: usize = parsed.iter().map(|b| b.entries.len()).sum();
-                emit(
-                    &events,
-                    Event::ClippingsExported {
-                        count: total_entries,
-                        book_count: parsed.len(),
-                        dest_dir,
-                    },
-                );
+                send_usb(UsbCommand::ExtractDeviceClippings { dest_dir })
+            }
+            Request::ScanCalibreLibrary {
+                scan_id,
+                root: lib_root,
+            } => {
+                spawn_scan_calibre_library(&events, scan_id, lib_root);
                 Ok(())
             }
-            Request::ScanCalibreLibrary { root: lib_root } => {
-                spawn_scan_calibre_library(&events, lib_root);
-                Ok(())
-            }
-            Request::Run { job, copy } => {
+            Request::Run {
+                job,
+                copy,
+                folder_layout,
+            } => {
                 Uuid::parse_str(&job.id).context("Invalid book identity.")?;
                 let id = job.id.clone();
+                let Some((cancel_flag, cancel_guard)) = acquire_cancel_flag(&cancel_flags, &id)
+                else {
+                    emit(&events, Event::Cancelled { id });
+                    return Ok(());
+                };
                 let folder = root.join("books").join(&id);
                 let mut last_progress = 0.0f32;
                 let result = {
-                    let events = events.clone();
-                    let id = id.clone();
+                    let events_cb = events.clone();
+                    let id_cb = id.clone();
+                    let cancel_cb = Arc::clone(&cancel_flag);
                     let mut emit_convert = move |stage: &str, message: &str, fraction: f32| {
+                        if cancel_cb.load(Ordering::Relaxed) {
+                            return;
+                        }
                         let (out_stage, out_msg, scaled) = if copy {
                             if stage == "ready" && message.starts_with("Using already converted") {
                                 (
@@ -1209,16 +2711,28 @@ fn run_worker(
                         let clamped = scaled.max(last_progress).min(1.0);
                         last_progress = clamped;
                         emit(
-                            &events,
+                            &events_cb,
                             Event::Progress {
-                                id: id.clone(),
+                                id: id_cb.clone(),
                                 stage: out_stage,
                                 message: out_msg.to_owned(),
                                 progress: clamped,
                             },
                         );
                     };
-                    convert(&job, &folder, &mut emit_convert)?
+                    match convert_cancellable(
+                        &job,
+                        &folder,
+                        Some(cancel_flag.as_ref()),
+                        &mut emit_convert,
+                    ) {
+                        Ok(res) => res,
+                        Err(err) if is_cancelled_error(&err, &cancel_flag) => {
+                            emit(&events, Event::Cancelled { id });
+                            return Ok(());
+                        }
+                        Err(err) => return Err(err),
+                    }
                 };
                 emit(
                     &events,
@@ -1234,64 +2748,31 @@ fn run_worker(
                     },
                 );
 
-                if copy {
-                    let copy_start = if result.cached { 0.03 } else { 0.70 };
-                    let mut copy_last = copy_start;
-                    if !device.info().connected {
-                        emit(
-                            &events,
-                            Event::Progress {
-                                id: id.clone(),
-                                stage: Stage::Copying,
-                                message: "Connecting to Kindle over USB…".into(),
-                                progress: copy_start,
-                            },
-                        );
-                    }
-                    device.connect()?;
-                    let info = device.info();
-                    emit(
-                        &events,
-                        Event::Device {
-                            detected: true,
-                            connected: info.connected,
-                            name: info.name,
-                            released: false,
-                            free_bytes: info.free_bytes,
-                            total_bytes: info.total_bytes,
-                        },
-                    );
-                    let receipt = {
-                        let events = events.clone();
-                        let id = id.clone();
-                        device.copy(
-                            Path::new(&result.output),
-                            &result.sha256,
-                            result.bytes,
-                            &job.title,
-                            move |stage, message, fraction| {
-                                let scaled =
-                                    copy_start + (1.0 - copy_start) * fraction.clamp(0.0, 1.0);
-                                let clamped = scaled.max(copy_last).min(1.0);
-                                copy_last = clamped;
-                                emit(
-                                    &events,
-                                    Event::Progress {
-                                        id: id.clone(),
-                                        stage: Stage::from_label(stage),
-                                        message: message.to_owned(),
-                                        progress: clamped,
-                                    },
-                                );
-                            },
-                        )?
-                    };
-                    let tmp_receipt = folder.join("transfer.tmp");
-                    fs::write(&tmp_receipt, serde_json::to_vec_pretty(&receipt)?)?;
-                    crate::platform::replace_file(&tmp_receipt, &folder.join("transfer.json"))?;
+                if cancel_flag.load(Ordering::Relaxed) {
+                    emit(&events, Event::Cancelled { id });
+                    return Ok(());
+                }
 
-                    emit(&events, Event::Finished { id, copied: true });
+                if copy {
+                    // Hand off to the dedicated bounded USB copy worker while keeping
+                    // `cancel_guard` alive until the USB transfer finishes or is cancelled,
+                    // so Book N+1 can start converting immediately on all CPU cores.
+                    send_usb(UsbCommand::Copy(Box::new(UsbCopyJob {
+                        id,
+                        folder,
+                        output: PathBuf::from(result.output),
+                        sha256: result.sha256,
+                        bytes: result.bytes,
+                        cached: result.cached,
+                        title: job.title,
+                        author: job.author,
+                        series: job.series,
+                        folder_layout,
+                        cancel_flag,
+                        _cancel_guard: cancel_guard,
+                    })))?;
                 } else {
+                    drop(cancel_guard);
                     emit(&events, Event::Finished { id, copied: false });
                 }
                 Ok(())
@@ -1307,19 +2788,22 @@ fn run_worker(
                     book_id.as_deref().unwrap_or("")
                 ),
             );
-            let kindles = scan_connected_kindles();
-            emit_usb_state(&device, &kindles, &events, false);
             emit(
                 &events,
                 Event::Error {
                     id: book_id,
+                    scope: error_scope,
                     message: error.to_string(),
                 },
             );
         }
     }
 
-    let _ = device.disconnect();
+    preview.close();
+    drop(usb_tx);
+    if let Some(handle) = usb_handle {
+        let _ = handle.join();
+    }
     emit(&events, Event::Closed);
 }
 
@@ -1925,7 +3409,9 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             .filter(|e| e.ftype == 417)
             .filter_map(|e| match &e.payload {
                 EntityPayload::Raw(b) => Some(b.as_slice()),
-                EntityPayload::Ion(_) | EntityPayload::RawBlob(_) => None,
+                EntityPayload::Ion(_)
+                | EntityPayload::EncodedIon(_)
+                | EntityPayload::RawBlob(_) => None,
             })
             .collect();
         assert_eq!(raw_pages.len(), 4);
@@ -1972,7 +3458,9 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             .filter(|e| e.ftype == 417)
             .filter_map(|e| match &e.payload {
                 EntityPayload::Raw(b) => Some(b.as_slice()),
-                EntityPayload::Ion(_) | EntityPayload::RawBlob(_) => None,
+                EntityPayload::Ion(_)
+                | EntityPayload::EncodedIon(_)
+                | EntityPayload::RawBlob(_) => None,
             })
             .collect();
         assert_eq!(pt_raw[1], fs::read(&scan_path).unwrap().as_slice());
@@ -2384,6 +3872,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                     ..Default::default()
                 },
                 copy: false,
+                folder_layout: crate::settings::DeviceFolderLayout::Flat,
             })
             .unwrap();
 
@@ -2845,12 +4334,13 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             out
         };
         let kfx_keep = KfxContainer::deserialize(&fs::read(&keep_res.output).unwrap()).unwrap();
+        let toc_keep = extract_toc(&kfx_keep);
         assert_eq!(
-            extract_toc(&kfx_keep),
-            vec![("Chapter 01".into(), 1003), ("Chapter 02".into(), 1009)]
+            toc_keep,
+            vec![("Chapter 01".into(), 1003), ("Chapter 02".into(), 1010)]
         );
 
-        // Convert with SpreadMode::Split (RTL) -> 5 pages, Chapter 02 shifts to eid 1012!
+        // Convert with SpreadMode::Split (RTL) -> 5 standalone pages, Chapter 02 shifts to eid 1012
         let split_job = ConvertJob {
             spread_mode: SpreadMode::Split,
             ..keep_job.clone()
@@ -3086,13 +4576,15 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             .expect("expected seeded Ready book");
         engine
             .send(Request::Run {
-                job: ready_book.to_convert_job(&crate::settings::Settings::default()),
+                job: ready_book
+                    .to_convert_job_for_model(&crate::settings::Settings::default(), None),
                 copy: true,
+                folder_layout: crate::settings::DeviceFolderLayout::Flat,
             })
             .unwrap();
         let mut saw_unplugged_err = false;
         while let Ok(evt) = rx.recv_blocking() {
-            if let Event::Error { id, message } = evt {
+            if let Event::Error { id, message, .. } = evt {
                 assert_eq!(id.as_deref(), Some(ready_book.id.as_str()));
                 assert!(message.contains("USB"), "unexpected error: {message}");
                 saw_unplugged_err = true;
@@ -3109,8 +4601,10 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         }
         engine
             .send(Request::Run {
-                job: ready_book.to_convert_job(&crate::settings::Settings::default()),
+                job: ready_book
+                    .to_convert_job_for_model(&crate::settings::Settings::default(), None),
                 copy: true,
+                folder_layout: crate::settings::DeviceFolderLayout::Flat,
             })
             .unwrap();
         let mut saw_finished = false;
@@ -3571,8 +5065,10 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         assert_eq!(meta_val("author_pronunciation"), Some("Vance, Elena"));
         assert_eq!(meta_val("cde_content_type"), Some("EBOK"));
         assert!(
-            cats.iter()
-                .any(|c| { c.field(495).and_then(IonValue::as_str) == Some("book_navigation") })
+            !cats
+                .iter()
+                .any(|c| { c.field(495).and_then(IonValue::as_str) == Some("book_navigation") }),
+            "$490 must not emit synthetic book_navigation category"
         );
         // Verify $389 nav containers include page_list ($237) and landmarks ($236 with $400 loi & $401 lot)
         let nav_orders = kfx.root_ion(389).unwrap().as_list().unwrap();
@@ -3613,6 +5109,10 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             .collect();
         assert!(lm_kinds.contains(&400), "missing $400 loi landmark");
         assert!(lm_kinds.contains(&401), "missing $401 lot landmark");
+        assert!(
+            !lm_kinds.contains(&408),
+            "invalid $408 End-of-Book landmark must not be emitted"
+        );
         // Verify $538 accessibility semantic_groups ($855/$856)
         assert!(kfx.root_ion(538).unwrap().field(855).is_some());
 
@@ -3709,9 +5209,10 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             "missing $821 table_metadata"
         );
 
-        // Style assertions: drop cap ($125/$126), first-line small caps ($622/$623), gradient ($71),
+        // Style assertions: drop cap ($125/$126), first-line small caps ($622/$623),
+        // rasterized gradient background ($479/$482/$483/$484:$487, no broken $71),
         // rounded borders ($459-$462), shadow ($496), colspan ($148:2), float ($140:$59),
-        // overline ($554), nowrap ($716:$715), word-break ($569:$570), bidi isolate ($674:$676)
+        // overline ($554), nowrap ($45:true, no invalid $716:$715), word-break ($569:$570), bidi isolate ($674:$676)
         assert!(
             styles
                 .iter()
@@ -3725,8 +5226,17 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             "missing $622/$623 first-line small caps style"
         );
         assert!(
-            styles.iter().any(|s| ion_has_field(s, 71)),
-            "missing $71 fill_gradient style"
+            styles.iter().any(|s| {
+                ion_has_field(s, 479)
+                    && ion_has_field(s, 482)
+                    && ion_has_field(s, 483)
+                    && ion_has_field_sym(s, 484, 487)
+            }),
+            "missing $479/$482/$483/$484:$487 rasterized gradient background_image style"
+        );
+        assert!(
+            !styles.iter().any(|s| ion_has_field(s, 71)),
+            "$71 fill_gradient must not be emitted on $157 styles"
         );
         assert!(
             styles
@@ -3753,8 +5263,14 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             "missing $554 overline style"
         );
         assert!(
-            styles.iter().any(|s| ion_has_field_sym(s, 716, 715)),
-            "missing $716:$715 white-space nowrap style"
+            styles
+                .iter()
+                .any(|s| matches!(s.field(45), Some(IonValue::Bool(true)))),
+            "missing $45:true white-space nowrap (no_break) style"
+        );
+        assert!(
+            !styles.iter().any(|s| ion_has_field(s, 716)),
+            "invalid $716:$715 must not be emitted on $157 styles"
         );
         assert!(
             styles.iter().any(|s| ion_has_field_sym(s, 569, 570)),
@@ -3915,9 +5431,22 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
             .unwrap()
             .as_list()
             .unwrap();
-        assert!(pdf_feats.iter().any(|f| {
-            f.field(492).and_then(IonValue::as_str) == Some("yj_pdf_backed_fixed_layout")
-        }));
+        assert!(
+            pdf_feats
+                .iter()
+                .any(|f| f.field(492).and_then(IonValue::as_str) == Some("yj_pdf_support"))
+        );
+        assert!(
+            pdf_feats
+                .iter()
+                .any(|f| f.field(492).and_then(IonValue::as_str) == Some("yj_textbook"))
+        );
+        assert!(
+            !pdf_feats.iter().any(|f| {
+                f.field(492).and_then(IonValue::as_str) == Some("yj_pdf_backed_fixed_layout")
+            }),
+            "Print Replica (yj_fixed_layout: 2) must not emit yj_pdf_backed_fixed_layout v2.0"
+        );
 
         let _ = fs::remove_dir_all(root);
     }
@@ -3995,9 +5524,9 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
 
     fn assert_kfx_spec_invariants(kfx: &crate::engine::kfx::KfxContainer) {
         use crate::engine::{ion::IonValue, kfx::EntityPayload};
-        use std::collections::{BTreeSet, HashSet};
+        use std::collections::{BTreeSet, HashMap, HashSet};
 
-        // 1. Required root fragments must be present
+        // 1. Required root fragments must be present for every CONT .kfx container
         for req_ftype in [585u32, 490, 258, 538, 389, 264, 265, 419] {
             assert!(
                 kfx.root_ion(req_ftype).is_some(),
@@ -4005,7 +5534,7 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
             );
         }
 
-        // 2. $550 location_map must be omitted for Print Replica PDF and present for all other books
+        // 2. Feature flags and $550 location_map rules
         let feats_list = kfx
             .root_ion(585)
             .unwrap()
@@ -4014,12 +5543,52 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
             .expect("$585 missing $590 features list");
         let is_pdf_replica = feats_list
             .iter()
-            .any(|f| f.field(492).and_then(IonValue::as_str) == Some("yj_pdf_backed_fixed_layout"));
+            .any(|f| f.field(492).and_then(IonValue::as_str) == Some("yj_pdf_support"));
+        assert!(
+            !feats_list.iter().any(|f| {
+                f.field(492).and_then(IonValue::as_str) == Some("yj_pdf_backed_fixed_layout")
+            }),
+            "$585 must never emit unsupported yj_pdf_backed_fixed_layout"
+        );
         assert_eq!(
             kfx.root_ion(550).is_some(),
             !is_pdf_replica,
             "$550 location_map presence mismatch (is_pdf_replica={is_pdf_replica})"
         );
+
+        // 2b. $490 must not emit synthetic book_navigation category or non-standard title keys
+        if let Some(cats) = kfx
+            .root_ion(490)
+            .and_then(|m| m.field(491))
+            .and_then(IonValue::as_list)
+        {
+            for cat in cats {
+                let cat_name = cat.field(495).and_then(IonValue::as_str).unwrap_or("");
+                assert_ne!(
+                    cat_name, "book_navigation",
+                    "$490 must not emit synthetic book_navigation category"
+                );
+                if cat_name == "kindle_title_metadata"
+                    && let Some(entries) = cat.field(258).and_then(IonValue::as_list)
+                {
+                    for entry in entries {
+                        if let Some(key) = entry.field(492).and_then(IonValue::as_str) {
+                            assert!(
+                                !matches!(
+                                    key,
+                                    "title_sort"
+                                        | "author_sort"
+                                        | "series_name"
+                                        | "series_position"
+                                        | "subject"
+                                ),
+                                "non-standard $490 kindle_title_metadata key: {key}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         // 3. $593 format_capabilities must declare kfxgen.textBlock v1 iff any $145 content entity exists
         let has_content_145 = kfx.entities.iter().any(|e| e.ftype == 145);
@@ -4063,7 +5632,7 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
                         let non_empty = match &ent.payload {
                             EntityPayload::Raw(b) => !b.is_empty(),
                             EntityPayload::RawBlob(b) => !b.is_empty(),
-                            EntityPayload::Ion(_) => false,
+                            EntityPayload::Ion(_) | EntityPayload::EncodedIon(_) => false,
                         };
                         assert!(non_empty, "empty $417 raw media entity fid={fid}");
                         raw_media_set.insert(fid);
@@ -4074,7 +5643,7 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
                         let non_empty = match &ent.payload {
                             EntityPayload::Raw(b) => !b.is_empty(),
                             EntityPayload::RawBlob(b) => !b.is_empty(),
-                            EntityPayload::Ion(_) => false,
+                            EntityPayload::Ion(_) | EntityPayload::EncodedIon(_) => false,
                         };
                         assert!(non_empty, "empty $418 raw font entity fid={fid}");
                         raw_fonts_set.insert(fid);
@@ -4108,6 +5677,49 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
                     storylines_set.contains(&story_sid),
                     "$260 section references missing $259 storyline sid={story_sid}"
                 );
+            }
+            // Amazon KFX layout invariants:
+            // - `$156: $438` (`facing_page`) MUST have no `$66`/`$67`/`$140` on PT and EXACTLY 2 `scale_fit` children in `$259`.
+            // - `$656: true` (`yj.enable_connected_dps`) MUST use `$156: $323` and EXACTLY 1 `scale_fit` child in `$259`.
+            for tpl in templates {
+                let layout = tpl.field(156).and_then(IonValue::as_symbol);
+                if layout == Some(438) {
+                    assert!(
+                        tpl.field(66).is_none()
+                            && tpl.field(67).is_none()
+                            && tpl.field(140).is_none(),
+                        "$438 facing_page PT must not carry $66/$67/$140"
+                    );
+                    let story_sid = tpl.field(176).and_then(IonValue::as_symbol).unwrap();
+                    let story = kfx.entity_ion(259, story_sid).unwrap();
+                    let children = story.field(146).and_then(IonValue::as_list).unwrap();
+                    assert_eq!(
+                        children.len(),
+                        2,
+                        "$438 facing_page storyline must have exactly 2 children"
+                    );
+                    for child in children {
+                        assert_eq!(
+                            child.field(156).and_then(IonValue::as_symbol),
+                            Some(326),
+                            "$438 child must use $326 scale_fit"
+                        );
+                    }
+                } else if tpl.field(656) == Some(&IonValue::Bool(true)) {
+                    assert_eq!(
+                        layout,
+                        Some(323),
+                        "Connected Page Spread ($656) PT must use $323 vertical"
+                    );
+                    let story_sid = tpl.field(176).and_then(IonValue::as_symbol).unwrap();
+                    let story = kfx.entity_ion(259, story_sid).unwrap();
+                    let children = story.field(146).and_then(IonValue::as_list).unwrap();
+                    assert_eq!(
+                        children.len(),
+                        1,
+                        "Connected Page Spread storyline must have exactly 1 child"
+                    );
+                }
             }
         }
 
@@ -4143,6 +5755,21 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
                     }
                 }
             }
+            if let Some(variants) = val.field(635).and_then(IonValue::as_list) {
+                assert!(
+                    val.field(165).is_some(),
+                    "$164 with $635 yj.variants must also keep an SD $165 fallback"
+                );
+                for v in variants {
+                    let v_sid = v
+                        .as_symbol()
+                        .expect("$635 yj.variants entry must be a symbol");
+                    assert!(
+                        resources_set.contains(&v_sid),
+                        "$635 variant sid={v_sid} missing $164 resource"
+                    );
+                }
+            }
             if let Some(thumb) = val.field(214) {
                 let inner = match thumb {
                     IonValue::Annotated(_, b) => b.as_ref(),
@@ -4158,13 +5785,25 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
             }
         }
         for ent in kfx.entities.iter().filter(|e| e.ftype == 262) {
+            assert!(
+                ent.fid.is_none(),
+                "$262 font must be a root fragment (fid: None)"
+            );
             let EntityPayload::Ion(val) = &ent.payload else {
                 panic!("$262 font must be Ion");
             };
+            assert!(
+                val.field(160).is_none() && val.field(161).is_none(),
+                "$262 font must omit non-standard $160 and bogus $161 fields"
+            );
             let loc = val
                 .field(165)
                 .and_then(IonValue::as_str)
                 .expect("$262 font missing $165 location");
+            assert!(
+                loc.starts_with("resource/font"),
+                "$262 font $165 location must use resource/fontN.ext, got '{loc}'"
+            );
             let raw_sid = kfx
                 .symtab
                 .lookup(loc)
@@ -4175,7 +5814,7 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
             );
         }
 
-        // 7. Reading orders ($538.$169) <-> $264 position_map <-> $265 position_id_map <-> $389 book_navigation
+        // 7. Reading orders ($538.$169) <-> position maps ($264/$265/$550 or $611/$609) <-> $389 book_navigation
         let reading_orders = kfx
             .root_ion(538)
             .unwrap()
@@ -4253,6 +5892,7 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
             "$265 position_id_map must have at least 1 entry + sentinel"
         );
         let mut prev_pid: Option<i64> = None;
+        let mut eid_to_pid: HashMap<i64, i64> = HashMap::new();
         for (idx, row) in pid_map.iter().enumerate() {
             let pid = row
                 .field(184)
@@ -4264,8 +5904,8 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
                 .expect("$265 missing $185 eid");
             if let Some(prev) = prev_pid {
                 assert!(
-                    pid > prev,
-                    "$265 PIDs must be strictly increasing ({prev} -> {pid})"
+                    pid >= prev,
+                    "$265 PIDs must be non-decreasing ({prev} -> {pid})"
                 );
             } else {
                 assert_eq!(pid, 0, "$265 must start at PID 0");
@@ -4278,6 +5918,31 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
                     all_pos_eids.contains(&eid),
                     "$265 references EID {eid} missing from $264 position_map"
                 );
+                eid_to_pid.entry(eid).or_insert(pid);
+            }
+        }
+
+        // C3 invariant: $550 location_map must never jump backward in PID order
+        if let Some(loc_map) = kfx.root_ion(550).and_then(IonValue::as_list) {
+            for ro_loc in loc_map {
+                if let Some(locs) = ro_loc.field(182).and_then(IonValue::as_list) {
+                    let mut prev_loc_pid: Option<i64> = None;
+                    for loc in locs {
+                        if let Some(eid) = loc.field(155).and_then(IonValue::as_i64)
+                            && let Some(&base_pid) = eid_to_pid.get(&eid)
+                        {
+                            let off = loc.field(143).and_then(IonValue::as_i64).unwrap_or(0);
+                            let abs_pid = base_pid + off;
+                            if let Some(prev) = prev_loc_pid {
+                                assert!(
+                                    abs_pid >= prev,
+                                    "$550 location_map jumped backward in PID ({prev} -> {abs_pid})"
+                                );
+                            }
+                            prev_loc_pid = Some(abs_pid);
+                        }
+                    }
+                }
             }
         }
 
@@ -4692,8 +6357,21 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
         }
         let dict_kfx = KfxContainer::deserialize(&fs::read(&dict_res.output).unwrap()).unwrap();
         assert_kfx_spec_invariants(&dict_kfx);
-        assert!(dict_kfx.entities.iter().any(|e| e.ftype == 597));
-        assert!(dict_kfx.entities.iter().any(|e| e.ftype == 266));
+        let dict_rules_sid = dict_kfx
+            .symtab
+            .lookup("dictionary_rules")
+            .expect("missing dictionary_rules symbol");
+        assert!(
+            dict_kfx
+                .entities
+                .iter()
+                .any(|e| e.ftype == 597 && e.fid == Some(dict_rules_sid))
+        );
+        assert!(dict_kfx.root_ion(264).is_some());
+        assert!(dict_kfx.root_ion(265).is_some());
+        assert!(dict_kfx.root_ion(550).is_some());
+        assert!(dict_kfx.symtab.lookup("yj.dictionary.term").is_some());
+        assert!(!dict_kfx.entities.iter().any(|e| e.ftype == 266));
         let dict_feats: Vec<&str> = dict_kfx
             .root_ion(585)
             .unwrap()
@@ -5001,7 +6679,7 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
         seen_fps.insert(first.fingerprint.clone());
 
         type JobMutator = fn(&mut ConvertJob);
-        let variants: [(&str, JobMutator); 7] = [
+        let variants: [(&str, JobMutator); 8] = [
             ("panel_mode=GuidedView", |j| {
                 j.panel_mode = ComicPanelMode::GuidedView
             }),
@@ -5011,6 +6689,7 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
             ("hdv_tiles=true", |j| j.hdv_tiles = true),
             ("thumbnails=true", |j| j.thumbnails = true),
             ("auto_contrast=true", |j| j.auto_contrast = true),
+            ("clean_scans=false", |j| j.clean_scans = false),
         ];
 
         for (label, mutate) in variants {
@@ -6083,8 +7762,9 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
         let kfx = KfxContainer::deserialize(&fs::read(&res.output).unwrap()).unwrap();
         assert_kfx_spec_invariants(&kfx);
 
-        // Verify series_name & series_position in $490 book_metadata
+        // Verify $490 book_metadata contains standard title/author/ASIN and omits non-standard series keys
         let meta = kfx.root_ion(490).expect("$490 metadata must exist");
+        let mut found_title = None;
         let mut found_series = None;
         let mut found_pos = None;
         if let Some(cats) = meta.field(491).and_then(IonValue::as_list) {
@@ -6093,7 +7773,9 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
                     for entry in entries {
                         let k = entry.field(492).and_then(IonValue::as_str);
                         let v = entry.field(307).and_then(IonValue::as_str);
-                        if k == Some("series_name") {
+                        if k == Some("title") {
+                            found_title = v.map(str::to_owned);
+                        } else if k == Some("series_name") {
                             found_series = v.map(str::to_owned);
                         } else if k == Some("series_position") {
                             found_pos = v.map(str::to_owned);
@@ -6102,8 +7784,9 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
                 }
             }
         }
-        assert_eq!(found_series.as_deref(), Some("The Stormlight Archive"));
-        assert_eq!(found_pos.as_deref(), Some("1"));
+        assert_eq!(found_title.as_deref(), Some("The Way of Kings"));
+        assert_eq!(found_series, None);
+        assert_eq!(found_pos, None);
 
         // Verify export_book_bundle exports KFX + .sdr (X-Ray + Word Wise) + lockscreen thumbnail
         let export_dir = root.join("exported");
@@ -6153,23 +7836,27 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
         )
         .unwrap();
         let comic_kfx = KfxContainer::deserialize(&fs::read(&comic_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&comic_kfx);
         let comic_meta = comic_kfx.root_ion(490).unwrap();
+        let mut comic_title = None;
         let mut comic_series = None;
         if let Some(cats) = comic_meta.field(491).and_then(IonValue::as_list) {
             for cat in cats {
                 if let Some(entries) = cat.field(258).and_then(IonValue::as_list) {
                     for entry in entries {
-                        if entry.field(492).and_then(IonValue::as_str) == Some("series_name") {
-                            comic_series = entry
-                                .field(307)
-                                .and_then(IonValue::as_str)
-                                .map(str::to_owned);
+                        let k = entry.field(492).and_then(IonValue::as_str);
+                        let v = entry.field(307).and_then(IonValue::as_str);
+                        if k == Some("title") {
+                            comic_title = v.map(str::to_owned);
+                        } else if k == Some("series_name") {
+                            comic_series = v.map(str::to_owned);
                         }
                     }
                 }
             }
         }
-        assert_eq!(comic_series.as_deref(), Some("Akira"));
+        assert_eq!(comic_title.as_deref(), Some("Akira Vol. 1"));
+        assert_eq!(comic_series, None);
 
         let _ = fs::remove_dir_all(root);
     }
@@ -6657,6 +8344,1331 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
         assert_eq!(inspected.len(), ids.len());
 
         engine.send(Request::Shutdown).unwrap();
+        while let Ok(ev) = events.recv_blocking() {
+            if matches!(ev, Event::Closed) {
+                break;
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn engine_handles_cancellation_fast_lane_and_split_requests() {
+        let root = temp_dir("engine-wave2b");
+        let (engine, events) = Engine::start(&root).unwrap();
+        assert!(matches!(events.recv_blocking().unwrap(), Event::Hello));
+
+        // 1. A stale Cancel sent *before* Run must NOT poison a subsequent Run/Retry for that id,
+        //    while cancelling queued Run & SplitComicVolume jobs behind an active job cancels them
+        //    cleanly without producing output.
+        let retry_run_id = Uuid::new_v4().to_string();
+        let cancelled_run_id = Uuid::new_v4().to_string();
+        let cancelled_split_id = Uuid::new_v4().to_string();
+        let cancelled_split_dir = root.join("split-cancelled");
+
+        // Stale cancel before Run (simulates a late cancel arriving after an earlier attempt ended)
+        engine
+            .send(Request::Cancel {
+                id: retry_run_id.clone(),
+            })
+            .unwrap();
+        // Start retry_run_id on the worker thread, then immediately queue & cancel the next two jobs
+        engine
+            .send(Request::Run {
+                job: ConvertJob {
+                    id: retry_run_id.clone(),
+                    source: fixtures_dir().join("ordinary-book.epub"),
+                    title: "Retried Book".into(),
+                    author: "Tester".into(),
+                    direction: "ltr".into(),
+                    compress: true,
+                    ..Default::default()
+                },
+                copy: false,
+                folder_layout: crate::settings::DeviceFolderLayout::Flat,
+            })
+            .unwrap();
+        engine
+            .send(Request::Run {
+                job: ConvertJob {
+                    id: cancelled_run_id.clone(),
+                    source: fixtures_dir().join("ordinary-book.epub"),
+                    title: "Cancelled Book".into(),
+                    author: "Tester".into(),
+                    direction: "ltr".into(),
+                    compress: true,
+                    ..Default::default()
+                },
+                copy: false,
+                folder_layout: crate::settings::DeviceFolderLayout::Flat,
+            })
+            .unwrap();
+        engine
+            .send(Request::Cancel {
+                id: cancelled_run_id.clone(),
+            })
+            .unwrap();
+        engine
+            .send(Request::SplitComicVolume {
+                id: cancelled_split_id.clone(),
+                source: fixtures_dir().join("comic-pages"),
+                dest_dir: cancelled_split_dir.clone(),
+                base_name: "Cancelled Comic".into(),
+                mode: splitter::SplitMode::MaxPages(2),
+                trim_leading: 0,
+                trim_trailing: 0,
+            })
+            .unwrap();
+        engine
+            .send(Request::Cancel {
+                id: cancelled_split_id.clone(),
+            })
+            .unwrap();
+
+        let mut retry_done = false;
+        let mut run_cancelled = false;
+        let mut split_cancelled = false;
+        while !(retry_done && run_cancelled && split_cancelled) {
+            match events.recv_blocking().expect("engine channel closed") {
+                Event::Device { .. } | Event::Progress { .. } => continue,
+                Event::Converted { id, .. } if id == retry_run_id => continue,
+                Event::Finished { id, .. } if id == retry_run_id => retry_done = true,
+                Event::Cancelled { id } if id == cancelled_run_id => run_cancelled = true,
+                Event::Cancelled { id } if id == cancelled_split_id => split_cancelled = true,
+                other => panic!("unexpected event while verifying cancellation: {other:?}"),
+            }
+        }
+        assert!(
+            root.join("books")
+                .join(&retry_run_id)
+                .join("book.kfx")
+                .exists()
+        );
+        assert!(
+            !root
+                .join("books")
+                .join(&cancelled_run_id)
+                .join("book.kfx")
+                .exists()
+        );
+        assert!(!cancelled_split_dir.exists());
+
+        // 3. Active SplitComicVolume splits comic fixture into two CBZ volumes
+        let split_id = Uuid::new_v4().to_string();
+        let split_dir = root.join("split-out");
+        engine
+            .send(Request::SplitComicVolume {
+                id: split_id.clone(),
+                source: fixtures_dir().join("comic-pages"),
+                dest_dir: split_dir,
+                base_name: "Test Comic".into(),
+                mode: splitter::SplitMode::MaxPages(2),
+                trim_leading: 0,
+                trim_trailing: 0,
+            })
+            .unwrap();
+        loop {
+            match events.recv_blocking().expect("engine channel closed") {
+                Event::SplitFinished {
+                    id,
+                    output_paths,
+                    part_page_counts,
+                } if id == split_id => {
+                    assert_eq!(output_paths.len(), 2);
+                    assert_eq!(part_page_counts, vec![2, 1]);
+                    assert!(output_paths.iter().all(|p| p.is_file()));
+                    break;
+                }
+                Event::Device { .. } => continue,
+                other => panic!("expected SplitFinished, got {other:?}"),
+            }
+        }
+
+        // 4. FastLane TOC inspection, SDR listing, sidecar write, and vocab/clippings exports
+        let toc_id = Uuid::new_v4().to_string();
+        let sidecar_src = root.join("sidecar-book.epub");
+        fs::write(&sidecar_src, b"placeholder").unwrap();
+        let vocab_dir = root.join("vocab-export");
+        let clip_dir = root.join("clip-export");
+
+        engine
+            .send(Request::InspectBookToc {
+                id: toc_id.clone(),
+                source: fixtures_dir().join("ordinary-book.epub"),
+            })
+            .unwrap();
+        engine.send(Request::ListSdrBackups).unwrap();
+        engine
+            .send(Request::WriteMetadataSidecar {
+                id: Uuid::new_v4().to_string(),
+                source: sidecar_src,
+                is_comic: false,
+                meta: metadata::SidecarMetadata {
+                    title: "Sidecar Test".into(),
+                    author: "Test Author".into(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        engine
+            .send(Request::ExportVocab {
+                entries: vec![vocab::VocabEntry {
+                    id: "v1".into(),
+                    word: "ephemeral".into(),
+                    stem: "ephemeral".into(),
+                    lang: "en".into(),
+                    usage: "An ephemeral moment.".into(),
+                    book_title: "Dune".into(),
+                    authors: "Frank Herbert".into(),
+                    timestamp_ms: 1_700_000_000_000,
+                    mastered: false,
+                }],
+                dest_dir: vocab_dir.clone(),
+            })
+            .unwrap();
+        engine
+            .send(Request::ExportClippingsData {
+                books: vec![clippings::BookClippings {
+                    title: "Dune".into(),
+                    author: "Frank Herbert".into(),
+                    entries: vec![clippings::ClippingEntry {
+                        book_title: "Dune".into(),
+                        author: "Frank Herbert".into(),
+                        kind: clippings::ClippingKind::Highlight,
+                        page: Some("10".into()),
+                        location: Some("100-102".into()),
+                        location_start: Some(100),
+                        added_on: None,
+                        body: "Fear is the mind-killer.".into(),
+                    }],
+                }],
+                dest_dir: clip_dir.clone(),
+            })
+            .unwrap();
+
+        let mut saw_toc = false;
+        let mut saw_sdrs = false;
+        let mut saw_sidecar = false;
+        let mut saw_vocab = false;
+        let mut saw_clippings = false;
+        while !(saw_toc && saw_sdrs && saw_sidecar && saw_vocab && saw_clippings) {
+            match events.recv_blocking().expect("engine channel closed") {
+                Event::BookTocReady { id, toc, .. } if id == toc_id => {
+                    assert!(!toc.is_empty());
+                    saw_toc = true;
+                }
+                Event::SdrBackupsListed { backups } => {
+                    assert!(backups.is_empty());
+                    saw_sdrs = true;
+                }
+                Event::SidecarWritten { path, .. } => {
+                    assert!(
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n == "sidecar-book.opf"),
+                        "unexpected sidecar path: {}",
+                        path.display()
+                    );
+                    assert!(root.join("sidecar-book.opf").is_file());
+                    saw_sidecar = true;
+                }
+                Event::VocabExported { count, dest_dir } => {
+                    assert_eq!(count, 1);
+                    assert_eq!(dest_dir, vocab_dir);
+                    assert!(vocab_dir.join("Kindle Vocabulary (Anki).tsv").is_file());
+                    saw_vocab = true;
+                }
+                Event::ClippingsExported {
+                    count,
+                    book_count,
+                    dest_dir,
+                } => {
+                    assert_eq!(count, 1);
+                    assert_eq!(book_count, 1);
+                    assert_eq!(dest_dir, clip_dir);
+                    assert!(clip_dir.join("Kindle Highlights (Readwise).csv").is_file());
+                    saw_clippings = true;
+                }
+                Event::Device { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        engine.send(Request::Shutdown).unwrap();
+        while let Ok(ev) = events.recv_blocking() {
+            if matches!(ev, Event::Closed) {
+                break;
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pdf_comic_autodetects_converts_previews_splits_and_merges() {
+        use crate::{
+            engine::{
+                images::{cbz_image_entries, encode_opaque_jpeg_rgb},
+                ion::IonValue,
+                kfx::KfxContainer,
+                merger::merge_comic_chapters_to_cbz,
+                preview::{ComicPreviewRequest, render_comic_page_preview},
+                splitter::{SplitMode, split_comic_into_cbz_volumes},
+            },
+            settings::ComicPanelMode,
+        };
+        use image::{Rgb, RgbImage};
+
+        let root = temp_dir("pdf-comic-e2e");
+        let pdf_path = root.join("Humble Space Saga Issue 01.pdf");
+
+        let make_stream_obj = |extra_dict: &str, data: &[u8]| -> Vec<u8> {
+            let mut v = format!("<< {extra_dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+            v.extend_from_slice(data);
+            v.extend_from_slice(b"\nendstream");
+            v
+        };
+        let build_pdf = |objs: &[(u32, Vec<u8>)], root_id: u32, info_id: Option<u32>| -> Vec<u8> {
+            let max_id = objs.iter().map(|(id, _)| *id).max().unwrap_or(0) as usize;
+            let mut offsets = vec![0usize; max_id + 1];
+            let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+            for (id, body) in objs {
+                offsets[*id as usize] = out.len();
+                out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+                out.extend_from_slice(body);
+                out.extend_from_slice(b"\nendobj\n");
+            }
+            let xref_off = out.len();
+            out.extend_from_slice(format!("xref\n0 {}\n", max_id + 1).as_bytes());
+            out.extend_from_slice(b"0000000000 65535 f \n");
+            for &off in &offsets[1..] {
+                if off == 0 {
+                    out.extend_from_slice(b"0000000000 65535 f \n");
+                } else {
+                    out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+                }
+            }
+            let info_part = info_id.map_or(String::new(), |i| format!(" /Info {i} 0 R"));
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root {root_id} 0 R{info_part} >>\nstartxref\n{xref_off}\n%%EOF\n",
+                    max_id + 1
+                )
+                .as_bytes(),
+            );
+            out
+        };
+
+        // Draw 6 distinct colorful 4-panel comic pages (600x900) so Guided View & LTR detection trigger.
+        let palette: [[u8; 3]; 6] = [
+            [210, 55, 55],
+            [50, 175, 80],
+            [55, 95, 215],
+            [225, 165, 45],
+            [175, 65, 200],
+            [45, 180, 190],
+        ];
+        let mut objs: Vec<(u32, Vec<u8>)> = vec![
+            (
+                1,
+                b"<< /Type /Catalog /Pages 2 0 R /Outlines 3 0 R >>".to_vec(),
+            ),
+            (
+                2,
+                b"<< /Type /Pages /Kids [10 0 R 11 0 R 12 0 R 13 0 R 14 0 R 15 0 R] /Count 6 /MediaBox [0 0 600 900] >>"
+                    .to_vec(),
+            ),
+            (3, b"<< /Type /Outlines /First 4 0 R >>".to_vec()),
+            (
+                4,
+                b"<< /Title (Issue 1: Opening) /Dest [10 0 R /Fit] /Next 5 0 R >>".to_vec(),
+            ),
+            (
+                5,
+                b"<< /Title (Issue 2: Climax) /Dest [13 0 R /Fit] >>".to_vec(),
+            ),
+            (
+                6,
+                b"<< /Title (Humble Space Saga) /Author (Fiona Artist) >>".to_vec(),
+            ),
+        ];
+
+        for (i, &accent) in palette.iter().enumerate() {
+            let mut img = RgbImage::from_pixel(600, 900, Rgb([255, 255, 255]));
+            for (px, py, pw, ph) in [
+                (30u32, 30u32, 255u32, 405u32),
+                (315, 30, 255, 405),
+                (30, 465, 255, 405),
+                (315, 465, 255, 405),
+            ] {
+                for y in py..py + ph {
+                    for x in px..px + pw {
+                        let border =
+                            x < px + 5 || x >= px + pw - 5 || y < py + 5 || y >= py + ph - 5;
+                        img.put_pixel(
+                            x,
+                            y,
+                            if border {
+                                Rgb([10, 10, 10])
+                            } else {
+                                Rgb(accent)
+                            },
+                        );
+                    }
+                }
+            }
+            let jpg = encode_opaque_jpeg_rgb(&img, 88).unwrap();
+            let page_obj = 10 + i as u32;
+            let content_obj = 20 + i as u32;
+            let img_obj = 30 + i as u32;
+            objs.push((
+                page_obj,
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /Contents {content_obj} 0 R /Resources << /XObject << /Im0 {img_obj} 0 R >> >> >>"
+                )
+                .into_bytes(),
+            ));
+            objs.push((
+                content_obj,
+                make_stream_obj("", b"q 600 0 0 900 0 0 cm /Im0 Do Q"),
+            ));
+            objs.push((
+                img_obj,
+                make_stream_obj(
+                    "/Type /XObject /Subtype /Image /Width 600 /Height 900 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /DCTDecode",
+                    &jpg,
+                ),
+            ));
+        }
+
+        let pdf_bytes = build_pdf(&objs, 1, Some(6));
+        fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+        // 1. Inspect auto-detects comic PDF, direction, page count, and cover JPEG
+        let info = inspect_source(&pdf_path, &root.join("insp")).unwrap();
+        assert_eq!(info.kind, "comic");
+        assert!(info.pdf_detected_comic);
+        assert_eq!(info.pages, 6);
+        assert_eq!(info.direction, "ltr");
+        assert_eq!(info.title, "Humble Space Saga");
+        assert_eq!(info.author, "Fiona Artist");
+        assert!(!info.cover.is_empty());
+        assert!(Path::new(&info.cover).is_file());
+
+        // 2. Convert with pdf_comic: true -> valid Comic KFX with Guided View & PDF outline chapters
+        let out_dir = root.join("out");
+        let comic_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: pdf_path.clone(),
+            title: info.title.clone(),
+            author: info.author.clone(),
+            direction: info.direction.clone(),
+            compress: true,
+            panel_mode: ComicPanelMode::GuidedView,
+            pdf_comic: true,
+            ..Default::default()
+        };
+        let comic_res = convert(&comic_job, &out_dir, |_, _, _| {}).unwrap();
+        assert!(comic_res.validated);
+        assert_eq!(comic_res.pages, 6);
+
+        let feat_names = |kfx: &KfxContainer| -> Vec<String> {
+            kfx.root_ion(585)
+                .and_then(|f| f.field(590))
+                .and_then(IonValue::as_list)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|e| e.field(492).and_then(IonValue::as_str).map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let comic_kfx = KfxContainer::deserialize(&fs::read(&comic_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&comic_kfx);
+        let comic_feats = feat_names(&comic_kfx);
+        assert!(
+            comic_feats.iter().any(|f| f == "yj_non_pdf_fixed_layout"),
+            "expected comic KFX feature, got {comic_feats:?}"
+        );
+        assert!(
+            !comic_feats.iter().any(|f| f == "yj_pdf_support"),
+            "comic PDF must not compile as Print Replica: {comic_feats:?}"
+        );
+        assert!(
+            comic_feats.iter().any(|f| f == "yj_publisher_panels"),
+            "expected Guided View panels on comic PDF, got {comic_feats:?}"
+        );
+
+        fn unwrap_ann(v: &IonValue) -> &IonValue {
+            match v {
+                IonValue::Annotated(_, inner) => inner.as_ref(),
+                other => other,
+            }
+        }
+        let mut toc_labels = Vec::new();
+        if let Some(IonValue::List(orders)) = comic_kfx.root_ion(389) {
+            for order in orders {
+                if let Some(IonValue::List(containers)) = order.field(392) {
+                    for cont in containers {
+                        let cont = unwrap_ann(cont);
+                        if cont.field(235).and_then(IonValue::as_symbol) == Some(212)
+                            && let Some(IonValue::List(units)) = cont.field(247)
+                        {
+                            for unit in units {
+                                if let Some(lbl) = unwrap_ann(unit)
+                                    .field(241)
+                                    .and_then(|r| r.field(244))
+                                    .and_then(IonValue::as_str)
+                                {
+                                    toc_labels.push(lbl.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(toc_labels, vec!["Issue 1: Opening", "Issue 2: Climax"]);
+
+        // 3. Live preview renders page 0 and page 3 of the comic PDF
+        let prev0 = render_comic_page_preview(
+            &pdf_path,
+            &ComicPreviewRequest {
+                page_index: 0,
+                rtl: false,
+                panel_mode: ComicPanelMode::GuidedView,
+                apply_filters: true,
+                show_panel_boxes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(prev0.page_index, 0);
+        assert_eq!(prev0.total_pages, 6);
+        assert!(prev0.preview_jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let prev3 = render_comic_page_preview(
+            &pdf_path,
+            &ComicPreviewRequest {
+                page_index: 3,
+                rtl: false,
+                panel_mode: ComicPanelMode::GuidedView,
+                apply_filters: true,
+                show_panel_boxes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(prev3.page_index, 3);
+        assert_eq!(prev3.total_pages, 6);
+        assert!(prev3.preview_jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert_ne!(prev0.preview_jpeg, prev3.preview_jpeg);
+
+        // 4. Splitter splits the 6-page comic PDF into two 3-page CBZ volumes
+        let split_res = split_comic_into_cbz_volumes(
+            &pdf_path,
+            &root.join("split"),
+            "Humble Space Saga",
+            SplitMode::MaxPages(3),
+            0,
+            0,
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(split_res.output_paths.len(), 2);
+        assert_eq!(split_res.part_page_counts, vec![3, 3]);
+        for part in &split_res.output_paths {
+            assert!(part.is_file());
+            assert_eq!(cbz_image_entries(part).unwrap().len(), 3);
+        }
+
+        // 5. Merger merges two 6-page comic PDFs into one 12-page multi-chapter CBZ
+        let pdf_path2 = root.join("Humble Space Saga Issue 02.pdf");
+        fs::copy(&pdf_path, &pdf_path2).unwrap();
+        let merged_cbz = root.join("Humble Space Saga Omnibus.cbz");
+        let merged_pages = merge_comic_chapters_to_cbz(
+            &[pdf_path.clone(), pdf_path2],
+            &merged_cbz,
+            "Humble Space Saga Omnibus",
+            "Fiona Artist",
+            Some("Humble Space Saga"),
+            Some("1"),
+            "ltr",
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(merged_pages, 12);
+        let merged_entries = cbz_image_entries(&merged_cbz).unwrap();
+        assert_eq!(merged_entries.len(), 12);
+        assert!(merged_entries[0].starts_with("001 - "));
+        assert!(merged_entries[6].starts_with("002 - "));
+
+        // 6. Toggling pdf_comic: false on the same PDF busts cache and outputs Print Replica
+        let mut pr_job = comic_job;
+        pr_job.pdf_comic = false;
+        let pr_res = convert(&pr_job, &out_dir, |_, _, _| {}).unwrap();
+        assert!(!pr_res.cached, "toggling pdf_comic must bust cache");
+        assert_ne!(pr_res.fingerprint, comic_res.fingerprint);
+        assert_eq!(pr_res.pages, 6);
+        let pr_kfx = KfxContainer::deserialize(&fs::read(&pr_res.output).unwrap()).unwrap();
+        assert_kfx_spec_invariants(&pr_kfx);
+        let pr_feats = feat_names(&pr_kfx);
+        assert!(
+            pr_feats.iter().any(|f| f == "yj_pdf_support"),
+            "expected Print Replica yj_pdf_support feature when pdf_comic=false, got {pr_feats:?}"
+        );
+        assert!(
+            !pr_feats.iter().any(|f| f == "yj_pdf_backed_fixed_layout"),
+            "Print Replica must not emit unsupported yj_pdf_backed_fixed_layout: {pr_feats:?}"
+        );
+        assert!(!pr_feats.iter().any(|f| f == "yj_non_pdf_fixed_layout"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scan_cleanup_fixes_death_note_style_blacks_and_off_white_paper_on_colorsoft() {
+        use crate::{
+            engine::images::{
+                ComicPageInputs, ImageOptions, encode_opaque_jpeg_rgb, prepare_comic_into_spool,
+            },
+            settings::KindleModel,
+        };
+        use image::{ColorType, Rgb, RgbImage};
+
+        let root = temp_dir("scan-cleanup-colorsoft");
+        let comic = root.join("Death Note Synthetic");
+        fs::create_dir_all(&comic).unwrap();
+
+        // Page 0 (Cover): Full-color beige parchment illustration (Death Note Vol 7 cover style)
+        let cover = RgbImage::from_fn(256, 384, |x, y| {
+            if !(24..232).contains(&x) || !(24..360).contains(&y) {
+                Rgb([201, 194, 183])
+            } else if x < 128 && y < 192 {
+                Rgb([205, 50, 45])
+            } else if x >= 128 && y < 192 {
+                Rgb([40, 95, 190])
+            } else if x < 128 {
+                Rgb([220, 175, 55])
+            } else {
+                Rgb([35, 95, 55])
+            }
+        });
+        let p0 = comic.join("01-cover.jpg");
+        fs::write(&p0, encode_opaque_jpeg_rgb(&cover, 95).unwrap()).unwrap();
+
+        // Page 1: Washed-out CMYK RGB(50, 55, 55) blacks + midtone screentone + RGB(254, 255, 254) paper
+        let washed = RgbImage::from_fn(256, 384, |_, y| {
+            if y < 76 {
+                Rgb([50, 55, 55])
+            } else if y < 152 {
+                Rgb([150, 150, 150])
+            } else {
+                Rgb([254, 255, 254])
+            }
+        });
+        let p1 = comic.join("02-cmyk-washed.jpg");
+        fs::write(&p1, encode_opaque_jpeg_rgb(&washed, 95).unwrap()).unwrap();
+
+        // Page 2: Off-white gray RGB(226, 226, 226) paper + dark ink
+        let gray_paper = RgbImage::from_fn(256, 384, |_, y| {
+            if y < 76 {
+                Rgb([4, 4, 4])
+            } else if y < 136 {
+                Rgb([128, 128, 128])
+            } else {
+                Rgb([226, 226, 226])
+            }
+        });
+        let p2 = comic.join("03-gray-paper.jpg");
+        fs::write(&p2, encode_opaque_jpeg_rgb(&gray_paper, 95).unwrap()).unwrap();
+
+        // Page 3: Yellowed paper RGB(238, 226, 200) + washed-out ink RGB(45, 42, 38)
+        let yellowed = RgbImage::from_fn(256, 384, |_, y| {
+            if y < 76 {
+                Rgb([45, 42, 38])
+            } else if y < 136 {
+                Rgb([140, 132, 118])
+            } else {
+                Rgb([238, 226, 200])
+            }
+        });
+        let p3 = comic.join("04-yellowed.jpg");
+        fs::write(&p3, encode_opaque_jpeg_rgb(&yellowed, 95).unwrap()).unwrap();
+
+        let paths = vec![p0, p1, p2, p3];
+        let opts = ImageOptions {
+            compress: true,
+            kindle_model: KindleModel::ScribeColorsoft,
+            clean_scans: true,
+            ..Default::default()
+        };
+        let pages = prepare_comic_into_spool(
+            ComicPageInputs::Folder {
+                root: &comic,
+                paths: &paths,
+            },
+            &opts,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(pages.len(), 4);
+
+        // Cover stays full-color RGB and beige parchment border is NOT bleached to white
+        assert!(pages[0].color);
+        let cov_dec = image::load_from_memory(&pages[0].blob.read_bytes().unwrap()).unwrap();
+        assert_eq!(cov_dec.color(), ColorType::Rgb8);
+        let [cr, cg, cb] = cov_dec.to_rgb8().get_pixel(8, 8).0;
+        assert!(
+            (185..=218).contains(&cr)
+                && (178..=210).contains(&cg)
+                && (168..=198).contains(&cb)
+                && cr > cb,
+            "cover parchment was bleached or distorted: [{cr}, {cg}, {cb}]"
+        );
+
+        // Pages 1, 2, 3 all neutralize & clean to grayscale L8 on Scribe Colorsoft with true black/white
+        for (idx, label) in [(1, "cmyk-washed"), (2, "gray-paper"), (3, "yellowed")] {
+            assert!(
+                !pages[idx].color,
+                "page {idx} ({label}) should become grayscale L8 after scan cleanup"
+            );
+            let dec = image::load_from_memory(&pages[idx].blob.read_bytes().unwrap()).unwrap();
+            assert_eq!(
+                dec.color(),
+                ColorType::L8,
+                "page {idx} ({label}) must encode as L8 grayscale JPEG"
+            );
+            let luma = dec.to_luma8();
+            let ink = luma.get_pixel(128, 30).0[0];
+            let paper = luma.get_pixel(128, 300).0[0];
+            assert!(
+                ink <= 3,
+                "page {idx} ({label}) ink not pulled to true black: {ink}"
+            );
+            assert!(
+                paper >= 252,
+                "page {idx} ({label}) paper not pulled to true white: {paper}"
+            );
+        }
+
+        // Midtone screentone on Page 1 must be preserved (not crushed or blown out)
+        let p1_luma = image::load_from_memory(&pages[1].blob.read_bytes().unwrap())
+            .unwrap()
+            .to_luma8();
+        let mid = p1_luma.get_pixel(128, 110).0[0];
+        assert!(
+            (95..=165).contains(&mid),
+            "page 1 screentone midtone distorted: {mid}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn comic_folder_with_comic_info_xml_converts_cleanly_and_busts_cache() {
+        let root = temp_dir("comic-folder-xml");
+        let comic_dir = root.join("manga-folder");
+        fs::create_dir_all(&comic_dir).unwrap();
+        for i in 1..=3u8 {
+            let img = image::RgbImage::from_pixel(256, 384, image::Rgb([i * 60, 200, 180]));
+            let bytes = images::encode_opaque_jpeg_rgb(&img, 90).unwrap();
+            fs::write(comic_dir.join(format!("{i:03}.jpg")), bytes).unwrap();
+        }
+        let ci_path = comic_dir.join("ComicInfo.xml");
+        fs::write(
+            &ci_path,
+            "<ComicInfo><Title>Folder Test</Title><Manga>Yes</Manga></ComicInfo>",
+        )
+        .unwrap();
+
+        let job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: comic_dir.clone(),
+            title: "Folder Test".into(),
+            author: "Author".into(),
+            direction: "rtl".into(),
+            ..Default::default()
+        };
+        let first = books::convert(&job, &root, |_, _, _| {}).unwrap();
+        assert_eq!(first.pages, 3);
+        assert!(Path::new(&first.output).is_file());
+
+        // Modifying ComicInfo.xml must bust the conversion cache without attempting to decode it as an image
+        fs::write(
+            &ci_path,
+            "<ComicInfo><Title>Folder Test Revised</Title><Manga>Yes</Manga></ComicInfo>",
+        )
+        .unwrap();
+        let second = books::convert(&job, &root, |_, _, _| {}).unwrap();
+        assert_eq!(second.pages, 3);
+        assert_ne!(second.fingerprint, first.fingerprint);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn epub_deeply_nested_dom_does_not_overflow_stack_and_strips_unsafe_links() {
+        use std::io::Write as _;
+        let root = temp_dir("deep-dom-regression");
+        let epub_path = root.join("deep.epub");
+
+        let mut body = String::from("<h1>Deep Nesting Test</h1>");
+        for _ in 0..400 {
+            body.push_str("<div>");
+        }
+        body.push_str(
+            r#"<p>Leaf survives 400 nested divs with <a href="javascript:alert(1)">unsafe</a> link.</p>"#,
+        );
+        for _ in 0..400 {
+            body.push_str("</div>");
+        }
+        for _ in 0..32 {
+            body.push_str("<ul><li>");
+        }
+        body.push_str("Deep list leaf item");
+        for _ in 0..32 {
+            body.push_str("</li></ul>");
+        }
+        let ch1 = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Deep</title></head><body>{body}</body></html>"#
+        );
+
+        let file = fs::File::create(&epub_path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zw.start_file("mimetype", stored).unwrap();
+        zw.write_all(b"application/epub+zip").unwrap();
+        let defl = zip::write::SimpleFileOptions::default();
+        zw.start_file("META-INF/container.xml", defl).unwrap();
+        zw.write_all(
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+        )
+        .unwrap();
+        zw.start_file("OEBPS/content.opf", defl).unwrap();
+        zw.write_all(
+            br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">deep-dom</dc:identifier><dc:title>Deep DOM</dc:title><dc:language>en</dc:language></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
+        )
+        .unwrap();
+        zw.start_file("OEBPS/ch1.xhtml", defl).unwrap();
+        zw.write_all(ch1.as_bytes()).unwrap();
+        zw.finish().unwrap();
+
+        let job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: epub_path,
+            title: "Deep DOM".into(),
+            author: "Tester".into(),
+            direction: "ltr".into(),
+            ..Default::default()
+        };
+        let res = books::convert(&job, &root, |_, _, _| {}).unwrap();
+        let kfx_bytes = fs::read(&res.output).unwrap();
+        let lossy = String::from_utf8_lossy(&kfx_bytes);
+        assert!(lossy.contains("Leaf survives 400 nested divs"));
+        assert!(lossy.contains("Deep list leaf item"));
+        assert!(!lossy.contains("javascript:"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cbz_image_entries_rejects_windows_drive_and_traversal_paths() {
+        use std::io::Write as _;
+        let root = temp_dir("cbz-traversal-regression");
+        let cbz_path = root.join("traversal.cbz");
+        let file = fs::File::create(&cbz_path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        for name in [
+            "../../etc/evil.jpg",
+            "/abs/evil.jpg",
+            r"C:\windows\evil.jpg",
+            "sub/../../../escape.png",
+            "__MACOSX/._01.jpg",
+            ".hidden/02.jpg",
+            "safe/01.jpg",
+            "safe/02.png",
+        ] {
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(b"dummy").unwrap();
+        }
+        zw.finish().unwrap();
+
+        let entries = images::cbz_image_entries(&cbz_path).unwrap();
+        assert_eq!(entries, vec!["safe/01.jpg", "safe/02.png"]);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lightweight_semaphore_caps_concurrent_large_inspects() {
+        use std::sync::atomic::AtomicUsize;
+
+        let sem = Arc::new(LightweightSemaphore::new(2));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let s = Arc::clone(&sem);
+            let act = Arc::clone(&active);
+            let max = Arc::clone(&max_seen);
+            handles.push(std::thread::spawn(move || {
+                let _permit = s.acquire();
+                let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                max.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                act.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(max_seen.load(Ordering::SeqCst) <= 2);
+        assert!(max_seen.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn engine_coalesces_rapid_comic_preview_requests_on_single_worker() {
+        let root = temp_dir("preview-coalesce");
+        let (engine, events) = Engine::start(&root).unwrap();
+        assert!(matches!(events.recv_blocking().unwrap(), Event::Hello));
+
+        let book_id = Uuid::new_v4().to_string();
+        let comic_src = fixtures_dir().join("comic-pages");
+        let total_ticks = 15u64;
+        for req_id in 1..=total_ticks {
+            engine
+                .send(Request::PreviewComicPage {
+                    book_id: book_id.clone(),
+                    request_id: req_id,
+                    source: comic_src.clone(),
+                    request: preview::ComicPreviewRequest {
+                        page_index: (req_id as usize) % 3,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+        }
+
+        let mut received_ids = Vec::new();
+        loop {
+            match events.recv_blocking().expect("engine channel closed") {
+                Event::ComicPreviewReady {
+                    book_id: got_id,
+                    request_id,
+                    preview_jpeg,
+                    ..
+                } => {
+                    assert_eq!(got_id, book_id);
+                    assert!(preview_jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+                    if let Some(&prev) = received_ids.last() {
+                        assert!(
+                            request_id > prev,
+                            "preview frames arrived out of order: {prev} -> {request_id}"
+                        );
+                    }
+                    received_ids.push(request_id);
+                    if request_id == total_ticks {
+                        break;
+                    }
+                }
+                Event::ComicPreviewError { message, .. } => {
+                    panic!("unexpected preview error: {message}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(received_ids.last().copied(), Some(total_ticks));
+
+        drop(engine);
+        while let Ok(ev) = events.recv_blocking() {
+            if matches!(ev, Event::Closed) {
+                break;
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn engine_pipelines_conversion_with_usb_copy_and_serializes_usb_ops() {
+        use device::DeviceSession;
+        use std::time::{Duration, Instant};
+
+        struct SlowMockSession {
+            in_use: Arc<AtomicBool>,
+            next_handle: u64,
+            files: HashMap<u64, (String, u64)>,
+            copy_delay: Duration,
+        }
+
+        impl SlowMockSession {
+            fn enter(&self) -> impl Drop + use<> {
+                assert!(
+                    !self.in_use.swap(true, Ordering::SeqCst),
+                    "concurrent DeviceSession access detected!"
+                );
+                struct Guard(Arc<AtomicBool>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                Guard(Arc::clone(&self.in_use))
+            }
+        }
+
+        impl DeviceSession for SlowMockSession {
+            fn ensure_kindle_thing_folder(&mut self) -> Result<u64> {
+                let _g = self.enter();
+                Ok(1)
+            }
+            fn list_folder_entries(
+                &mut self,
+                folder: u64,
+            ) -> Result<Vec<(u64, String, u64, bool)>> {
+                let _g = self.enter();
+                if folder != 1 {
+                    return Ok(Vec::new());
+                }
+                Ok(self
+                    .files
+                    .iter()
+                    .map(|(&h, (n, sz))| (h, n.clone(), *sz, false))
+                    .collect())
+            }
+            fn delete_object(&mut self, handle: u64) -> Result<()> {
+                let _g = self.enter();
+                self.files.remove(&handle);
+                Ok(())
+            }
+            fn find_file(&mut self, folder: u64, filename: &str) -> Result<Option<u64>> {
+                let _g = self.enter();
+                if folder != 1 {
+                    return Ok(None);
+                }
+                Ok(self
+                    .files
+                    .iter()
+                    .find(|(_, (n, _))| n.eq_ignore_ascii_case(filename))
+                    .map(|(&h, _)| h))
+            }
+            fn put_file(
+                &mut self,
+                folder: u64,
+                filename: &str,
+                source: &Path,
+                size: u64,
+                on_progress: &mut (dyn FnMut(u64, u64) + Send),
+            ) -> Result<u64> {
+                self.put_file_cancellable(folder, filename, source, size, None, on_progress)
+            }
+            fn put_file_cancellable(
+                &mut self,
+                _folder: u64,
+                filename: &str,
+                _source: &Path,
+                size: u64,
+                cancel: Option<&AtomicBool>,
+                on_progress: &mut (dyn FnMut(u64, u64) + Send),
+            ) -> Result<u64> {
+                let _g = self.enter();
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    bail!("Transfer cancelled.");
+                }
+                std::thread::sleep(self.copy_delay);
+                on_progress(size, size);
+                self.next_handle += 1;
+                let h = self.next_handle;
+                self.files.insert(h, (filename.to_owned(), size));
+                Ok(h)
+            }
+            fn get_file_size(&mut self, handle: u64) -> Result<u64> {
+                let _g = self.enter();
+                Ok(self.files.get(&handle).map(|(_, sz)| *sz).unwrap_or(0))
+            }
+            fn close(&mut self) -> Result<()> {
+                let _g = self.enter();
+                Ok(())
+            }
+        }
+
+        let root = temp_dir("engine-pipeline");
+        let mock = SlowMockSession {
+            in_use: Arc::new(AtomicBool::new(false)),
+            next_handle: 10,
+            files: HashMap::new(),
+            copy_delay: Duration::from_millis(120),
+        };
+        let device = KindleDevice::with_session(Box::new(mock), "Mock Kindle");
+        let (engine, events) = Engine::start_with_device(&root, device).unwrap();
+        assert!(matches!(events.recv_blocking().unwrap(), Event::Hello));
+
+        let ids: Vec<String> = (0..3).map(|_| Uuid::new_v4().to_string()).collect();
+        for (i, id) in ids.iter().enumerate() {
+            engine
+                .send(Request::Run {
+                    job: ConvertJob {
+                        id: id.clone(),
+                        source: fixtures_dir().join("ordinary-book.epub"),
+                        title: format!("Pipeline Book {}", i + 1),
+                        author: "Tester".into(),
+                        direction: "ltr".into(),
+                        compress: true,
+                        ..Default::default()
+                    },
+                    copy: true,
+                    folder_layout: crate::settings::DeviceFolderLayout::Flat,
+                })
+                .unwrap();
+        }
+        // Immediately queue a ListDeviceBooks behind the batch; USB worker must serialize it
+        // after all 3 copies complete.
+        engine.send(Request::ListDeviceBooks).unwrap();
+
+        let mut converted_at: HashMap<String, Instant> = HashMap::new();
+        let mut finished_at: HashMap<String, Instant> = HashMap::new();
+        let mut finished_order = Vec::new();
+        let mut listed_books = Vec::new();
+        let mut listed_done = false;
+
+        while !(finished_order.len() == 3 && listed_done) {
+            match events.recv_blocking().expect("engine channel closed") {
+                Event::Converted { id, .. } => {
+                    converted_at.insert(id, Instant::now());
+                }
+                Event::Finished { id, copied } => {
+                    assert!(copied);
+                    finished_at.insert(id.clone(), Instant::now());
+                    finished_order.push(id);
+                }
+                Event::DeviceBooksBatch { books, done, .. } => {
+                    listed_books.extend(books);
+                    if done {
+                        listed_done = true;
+                    }
+                }
+                Event::Error { id, message, .. } => {
+                    panic!("unexpected pipeline error (id={id:?}): {message}");
+                }
+                _ => {}
+            }
+        }
+
+        // Strict FIFO copy completion order
+        assert_eq!(finished_order, ids);
+        // Pipelining proof: Book 2 finished converting while Book 1 was still copying over USB!
+        assert!(
+            converted_at[&ids[1]] < finished_at[&ids[0]],
+            "expected Book 2 conversion to overlap Book 1 USB copy"
+        );
+        // transfer.json written for every book
+        for id in &ids {
+            assert!(root.join("books").join(id).join("transfer.json").is_file());
+        }
+        // Serialized ListDeviceBooks saw all 3 copied books
+        assert_eq!(listed_books.len(), 3);
+
+        // Background ExportBook works concurrently without blocking
+        let export_dir = root.join("exported");
+        engine
+            .send(Request::ExportBook {
+                id: ids[0].clone(),
+                output: root.join("books").join(&ids[0]).join("book.kfx"),
+                dest_dir: export_dir,
+                title: "Pipeline Book 1".into(),
+            })
+            .unwrap();
+        loop {
+            match events.recv_blocking().expect("engine channel closed") {
+                Event::ExportFinished { exported_path } => {
+                    assert!(exported_path.is_file());
+                    break;
+                }
+                Event::Error { message, .. } => panic!("ExportBook failed: {message}"),
+                _ => {}
+            }
+        }
+
+        drop(engine);
+        while let Ok(ev) = events.recv_blocking() {
+            if matches!(ev, Event::Closed) {
+                break;
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn engine_cancels_in_flight_and_queued_usb_copies_cleanly() {
+        use device::DeviceSession;
+        use std::time::{Duration, Instant};
+
+        struct CancellableCopySession {
+            next_handle: u64,
+            sizes: HashMap<u64, u64>,
+        }
+
+        impl DeviceSession for CancellableCopySession {
+            fn ensure_kindle_thing_folder(&mut self) -> Result<u64> {
+                Ok(1)
+            }
+            fn find_file(&mut self, _folder: u64, _filename: &str) -> Result<Option<u64>> {
+                Ok(None)
+            }
+            fn put_file(
+                &mut self,
+                folder: u64,
+                filename: &str,
+                source: &Path,
+                size: u64,
+                on_progress: &mut (dyn FnMut(u64, u64) + Send),
+            ) -> Result<u64> {
+                self.put_file_cancellable(folder, filename, source, size, None, on_progress)
+            }
+            fn put_file_cancellable(
+                &mut self,
+                _folder: u64,
+                _filename: &str,
+                _source: &Path,
+                size: u64,
+                cancel: Option<&AtomicBool>,
+                on_progress: &mut (dyn FnMut(u64, u64) + Send),
+            ) -> Result<u64> {
+                on_progress(1, size.max(1));
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(250) {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        bail!("Transfer cancelled.");
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    bail!("Transfer cancelled.");
+                }
+                on_progress(size, size);
+                self.next_handle += 1;
+                let h = self.next_handle;
+                self.sizes.insert(h, size);
+                Ok(h)
+            }
+            fn get_file_size(&mut self, handle: u64) -> Result<u64> {
+                Ok(self.sizes.get(&handle).copied().unwrap_or(0))
+            }
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = temp_dir("engine-usb-cancel");
+        let device = KindleDevice::with_session(
+            Box::new(CancellableCopySession {
+                next_handle: 10,
+                sizes: HashMap::new(),
+            }),
+            "Mock Kindle",
+        );
+        let (engine, events) = Engine::start_with_device(&root, device).unwrap();
+        assert!(matches!(events.recv_blocking().unwrap(), Event::Hello));
+
+        let b1 = Uuid::new_v4().to_string();
+        let b2 = Uuid::new_v4().to_string();
+        let b3 = Uuid::new_v4().to_string();
+        let b4 = Uuid::new_v4().to_string();
+        for (idx, id) in [&b1, &b2, &b3].iter().enumerate() {
+            engine
+                .send(Request::Run {
+                    job: ConvertJob {
+                        id: (*id).clone(),
+                        source: fixtures_dir().join("ordinary-book.epub"),
+                        title: format!("Cancel Pipeline Book {}", idx + 1),
+                        author: "Tester".into(),
+                        direction: "ltr".into(),
+                        compress: true,
+                        ..Default::default()
+                    },
+                    copy: true,
+                    folder_layout: crate::settings::DeviceFolderLayout::Flat,
+                })
+                .unwrap();
+        }
+
+        // Phase 1: Cancel B2 while B1 is actively copying; B1 & B3 must still finish cleanly
+        // while B2 emits Event::Cancelled without touching the session or writing transfer.json.
+        let mut cancel_b2_sent = false;
+        let mut b1_finished = false;
+        let mut b2_cancelled = false;
+        let mut b3_finished = false;
+        while !(b1_finished && b2_cancelled && b3_finished) {
+            match events.recv_blocking().expect("engine channel closed") {
+                Event::Progress {
+                    id,
+                    stage: Stage::Copying,
+                    ..
+                } if id == b1 && !cancel_b2_sent => {
+                    cancel_b2_sent = true;
+                    engine.send(Request::Cancel { id: b2.clone() }).unwrap();
+                }
+                Event::Finished { id, copied } if id == b1 => {
+                    assert!(copied);
+                    b1_finished = true;
+                }
+                Event::Cancelled { id } if id == b2 => b2_cancelled = true,
+                Event::Finished { id, copied } if id == b3 => {
+                    assert!(copied);
+                    b3_finished = true;
+                }
+                Event::Error { id, message, .. } => {
+                    panic!("unexpected error in phase 1 (id={id:?}): {message}");
+                }
+                _ => {}
+            }
+        }
+
+        assert!(root.join("books").join(&b1).join("transfer.json").is_file());
+        assert!(!root.join("books").join(&b2).join("transfer.json").exists());
+        assert!(root.join("books").join(&b3).join("transfer.json").is_file());
+
+        // Phase 2: Cancel B4 mid-flight while it is actively copying on the USB worker.
+        engine
+            .send(Request::Run {
+                job: ConvertJob {
+                    id: b4.clone(),
+                    source: fixtures_dir().join("ordinary-book.epub"),
+                    title: "Cancel Mid Copy Book".into(),
+                    author: "Tester".into(),
+                    direction: "ltr".into(),
+                    compress: true,
+                    ..Default::default()
+                },
+                copy: true,
+                folder_layout: crate::settings::DeviceFolderLayout::Flat,
+            })
+            .unwrap();
+        let mut cancel_b4_sent = false;
+        loop {
+            match events.recv_blocking().expect("engine channel closed") {
+                Event::Progress {
+                    id,
+                    stage: Stage::Copying,
+                    ..
+                } if id == b4 && !cancel_b4_sent => {
+                    cancel_b4_sent = true;
+                    engine.send(Request::Cancel { id: b4.clone() }).unwrap();
+                }
+                Event::Cancelled { id } if id == b4 => break,
+                Event::Error { id, message, .. } => {
+                    panic!("unexpected error in phase 2 (id={id:?}): {message}");
+                }
+                _ => {}
+            }
+        }
+        assert!(!root.join("books").join(&b4).join("transfer.json").exists());
+
+        drop(engine);
         while let Ok(ev) = events.recv_blocking() {
             if matches!(ev, Event::Closed) {
                 break;

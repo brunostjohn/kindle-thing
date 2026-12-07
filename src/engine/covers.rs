@@ -223,6 +223,9 @@ fn normalize_cover_bytes_to_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
         img.apply_orientation(orientation);
     }
     let mut rgb = into_flatten_to_rgb(img);
+    if rgb.width() == 0 || rgb.height() == 0 {
+        bail!("Cover image has zero dimensions.");
+    }
     if rgb.width() > 1200 || rgb.height() > 1800 {
         let sx = 1200.0 / rgb.width() as f64;
         let sy = 1800.0 / rgb.height() as f64;
@@ -232,6 +235,53 @@ fn normalize_cover_bytes_to_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
         rgb = image::imageops::resize(&rgb, nw, nh, FilterType::Lanczos3);
     }
     encode_opaque_jpeg_rgb(&rgb, 88)
+}
+
+/// Decode a cover image, flatten transparency onto white RGB, center-crop to the exact 2:3
+/// Kindle lockscreen aspect ratio when the aspect ratio deviates by more than 3%, downscale
+/// to at most `1200×1800` with Lanczos3, and encode as a crisp quality-90 baseline JPEG.
+pub fn crop_cover_to_kindle_ratio(raw: &[u8]) -> Result<Vec<u8>> {
+    let reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .context("Unsupported cover image format.")?;
+    let mut decoder = reader.into_decoder().context("Invalid cover image.")?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    if orientation != image::metadata::Orientation::NoTransforms {
+        img.apply_orientation(orientation);
+    }
+    let mut rgb = into_flatten_to_rgb(img);
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        bail!("Cover image has zero dimensions.");
+    }
+
+    const TARGET_RATIO: f64 = 2.0 / 3.0;
+    let current_ratio = w as f64 / h as f64;
+    let rel_deviation = (current_ratio - TARGET_RATIO).abs() / TARGET_RATIO;
+    if rel_deviation > 0.03 {
+        let (crop_x, crop_y, crop_w, crop_h) = if current_ratio > TARGET_RATIO {
+            let new_w = ((h as f64 * TARGET_RATIO).round() as u32).clamp(1, w);
+            ((w - new_w) / 2, 0, new_w, h)
+        } else {
+            let new_h = ((w as f64 / TARGET_RATIO).round() as u32).clamp(1, h);
+            (0, (h - new_h) / 2, w, new_h)
+        };
+        rgb = image::imageops::crop_imm(&rgb, crop_x, crop_y, crop_w, crop_h).to_image();
+    }
+
+    if rgb.width() > 1200 || rgb.height() > 1800 {
+        let sx = 1200.0 / rgb.width() as f64;
+        let sy = 1800.0 / rgb.height() as f64;
+        let scale = sx.min(sy);
+        let nw = ((rgb.width() as f64 * scale).round() as u32).max(1);
+        let nh = ((rgb.height() as f64 * scale).round() as u32).max(1);
+        rgb = image::imageops::resize(&rgb, nw, nh, FilterType::Lanczos3);
+    }
+
+    encode_opaque_jpeg_rgb(&rgb, 90)
 }
 
 /// Fetch high-resolution cover art from Open Library Covers API by ISBN.
@@ -488,5 +538,67 @@ mod tests {
         let decoded = image::load_from_memory(&jpg).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (400, 600));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crops_wide_and_tall_covers_to_exact_kindle_ratio() {
+        // Wide 900x900 square with distinct center band -> center-cropped to 600x900
+        let mut square = RgbImage::from_pixel(900, 900, Rgb([20, 20, 20]));
+        for y in 0..900 {
+            for x in 150..750 {
+                square.put_pixel(x, y, Rgb([200, 120, 60]));
+            }
+        }
+        let mut raw_square = Vec::new();
+        square
+            .write_to(&mut Cursor::new(&mut raw_square), ImageFormat::Png)
+            .unwrap();
+        let cropped_sq = crop_cover_to_kindle_ratio(&raw_square).unwrap();
+        assert!(cropped_sq.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let dec_sq = image::load_from_memory(&cropped_sq).unwrap().to_rgb8();
+        assert_eq!(dec_sq.dimensions(), (600, 900));
+        let center_px = dec_sq.get_pixel(300, 450);
+        assert!(center_px[0] > 180 && center_px[2] < 90);
+
+        // Tall 600x1500 strip -> center-cropped to 600x900
+        let tall = RgbImage::from_pixel(600, 1500, Rgb([50, 90, 140]));
+        let mut raw_tall = Vec::new();
+        tall.write_to(&mut Cursor::new(&mut raw_tall), ImageFormat::Png)
+            .unwrap();
+        let cropped_tall = crop_cover_to_kindle_ratio(&raw_tall).unwrap();
+        let dec_tall = image::load_from_memory(&cropped_tall).unwrap();
+        assert_eq!((dec_tall.width(), dec_tall.height()), (600, 900));
+    }
+
+    #[test]
+    fn preserves_near_kindle_ratio_and_downscales_oversized_covers() {
+        // 610x900 deviates by ~1.67% (<= 3%), so it should stay 610x900 uncropped
+        let near = RgbImage::from_pixel(610, 900, Rgb([100, 110, 120]));
+        let raw_near = encode_opaque_jpeg_rgb(&near, 90).unwrap();
+        let out_near = crop_cover_to_kindle_ratio(&raw_near).unwrap();
+        let dec_near = image::load_from_memory(&out_near).unwrap();
+        assert_eq!((dec_near.width(), dec_near.height()), (610, 900));
+
+        // Oversized 2400x2400 -> cropped to 1600x2400 -> downscaled to 1200x1800
+        let huge = RgbImage::from_pixel(2400, 2400, Rgb([80, 130, 160]));
+        let raw_huge = encode_opaque_jpeg_rgb(&huge, 85).unwrap();
+        let out_huge = crop_cover_to_kindle_ratio(&raw_huge).unwrap();
+        let dec_huge = image::load_from_memory(&out_huge).unwrap();
+        assert_eq!((dec_huge.width(), dec_huge.height()), (1200, 1800));
+    }
+
+    #[test]
+    fn crops_transparent_png_to_opaque_jpeg_and_rejects_corrupt_bytes() {
+        let rgba = RgbaImage::from_pixel(800, 600, Rgba([20, 100, 220, 128]));
+        let mut raw_png = Vec::new();
+        rgba.write_to(&mut Cursor::new(&mut raw_png), ImageFormat::Png)
+            .unwrap();
+        let jpg = crop_cover_to_kindle_ratio(&raw_png).unwrap();
+        assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let dec = image::load_from_memory(&jpg).unwrap();
+        assert_eq!((dec.width(), dec.height()), (400, 600));
+
+        assert!(crop_cover_to_kindle_ratio(b"not an image").is_err());
+        assert!(crop_cover_to_kindle_ratio(b"").is_err());
     }
 }

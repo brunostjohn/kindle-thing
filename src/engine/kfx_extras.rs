@@ -163,7 +163,7 @@ pub fn parse_text_flow_css(key: &str, val: &str, out: &mut TextFlowExtras) {
             }
         }
         "white-space" => {
-            if val == "nowrap" || val == "pre" {
+            if val == "nowrap" {
                 out.white_space_nowrap = true;
             }
         }
@@ -219,7 +219,7 @@ pub fn append_text_flow_ion(extras: &TextFlowExtras, fields: &mut Vec<(u32, IonV
         }
     }
     if extras.white_space_nowrap {
-        fields.push((716, IonValue::Symbol(715))); // white_space: nowrap
+        fields.push((45, IonValue::Bool(true))); // no_break (official KP3 3.107.0 nowrap symbol)
     }
     if extras.word_break_all {
         fields.push((569, IonValue::Symbol(570))); // word_break: break_all
@@ -233,8 +233,15 @@ pub fn append_text_flow_ion(extras: &TextFlowExtras, fields: &mut Vec<(u32, IonV
 }
 
 // ============================================================================
-// 4. Native CSS Linear & Conic Gradients ($71 fill_gradient, $805-$820)
+// 4. CSS Linear, Conic & Radial Gradients (Parser + Smooth JPEG Rasterizer)
 // ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GradientKind {
+    Linear,
+    Conic,
+    Radial,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GradientStop {
@@ -244,30 +251,65 @@ pub struct GradientStop {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CssGradient {
+    pub kind: GradientKind,
     pub is_conic: bool,
     pub angle_deg: Option<i16>,
     pub direction_sid: Option<u32>,
     pub stops: Vec<GradientStop>,
 }
 
-pub fn parse_css_gradient(raw: &str) -> Option<CssGradient> {
-    let lower = raw.trim().to_ascii_lowercase();
-    let (is_conic, prefix) = if let Some(idx) = lower.find("linear-gradient(") {
-        (false, &raw[idx + "linear-gradient(".len()..])
+fn parse_css_angle_deg(raw: &str) -> Option<f64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(n) = s.strip_suffix("deg") {
+        n.trim().parse::<f64>().ok()
+    } else if let Some(n) = s.strip_suffix("turn") {
+        n.trim().parse::<f64>().ok().map(|v| v * 360.0)
+    } else if let Some(n) = s.strip_suffix("grad") {
+        n.trim().parse::<f64>().ok().map(|v| v * 0.9)
+    } else if let Some(n) = s.strip_suffix("rad") {
+        n.trim().parse::<f64>().ok().map(f64::to_degrees)
     } else {
-        let idx = lower.find("conic-gradient(")?;
-        (true, &raw[idx + "conic-gradient(".len()..])
-    };
+        None
+    }
+}
+
+pub fn parse_css_gradient(raw: &str) -> Option<CssGradient> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    let candidates = [
+        (
+            lower.find("linear-gradient("),
+            "linear-gradient(".len(),
+            GradientKind::Linear,
+        ),
+        (
+            lower.find("conic-gradient("),
+            "conic-gradient(".len(),
+            GradientKind::Conic,
+        ),
+        (
+            lower.find("radial-gradient("),
+            "radial-gradient(".len(),
+            GradientKind::Radial,
+        ),
+    ];
+    let (idx, prefix_len, kind) = candidates
+        .into_iter()
+        .filter_map(|(pos, len, k)| pos.map(|p| (p, len, k)))
+        .min_by_key(|(pos, _, _)| *pos)?;
+    let prefix = &trimmed[idx + prefix_len..];
+
     // Extract balanced paren body
     let mut depth = 1i32;
     let mut end_idx = None;
-    for (idx, ch) in prefix.char_indices() {
+    for (i, ch) in prefix.char_indices() {
         match ch {
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    end_idx = Some(idx);
+                    end_idx = Some(i);
                     break;
                 }
             }
@@ -276,17 +318,17 @@ pub fn parse_css_gradient(raw: &str) -> Option<CssGradient> {
     }
     let inner = &prefix[..end_idx?];
 
-    // Split top-level comma arguments (respecting rgb(...) parens)
+    // Split top-level comma arguments (respecting rgb(...)/rgba(...) parens)
     let mut args = Vec::new();
     let mut start = 0usize;
     let mut pdepth = 0i32;
-    for (idx, ch) in inner.char_indices() {
+    for (i, ch) in inner.char_indices() {
         match ch {
             '(' => pdepth += 1,
             ')' => pdepth -= 1,
             ',' if pdepth == 0 => {
-                args.push(inner[start..idx].trim());
-                start = idx + 1;
+                args.push(inner[start..i].trim());
+                start = i + 1;
             }
             _ => {}
         }
@@ -298,41 +340,79 @@ pub fn parse_css_gradient(raw: &str) -> Option<CssGradient> {
     let mut stops = Vec::new();
     for (i, arg) in args.iter().enumerate() {
         let la = arg.to_ascii_lowercase();
-        if i == 0 && la.starts_with("to ") {
-            direction_sid = match la.as_str() {
-                "to right" => Some(807),
-                "to left" => Some(808),
-                "to top" => Some(809),
-                "to bottom" => Some(810),
-                "to top right" | "to right top" => Some(811),
-                "to top left" | "to left top" => Some(812),
-                "to bottom right" | "to right bottom" => Some(813),
-                "to bottom left" | "to left bottom" => Some(814),
-                _ => None,
-            };
-            continue;
+        if i == 0 {
+            match kind {
+                GradientKind::Linear => {
+                    if la.starts_with("to ") {
+                        direction_sid = match la.as_str() {
+                            "to right" => Some(807),
+                            "to left" => Some(808),
+                            "to top" => Some(809),
+                            "to bottom" => Some(810),
+                            "to top right" | "to right top" => Some(811),
+                            "to top left" | "to left top" => Some(812),
+                            "to bottom right" | "to right bottom" => Some(813),
+                            "to bottom left" | "to left bottom" => Some(814),
+                            _ => None,
+                        };
+                        continue;
+                    }
+                    if let Some(deg) = parse_css_angle_deg(&la) {
+                        angle_deg = Some(deg.round() as i16);
+                        continue;
+                    }
+                }
+                GradientKind::Conic => {
+                    if let Some(rest) = la.strip_prefix("from ") {
+                        let angle_tok = rest.split_whitespace().next().unwrap_or("");
+                        if let Some(deg) = parse_css_angle_deg(angle_tok) {
+                            angle_deg = Some(deg.round() as i16);
+                        }
+                        continue;
+                    }
+                    if la.starts_with("at ") {
+                        continue;
+                    }
+                    if let Some(deg) = parse_css_angle_deg(&la) {
+                        angle_deg = Some(deg.round() as i16);
+                        continue;
+                    }
+                }
+                GradientKind::Radial => {
+                    let is_radial_shape = la == "circle"
+                        || la == "ellipse"
+                        || la.starts_with("circle ")
+                        || la.starts_with("ellipse ")
+                        || la.starts_with("closest-")
+                        || la.starts_with("farthest-")
+                        || la.starts_with("at ")
+                        || la.contains(" at ");
+                    if is_radial_shape {
+                        continue;
+                    }
+                }
+            }
         }
-        if i == 0
-            && la.ends_with("deg")
-            && let Ok(deg) = la.trim_end_matches("deg").trim().parse::<f64>()
-        {
-            angle_deg = Some(deg.round() as i16);
-            continue;
-        }
-        // Parse stop: "<color> [pos%]"
+        // Parse stop: "<color> [pos%|deg]"
         let mut color_opt = None;
         let mut pos_opt = None;
         if let Some(c) = crate::engine::kvg::parse_svg_color(arg).flatten() {
             color_opt = Some(c);
         } else {
-            // Split last whitespace token if it ends with '%'
+            // Split last whitespace token if it is a percentage or conic angle
             let parts: Vec<&str> = arg.rsplitn(2, char::is_whitespace).collect();
-            if parts.len() == 2
-                && let Some(pct_s) = parts[0].strip_suffix('%')
-                && let Ok(pct) = pct_s.parse::<f64>()
-            {
-                pos_opt = Some(pct.clamp(0.0, 100.0).round() as u8);
-                color_opt = crate::engine::kvg::parse_svg_color(parts[1]).flatten();
+            if parts.len() == 2 {
+                if let Some(pct_s) = parts[0].strip_suffix('%')
+                    && let Ok(pct) = pct_s.parse::<f64>()
+                {
+                    pos_opt = Some(pct.clamp(0.0, 100.0).round() as u8);
+                    color_opt = crate::engine::kvg::parse_svg_color(parts[1]).flatten();
+                } else if kind == GradientKind::Conic
+                    && let Some(deg) = parse_css_angle_deg(parts[0])
+                {
+                    pos_opt = Some(((deg / 360.0) * 100.0).clamp(0.0, 100.0).round() as u8);
+                    color_opt = crate::engine::kvg::parse_svg_color(parts[1]).flatten();
+                }
             }
         }
         if let Some(color_argb) = color_opt {
@@ -347,17 +427,212 @@ pub fn parse_css_gradient(raw: &str) -> Option<CssGradient> {
         return None;
     }
     Some(CssGradient {
-        is_conic,
+        kind,
+        is_conic: kind == GradientKind::Conic,
         angle_deg,
         direction_sid,
         stops,
     })
 }
 
+fn resolve_gradient_stops(grad: &CssGradient) -> Vec<(f64, [f64; 3])> {
+    let n = grad.stops.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut positions: Vec<Option<f64>> = grad
+        .stops
+        .iter()
+        .map(|s| s.position_pct.map(|p| (p as f64 / 100.0).clamp(0.0, 1.0)))
+        .collect();
+    if positions[0].is_none() {
+        positions[0] = Some(0.0);
+    }
+    if n > 1 && positions[n - 1].is_none() {
+        positions[n - 1] = Some(1.0);
+    }
+    // Linearly distribute any unspecified intermediate stops between known endpoints.
+    let mut i = 0usize;
+    while i < n {
+        if positions[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let start_idx = i - 1;
+        let start_pos = positions[start_idx].unwrap_or(0.0);
+        let mut end_idx = i;
+        while end_idx < n && positions[end_idx].is_none() {
+            end_idx += 1;
+        }
+        let end_pos = positions.get(end_idx).and_then(|p| *p).unwrap_or(1.0);
+        let span = (end_idx - start_idx) as f64;
+        for (k, slot) in positions[start_idx + 1..end_idx].iter_mut().enumerate() {
+            *slot = Some(start_pos + (end_pos - start_pos) * ((k + 1) as f64 / span));
+        }
+        i = end_idx + 1;
+    }
+
+    let mut out = Vec::with_capacity(n);
+    let mut prev_pos = 0.0f64;
+    for (stop, pos_opt) in grad.stops.iter().zip(positions) {
+        let pos = pos_opt.unwrap_or(prev_pos).max(prev_pos).clamp(0.0, 1.0);
+        prev_pos = pos;
+        let a = ((stop.color_argb >> 24) & 0xFF) as f64 / 255.0;
+        let r = ((stop.color_argb >> 16) & 0xFF) as f64;
+        let g = ((stop.color_argb >> 8) & 0xFF) as f64;
+        let b = (stop.color_argb & 0xFF) as f64;
+        // Composite semi-transparent stops over white for opaque JPEG output
+        let rgb = [
+            r * a + 255.0 * (1.0 - a),
+            g * a + 255.0 * (1.0 - a),
+            b * a + 255.0 * (1.0 - a),
+        ];
+        out.push((pos, rgb));
+    }
+    out
+}
+
+fn sample_gradient_rgb(stops: &[(f64, [f64; 3])], t: f64) -> [u8; 3] {
+    if stops.is_empty() {
+        return [0, 0, 0];
+    }
+    let t = t.clamp(0.0, 1.0);
+    if t <= stops[0].0 {
+        let c = stops[0].1;
+        return [
+            c[0].round().clamp(0.0, 255.0) as u8,
+            c[1].round().clamp(0.0, 255.0) as u8,
+            c[2].round().clamp(0.0, 255.0) as u8,
+        ];
+    }
+    let last = stops[stops.len() - 1];
+    if t >= last.0 {
+        let c = last.1;
+        return [
+            c[0].round().clamp(0.0, 255.0) as u8,
+            c[1].round().clamp(0.0, 255.0) as u8,
+            c[2].round().clamp(0.0, 255.0) as u8,
+        ];
+    }
+    for win in stops.windows(2) {
+        let (p0, c0) = win[0];
+        let (p1, c1) = win[1];
+        if t <= p1 {
+            let span = p1 - p0;
+            let f = if span > 1e-6 {
+                ((t - p0) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let inv = 1.0 - f;
+            return [
+                (c0[0] * inv + c1[0] * f).round().clamp(0.0, 255.0) as u8,
+                (c0[1] * inv + c1[1] * f).round().clamp(0.0, 255.0) as u8,
+                (c0[2] * inv + c1[2] * f).round().clamp(0.0, 255.0) as u8,
+            ];
+        }
+    }
+    let c = last.1;
+    [
+        c[0].round().clamp(0.0, 255.0) as u8,
+        c[1].round().clamp(0.0, 255.0) as u8,
+        c[2].round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Compute an opaque ARGB (`0xFFRRGGBB`) fallback fill color from the midpoint of a CSS gradient.
+pub fn gradient_fallback_argb(grad: &CssGradient) -> u32 {
+    let stops = resolve_gradient_stops(grad);
+    if stops.is_empty() {
+        return 0xFF00_0000;
+    }
+    let [r, g, b] = sample_gradient_rgb(&stops, 0.5);
+    0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+/// Smoothly rasterize a CSS `linear-gradient`, `conic-gradient`, or `radial-gradient`
+/// into an opaque baseline RGB JPEG suitable for KFX `$479 background_image`.
+pub fn rasterize_gradient_jpeg(grad: &CssGradient, width: u32, height: u32) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || grad.stops.len() < 2 {
+        return None;
+    }
+    let stops = resolve_gradient_stops(grad);
+    let mut rgb = image::RgbImage::new(width, height);
+    let w_f = width as f64;
+    let h_f = height as f64;
+
+    match grad.kind {
+        GradientKind::Linear => {
+            let deg = grad
+                .angle_deg
+                .map(|d| d as f64)
+                .or_else(|| {
+                    grad.direction_sid.map(|sid| match sid {
+                        809 => 0.0,   // to top
+                        811 => 45.0,  // to top right
+                        807 => 90.0,  // to right
+                        813 => 135.0, // to bottom right
+                        810 => 180.0, // to bottom
+                        814 => 225.0, // to bottom left
+                        808 => 270.0, // to left
+                        812 => 315.0, // to top left
+                        _ => 180.0,
+                    })
+                })
+                .unwrap_or(180.0);
+            let rad = deg.to_radians();
+            let vx = rad.sin();
+            let vy = -rad.cos();
+            let denom = (vx.abs() + vy.abs()).max(1e-6);
+
+            for y in 0..height {
+                let dy = (y as f64 + 0.5) / h_f - 0.5;
+                for x in 0..width {
+                    let dx = (x as f64 + 0.5) / w_f - 0.5;
+                    let t = (0.5 + (dx * vx + dy * vy) / denom).clamp(0.0, 1.0);
+                    rgb.put_pixel(x, y, image::Rgb(sample_gradient_rgb(&stops, t)));
+                }
+            }
+        }
+        GradientKind::Conic => {
+            let start_deg = grad.angle_deg.unwrap_or(0) as f64;
+            for y in 0..height {
+                let dy = (y as f64 + 0.5) / h_f - 0.5;
+                for x in 0..width {
+                    let dx = (x as f64 + 0.5) / w_f - 0.5;
+                    // CSS conic angle: 0deg is straight up (0, -1), increasing clockwise
+                    let theta_deg = dx.atan2(-dy).to_degrees();
+                    let t = (theta_deg - start_deg).rem_euclid(360.0) / 360.0;
+                    rgb.put_pixel(x, y, image::Rgb(sample_gradient_rgb(&stops, t)));
+                }
+            }
+        }
+        GradientKind::Radial => {
+            let max_dist = std::f64::consts::FRAC_1_SQRT_2;
+            for y in 0..height {
+                let dy = (y as f64 + 0.5) / h_f - 0.5;
+                for x in 0..width {
+                    let dx = (x as f64 + 0.5) / w_f - 0.5;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let t = (dist / max_dist).clamp(0.0, 1.0);
+                    rgb.put_pixel(x, y, image::Rgb(sample_gradient_rgb(&stops, t)));
+                }
+            }
+        }
+    }
+
+    crate::engine::images::encode_opaque_jpeg_rgb(&rgb, 90).ok()
+}
+
+#[allow(dead_code)]
 pub fn gradient_to_ion(grad: &CssGradient) -> IonValue {
     let mut fields = vec![(
-        159,
-        IonValue::Symbol(if grad.is_conic { 819 } else { 820 }), // conic vs linear
+        109,
+        IonValue::Symbol(if grad.is_conic || grad.kind == GradientKind::Conic {
+            819
+        } else {
+            820
+        }), // conic vs linear
     )];
     if let Some(deg) = grad.angle_deg {
         fields.push((
@@ -384,7 +659,7 @@ pub fn gradient_to_ion(grad: &CssGradient) -> IonValue {
                 }
             });
             IonValue::Struct(vec![
-                (70, IonValue::Int(st.color_argb as i128)),
+                (498, IonValue::Int(st.color_argb as i128)),
                 (
                     183,
                     IonValue::Struct(vec![
@@ -395,7 +670,7 @@ pub fn gradient_to_ion(grad: &CssGradient) -> IonValue {
             ])
         })
         .collect();
-    fields.push((146, IonValue::List(stops_ion)));
+    fields.push((110, IonValue::List(stops_ion)));
     IonValue::Struct(fields)
 }
 
@@ -412,20 +687,17 @@ pub struct IllustratedTrigger {
 }
 
 /// Build `$141 page_templates` for an Illustrated Layout section:
-/// - Base reflowable text template (`$159: $269`)
-/// - Conditional full-bleed background illustration templates triggered when the reader crosses
-///   each anchor (`$171: ($294 $183 ($266 anchor_sid))` — exact S-Exp verified from `kfxlib`!).
+/// - Conditional full-bleed background illustration templates FIRST, triggered when the reader
+///   crosses each anchor (`$171: ($294 $183 ($266 anchor_sid))` — exact S-Exp verified from `kfxlib`!)
+/// - Unconditional base reflowable storyline template (`$159: $269`) LAST (required by Amazon
+///   `com.amazon.adapter.common.b.a.f` and `kfxlib/yj_position_location.py:435-448`!).
 pub fn build_illustrated_page_templates(
     base_template_eid: i64,
     story_sid: u32,
     triggers: &[(i64, u32, u32, u32, u32)], // (tpl_eid, anchor_sid, res_sid, width, height)
 ) -> Vec<IonValue> {
-    let mut out = vec![IonValue::Struct(vec![
-        (155, IonValue::Int(base_template_eid as i128)),
-        (176, IonValue::Symbol(story_sid)),
-        (159, IonValue::Symbol(269)),
-    ])];
-    for &(tpl_eid, anchor_sid, res_sid, w, h) in triggers {
+    let mut out = Vec::with_capacity(triggers.len() + 1);
+    for &(tpl_eid, anchor_sid, res_sid, _w, _h) in triggers {
         // ($294 $183 ($266 anchor_sid)) — matches kfxlib/yj_structure.py:1248 verbatim!
         let condition = IonValue::SExp(vec![
             IonValue::Symbol(294),
@@ -435,13 +707,16 @@ pub fn build_illustrated_page_templates(
         out.push(IonValue::Struct(vec![
             (155, IonValue::Int(tpl_eid as i128)),
             (171, condition),
-            (66, IonValue::Int(w as i128)),
-            (67, IonValue::Int(h as i128)),
             (156, IonValue::Symbol(326)), // scale_fit
             (175, IonValue::Symbol(res_sid)),
             (159, IonValue::Symbol(271)), // image background overlay
         ]));
     }
+    out.push(IonValue::Struct(vec![
+        (155, IonValue::Int(base_template_eid as i128)),
+        (176, IonValue::Symbol(story_sid)),
+        (159, IonValue::Symbol(269)),
+    ]));
     out
 }
 
@@ -449,6 +724,20 @@ pub fn illustrated_layout_feature_entry() -> IonValue {
     IonValue::Struct(vec![
         (586, IonValue::String("com.amazon.yjconversion".into())),
         (492, IonValue::String("yj.illustrated_layout".into())),
+        (
+            589,
+            IonValue::Struct(vec![(
+                SID_VERSION,
+                IonValue::Struct(vec![(587, IonValue::Int(1)), (588, IonValue::Int(0))]),
+            )]),
+        ),
+    ])
+}
+
+pub fn conditional_structure_feature_entry() -> IonValue {
+    IonValue::Struct(vec![
+        (586, IonValue::String("com.amazon.yjconversion".into())),
+        (492, IonValue::String("yj.conditional_structure".into())),
         (
             589,
             IonValue::Struct(vec![(
@@ -494,15 +783,93 @@ mod tests {
     }
 
     #[test]
-    fn parses_linear_and_conic_gradients_and_text_flow() {
+    fn parses_linear_conic_and_radial_gradients_and_rasterizes_jpegs() {
         let g = parse_css_gradient("linear-gradient(to bottom right, #eef0ff 0%, #335599 100%)")
             .expect("parsed linear gradient");
+        assert_eq!(g.kind, GradientKind::Linear);
         assert!(!g.is_conic);
         assert_eq!(g.direction_sid, Some(813));
         assert_eq!(g.stops.len(), 2);
         let ion = gradient_to_ion(&g);
-        assert_eq!(ion.field(159).and_then(IonValue::as_symbol), Some(820));
+        assert_eq!(ion.field(109).and_then(IonValue::as_symbol), Some(820));
+        assert!(ion.field(159).is_none());
+        assert!(ion.field(146).is_none());
         assert_eq!(ion.field(806).and_then(IonValue::as_symbol), Some(813));
+        let stops = ion.field(110).and_then(IonValue::as_list).unwrap();
+        assert_eq!(stops.len(), 2);
+        assert_eq!(
+            stops[0].field(498).and_then(IonValue::as_i64),
+            Some(0xFFEE_F0FF)
+        );
+        assert!(stops[0].field(70).is_none());
+        assert_eq!(
+            stops[1].field(498).and_then(IonValue::as_i64),
+            Some(0xFF33_5599)
+        );
+        assert!(stops[1].field(70).is_none());
+
+        let conic = parse_css_gradient("conic-gradient(45deg, #112233 0%, #abcdef 100%)")
+            .expect("parsed conic gradient");
+        assert_eq!(conic.kind, GradientKind::Conic);
+        assert!(conic.is_conic);
+        let conic_ion = gradient_to_ion(&conic);
+        assert_eq!(
+            conic_ion.field(109).and_then(IonValue::as_symbol),
+            Some(819)
+        );
+        assert_eq!(
+            conic_ion
+                .field(805)
+                .and_then(|a| a.field(306))
+                .and_then(IonValue::as_symbol),
+            Some(815)
+        );
+
+        let radial = parse_css_gradient("radial-gradient(circle, #fde047 0%, #ea580c 100%)")
+            .expect("parsed radial gradient");
+        assert_eq!(radial.kind, GradientKind::Radial);
+        assert!(!radial.is_conic);
+        assert_eq!(radial.stops.len(), 2);
+        assert_eq!(radial.stops[0].color_argb, 0xFFFD_E047);
+        assert_eq!(radial.stops[1].color_argb, 0xFFEA_580C);
+
+        let linear3 =
+            parse_css_gradient("linear-gradient(135deg, #1e3a8a 0%, #7c3aed 50%, #ec4899 100%)")
+                .expect("parsed 3-stop linear gradient");
+        assert_eq!(gradient_fallback_argb(&linear3), 0xFF7C_3AED);
+
+        for grad in [&linear3, &g, &conic, &radial] {
+            let jpg = rasterize_gradient_jpeg(grad, 256, 128).expect("rasterized JPEG");
+            assert!(jpg.starts_with(&[0xFF, 0xD8]), "expected JPEG SOI");
+            assert!(jpg.ends_with(&[0xFF, 0xD9]), "expected JPEG EOI");
+            let dec = image::load_from_memory(&jpg)
+                .expect("valid JPEG decode")
+                .to_rgb8();
+            assert_eq!(dec.dimensions(), (256, 128));
+        }
+
+        // Verify linear 135deg direction: top-left is close to #1e3a8a (blue), bottom-right to #ec4899 (pink)
+        let lin_img = image::load_from_memory(&rasterize_gradient_jpeg(&linear3, 64, 64).unwrap())
+            .unwrap()
+            .to_rgb8();
+        let tl = lin_img.get_pixel(1, 1).0;
+        let br = lin_img.get_pixel(62, 62).0;
+        assert!(tl[2] > tl[0], "top-left should be blue-dominant: {tl:?}");
+        assert!(
+            br[0] > br[1],
+            "bottom-right should be pink-dominant: {br:?}"
+        );
+
+        // Verify radial gradient: center is yellow (#fde047), corner is orange (#ea580c)
+        let rad_img = image::load_from_memory(&rasterize_gradient_jpeg(&radial, 64, 64).unwrap())
+            .unwrap()
+            .to_rgb8();
+        let center = rad_img.get_pixel(32, 32).0;
+        let corner = rad_img.get_pixel(0, 0).0;
+        assert!(
+            center[1] > corner[1] + 80,
+            "radial center {center:?} should be much brighter yellow than corner {corner:?}"
+        );
 
         let mut tf = TextFlowExtras::default();
         parse_text_flow_css("text-decoration", "overline", &mut tf);
@@ -513,17 +880,45 @@ mod tests {
         let mut fields = Vec::new();
         append_text_flow_ion(&tf, &mut fields);
         assert!(fields.iter().any(|(k, _)| *k == 554));
-        assert!(fields.iter().any(|(k, _)| *k == 716));
+        assert!(fields.iter().any(|(k, _)| *k == 45));
+        assert!(
+            fields.iter().all(|(k, _)| *k != 716 && *k != 715),
+            "invalid symbols $715/$716 must never be emitted"
+        );
         assert!(fields.iter().any(|(k, _)| *k == 569));
         assert!(fields.iter().any(|(k, _)| *k == 566));
         assert!(fields.iter().any(|(k, _)| *k == 780));
+
+        // white-space: pre must NOT set white_space_nowrap
+        let mut pre_tf = TextFlowExtras::default();
+        parse_text_flow_css("white-space", "pre", &mut pre_tf);
+        assert!(!pre_tf.white_space_nowrap);
     }
 
     #[test]
-    fn builds_illustrated_layout_conditional_templates() {
+    fn builds_illustrated_layout_conditional_templates_first_and_base_last() {
         let tpls = build_illustrated_page_templates(1000, 900, &[(1001, 910, 920, 1200, 1800)]);
         assert_eq!(tpls.len(), 2);
-        let cond = tpls[1].field(171).unwrap();
+        // Conditional $171 overlay template MUST come FIRST
+        let cond = tpls[0].field(171).unwrap();
         assert!(matches!(cond, IonValue::SExp(v) if v.len() == 3));
+        assert!(tpls[0].field(66).is_none());
+        assert!(tpls[0].field(67).is_none());
+        assert_eq!(tpls[0].field(155).and_then(IonValue::as_i64), Some(1001));
+        assert_eq!(tpls[0].field(156).and_then(IonValue::as_symbol), Some(326));
+        assert_eq!(tpls[0].field(175).and_then(IonValue::as_symbol), Some(920));
+        assert_eq!(tpls[0].field(159).and_then(IonValue::as_symbol), Some(271));
+
+        // Unconditional $269 storyline base template MUST come LAST
+        assert!(tpls[1].field(171).is_none());
+        assert_eq!(tpls[1].field(155).and_then(IonValue::as_i64), Some(1000));
+        assert_eq!(tpls[1].field(176).and_then(IonValue::as_symbol), Some(900));
+        assert_eq!(tpls[1].field(159).and_then(IonValue::as_symbol), Some(269));
+
+        let cond_feat = conditional_structure_feature_entry();
+        assert_eq!(
+            cond_feat.field(492).and_then(IonValue::as_str),
+            Some("yj.conditional_structure")
+        );
     }
 }

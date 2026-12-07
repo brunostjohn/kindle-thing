@@ -106,3 +106,28 @@ pub struct AddCalibreBookAction {
 pub struct RevealCalibreBookAction {
     pub book_dir: String,
 }
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
+pub struct MatchMetadataAction {
+    pub id: String,
+    pub start_on_covers: bool,
+}
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
+pub struct WriteSidecarAction {
+    pub id: String,
+}
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
+pub struct CancelBookAction {
+    pub id: String,
+}
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
+pub struct BulkAssignPresetAction {
+    pub preset_id: Option<String>,
+}

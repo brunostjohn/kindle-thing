@@ -1,32 +1,139 @@
 use crate::{
     engine::{
         archives::{
-            ComicArchiveKind, detect_comic_archive_kind, inspect_cbr_or_cb7,
-            list_cbt_image_entries, read_cbr_or_cb7_sample_page, read_cbt_entry,
+            CbtArchiveIndex, ComicArchiveKind, detect_comic_archive_kind, inspect_cbr_or_cb7,
+            natural_cmp_path, read_cbr_or_cb7_sample_page, safe_relative_archive_path,
         },
-        filters::{crop_page_margins, erase_rainbow_rgb},
+        filters::{
+            apply_gamma_rgb, clean_comic_scan_rgb, crop_page_margins, erase_rainbow_rgb,
+            resize_rgb_fast, sharpen_rgb,
+        },
         images::{
-            cbz_image_entries, encode_opaque_jpeg_rgb, image_paths, into_flatten_to_rgb,
-            read_cbz_entry,
+            encode_opaque_jpeg_rgb, has_highlights_for_scan_cleanup, image_paths,
+            into_flatten_to_rgb, is_bw_page_for_model, is_pdf_path, target_dimensions_for_model,
         },
         panels::{PanelRect, detect_panels_from_image},
+        pdf_comic::{PdfComicDocument, PdfPageOutput},
     },
-    settings::ComicPanelMode,
+    settings::{ComicPanelMode, ComicSharpen, KindleModel},
 };
 use anyhow::{Context, Result, bail};
-use image::{DynamicImage, ImageReader, Rgb, RgbImage, imageops::FilterType};
-use std::{fs, io::Cursor, path::Path};
+use image::{DynamicImage, ImageDecoder as _, ImageReader, Rgb, RgbImage, metadata::Orientation};
+use pic_scale::ResamplingFunction;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{Cursor, Read as _},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::UNIX_EPOCH,
+};
 
-#[derive(Clone, Debug)]
+const PDF_PREVIEW_TARGET_MAX_EDGE: u32 = 1400;
+
+type PreviewCacheKey = (PathBuf, u64, u128);
+
+enum CachedPreviewSource {
+    Folder(Vec<PathBuf>),
+    Cbz {
+        entries: Vec<String>,
+        archive: Box<zip::ZipArchive<File>>,
+    },
+    Cbt {
+        entries: Vec<String>,
+        index: CbtArchiveIndex,
+        file: File,
+    },
+    Pdf {
+        doc: Arc<PdfComicDocument>,
+        page_count: usize,
+    },
+    CbrCb7 {
+        entries: Vec<String>,
+    },
+}
+
+impl CachedPreviewSource {
+    fn len(&self) -> usize {
+        match self {
+            Self::Folder(paths) => paths.len(),
+            Self::Cbz { entries, .. } | Self::Cbt { entries, .. } | Self::CbrCb7 { entries } => {
+                entries.len()
+            }
+            Self::Pdf { page_count, .. } => *page_count,
+        }
+    }
+}
+
+struct CachedDecodedPage {
+    page_index: usize,
+    image: Arc<RgbImage>,
+    orig_w: u32,
+    orig_h: u32,
+    pdf_target_max_edge: u32,
+    page_file_stamp: Option<(u64, u128)>,
+}
+
+struct PreviewCache {
+    key: PreviewCacheKey,
+    source: CachedPreviewSource,
+    last_page: Option<CachedDecodedPage>,
+}
+
+struct LoadedPreviewPage {
+    image: Arc<RgbImage>,
+    orig_w: u32,
+    orig_h: u32,
+    total_pages: usize,
+    page_index: usize,
+}
+
+static PREVIEW_CACHE: OnceLock<Mutex<Option<PreviewCache>>> = OnceLock::new();
+
+fn preview_cache() -> &'static Mutex<Option<PreviewCache>> {
+    PREVIEW_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ComicPreviewRequest {
     pub page_index: usize,
     pub rtl: bool,
     pub panel_mode: ComicPanelMode,
     pub crop_margins: bool,
     pub rainbow_eraser: bool,
+    #[serde(default = "default_true")]
+    pub clean_scans: bool,
     pub auto_contrast: bool,
+    pub comic_sharpen: ComicSharpen,
+    pub comic_gamma_pct: u16,
+    pub kindle_model: KindleModel,
+    pub compress: bool,
     pub apply_filters: bool,
     pub show_panel_boxes: bool,
+}
+
+impl Default for ComicPreviewRequest {
+    fn default() -> Self {
+        Self {
+            page_index: 0,
+            rtl: false,
+            panel_mode: ComicPanelMode::default(),
+            crop_margins: false,
+            rainbow_eraser: false,
+            clean_scans: true,
+            auto_contrast: false,
+            comic_sharpen: ComicSharpen::Off,
+            comic_gamma_pct: 100,
+            kindle_model: KindleModel::Auto,
+            compress: true,
+            apply_filters: true,
+            show_panel_boxes: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -44,23 +151,61 @@ pub fn render_comic_page_preview(
     source: &Path,
     req: &ComicPreviewRequest,
 ) -> Result<ComicPreviewOutput> {
-    let (raw_bytes, total_pages, clamped_idx) = load_comic_page_bytes(source, req.page_index)?;
-    let reader = ImageReader::new(Cursor::new(&raw_bytes))
-        .with_guessed_format()
-        .context("Couldn't detect comic page image format.")?;
-    let decoded = reader.decode().context("Couldn't decode comic page.")?;
+    let loaded = load_comic_page_rgb(source, req.page_index, PDF_PREVIEW_TARGET_MAX_EDGE)?;
+    if loaded.orig_w == 0 || loaded.orig_h == 0 {
+        bail!("Comic page has zero dimensions.");
+    }
+    let total_pages = loaded.total_pages;
+    let clamped_idx = loaded.page_index;
+    let mut rgb = (*loaded.image).clone();
 
-    let mut rgb = into_flatten_to_rgb(decoded);
     if req.apply_filters {
-        if req.crop_margins {
+        let is_cover = clamped_idx == 0;
+        let effective_gamma = if req.comic_gamma_pct == 0 {
+            100
+        } else {
+            req.comic_gamma_pct
+        };
+        if req.compress && req.crop_margins && !is_cover {
             let (out, _) = crop_page_margins(rgb);
             rgb = out;
         }
-        if req.rainbow_eraser {
+        if req.compress
+            && let Some((nw, nh)) =
+                target_dimensions_for_model(rgb.width(), rgb.height(), req.kindle_model)
+        {
+            rgb = resize_rgb_fast(&rgb, nw, nh, ResamplingFunction::CatmullRom);
+        }
+        if req.compress && req.clean_scans && has_highlights_for_scan_cleanup(&rgb) {
+            clean_comic_scan_rgb(&mut rgb, is_cover);
+        }
+        let bw =
+            req.compress && !is_cover && is_bw_page_for_model(&rgb, req.kindle_model.is_color());
+        if bw {
+            let raw: &mut [u8] = rgb.as_mut();
+            for px in raw.as_chunks_mut::<3>().0 {
+                let [r, g, b] = *px;
+                let y = if r == g && g == b {
+                    r
+                } else {
+                    ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32 + 128) >> 8) as u8
+                };
+                px[0] = y;
+                px[1] = y;
+                px[2] = y;
+            }
+        }
+        if req.compress && req.rainbow_eraser && !is_cover {
             erase_rainbow_rgb(&mut rgb);
         }
-        if req.auto_contrast {
+        if req.auto_contrast && !req.clean_scans {
             apply_preview_auto_contrast(&mut rgb);
+        }
+        if effective_gamma != 100 {
+            apply_gamma_rgb(&mut rgb, effective_gamma);
+        }
+        if req.comic_sharpen != ComicSharpen::Off {
+            sharpen_rgb(&mut rgb, req.comic_sharpen.amount());
         }
     }
 
@@ -68,27 +213,29 @@ pub fn render_comic_page_preview(
     let orig_h = rgb.height().max(1);
 
     // Detect panels using the exact same production algorithm as KFX output without cloning `rgb`.
-    let panels: Vec<PanelRect> = if req.panel_mode != ComicPanelMode::Off {
-        match req.panel_mode {
-            ComicPanelMode::GuidedView => {
-                let dyn_img = DynamicImage::ImageRgb8(rgb);
-                let analysis = detect_panels_from_image(&dyn_img, req.rtl);
-                let DynamicImage::ImageRgb8(back) = dyn_img else {
-                    unreachable!()
-                };
-                rgb = back;
-                if analysis.panels.is_empty() {
-                    virtual_quadrants(orig_w, orig_h, req.rtl)
-                } else {
-                    analysis.panels.into_iter().map(|p| p.rect).collect()
+    // Skip hidden panel detection in production when panel boxes are not being drawn.
+    let panels: Vec<PanelRect> =
+        if (req.show_panel_boxes || cfg!(test)) && req.panel_mode != ComicPanelMode::Off {
+            match req.panel_mode {
+                ComicPanelMode::GuidedView => {
+                    let dyn_img = DynamicImage::ImageRgb8(rgb);
+                    let analysis = detect_panels_from_image(&dyn_img, req.rtl);
+                    let DynamicImage::ImageRgb8(back) = dyn_img else {
+                        unreachable!()
+                    };
+                    rgb = back;
+                    if analysis.panels.is_empty() {
+                        virtual_quadrants(orig_w, orig_h, req.rtl)
+                    } else {
+                        analysis.panels.into_iter().map(|p| p.rect).collect()
+                    }
                 }
+                ComicPanelMode::VirtualPanels => virtual_quadrants(orig_w, orig_h, req.rtl),
+                ComicPanelMode::Off => Vec::new(),
             }
-            ComicPanelMode::VirtualPanels => virtual_quadrants(orig_w, orig_h, req.rtl),
-            ComicPanelMode::Off => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
+        } else {
+            Vec::new()
+        };
 
     // Scale down to a snappy UI preview size (max 720px on longest edge) before drawing crisp boxes
     let max_edge = 720u32;
@@ -102,7 +249,7 @@ pub fn render_comic_page_preview(
         (orig_w, orig_h)
     };
     let mut canvas = if (pw, ph) != (orig_w, orig_h) {
-        image::imageops::resize(&rgb, pw, ph, FilterType::Triangle)
+        resize_rgb_fast(&rgb, pw, ph, ResamplingFunction::Bilinear)
     } else {
         rgb
     };
@@ -141,42 +288,500 @@ pub fn render_comic_page_preview(
     })
 }
 
-fn load_comic_page_bytes(source: &Path, page_index: usize) -> Result<(Vec<u8>, usize, usize)> {
+/// Extract a single comic page (from a folder, CBZ, CBT, CBR, or CB7) as a quality-90
+/// opaque RGB cover JPEG, downscaled proportionally to at most `1200×1800` if larger.
+pub fn extract_comic_page_as_cover_jpeg(source: &Path, page_index: usize) -> Result<Vec<u8>> {
+    const MAX_COVER_W: u32 = 1200;
+    const MAX_COVER_H: u32 = 1800;
+
+    let loaded = load_comic_page_rgb(source, page_index, PDF_PREVIEW_TARGET_MAX_EDGE)?;
+    let (w, h) = (loaded.orig_w, loaded.orig_h);
+    if w == 0 || h == 0 {
+        bail!("Comic page has zero dimensions.");
+    }
+    if w > MAX_COVER_W || h > MAX_COVER_H {
+        let sx = MAX_COVER_W as f64 / w as f64;
+        let sy = MAX_COVER_H as f64 / h as f64;
+        let scale = sx.min(sy);
+        let nw = ((w as f64 * scale).round() as u32).clamp(1, MAX_COVER_W);
+        let nh = ((h as f64 * scale).round() as u32).clamp(1, MAX_COVER_H);
+        let resized = resize_rgb_fast(&loaded.image, nw, nh, ResamplingFunction::Lanczos3);
+        encode_opaque_jpeg_rgb(&resized, 90)
+    } else {
+        encode_opaque_jpeg_rgb(&loaded.image, 90)
+    }
+}
+
+fn has_supported_image_ext(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("jpg")
+            || ext.eq_ignore_ascii_case("jpeg")
+            || ext.eq_ignore_ascii_case("png")
+            || ext.eq_ignore_ascii_case("webp")
+    })
+}
+
+fn file_stamp(path: &Path) -> Result<(u64, u128)> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("Couldn't inspect comic source {}", path.display()))?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok((meta.len(), mtime_nanos))
+}
+
+fn decode_image_bytes_to_rgb(raw_bytes: &[u8]) -> Result<RgbImage> {
+    let reader = ImageReader::new(Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .context("Couldn't detect comic page image format.")?;
+    let mut decoder = reader
+        .into_decoder()
+        .context("Couldn't decode comic page.")?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut decoded = DynamicImage::from_decoder(decoder).context("Couldn't decode comic page.")?;
+    if orientation != Orientation::NoTransforms {
+        decoded.apply_orientation(orientation);
+    }
+    let rgb = into_flatten_to_rgb(decoded);
+    if rgb.width() == 0 || rgb.height() == 0 {
+        bail!("Comic page has zero dimensions.");
+    }
+    Ok(rgb)
+}
+
+fn decode_pdf_page_to_rgb(
+    doc: &PdfComicDocument,
+    page_index: usize,
+    target_max_edge: u32,
+) -> Result<RgbImage> {
+    let mut session = doc.new_worker_session()?;
+    let rgb = match doc.extract_page_output(page_index, target_max_edge, &mut session)? {
+        PdfPageOutput::RawJpeg(bytes) => decode_image_bytes_to_rgb(&bytes)?,
+        PdfPageOutput::Rgb(rgb) => rgb,
+    };
+    if rgb.width() == 0 || rgb.height() == 0 {
+        bail!("Comic page has zero dimensions.");
+    }
+    Ok(rgb)
+}
+
+fn read_cbz_entry_from_archive(
+    archive: &mut zip::ZipArchive<File>,
+    entry_name: &str,
+) -> Result<Vec<u8>> {
+    let mut entry = archive
+        .by_name(entry_name)
+        .with_context(|| format!("Couldn't read {entry_name} from comic archive."))?;
+    let mut buf = Vec::with_capacity(entry.size().min(64 * 1024 * 1024) as usize);
+    entry.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn open_preview_source(source: &Path) -> Result<(CachedPreviewSource, Option<Vec<u8>>)> {
+    if is_pdf_path(source) {
+        let doc = Arc::new(PdfComicDocument::open_lazy(source)?);
+        let page_count = doc.page_count();
+        if page_count == 0 {
+            bail!("No comic pages found in that PDF.");
+        }
+        return Ok((CachedPreviewSource::Pdf { doc, page_count }, None));
+    }
+
     match detect_comic_archive_kind(source) {
         Some(ComicArchiveKind::Cbz) => {
-            let entries = cbz_image_entries(source)?;
-            let idx = page_index.min(entries.len().saturating_sub(1));
-            let bytes = read_cbz_entry(source, &entries[idx])?;
-            Ok((bytes, entries.len(), idx))
+            let file = File::open(source)
+                .with_context(|| format!("Couldn't open CBZ archive {}", source.display()))?;
+            let archive = zip::ZipArchive::new(file)
+                .with_context(|| format!("Couldn't read CBZ archive {}", source.display()))?;
+            let mut entries = Vec::new();
+            for i in 0..archive.len() {
+                let Some(Ok(raw_name)) = archive.name_for_index(i) else {
+                    continue;
+                };
+                if raw_name.ends_with('/') || raw_name.ends_with('\\') {
+                    continue;
+                }
+                if safe_relative_archive_path(&raw_name).is_none() {
+                    continue;
+                }
+                if !has_supported_image_ext(&raw_name) {
+                    continue;
+                }
+                entries.push(raw_name.into_owned());
+            }
+            if entries.is_empty() {
+                bail!("No comic images found in that archive.");
+            }
+            entries.sort_by(|a, b| natural_cmp_path(a, b));
+            Ok((
+                CachedPreviewSource::Cbz {
+                    entries,
+                    archive: Box::new(archive),
+                },
+                None,
+            ))
         }
         Some(ComicArchiveKind::Cbt) => {
-            let entries = list_cbt_image_entries(source)?;
-            let idx = page_index.min(entries.len().saturating_sub(1));
-            let bytes = read_cbt_entry(source, &entries[idx])?;
-            Ok((bytes, entries.len(), idx))
+            let index = CbtArchiveIndex::open(source)?;
+            let entries = index.image_entries()?;
+            if entries.is_empty() {
+                bail!("No comic images found in that archive.");
+            }
+            let file = File::open(source)
+                .with_context(|| format!("Couldn't open CBT archive {}", source.display()))?;
+            Ok((
+                CachedPreviewSource::Cbt {
+                    entries,
+                    index,
+                    file,
+                },
+                None,
+            ))
         }
         Some(ComicArchiveKind::Cbr | ComicArchiveKind::Cb7) => {
             let inspected = inspect_cbr_or_cb7(source)?;
-            let total = inspected.entries.len();
-            let idx = page_index.min(total.saturating_sub(1));
-            if idx == 0
-                && let Some(bytes) = inspected.first_image_bytes
-            {
-                return Ok((bytes, total, 0));
+            if inspected.entries.is_empty() {
+                bail!("No comic images found in that archive.");
             }
-            let bytes = read_cbr_or_cb7_sample_page(source, &inspected.entries[idx])
-                .ok_or_else(|| anyhow::anyhow!("Couldn't read preview page from archive."))?;
-            Ok((bytes, total, idx))
+            Ok((
+                CachedPreviewSource::CbrCb7 {
+                    entries: inspected.entries,
+                },
+                inspected.first_image_bytes,
+            ))
         }
         None => {
             let paths = image_paths(source)?;
             if paths.is_empty() {
                 bail!("No comic images found in that folder.");
             }
-            let idx = page_index.min(paths.len().saturating_sub(1));
-            let bytes = fs::read(&paths[idx])?;
-            Ok((bytes, paths.len(), idx))
+            Ok((CachedPreviewSource::Folder(paths), None))
         }
+    }
+}
+
+fn load_comic_page_rgb(
+    source: &Path,
+    page_index: usize,
+    pdf_target_max_edge: u32,
+) -> Result<LoadedPreviewPage> {
+    let effective_source: PathBuf =
+        if source.is_dir() && crate::engine::calibre::is_calibre_book_folder(source) {
+            if let Ok(cal) = crate::engine::calibre::parse_calibre_book_folder(source) {
+                cal.primary_file
+            } else {
+                source.to_path_buf()
+            }
+        } else {
+            source.to_path_buf()
+        };
+
+    let (file_len, mtime_nanos) = file_stamp(&effective_source)?;
+    let key: PreviewCacheKey = (effective_source.clone(), file_len, mtime_nanos);
+
+    enum PageFetchPlan {
+        Hit(LoadedPreviewPage),
+        FolderFile {
+            path: PathBuf,
+            total_pages: usize,
+            page_index: usize,
+            stamp: (u64, u128),
+        },
+        RawBytes {
+            bytes: Vec<u8>,
+            total_pages: usize,
+            page_index: usize,
+        },
+        PdfPage {
+            doc: Arc<PdfComicDocument>,
+            total_pages: usize,
+            page_index: usize,
+        },
+        CbrCb7Entry {
+            entry_name: String,
+            total_pages: usize,
+            page_index: usize,
+        },
+        Miss,
+    }
+
+    let plan = {
+        let mut guard = preview_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cache) = guard.as_mut()
+            && cache.key == key
+        {
+            let total_pages = cache.source.len();
+            if total_pages == 0 {
+                bail!("No comic pages found in that source.");
+            }
+            let idx = page_index.min(total_pages - 1);
+            let folder_stamp = match &cache.source {
+                CachedPreviewSource::Folder(paths) => Some(file_stamp(&paths[idx])?),
+                _ => None,
+            };
+            let is_pdf = matches!(cache.source, CachedPreviewSource::Pdf { .. });
+            let expected_pdf_edge = if is_pdf { pdf_target_max_edge } else { 0 };
+
+            if let Some(last) = cache.last_page.as_ref()
+                && last.page_index == idx
+                && last.pdf_target_max_edge == expected_pdf_edge
+                && last.page_file_stamp == folder_stamp
+            {
+                PageFetchPlan::Hit(LoadedPreviewPage {
+                    image: Arc::clone(&last.image),
+                    orig_w: last.orig_w,
+                    orig_h: last.orig_h,
+                    total_pages,
+                    page_index: idx,
+                })
+            } else {
+                match &mut cache.source {
+                    CachedPreviewSource::Folder(paths) => PageFetchPlan::FolderFile {
+                        path: paths[idx].clone(),
+                        total_pages,
+                        page_index: idx,
+                        stamp: folder_stamp.unwrap_or((0, 0)),
+                    },
+                    CachedPreviewSource::Cbz { entries, archive } => {
+                        let bytes = read_cbz_entry_from_archive(archive, &entries[idx])?;
+                        PageFetchPlan::RawBytes {
+                            bytes,
+                            total_pages,
+                            page_index: idx,
+                        }
+                    }
+                    CachedPreviewSource::Cbt {
+                        entries,
+                        index,
+                        file,
+                    } => {
+                        let bytes = index.read_entry_with_file(file, &entries[idx])?;
+                        PageFetchPlan::RawBytes {
+                            bytes,
+                            total_pages,
+                            page_index: idx,
+                        }
+                    }
+                    CachedPreviewSource::Pdf { doc, page_count } => PageFetchPlan::PdfPage {
+                        doc: Arc::clone(doc),
+                        total_pages: *page_count,
+                        page_index: idx,
+                    },
+                    CachedPreviewSource::CbrCb7 { entries } => PageFetchPlan::CbrCb7Entry {
+                        entry_name: entries[idx].clone(),
+                        total_pages,
+                        page_index: idx,
+                    },
+                }
+            }
+        } else {
+            PageFetchPlan::Miss
+        }
+    };
+
+    match plan {
+        PageFetchPlan::Hit(loaded) => Ok(loaded),
+        PageFetchPlan::Miss => {
+            let (mut new_source, first_image_bytes) = open_preview_source(&effective_source)?;
+            let total_pages = new_source.len();
+            if total_pages == 0 {
+                bail!("No comic pages found in that source.");
+            }
+            let idx = page_index.min(total_pages - 1);
+            let mut page_file_stamp = None;
+            let mut cached_pdf_edge = 0u32;
+
+            let rgb = match &mut new_source {
+                CachedPreviewSource::Folder(paths) => {
+                    page_file_stamp = Some(file_stamp(&paths[idx])?);
+                    let bytes = fs::read(&paths[idx])?;
+                    decode_image_bytes_to_rgb(&bytes)?
+                }
+                CachedPreviewSource::Cbz { entries, archive } => {
+                    let bytes = read_cbz_entry_from_archive(archive, &entries[idx])?;
+                    decode_image_bytes_to_rgb(&bytes)?
+                }
+                CachedPreviewSource::Cbt {
+                    entries,
+                    index,
+                    file,
+                } => {
+                    let bytes = index.read_entry_with_file(file, &entries[idx])?;
+                    decode_image_bytes_to_rgb(&bytes)?
+                }
+                CachedPreviewSource::Pdf { doc, .. } => {
+                    cached_pdf_edge = pdf_target_max_edge;
+                    decode_pdf_page_to_rgb(doc, idx, pdf_target_max_edge)?
+                }
+                CachedPreviewSource::CbrCb7 { entries } => {
+                    let bytes = if idx == 0
+                        && let Some(first) = first_image_bytes
+                    {
+                        first
+                    } else {
+                        read_cbr_or_cb7_sample_page(&effective_source, &entries[idx]).ok_or_else(
+                            || anyhow::anyhow!("Couldn't read preview page from archive."),
+                        )?
+                    };
+                    decode_image_bytes_to_rgb(&bytes)?
+                }
+            };
+
+            let (orig_w, orig_h) = rgb.dimensions();
+            let image = Arc::new(rgb);
+            {
+                let mut guard = preview_cache()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *guard = Some(PreviewCache {
+                    key,
+                    source: new_source,
+                    last_page: Some(CachedDecodedPage {
+                        page_index: idx,
+                        image: Arc::clone(&image),
+                        orig_w,
+                        orig_h,
+                        pdf_target_max_edge: cached_pdf_edge,
+                        page_file_stamp,
+                    }),
+                });
+            }
+            Ok(LoadedPreviewPage {
+                image,
+                orig_w,
+                orig_h,
+                total_pages,
+                page_index: idx,
+            })
+        }
+        PageFetchPlan::FolderFile {
+            path,
+            total_pages,
+            page_index: idx,
+            stamp,
+        } => {
+            let bytes = fs::read(&path)?;
+            let rgb = decode_image_bytes_to_rgb(&bytes)?;
+            let (orig_w, orig_h) = rgb.dimensions();
+            let image = Arc::new(rgb);
+            update_cached_page(
+                &key,
+                CachedDecodedPage {
+                    page_index: idx,
+                    image: Arc::clone(&image),
+                    orig_w,
+                    orig_h,
+                    pdf_target_max_edge: 0,
+                    page_file_stamp: Some(stamp),
+                },
+            );
+            Ok(LoadedPreviewPage {
+                image,
+                orig_w,
+                orig_h,
+                total_pages,
+                page_index: idx,
+            })
+        }
+        PageFetchPlan::RawBytes {
+            bytes,
+            total_pages,
+            page_index: idx,
+        } => {
+            let rgb = decode_image_bytes_to_rgb(&bytes)?;
+            let (orig_w, orig_h) = rgb.dimensions();
+            let image = Arc::new(rgb);
+            update_cached_page(
+                &key,
+                CachedDecodedPage {
+                    page_index: idx,
+                    image: Arc::clone(&image),
+                    orig_w,
+                    orig_h,
+                    pdf_target_max_edge: 0,
+                    page_file_stamp: None,
+                },
+            );
+            Ok(LoadedPreviewPage {
+                image,
+                orig_w,
+                orig_h,
+                total_pages,
+                page_index: idx,
+            })
+        }
+        PageFetchPlan::PdfPage {
+            doc,
+            total_pages,
+            page_index: idx,
+        } => {
+            let rgb = decode_pdf_page_to_rgb(&doc, idx, pdf_target_max_edge)?;
+            let (orig_w, orig_h) = rgb.dimensions();
+            let image = Arc::new(rgb);
+            update_cached_page(
+                &key,
+                CachedDecodedPage {
+                    page_index: idx,
+                    image: Arc::clone(&image),
+                    orig_w,
+                    orig_h,
+                    pdf_target_max_edge,
+                    page_file_stamp: None,
+                },
+            );
+            Ok(LoadedPreviewPage {
+                image,
+                orig_w,
+                orig_h,
+                total_pages,
+                page_index: idx,
+            })
+        }
+        PageFetchPlan::CbrCb7Entry {
+            entry_name,
+            total_pages,
+            page_index: idx,
+        } => {
+            let bytes = read_cbr_or_cb7_sample_page(&effective_source, &entry_name)
+                .ok_or_else(|| anyhow::anyhow!("Couldn't read preview page from archive."))?;
+            let rgb = decode_image_bytes_to_rgb(&bytes)?;
+            let (orig_w, orig_h) = rgb.dimensions();
+            let image = Arc::new(rgb);
+            update_cached_page(
+                &key,
+                CachedDecodedPage {
+                    page_index: idx,
+                    image: Arc::clone(&image),
+                    orig_w,
+                    orig_h,
+                    pdf_target_max_edge: 0,
+                    page_file_stamp: None,
+                },
+            );
+            Ok(LoadedPreviewPage {
+                image,
+                orig_w,
+                orig_h,
+                total_pages,
+                page_index: idx,
+            })
+        }
+    }
+}
+
+fn update_cached_page(key: &PreviewCacheKey, page: CachedDecodedPage) {
+    let mut guard = preview_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(cache) = guard.as_mut()
+        && &cache.key == key
+    {
+        cache.last_page = Some(page);
     }
 }
 
@@ -244,8 +849,9 @@ fn virtual_quadrants(w: u32, h: u32, rtl: bool) -> Vec<PanelRect> {
 
 fn apply_preview_auto_contrast(rgb: &mut RgbImage) {
     let mut hist = [0u64; 256];
-    for px in rgb.pixels() {
-        let luma = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as usize;
+    let raw: &mut [u8] = rgb.as_mut();
+    for &[r, g, b] in raw.as_chunks::<3>().0 {
+        let luma = ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as usize;
         hist[luma] += 1;
     }
     let total = (rgb.width() as u64) * (rgb.height() as u64);
@@ -276,11 +882,14 @@ fn apply_preview_auto_contrast(rgb: &mut RgbImage) {
         return;
     }
     let span = (hi - lo) as f32;
-    for px in rgb.pixels_mut() {
-        for ch in &mut px.0 {
-            let scaled = ((*ch as f32 - lo as f32) / span * 255.0).clamp(0.0, 255.0);
-            *ch = scaled.round() as u8;
-        }
+    let mut lut = [0u8; 256];
+    for (v, slot) in lut.iter_mut().enumerate() {
+        let scaled = ((v as f32 - lo as f32) / span * 255.0).clamp(0.0, 255.0);
+        *slot = scaled.round() as u8;
+    }
+    let raw: &mut [u8] = rgb.as_mut();
+    for ch in raw {
+        *ch = lut[*ch as usize];
     }
 }
 
@@ -405,12 +1014,217 @@ mod tests {
                 auto_contrast: true,
                 apply_filters: true,
                 show_panel_boxes: true,
+                ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(out.total_pages, 1);
         assert_eq!(out.panel_count, 4);
         assert!(out.preview_jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_applies_gamma_and_sharpen_only_when_filters_enabled() {
+        let dir = std::env::temp_dir().join(format!("kt-preview-filt-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let page = RgbImage::from_fn(200, 200, |x, _| {
+            if x < 100 {
+                Rgb([90, 90, 90])
+            } else {
+                Rgb([190, 190, 190])
+            }
+        });
+        fs::write(
+            dir.join("001.jpg"),
+            encode_opaque_jpeg_rgb(&page, 92).unwrap(),
+        )
+        .unwrap();
+
+        let base = render_comic_page_preview(
+            &dir,
+            &ComicPreviewRequest {
+                panel_mode: ComicPanelMode::Off,
+                apply_filters: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let darkened = render_comic_page_preview(
+            &dir,
+            &ComicPreviewRequest {
+                panel_mode: ComicPanelMode::Off,
+                comic_gamma_pct: 70,
+                apply_filters: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let unfiltered = render_comic_page_preview(
+            &dir,
+            &ComicPreviewRequest {
+                panel_mode: ComicPanelMode::Off,
+                comic_gamma_pct: 70,
+                comic_sharpen: ComicSharpen::Crisp,
+                apply_filters: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sharpened = render_comic_page_preview(
+            &dir,
+            &ComicPreviewRequest {
+                panel_mode: ComicPanelMode::Off,
+                comic_sharpen: ComicSharpen::Crisp,
+                apply_filters: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(base.preview_jpeg, unfiltered.preview_jpeg);
+        assert_ne!(base.preview_jpeg, darkened.preview_jpeg);
+        assert_ne!(base.preview_jpeg, sharpened.preview_jpeg);
+
+        let base_img = image::load_from_memory(&base.preview_jpeg)
+            .unwrap()
+            .into_rgb8();
+        let dark_img = image::load_from_memory(&darkened.preview_jpeg)
+            .unwrap()
+            .into_rgb8();
+        assert!(dark_img.get_pixel(20, 100).0[0] < base_img.get_pixel(20, 100).0[0]);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extracts_comic_page_as_cover_jpeg_from_folder_and_cbz() {
+        use image::{ImageFormat, Rgba, RgbaImage};
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!("kt-cover-pick-{}", Uuid::new_v4()));
+        let folder = dir.join("comic-folder");
+        fs::create_dir_all(&folder).unwrap();
+
+        // Page 0: oversized 1600×2400 JPEG -> must downscale to 1200×1800
+        let big = RgbImage::from_pixel(1600, 2400, Rgb([210, 60, 40]));
+        let big_jpg = encode_opaque_jpeg_rgb(&big, 85).unwrap();
+        fs::write(folder.join("001.jpg"), &big_jpg).unwrap();
+
+        // Page 1: transparent 400×600 PNG -> must flatten to opaque RGB JPEG at 400×600
+        let small_png = RgbaImage::from_pixel(400, 600, Rgba([40, 160, 220, 128]));
+        small_png
+            .save_with_format(folder.join("002.png"), ImageFormat::Png)
+            .unwrap();
+
+        let cover0 = extract_comic_page_as_cover_jpeg(&folder, 0).unwrap();
+        assert!(cover0.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let img0 = image::load_from_memory(&cover0).unwrap();
+        assert_eq!((img0.width(), img0.height()), (1200, 1800));
+
+        let cover1 = extract_comic_page_as_cover_jpeg(&folder, 1).unwrap();
+        assert!(cover1.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let img1 = image::load_from_memory(&cover1).unwrap().into_rgb8();
+        assert_eq!((img1.width(), img1.height()), (400, 600));
+        // Semi-transparent blue blended over white background
+        assert!(img1.get_pixel(200, 300).0[0] > 100);
+
+        // Also verify picking page 1 from a CBZ archive
+        let cbz = dir.join("sample.cbz");
+        {
+            let f = fs::File::create(&cbz).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file("001.jpg", opts).unwrap();
+            z.write_all(&big_jpg).unwrap();
+            z.start_file("002.jpg", opts).unwrap();
+            let p2 =
+                encode_opaque_jpeg_rgb(&RgbImage::from_pixel(500, 750, Rgb([30, 190, 80])), 90)
+                    .unwrap();
+            z.write_all(&p2).unwrap();
+            z.finish().unwrap();
+        }
+        let cbz_cov = extract_comic_page_as_cover_jpeg(&cbz, 1).unwrap();
+        let cbz_img = image::load_from_memory(&cbz_cov).unwrap().into_rgb8();
+        assert_eq!((cbz_img.width(), cbz_img.height()), (500, 750));
+        assert!(cbz_img.get_pixel(250, 375).0[1] > 150);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_cache_handles_slider_tweaks_page_flips_and_lut_auto_contrast() {
+        use std::io::Write as _;
+
+        // Verify 256-byte LUT auto-contrast matches exact percentile stretch
+        let mut contrast_img = RgbImage::from_fn(100, 100, |x, _| {
+            if x < 50 {
+                Rgb([60, 60, 60])
+            } else {
+                Rgb([180, 180, 180])
+            }
+        });
+        apply_preview_auto_contrast(&mut contrast_img);
+        assert_eq!(contrast_img.get_pixel(10, 10).0, [0, 0, 0]);
+        assert_eq!(contrast_img.get_pixel(90, 10).0, [255, 255, 255]);
+
+        let dir = std::env::temp_dir().join(format!("kt-preview-cache-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cbz = dir.join("cached.cbz");
+        let p0 = encode_opaque_jpeg_rgb(&RgbImage::from_pixel(300, 400, Rgb([200, 60, 60])), 90)
+            .unwrap();
+        let p1 = encode_opaque_jpeg_rgb(&RgbImage::from_pixel(300, 400, Rgb([60, 180, 90])), 90)
+            .unwrap();
+        {
+            let mut z = zip::ZipWriter::new(File::create(&cbz).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file("001.jpg", opts).unwrap();
+            z.write_all(&p0).unwrap();
+            z.start_file("002.jpg", opts).unwrap();
+            z.write_all(&p1).unwrap();
+            z.finish().unwrap();
+        }
+
+        let r0_a = render_comic_page_preview(
+            &cbz,
+            &ComicPreviewRequest {
+                page_index: 0,
+                panel_mode: ComicPanelMode::Off,
+                comic_gamma_pct: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r0_b = render_comic_page_preview(
+            &cbz,
+            &ComicPreviewRequest {
+                page_index: 0,
+                panel_mode: ComicPanelMode::Off,
+                comic_gamma_pct: 75,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r1 = render_comic_page_preview(
+            &cbz,
+            &ComicPreviewRequest {
+                page_index: 1,
+                panel_mode: ComicPanelMode::Off,
+                comic_gamma_pct: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(r0_a.total_pages, 2);
+        assert_eq!(r0_a.page_index, 0);
+        assert_eq!(r1.page_index, 1);
+        assert_ne!(r0_a.preview_jpeg, r0_b.preview_jpeg);
+        assert_ne!(r0_a.preview_jpeg, r1.preview_jpeg);
 
         let _ = fs::remove_dir_all(dir);
     }

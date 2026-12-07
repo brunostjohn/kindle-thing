@@ -29,13 +29,23 @@ pub fn rgb_to_render_image(rgb: &image::RgbImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
 }
 
+fn ui_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits
+}
+
 /// Decode an image file on disk into a pre-decoded GPUI `RenderImage` (BGRA byte order)
 /// so swapping images never causes a blank async-decode frame.
+#[allow(dead_code)]
 pub fn decode_render_image_from_path(path: &Path) -> Option<Arc<RenderImage>> {
-    let reader = image::ImageReader::open(path)
+    let mut reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?;
+    reader.limits(ui_image_limits());
     let mut rgba = reader.decode().ok()?.into_rgba8();
     for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
@@ -43,18 +53,24 @@ pub fn decode_render_image_from_path(path: &Path) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
-/// Decode and downscale an image file on disk into a bounded-resolution BGRA `RenderImage`
-/// so covers never upload multi-megapixel textures for small UI frames.
-pub fn decode_downscaled_render_image(
-    path: &Path,
-    max_w: u32,
-    max_h: u32,
-) -> Option<Arc<RenderImage>> {
-    let reader = image::ImageReader::open(path)
-        .ok()?
+/// Decode in-memory image bytes into a pre-decoded GPUI `RenderImage` (BGRA byte order).
+pub fn decode_render_image_from_bytes(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
-    let decoded = reader.decode().ok()?;
+    reader.limits(ui_image_limits());
+    let mut rgba = reader.decode().ok()?.into_rgba8();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+}
+
+fn dynamic_image_to_downscaled_render_image(
+    decoded: image::DynamicImage,
+    max_w: u32,
+    max_h: u32,
+) -> Arc<RenderImage> {
     let resized = if decoded.width() > max_w || decoded.height() > max_h {
         decoded.resize(max_w, max_h, image::imageops::FilterType::Triangle)
     } else {
@@ -64,7 +80,42 @@ pub fn decode_downscaled_render_image(
     for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+    Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
+}
+
+/// Decode and downscale an image file on disk into a bounded-resolution BGRA `RenderImage`
+/// so covers never upload multi-megapixel textures for small UI frames.
+pub fn decode_downscaled_render_image(
+    path: &Path,
+    max_w: u32,
+    max_h: u32,
+) -> Option<Arc<RenderImage>> {
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(ui_image_limits());
+    let decoded = reader.decode().ok()?;
+    Some(dynamic_image_to_downscaled_render_image(
+        decoded, max_w, max_h,
+    ))
+}
+
+/// Decode and downscale in-memory image bytes into a bounded-resolution BGRA `RenderImage`
+/// so embedded or remote covers never upload oversized textures for small UI frames.
+pub fn decode_downscaled_render_image_bytes(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Option<Arc<RenderImage>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(ui_image_limits());
+    let decoded = reader.decode().ok()?;
+    Some(dynamic_image_to_downscaled_render_image(
+        decoded, max_w, max_h,
+    ))
 }
 
 /// Stateless `RenderOnce` muted caption text.
@@ -209,18 +260,23 @@ impl SegmentedGroup {
 
 impl RenderOnce for SegmentedGroup {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // Wrap in a non-stretching flex container so inside flex_col() this pill bar hugs its contents.
-        div().flex().flex_shrink_0().child(
-            div()
-                .p(px(3.))
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().muted)
-                .flex()
-                .when(self.wrap, |el| el.flex_wrap())
-                .items_center()
-                .gap_1()
-                .children(self.items),
-        )
+        // Wrap in a flex container so inside flex_col() this pill bar hugs its contents,
+        // while `.wrap()` permits wrapping within the parent's available width.
+        div()
+            .flex()
+            .when(self.wrap, |el| el.w_full().min_w_0())
+            .when(!self.wrap, |el| el.flex_shrink_0())
+            .child(
+                div()
+                    .p(px(3.))
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().muted)
+                    .flex()
+                    .when(self.wrap, |el| el.max_w_full().flex_wrap())
+                    .items_center()
+                    .gap_1()
+                    .children(self.items),
+            )
     }
 }
 
@@ -403,7 +459,7 @@ impl Render for CachedTitleBarView {
     }
 }
 
-/// Cached live e-ink typography preview entity (238 × 147 px).
+/// Cached live Kindle-viewport e-ink typography preview entity (252 × 336 px portrait 3:4).
 /// Uses a pre-decoded `Arc<RenderImage>` so preset/override swaps paint synchronously
 /// with zero flicker, and re-renders ONLY when the image changes.
 pub struct CachedTypographyPreviewView {
@@ -426,8 +482,8 @@ impl CachedTypographyPreviewView {
 
     pub fn cache_style() -> StyleRefinement {
         let mut s = StyleRefinement::default();
-        s.size.width = Some(px(238.).into());
-        s.size.height = Some(px(147.).into());
+        s.size.width = Some(px(252.).into());
+        s.size.height = Some(px(336.).into());
         s.flex_shrink = Some(0.0);
         s
     }
@@ -446,16 +502,38 @@ impl<T> OptionReplaceExt<T> for Option<T> {
 impl Render for CachedTypographyPreviewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
+        let screen = if let Some(image) = self.preview_image.clone() {
+            div()
+                .size_full()
+                .rounded_md()
+                .overflow_hidden()
+                .child(img(image).size_full().object_fit(ObjectFit::Contain))
+        } else {
+            div()
+                .size_full()
+                .rounded_md()
+                .overflow_hidden()
+                .bg(colors.background)
+                .px_4()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .text_center()
+                        .child("Rendering preview…"),
+                )
+        };
         div()
             .size_full()
-            .rounded_md()
+            .rounded_xl()
+            .p_2()
             .border_1()
             .border_color(colors.border)
-            .overflow_hidden()
             .bg(colors.secondary)
-            .when_some(self.preview_image.clone(), |box_el, image| {
-                box_el.child(img(image).size_full().object_fit(ObjectFit::Contain))
-            })
+            .child(screen)
     }
 }
 
@@ -625,6 +703,7 @@ impl CachedBookCoverView {
     }
 
     pub fn clear(&mut self, cx: &mut App) {
+        self.cover_path = None;
         self.load_gen = self.load_gen.wrapping_add(1);
         if let Some(prev) = self.image.take() {
             cx.drop_image(prev, None);

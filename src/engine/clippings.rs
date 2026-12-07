@@ -1,6 +1,9 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,12 +42,47 @@ pub fn parse_clippings(raw_text: &str) -> Vec<BookClippings> {
 
     let mut grouped: BTreeMap<(String, String), Vec<ClippingEntry>> = BTreeMap::new();
 
-    for block in cleaned.split("==========") {
-        let lines: Vec<&str> = block.trim().lines().collect();
+    // Split only on standalone `==========` separator lines (never mid-passage text).
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut cur_block: Vec<&str> = Vec::new();
+    for line in cleaned.lines() {
+        if line.trim().trim_start_matches('\u{FEFF}').trim() == "==========" {
+            if !cur_block.is_empty() {
+                blocks.push(std::mem::take(&mut cur_block));
+            }
+        } else {
+            cur_block.push(line);
+        }
+    }
+    if !cur_block.is_empty() {
+        blocks.push(cur_block);
+    }
+
+    for raw_lines in blocks {
+        // Drop leading/trailing blank or BOM-only lines without losing mid-file BOM headers.
+        let mut start = 0usize;
+        while start < raw_lines.len()
+            && raw_lines[start]
+                .trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+                .is_empty()
+        {
+            start += 1;
+        }
+        let mut end = raw_lines.len();
+        while end > start
+            && raw_lines[end - 1]
+                .trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+                .is_empty()
+        {
+            end -= 1;
+        }
+        let lines = &raw_lines[start..end];
         if lines.len() < 2 {
             continue;
         }
-        let header_line = lines[0].trim().trim_start_matches('\u{FEFF}').trim();
+        let header_line = lines[0]
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+            .trim();
         let meta_line = lines[1].trim();
         if header_line.is_empty() || meta_line.is_empty() {
             continue;
@@ -72,18 +110,26 @@ pub fn parse_clippings(raw_text: &str) -> Vec<BookClippings> {
         let key = (book_title.clone(), author.clone());
         let list = grouped.entry(key).or_default();
 
-        // Deduplicate adjusted/overlapping highlights at the same or nearby location (keep later/longer revision)
+        // Deduplicate adjusted/overlapping highlights only when at the same or nearby location
+        // (or when neither has a parsed location), so unrelated repeats across chapters are preserved.
         if kind == ClippingKind::Highlight
             && let Some(prev) = list.iter_mut().rev().take(6).find(|e| {
-                e.kind == ClippingKind::Highlight
-                    && ((location_start.is_some() && e.location_start == location_start)
-                        || body.contains(&e.body)
-                        || e.body.contains(&body))
+                if e.kind != ClippingKind::Highlight {
+                    return false;
+                }
+                let same_loc = location_start.is_some() && e.location_start == location_start;
+                let near_loc = match (location_start, e.location_start) {
+                    (Some(a), Some(b)) => a.abs_diff(b) <= 50,
+                    (None, None) => true,
+                    _ => false,
+                };
+                same_loc || (near_loc && (body.contains(&e.body) || e.body.contains(&body)))
             })
         {
             if body.len() >= prev.body.len() {
                 prev.body = body;
                 prev.location = location.or(prev.location.take());
+                prev.location_start = location_start.or(prev.location_start);
                 prev.page = page.or(prev.page.take());
                 prev.added_on = added_on.or(prev.added_on.take());
             }
@@ -173,6 +219,233 @@ pub fn export_clippings_markdown(books: &[BookClippings]) -> String {
 /// Export parsed Kindle highlights & notes as pretty JSON.
 pub fn export_clippings_json(books: &[BookClippings]) -> Result<String> {
     Ok(serde_json::to_string_pretty(books)?)
+}
+
+const MAX_NOTE_LOCATION_DISTANCE: u64 = 5;
+
+/// Export parsed Kindle highlights & notes as an official Readwise CSV
+/// (`Highlight,Title,Author,URL,Note,Location,Date`), attaching any adjacent `Note`
+/// at the same or nearby location to its highlight when applicable.
+pub fn export_clippings_readwise_csv(books: &[BookClippings]) -> String {
+    let mut out = String::from("Highlight,Title,Author,URL,Note,Location,Date\n");
+
+    for book in books {
+        let mut attached_notes: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+        let mut attached_note_indices: HashSet<usize> = HashSet::new();
+
+        for (note_idx, entry) in book.entries.iter().enumerate() {
+            if entry.kind != ClippingKind::Note || entry.body.trim().is_empty() {
+                continue;
+            }
+            if let Some(highlight_idx) = find_highlight_for_note(&book.entries, note_idx, entry) {
+                attached_notes
+                    .entry(highlight_idx)
+                    .or_default()
+                    .push(entry.body.as_str());
+                attached_note_indices.insert(note_idx);
+            }
+        }
+
+        for (idx, entry) in book.entries.iter().enumerate() {
+            match entry.kind {
+                ClippingKind::Bookmark => {}
+                ClippingKind::Highlight => {
+                    if entry.body.trim().is_empty() {
+                        continue;
+                    }
+                    let note_text = attached_notes
+                        .get(&idx)
+                        .map(|notes| notes.join("\n\n"))
+                        .unwrap_or_default();
+                    write_readwise_row(&mut out, book, entry, &entry.body, &note_text);
+                }
+                ClippingKind::Note => {
+                    if attached_note_indices.contains(&idx) || entry.body.trim().is_empty() {
+                        continue;
+                    }
+                    write_readwise_row(&mut out, book, entry, &entry.body, "");
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Case-insensitive multi-token search across book title, author, and highlight body.
+pub fn filter_clippings(books: &[BookClippings], query: &str) -> Vec<BookClippings> {
+    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if tokens.is_empty() {
+        return books.to_vec();
+    }
+
+    let mut filtered = Vec::new();
+    for book in books {
+        let title_lower = book.title.to_lowercase();
+        let author_lower = book.author.to_lowercase();
+        let remaining_tokens: Vec<&str> = tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|&tok| !title_lower.contains(tok) && !author_lower.contains(tok))
+            .collect();
+
+        if remaining_tokens.is_empty() {
+            filtered.push(book.clone());
+            continue;
+        }
+
+        let matching_entries: Vec<ClippingEntry> = book
+            .entries
+            .iter()
+            .filter(|entry| {
+                let body_lower = entry.body.to_lowercase();
+                let entry_title = entry.book_title.to_lowercase();
+                let entry_author = entry.author.to_lowercase();
+                remaining_tokens.iter().all(|&tok| {
+                    body_lower.contains(tok)
+                        || entry_title.contains(tok)
+                        || entry_author.contains(tok)
+                })
+            })
+            .cloned()
+            .collect();
+
+        if !matching_entries.is_empty() {
+            filtered.push(BookClippings {
+                title: book.title.clone(),
+                author: book.author.clone(),
+                entries: matching_entries,
+            });
+        }
+    }
+    filtered
+}
+
+/// Export parsed Kindle clippings into `dest_dir`, writing `kindle-clippings.md`,
+/// `kindle-clippings.json`, and `Kindle Highlights (Readwise).csv`, returning the
+/// primary Markdown file path.
+pub fn export_clippings_to_dir(books: &[BookClippings], dest_dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(dest_dir)
+        .with_context(|| format!("Couldn't create export folder {}", dest_dir.display()))?;
+
+    let md_path = dest_dir.join("kindle-clippings.md");
+    let json_path = dest_dir.join("kindle-clippings.json");
+    let readwise_csv_path = dest_dir.join("Kindle Highlights (Readwise).csv");
+
+    fs::write(&md_path, export_clippings_markdown(books))
+        .with_context(|| format!("Couldn't write {}", md_path.display()))?;
+    let json = export_clippings_json(books)?;
+    fs::write(&json_path, json)
+        .with_context(|| format!("Couldn't write {}", json_path.display()))?;
+    fs::write(&readwise_csv_path, export_clippings_readwise_csv(books))
+        .with_context(|| format!("Couldn't write {}", readwise_csv_path.display()))?;
+
+    Ok(md_path)
+}
+
+fn write_readwise_row(
+    out: &mut String,
+    book: &BookClippings,
+    entry: &ClippingEntry,
+    highlight: &str,
+    note: &str,
+) {
+    let location = entry
+        .location
+        .clone()
+        .or_else(|| entry.location_start.map(|n| n.to_string()))
+        .unwrap_or_default();
+    let date = entry.added_on.as_deref().unwrap_or("");
+    let _ = writeln!(
+        out,
+        "{},{},{},,{},{},{}",
+        csv_escape(highlight),
+        csv_escape(&book.title),
+        csv_escape(&book.author),
+        csv_escape(note),
+        csv_escape(&location),
+        csv_escape(date),
+    );
+}
+
+fn find_highlight_for_note(
+    entries: &[ClippingEntry],
+    note_idx: usize,
+    note: &ClippingEntry,
+) -> Option<usize> {
+    if let Some(note_bounds) = parse_location_bounds(note) {
+        let mut best: Option<((u64, bool, usize), usize)> = None;
+        for (idx, candidate) in entries.iter().enumerate() {
+            if candidate.kind != ClippingKind::Highlight || candidate.body.trim().is_empty() {
+                continue;
+            }
+            let Some(cand_bounds) = parse_location_bounds(candidate) else {
+                continue;
+            };
+            let dist = location_distance(cand_bounds, note_bounds);
+            if dist > MAX_NOTE_LOCATION_DISTANCE {
+                continue;
+            }
+            let score = (dist, idx > note_idx, note_idx.abs_diff(idx));
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, idx));
+            }
+        }
+        return best.map(|(_, idx)| idx);
+    }
+
+    let neighbors = [note_idx.checked_sub(1), note_idx.checked_add(1)];
+    for candidate_idx in neighbors.into_iter().flatten() {
+        if let Some(candidate) = entries.get(candidate_idx)
+            && candidate.kind == ClippingKind::Highlight
+            && !candidate.body.trim().is_empty()
+            && (note.page.is_none() || candidate.page == note.page)
+        {
+            return Some(candidate_idx);
+        }
+    }
+    None
+}
+
+fn parse_location_bounds(entry: &ClippingEntry) -> Option<(u64, u64)> {
+    if let Some(ref loc) = entry.location {
+        let mut parts = loc.split('-');
+        if let Some(start) = parts.next().and_then(|s| s.trim().parse::<u64>().ok()) {
+            let end = parts
+                .next()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(start);
+            return Some((start.min(end), start.max(end)));
+        }
+    }
+    entry.location_start.map(|s| (s, s))
+}
+
+fn location_distance(a: (u64, u64), b: (u64, u64)) -> u64 {
+    if a.0 <= b.1 && b.0 <= a.1 {
+        0
+    } else if a.1 < b.0 {
+        b.0 - a.1
+    } else {
+        a.0 - b.1
+    }
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(field.len() + 2);
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    } else {
+        field.to_owned()
+    }
 }
 
 fn split_title_and_author(line: &str) -> (String, String) {
@@ -344,5 +617,217 @@ Jemand musste Josef K. verleumdet haben.\r\n\
         let json = export_clippings_json(&books).unwrap();
         let rt: Vec<BookClippings> = serde_json::from_str(&json).unwrap();
         assert_eq!(rt, books);
+    }
+
+    #[test]
+    fn exports_readwise_csv_attaching_adjacent_notes_and_escaping_rfc4180() {
+        let books = vec![BookClippings {
+            title: "Dune, Book 1".into(),
+            author: "Frank \"Arrakis\" Herbert".into(),
+            entries: vec![
+                ClippingEntry {
+                    book_title: "Dune, Book 1".into(),
+                    author: "Frank \"Arrakis\" Herbert".into(),
+                    kind: ClippingKind::Highlight,
+                    page: Some("12".into()),
+                    location: Some("210-215".into()),
+                    location_start: Some(210),
+                    added_on: Some("Monday, January 1, 2026 9:01:00 AM".into()),
+                    body: "Fear is the \"mind-killer\".".into(),
+                },
+                ClippingEntry {
+                    book_title: "Dune, Book 1".into(),
+                    author: "Frank \"Arrakis\" Herbert".into(),
+                    kind: ClippingKind::Note,
+                    page: Some("12".into()),
+                    location: Some("215".into()),
+                    location_start: Some(215),
+                    added_on: Some("Monday, January 1, 2026 9:02:00 AM".into()),
+                    body: "Litany against fear.".into(),
+                },
+                ClippingEntry {
+                    book_title: "Dune, Book 1".into(),
+                    author: "Frank \"Arrakis\" Herbert".into(),
+                    kind: ClippingKind::Highlight,
+                    page: Some("20".into()),
+                    location: Some("300-305".into()),
+                    location_start: Some(300),
+                    added_on: None,
+                    body: "The spice must flow.".into(),
+                },
+                ClippingEntry {
+                    book_title: "Dune, Book 1".into(),
+                    author: "Frank \"Arrakis\" Herbert".into(),
+                    kind: ClippingKind::Note,
+                    page: Some("20".into()),
+                    location: Some("308".into()),
+                    location_start: Some(308),
+                    added_on: None,
+                    body: "Nearby note within 5 locations.".into(),
+                },
+                ClippingEntry {
+                    book_title: "Dune, Book 1".into(),
+                    author: "Frank \"Arrakis\" Herbert".into(),
+                    kind: ClippingKind::Bookmark,
+                    page: Some("25".into()),
+                    location: Some("400".into()),
+                    location_start: Some(400),
+                    added_on: None,
+                    body: String::new(),
+                },
+                ClippingEntry {
+                    book_title: "Dune, Book 1".into(),
+                    author: "Frank \"Arrakis\" Herbert".into(),
+                    kind: ClippingKind::Note,
+                    page: Some("50".into()),
+                    location: Some("900".into()),
+                    location_start: Some(900),
+                    added_on: None,
+                    body: "Standalone note far from highlights.".into(),
+                },
+            ],
+        }];
+
+        let csv = export_clippings_readwise_csv(&books);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "Highlight,Title,Author,URL,Note,Location,Date");
+        // 3 data rows: highlight+attached note, highlight+nearby note, standalone note (bookmark skipped)
+        assert_eq!(lines.len(), 4);
+
+        assert_eq!(
+            lines[1],
+            "\"Fear is the \"\"mind-killer\"\".\",\"Dune, Book 1\",\"Frank \"\"Arrakis\"\" Herbert\",,Litany against fear.,210-215,\"Monday, January 1, 2026 9:01:00 AM\""
+        );
+        assert_eq!(
+            lines[2],
+            "The spice must flow.,\"Dune, Book 1\",\"Frank \"\"Arrakis\"\" Herbert\",,Nearby note within 5 locations.,300-305,"
+        );
+        assert_eq!(
+            lines[3],
+            "Standalone note far from highlights.,\"Dune, Book 1\",\"Frank \"\"Arrakis\"\" Herbert\",,,900,"
+        );
+    }
+
+    #[test]
+    fn filters_clippings_multi_token_case_insensitive() {
+        let books = vec![
+            BookClippings {
+                title: "Dune".into(),
+                author: "Frank Herbert".into(),
+                entries: vec![
+                    ClippingEntry {
+                        book_title: "Dune".into(),
+                        author: "Frank Herbert".into(),
+                        kind: ClippingKind::Highlight,
+                        page: None,
+                        location: Some("210".into()),
+                        location_start: Some(210),
+                        added_on: None,
+                        body: "Fear is the mind-killer.".into(),
+                    },
+                    ClippingEntry {
+                        book_title: "Dune".into(),
+                        author: "Frank Herbert".into(),
+                        kind: ClippingKind::Highlight,
+                        page: None,
+                        location: Some("300".into()),
+                        location_start: Some(300),
+                        added_on: None,
+                        body: "The spice must flow.".into(),
+                    },
+                ],
+            },
+            BookClippings {
+                title: "Der Prozess".into(),
+                author: "Franz Kafka".into(),
+                entries: vec![ClippingEntry {
+                    book_title: "Der Prozess".into(),
+                    author: "Franz Kafka".into(),
+                    kind: ClippingKind::Highlight,
+                    page: None,
+                    location: Some("45".into()),
+                    location_start: Some(45),
+                    added_on: None,
+                    body: "Jemand musste Josef K. verleumdet haben.".into(),
+                }],
+            },
+        ];
+
+        assert_eq!(filter_clippings(&books, "").len(), 2);
+        assert_eq!(filter_clippings(&books, "   ").len(), 2);
+
+        // Matching book title keeps all entries in that book
+        let by_title = filter_clippings(&books, "DUNE");
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].entries.len(), 2);
+
+        // Multi-token across author + highlight body narrows entries
+        let narrow = filter_clippings(&books, "herbert SPICE");
+        assert_eq!(narrow.len(), 1);
+        assert_eq!(narrow[0].entries.len(), 1);
+        assert_eq!(narrow[0].entries[0].body, "The spice must flow.");
+
+        // Body-only match across another book
+        let by_body = filter_clippings(&books, "josef verleumdet");
+        assert_eq!(by_body.len(), 1);
+        assert_eq!(by_body[0].title, "Der Prozess");
+
+        assert!(filter_clippings(&books, "herbert kafka").is_empty());
+    }
+
+    #[test]
+    fn exports_clippings_to_dir_writes_md_json_and_readwise_csv() {
+        let raw = "Dune (Frank Herbert)\r\n\
+- Your Highlight on page 12 | Location 210-215 | Added on Monday, January 1, 2026 9:01:00 AM\r\n\
+\r\n\
+Fear is the mind-killer.\r\n\
+==========\r\n\
+Dune (Frank Herbert)\r\n\
+- Your Note on page 12 | Location 215 | Added on Monday, January 1, 2026 9:02:00 AM\r\n\
+\r\n\
+Litany against fear.\r\n\
+==========\r\n";
+
+        let books = parse_clippings(raw);
+        let dir =
+            std::env::temp_dir().join(format!("kt-clippings-export-{}", uuid::Uuid::new_v4()));
+        let md_path = export_clippings_to_dir(&books, &dir).unwrap();
+
+        assert_eq!(md_path, dir.join("kindle-clippings.md"));
+        assert!(dir.join("kindle-clippings.md").is_file());
+        assert!(dir.join("kindle-clippings.json").is_file());
+        let readwise_path = dir.join("Kindle Highlights (Readwise).csv");
+        assert!(readwise_path.is_file());
+
+        let csv = fs::read_to_string(&readwise_path).unwrap();
+        assert!(csv.starts_with("Highlight,Title,Author,URL,Note,Location,Date\n"));
+        assert!(csv.contains(
+            "Fear is the mind-killer.,Dune,Frank Herbert,,Litany against fear.,210-215,"
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_mid_file_bom_preserves_embedded_equals_and_keeps_distant_substrings() {
+        let raw = "\u{FEFF}Dune (Frank Herbert)\r\n\
+- Your Highlight on page 10 | Location 100-105 | Added on Monday, January 1, 2026 9:01:00 AM\r\n\
+\r\n\
+Header line ========== still part of highlight.\r\n\
+==========\r\n\
+\u{FEFF}Dune (Frank Herbert)\r\n\
+- Your Highlight on page 90 | Location 900-905 | Added on Monday, January 1, 2026 9:05:00 AM\r\n\
+\r\n\
+still part of highlight.\r\n\
+==========\r\n";
+
+        let books = parse_clippings(raw);
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].title, "Dune");
+        // Both highlights must survive because location 100 and 900 are >50 apart,
+        // and embedded `==========` inside text must not split the clipping.
+        assert_eq!(books[0].entries.len(), 2);
+        assert!(books[0].entries[0].body.contains("=========="));
+        assert_eq!(books[0].entries[1].body, "still part of highlight.");
     }
 }

@@ -32,6 +32,82 @@ impl Status {
     }
 }
 
+/// Per-book conversion overrides that inherit global `Settings` when `None`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BookOverrides {
+    #[serde(default)]
+    pub spread_mode: Option<crate::settings::SpreadMode>,
+    #[serde(default)]
+    pub crop_margins: Option<bool>,
+    #[serde(default)]
+    pub slice_webtoons: Option<bool>,
+    #[serde(default)]
+    pub rainbow_eraser: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_scans: Option<bool>,
+    #[serde(default)]
+    pub facing_pages: Option<bool>,
+    #[serde(default)]
+    pub webtoon_scroll: Option<bool>,
+    #[serde(default)]
+    pub hdv_tiles: Option<bool>,
+    #[serde(default)]
+    pub thumbnails: Option<bool>,
+    #[serde(default)]
+    pub auto_contrast: Option<bool>,
+    #[serde(default)]
+    pub comic_sharpen: Option<crate::settings::ComicSharpen>,
+    #[serde(default)]
+    pub comic_gamma_pct: Option<u16>,
+    #[serde(default)]
+    pub kindle_model: Option<crate::settings::KindleModel>,
+    #[serde(default)]
+    pub pdf_reflow: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_mode: Option<crate::settings::PdfMode>,
+}
+
+impl BookOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.spread_mode.is_none()
+            && self.crop_margins.is_none()
+            && self.slice_webtoons.is_none()
+            && self.rainbow_eraser.is_none()
+            && self.clean_scans.is_none()
+            && self.facing_pages.is_none()
+            && self.webtoon_scroll.is_none()
+            && self.hdv_tiles.is_none()
+            && self.thumbnails.is_none()
+            && self.auto_contrast.is_none()
+            && self.comic_sharpen.is_none()
+            && self.comic_gamma_pct.is_none()
+            && self.kindle_model.is_none()
+            && self.pdf_reflow.is_none()
+            && self.pdf_mode.is_none()
+    }
+
+    pub fn count(&self) -> usize {
+        usize::from(self.spread_mode.is_some())
+            + usize::from(self.crop_margins.is_some())
+            + usize::from(self.slice_webtoons.is_some())
+            + usize::from(self.rainbow_eraser.is_some())
+            + usize::from(self.clean_scans.is_some())
+            + usize::from(self.facing_pages.is_some())
+            + usize::from(self.webtoon_scroll.is_some())
+            + usize::from(self.hdv_tiles.is_some())
+            + usize::from(self.thumbnails.is_some())
+            + usize::from(self.auto_contrast.is_some())
+            + usize::from(self.comic_sharpen.is_some())
+            + usize::from(self.comic_gamma_pct.is_some())
+            + usize::from(self.kindle_model.is_some())
+            + usize::from(self.pdf_mode.is_some() || self.pdf_reflow.is_some())
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Book {
     pub id: String,
@@ -47,12 +123,34 @@ pub struct Book {
     pub isbn: String,
     #[serde(default)]
     pub asin: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub pub_date: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub sort_title: String,
+    #[serde(default)]
+    pub author_sort: String,
     pub direction: String,
     pub compress: bool,
     #[serde(default)]
     pub panel_mode: Option<crate::settings::ComicPanelMode>,
     #[serde(default)]
     pub typography_preset_id: Option<String>,
+    #[serde(default)]
+    pub overrides: BookOverrides,
+    #[serde(default)]
+    pub trim_leading_pages: usize,
+    #[serde(default)]
+    pub trim_trailing_pages: usize,
+    #[serde(default)]
+    pub pdf_detected_comic: bool,
     pub pages: usize,
     pub source_bytes: u64,
     pub output_bytes: u64,
@@ -97,10 +195,21 @@ impl Book {
             series_index: String::new(),
             isbn: String::new(),
             asin: String::new(),
+            description: String::new(),
+            publisher: String::new(),
+            pub_date: String::new(),
+            language: String::new(),
+            tags: Vec::new(),
+            sort_title: String::new(),
+            author_sort: String::new(),
             direction: "rtl".into(),
             compress: true,
             panel_mode: None,
             typography_preset_id: None,
+            overrides: BookOverrides::default(),
+            trim_leading_pages: 0,
+            trim_trailing_pages: 0,
+            pdf_detected_comic: false,
             pages: 0,
             source_bytes: 0,
             output_bytes: 0,
@@ -138,10 +247,41 @@ impl Book {
         }
     }
 
-    pub fn to_convert_job(
+    pub fn effective_pdf_mode(
         &self,
         settings: &crate::settings::Settings,
+    ) -> crate::settings::PdfMode {
+        if let Some(mode) = self.overrides.pdf_mode {
+            return mode;
+        }
+        if let Some(reflow) = self.overrides.pdf_reflow {
+            return if reflow {
+                crate::settings::PdfMode::Reflow
+            } else {
+                crate::settings::PdfMode::PrintReplica
+            };
+        }
+        if self.pdf_detected_comic && settings.auto_detect_pdf_comics {
+            return crate::settings::PdfMode::Comic;
+        }
+        if settings.pdf_reflow {
+            crate::settings::PdfMode::Reflow
+        } else {
+            crate::settings::PdfMode::PrintReplica
+        }
+    }
+
+    pub fn to_convert_job_for_model(
+        &self,
+        settings: &crate::settings::Settings,
+        detected_model: Option<crate::settings::KindleModel>,
     ) -> crate::engine::books::ConvertJob {
+        let effective_model = self
+            .overrides
+            .kindle_model
+            .unwrap_or(settings.kindle_model)
+            .resolve(detected_model);
+        let pdf_mode = self.effective_pdf_mode(settings);
         crate::engine::books::ConvertJob {
             id: self.id.clone(),
             source: self.source.clone(),
@@ -151,20 +291,56 @@ impl Book {
             series_index: self.series_index.clone(),
             isbn: self.isbn.clone(),
             asin: self.asin.clone(),
+            description: self.description.clone(),
+            publisher: self.publisher.clone(),
+            pub_date: self.pub_date.clone(),
+            language: self.language.clone(),
+            tags: self.tags.clone(),
+            sort_title: self.sort_title.clone(),
+            author_sort: self.author_sort.clone(),
             custom_cover: self.custom_cover.clone(),
             direction: self.direction.clone(),
             compress: self.compress,
-            spread_mode: settings.spread_mode,
-            crop_margins: settings.crop_margins,
-            slice_webtoons: settings.slice_webtoons,
-            rainbow_eraser: settings.rainbow_eraser,
+            spread_mode: self.overrides.spread_mode.unwrap_or(settings.spread_mode),
+            crop_margins: self.overrides.crop_margins.unwrap_or(settings.crop_margins),
+            slice_webtoons: self
+                .overrides
+                .slice_webtoons
+                .unwrap_or(settings.slice_webtoons),
+            rainbow_eraser: self
+                .overrides
+                .rainbow_eraser
+                .unwrap_or(settings.rainbow_eraser),
+            clean_scans: self.overrides.clean_scans.unwrap_or(settings.clean_scans),
             panel_mode: self.panel_mode.unwrap_or(settings.panel_mode),
-            facing_pages: settings.facing_pages,
-            webtoon_scroll: settings.webtoon_scroll,
-            hdv_tiles: settings.hdv_tiles,
-            thumbnails: settings.thumbnails,
-            auto_contrast: settings.auto_contrast,
-            pdf_reflow: settings.pdf_reflow,
+            facing_pages: self.overrides.facing_pages.unwrap_or(settings.facing_pages),
+            webtoon_scroll: self
+                .overrides
+                .webtoon_scroll
+                .unwrap_or(settings.webtoon_scroll),
+            hdv_tiles: self.overrides.hdv_tiles.unwrap_or(settings.hdv_tiles),
+            thumbnails: self.overrides.thumbnails.unwrap_or(settings.thumbnails),
+            auto_contrast: self
+                .overrides
+                .auto_contrast
+                .unwrap_or(settings.auto_contrast),
+            comic_sharpen: self
+                .overrides
+                .comic_sharpen
+                .unwrap_or(settings.comic_sharpen),
+            comic_gamma_pct: self
+                .overrides
+                .comic_gamma_pct
+                .unwrap_or(settings.comic_gamma_pct)
+                .clamp(
+                    crate::settings::MIN_COMIC_GAMMA_PCT,
+                    crate::settings::MAX_COMIC_GAMMA_PCT,
+                ),
+            kindle_model: effective_model,
+            trim_leading_pages: self.trim_leading_pages,
+            trim_trailing_pages: self.trim_trailing_pages,
+            pdf_reflow: pdf_mode == crate::settings::PdfMode::Reflow,
+            pdf_comic: pdf_mode == crate::settings::PdfMode::Comic,
             auto_generate_covers: settings.auto_generate_covers,
             typography: settings.typography_for_preset(self.typography_preset_id.as_deref()),
         }
@@ -254,5 +430,50 @@ mod tests {
         assert_eq!(human_bytes(256 * 1024), "256 KB");
         assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
         assert_eq!(human_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
+
+    #[test]
+    fn pdf_mode_resolution_and_overrides_avoid_double_counting() {
+        use crate::settings::{PdfMode, Settings};
+
+        let mut settings = Settings::default();
+        let mut book = Book::new(PathBuf::from("/tmp/comic.pdf"));
+        assert!(book.overrides.is_empty());
+        assert_eq!(book.overrides.count(), 0);
+        assert_eq!(book.effective_pdf_mode(&settings), PdfMode::PrintReplica);
+
+        // Auto-detected comic PDF obeys settings.auto_detect_pdf_comics
+        book.pdf_detected_comic = true;
+        assert_eq!(book.effective_pdf_mode(&settings), PdfMode::Comic);
+        let job = book.to_convert_job_for_model(&settings, None);
+        assert!(job.pdf_comic);
+        assert!(!job.pdf_reflow);
+        assert!(job.clean_scans);
+
+        settings.auto_detect_pdf_comics = false;
+        assert_eq!(book.effective_pdf_mode(&settings), PdfMode::PrintReplica);
+        settings.pdf_reflow = true;
+        assert_eq!(book.effective_pdf_mode(&settings), PdfMode::Reflow);
+
+        // Legacy pdf_reflow override still works when pdf_mode is None
+        book.overrides.pdf_reflow = Some(false);
+        assert_eq!(book.overrides.count(), 1);
+        assert_eq!(book.effective_pdf_mode(&settings), PdfMode::PrintReplica);
+
+        // Explicit pdf_mode overrides legacy pdf_reflow and does NOT double-count
+        book.overrides.pdf_mode = Some(PdfMode::Comic);
+        book.overrides.clean_scans = Some(false);
+        assert!(!book.overrides.is_empty());
+        assert_eq!(book.overrides.count(), 2);
+        assert_eq!(book.effective_pdf_mode(&settings), PdfMode::Comic);
+
+        let overridden_job = book.to_convert_job_for_model(&settings, None);
+        assert!(overridden_job.pdf_comic);
+        assert!(!overridden_job.pdf_reflow);
+        assert!(!overridden_job.clean_scans);
+
+        book.overrides.clear();
+        assert!(book.overrides.is_empty());
+        assert_eq!(book.overrides.count(), 0);
     }
 }

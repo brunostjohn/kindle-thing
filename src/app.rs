@@ -1,23 +1,32 @@
 mod actions;
 mod book_window;
+mod command_palette;
 mod components;
 mod cover_cache;
 mod events;
+mod metadata_modal;
 mod preset_window;
 mod preview_window;
+mod reader_notes_view;
 mod ui;
 mod window_vlist;
 
 use crate::{
     appearance,
     engine::{Engine, Request, calibre::CalibreBookEntry},
-    model::{Book, Status},
-    settings::{ComicPanelMode, SavedTypographyPreset, Settings, SpreadMode},
+    model::{Book, BookOverrides, Status},
+    settings::{
+        ComicPanelMode, ComicSharpen, DeviceFolderLayout, KindleModel, MAX_COMIC_GAMMA_PCT,
+        MIN_COMIC_GAMMA_PCT, PdfMode, SavedTypographyPreset, Settings, SpreadMode,
+    },
     updater::{self, UpdateEvent, UpdateState},
 };
 #[cfg(not(feature = "fake-ui"))]
 use crate::{model::restore_books, platform::InstanceIpcGuard};
-use book_window::{BookDetailsSnapshot, BookDetailsWindow};
+use book_window::{BookDetailsSnapshot, BookDetailsWindow, BookMetadataEdit};
+use command_palette::{
+    CommandPaletteState, PaletteAction, PaletteItem, build_palette_items, filter_palette_items,
+};
 use components::{CachedSettingsHeaderView, CachedTitleBarView};
 use cover_cache::CoverThumbCache;
 use gpui_kit::{
@@ -27,10 +36,17 @@ use gpui_kit::{
     },
     *,
 };
+use metadata_modal::{
+    BulkMetadataModalState, MetadataMatchModalState, MetadataModalTab,
+    apply_bulk_metadata_to_books, apply_candidate_to_book,
+};
 use preset_window::PresetEditorWindow;
-use preview_window::ComicPreviewWindow;
+use preview_window::{ComicPreviewInit, ComicPreviewWindow};
+#[allow(unused_imports)]
+use reader_notes_view::ReaderNotesTab;
+use reader_notes_view::{ReaderNotesState, VocabFilter};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -38,6 +54,12 @@ use std::{
 use window_vlist::{StickyScrollHandle, sticky_virtual_page};
 
 const MAX_IN_FLIGHT_INSPECTS: usize = 4;
+const MAX_REMOTE_COVER_CACHE: usize = 256;
+
+type BookTocCacheEntry = (
+    Vec<crate::engine::typography::TocEntry>,
+    Option<crate::engine::typography::LiveBookExcerpt>,
+);
 
 struct VirtualListCache {
     indices: Rc<Vec<usize>>,
@@ -84,12 +106,14 @@ impl Drop for FakeSandboxGuard {
 }
 
 pub struct KindleThing {
+    main_window: AnyWindowHandle,
     books: Vec<Book>,
     settings: Settings,
     completed_view: bool,
     device_view: bool,
     calibre_view: bool,
     settings_view: bool,
+    reader_notes_view: bool,
     root: PathBuf,
     #[cfg(feature = "fake-ui")]
     fake_sample_seq: usize,
@@ -102,15 +126,20 @@ pub struct KindleThing {
     device_ejected: bool,
     device_action: Option<DeviceAction>,
     device_name: String,
+    detected_kindle_model: Option<KindleModel>,
     device_free_bytes: Option<u64>,
     device_total_bytes: Option<u64>,
     device_books: Vec<crate::engine::device::RemoteBookEntry>,
     device_loading: bool,
     device_search_input: Entity<InputState>,
+    remote_cover_images: HashMap<u64, Arc<RenderImage>>,
+    remote_cover_gen: u64,
     calibre_root: Option<PathBuf>,
     calibre_books: Vec<CalibreBookEntry>,
     calibre_total_candidates: usize,
     calibre_loading: bool,
+    calibre_scan_gen: u64,
+    pending_calibre_scan: Option<PathBuf>,
     calibre_search_input: Entity<InputState>,
     calibre_unqueued_count: usize,
     queue_search_input: Entity<InputState>,
@@ -133,6 +162,25 @@ pub struct KindleThing {
     needs_conversion: bool,
     mergeable_comics: usize,
     mergeable_docs: usize,
+    selected_queue_ids: HashSet<String>,
+    selected_completed_ids: HashSet<String>,
+    selected_calibre_dirs: HashSet<PathBuf>,
+    selected_device_paths: HashSet<String>,
+    selection_anchor: Option<usize>,
+    focused_row_index: Option<usize>,
+    command_palette: CommandPaletteState,
+    metadata_modal: Option<MetadataMatchModalState>,
+    metadata_modal_subs: Vec<Subscription>,
+    meta_search_gen: u64,
+    cover_search_gen: u64,
+    bulk_modal: Option<BulkMetadataModalState>,
+    bulk_modal_subs: Vec<Subscription>,
+    reader_notes: ReaderNotesState,
+    sdr_backups: Vec<crate::engine::sdr_backup::SdrBackupSummary>,
+    sdr_busy: bool,
+    book_toc_cache: HashMap<String, BookTocCacheEntry>,
+    book_toc_loading: HashSet<String>,
+    pending_live_preview_book_id: Option<String>,
     cover_cache: CoverThumbCache,
     pending_inspects: VecDeque<(String, PathBuf)>,
     in_flight_inspects: HashSet<String>,
@@ -140,6 +188,8 @@ pub struct KindleThing {
     settings_header_view: Entity<CachedSettingsHeaderView>,
     notice: Option<String>,
     active: Option<String>,
+    cancelling_id: Option<String>,
+    splitting_id: Option<String>,
     pending: VecDeque<String>,
     batch_total: usize,
     batch_completed: usize,
@@ -150,8 +200,11 @@ pub struct KindleThing {
     url_importing: bool,
     book_window: Option<(AnyWindowHandle, Entity<BookDetailsWindow>)>,
     book_window_id: Option<String>,
+    book_window_opening: bool,
     preset_window: Option<(AnyWindowHandle, Entity<PresetEditorWindow>)>,
+    preset_window_opening: bool,
     preview_window: Option<(AnyWindowHandle, Entity<ComicPreviewWindow>)>,
+    preview_window_opening: bool,
     focus: FocusHandle,
     update_state: UpdateState,
     update_cancel: Option<gpui_updater_core::CancelToken>,
@@ -235,6 +288,8 @@ impl KindleThing {
             window,
             |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.focused_row_index = None;
+                    this.selection_anchor = None;
                     this.queue_cache.invalidate();
                     this.queue_scroll.scroll_to_list_top();
                     cx.notify();
@@ -246,6 +301,8 @@ impl KindleThing {
             window,
             |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.focused_row_index = None;
+                    this.selection_anchor = None;
                     this.completed_cache.invalidate();
                     this.completed_scroll.scroll_to_list_top();
                     cx.notify();
@@ -257,6 +314,8 @@ impl KindleThing {
             window,
             |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.focused_row_index = None;
+                    this.selection_anchor = None;
                     this.device_cache.invalidate();
                     this.device_scroll.scroll_to_list_top();
                     cx.notify();
@@ -268,6 +327,8 @@ impl KindleThing {
             window,
             |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.focused_row_index = None;
+                    this.selection_anchor = None;
                     this.calibre_cache.invalidate();
                     this.calibre_scroll.scroll_to_list_top();
                     cx.notify();
@@ -281,6 +342,40 @@ impl KindleThing {
                 if matches!(event, InputEvent::Change) {
                     this.presets_cache.invalidate();
                     this.presets_scroll.scroll_to_list_top();
+                    cx.notify();
+                }
+            },
+        ));
+        let command_palette = CommandPaletteState::new(window, cx);
+        subscriptions.push(cx.subscribe_in(
+            &command_palette.search_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    this.command_palette.selected_index = 0;
+                    window_vlist::scroll_handle_to_top(&this.command_palette.scroll_handle);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    if this.command_palette.open {
+                        let items = this.filtered_palette_items(cx);
+                        if !items.is_empty() {
+                            let idx = this.command_palette.clamped_selection(items.len());
+                            let action = items[idx].action.clone();
+                            this.execute_palette_action(action, window, cx);
+                        }
+                    }
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        ));
+        let reader_notes = ReaderNotesState::new(window, cx);
+        subscriptions.push(cx.subscribe_in(
+            &reader_notes.search_input,
+            window,
+            |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    window_vlist::scroll_handle_to_top(&this.reader_notes.scroll_handle);
                     cx.notify();
                 }
             },
@@ -299,17 +394,20 @@ impl KindleThing {
             weak.update(cx, |this, cx| this.can_close(cx))
                 .unwrap_or(true)
         });
+        let main_window = window.window_handle();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         #[cfg(feature = "fake-ui")]
         let fake_sandbox = FakeSandboxGuard(root.clone());
         let mut app = Self {
+            main_window,
             books,
             settings,
             completed_view: false,
             device_view: false,
             calibre_view: false,
             settings_view: false,
+            reader_notes_view: false,
             root,
             #[cfg(feature = "fake-ui")]
             fake_sample_seq: 0,
@@ -322,15 +420,20 @@ impl KindleThing {
             device_ejected: false,
             device_action: None,
             device_name: "Your Kindle".into(),
+            detected_kindle_model: None,
             device_free_bytes: None,
             device_total_bytes: None,
             device_books: Vec::new(),
             device_loading: false,
             device_search_input,
+            remote_cover_images: HashMap::new(),
+            remote_cover_gen: 0,
             calibre_root: None,
             calibre_books: Vec::new(),
             calibre_total_candidates: 0,
             calibre_loading: false,
+            calibre_scan_gen: 0,
+            pending_calibre_scan: None,
             calibre_search_input,
             calibre_unqueued_count: 0,
             queue_search_input,
@@ -353,6 +456,25 @@ impl KindleThing {
             needs_conversion: false,
             mergeable_comics: 0,
             mergeable_docs: 0,
+            selected_queue_ids: HashSet::new(),
+            selected_completed_ids: HashSet::new(),
+            selected_calibre_dirs: HashSet::new(),
+            selected_device_paths: HashSet::new(),
+            selection_anchor: None,
+            focused_row_index: None,
+            command_palette,
+            metadata_modal: None,
+            metadata_modal_subs: Vec::new(),
+            meta_search_gen: 0,
+            cover_search_gen: 0,
+            bulk_modal: None,
+            bulk_modal_subs: Vec::new(),
+            reader_notes,
+            sdr_backups: Vec::new(),
+            sdr_busy: false,
+            book_toc_cache: HashMap::new(),
+            book_toc_loading: HashSet::new(),
+            pending_live_preview_book_id: None,
             cover_cache: CoverThumbCache::new(),
             pending_inspects: VecDeque::new(),
             in_flight_inspects: HashSet::new(),
@@ -360,6 +482,8 @@ impl KindleThing {
             settings_header_view,
             notice: notice.or(settings_notice),
             active: None,
+            cancelling_id: None,
+            splitting_id: None,
             pending: VecDeque::new(),
             batch_total: 0,
             batch_completed: 0,
@@ -370,8 +494,11 @@ impl KindleThing {
             url_importing: false,
             book_window: None,
             book_window_id: None,
+            book_window_opening: false,
             preset_window: None,
+            preset_window_opening: false,
             preview_window: None,
+            preview_window_opening: false,
             focus,
             update_state: UpdateState::Idle,
             update_cancel: None,
@@ -443,10 +570,37 @@ impl KindleThing {
         self.device_action.is_some()
     }
 
+    pub(super) fn is_device_online(&self) -> bool {
+        self.connected || (self.device_detected && !self.device_ejected)
+    }
+
+    pub(super) fn has_open_modal(&self) -> bool {
+        self.command_palette.open || self.metadata_modal.is_some() || self.bulk_modal.is_some()
+    }
+
+    pub(super) fn on_book_window_closed(&mut self) {
+        self.book_window = None;
+        self.book_window_id = None;
+    }
+
+    pub(super) fn on_preset_window_closed(&mut self) {
+        self.preset_window = None;
+    }
+
+    pub(super) fn on_preview_window_closed(&mut self) {
+        self.preview_window = None;
+    }
+
     pub fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
         if matches!(self.update_state, UpdateState::Installing { .. }) {
             self.notice =
                 Some("Finishing update installation. Wait a moment before closing.".into());
+            cx.notify();
+            return false;
+        }
+        if self.splitting_id.is_some() {
+            self.notice =
+                Some("Finishing comic volume split. Wait a moment before closing.".into());
             cx.notify();
             return false;
         }
@@ -460,24 +614,64 @@ impl KindleThing {
             cx.notify();
             false
         } else {
-            self.cover_cache.clear(cx);
+            // Synchronously flush unsaved edits from secondary windows directly to disk BEFORE
+            // allowing the app to close/quit, without re-entering `KindleThing`.
             let book_win = self.book_window.take();
             self.book_window_id = None;
             let preset_win = self.preset_window.take();
             let preview_win = self.preview_window.take();
+
+            let mut need_persist_books = false;
+            let mut need_persist_settings = false;
+
+            if let Some((_, ref view)) = book_win {
+                let pending_edit = view.update(cx, |win, cx| {
+                    let edit = win.take_pending_dirty_edit(cx);
+                    win.clear_resources(cx);
+                    edit
+                });
+                if let Some((book_id, edit)) = pending_edit
+                    && self.apply_book_metadata_edit_in_memory(&book_id, edit)
+                {
+                    need_persist_books = true;
+                }
+            }
+            if let Some((_, ref view)) = preset_win {
+                let pending_preset = view.update(cx, |win, cx| {
+                    let pending = win.take_pending_preset_on_close(cx);
+                    win.clear_resources(cx);
+                    pending
+                });
+                if let Some((preset, assign_book)) = pending_preset {
+                    let books_changed =
+                        self.upsert_typography_preset_in_memory(preset, assign_book);
+                    need_persist_settings = true;
+                    if books_changed {
+                        need_persist_books = true;
+                    }
+                }
+            }
+            if let Some((_, ref view)) = preview_win {
+                view.update(cx, |win, cx| win.clear_resources(cx));
+            }
+
+            if need_persist_settings {
+                self.persist_settings();
+            }
+            if need_persist_books {
+                self.persist();
+            }
+
+            self.cover_cache.clear(cx);
+            self.clear_remote_covers(cx);
+
             if book_win.is_some() || preset_win.is_some() || preview_win.is_some() {
                 cx.spawn(async move |_, cx| {
-                    if let Some((win_handle, view)) = book_win {
-                        let _ = win_handle.update(cx, |_, window, cx| {
-                            view.update(cx, |win, cx| win.flush_on_close(window, cx));
-                            window.remove_window();
-                        });
+                    if let Some((win_handle, _)) = book_win {
+                        let _ = win_handle.update(cx, |_, window, _| window.remove_window());
                     }
-                    if let Some((win_handle, view)) = preset_win {
-                        let _ = win_handle.update(cx, |_, window, cx| {
-                            view.update(cx, |win, cx| win.auto_save_on_close(cx));
-                            window.remove_window();
-                        });
+                    if let Some((win_handle, _)) = preset_win {
+                        let _ = win_handle.update(cx, |_, window, _| window.remove_window());
                     }
                     if let Some((win_handle, _)) = preview_win {
                         let _ = win_handle.update(cx, |_, window, _| window.remove_window());
@@ -509,11 +703,30 @@ impl KindleThing {
     }
 
     fn persist(&mut self) {
+        use std::io::Write as _;
         let result = (|| -> anyhow::Result<()> {
             std::fs::create_dir_all(&self.root)?;
-            let temporary = self.root.join("queue.tmp");
-            std::fs::write(&temporary, serde_json::to_vec_pretty(&self.books)?)?;
-            crate::platform::replace_file(&temporary, &self.root.join("queue.json"))?;
+            let temporary = self.root.join(format!(
+                "queue.{}.tmp",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            let payload = serde_json::to_vec_pretty(&self.books)?;
+            let write_res = (|| -> std::io::Result<()> {
+                let mut file = std::fs::File::create(&temporary)?;
+                file.write_all(&payload)?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(err.into());
+            }
+            if let Err(err) =
+                crate::platform::replace_file(&temporary, &self.root.join("queue.json"))
+            {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(err.into());
+            }
             Ok(())
         })();
         if let Err(error) = result {
@@ -527,6 +740,88 @@ impl KindleThing {
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
         path.and_then(|p| self.cover_cache.get_or_request(p, cx))
+    }
+
+    pub(super) fn clear_remote_covers(&mut self, cx: &mut Context<Self>) {
+        self.remote_cover_gen = self.remote_cover_gen.wrapping_add(1);
+        for (_, img) in self.remote_cover_images.drain() {
+            cx.drop_image(img, None);
+        }
+    }
+
+    pub(super) fn decode_remote_covers_for_batch(
+        &mut self,
+        entries: &[(u64, Vec<u8>)],
+        cx: &mut Context<Self>,
+    ) {
+        if entries.is_empty() || self.remote_cover_images.len() >= MAX_REMOTE_COVER_CACHE {
+            return;
+        }
+        let remaining = MAX_REMOTE_COVER_CACHE.saturating_sub(self.remote_cover_images.len());
+        let batch: Vec<(u64, Vec<u8>)> = entries
+            .iter()
+            .filter(|(handle, bytes)| {
+                !bytes.is_empty() && !self.remote_cover_images.contains_key(handle)
+            })
+            .take(remaining)
+            .cloned()
+            .collect();
+        if batch.is_empty() {
+            return;
+        }
+        let generation = self.remote_cover_gen;
+        cx.spawn(async move |this, cx| {
+            let decoded: Vec<(u64, Arc<RenderImage>)> = cx
+                .background_executor()
+                .spawn(async move {
+                    batch
+                        .into_iter()
+                        .filter_map(|(handle, bytes)| {
+                            components::decode_downscaled_render_image_bytes(&bytes, 84, 116)
+                                .map(|img| (handle, img))
+                        })
+                        .collect()
+                })
+                .await;
+            if decoded.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |app, cx| {
+                if app.remote_cover_gen != generation {
+                    for (_, img) in decoded {
+                        cx.drop_image(img, None);
+                    }
+                    return;
+                }
+                let mut inserted = false;
+                for (handle, img) in decoded {
+                    if app.remote_cover_images.len() >= MAX_REMOTE_COVER_CACHE
+                        && !app.remote_cover_images.contains_key(&handle)
+                    {
+                        cx.drop_image(img, None);
+                        continue;
+                    }
+                    if let Some(prev) = app.remote_cover_images.insert(handle, img) {
+                        cx.drop_image(prev, None);
+                    }
+                    inserted = true;
+                }
+                if inserted {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn is_book_on_kindle(&self, book: &Book) -> bool {
+        matches_remote_device_books(&book.title, &book.author, &book.asin, &self.device_books)
+    }
+
+    pub(super) fn is_calibre_entry_on_kindle(&self, entry: &CalibreBookEntry) -> bool {
+        let author = entry.author_display();
+        let asin = entry.asin.as_deref().unwrap_or("");
+        matches_remote_device_books(&entry.title, &author, asin, &self.device_books)
     }
 
     pub(super) fn invalidate_book_caches(&mut self) {
@@ -649,8 +944,19 @@ impl KindleThing {
         let mut indices = Vec::new();
         for (ix, entry) in self.device_books.iter().enumerate() {
             if !tokens.is_empty() {
-                let lower = entry.filename.to_lowercase();
-                if !tokens.iter().all(|tok| lower.contains(tok.as_str())) {
+                let filename = entry.filename.to_lowercase();
+                let title = entry.title.to_lowercase();
+                let author = entry.author.to_lowercase();
+                let relative_path = entry.relative_path.to_lowercase();
+                let format = entry.format.to_lowercase();
+                if !tokens.iter().all(|tok| {
+                    let t = tok.as_str();
+                    filename.contains(t)
+                        || title.contains(t)
+                        || author.contains(t)
+                        || relative_path.contains(t)
+                        || format.contains(t)
+                }) {
                     continue;
                 }
             }
@@ -770,6 +1076,7 @@ impl KindleThing {
             self.settings_view = false;
             self.device_view = false;
             self.calibre_view = false;
+            self.reader_notes_view = false;
             self.completed_view = !added_any && is_complete;
         } else if let Some(lib_root) = calibre_lib_to_open {
             self.scan_calibre_library(lib_root, window, cx);
@@ -835,17 +1142,33 @@ impl KindleThing {
 
     fn book_details_snapshot(&self, id: &str) -> Option<BookDetailsSnapshot> {
         let book = self.books.iter().find(|b| b.id == id)?.clone();
+        let source_ext = resolved_source_extension(&book.source);
+        let (toc, toc_loaded) = match self.book_toc_cache.get(&book.id) {
+            Some((entries, _)) => (entries.clone(), true),
+            None => (Vec::new(), false),
+        };
+        let toc_loading = self.book_toc_loading.contains(&book.id);
+        let is_active = self.active.as_deref() == Some(book.id.as_str())
+            || self.splitting_id.as_deref() == Some(book.id.as_str());
         Some(BookDetailsSnapshot {
-            is_active: self.active.as_deref() == Some(book.id.as_str()),
-            any_active: self.active.is_some(),
+            is_active,
+            any_active: self.active.is_some() || self.splitting_id.is_some(),
             engine_ready: self.engine_ready(),
-            default_panel_mode: self.settings.panel_mode,
-            presets: self.settings.typography_presets.clone(),
+            settings: self.settings.clone(),
+            detected_model: self.detected_kindle_model,
+            toc,
+            toc_loaded,
+            toc_loading,
+            source_ext,
             book,
         })
     }
 
     pub(super) fn open_book_details_window(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.book_window_opening {
+            return;
+        }
+        self.book_window_opening = true;
         cx.spawn(async move |this, cx| {
             let Ok((existing_win, snapshot)) = this.read_with(cx, |app, _| {
                 (app.book_window.clone(), app.book_details_snapshot(&id))
@@ -853,6 +1176,7 @@ impl KindleThing {
                 return;
             };
             let Some(snapshot) = snapshot else {
+                let _ = this.update(cx, |app, _| app.book_window_opening = false);
                 return;
             };
 
@@ -865,7 +1189,10 @@ impl KindleThing {
                     window.activate_window();
                 });
                 if reused.is_ok() {
-                    let _ = this.update(cx, |app, _| app.book_window_id = Some(id));
+                    let _ = this.update(cx, |app, _| {
+                        app.book_window_id = Some(id);
+                        app.book_window_opening = false;
+                    });
                     return;
                 }
                 let _ = this.update(cx, |app, _| {
@@ -898,14 +1225,17 @@ impl KindleThing {
                     },
                 )
             });
-            let _ = this.update(cx, |app, cx| match opened {
-                Ok(handle) => {
-                    app.book_window = Some(handle);
-                    app.book_window_id = Some(id);
-                }
-                Err(err) => {
-                    app.notice = Some(format!("Couldn't open book details window: {err}"));
-                    cx.notify();
+            let _ = this.update(cx, |app, cx| {
+                app.book_window_opening = false;
+                match opened {
+                    Ok(handle) => {
+                        app.book_window = Some(handle);
+                        app.book_window_id = Some(id);
+                    }
+                    Err(err) => {
+                        app.notice = Some(format!("Couldn't open book details window: {err}"));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -990,84 +1320,110 @@ impl KindleThing {
                 })
                 .is_err()
             {
-                let _ = this.update(cx, |app, _| app.book_window = None);
+                let _ = this.update(cx, |app, _| {
+                    app.book_window = None;
+                    app.book_window_id = None;
+                });
             }
         })
         .detach();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_book_metadata_edit(
+    fn apply_book_metadata_edit_in_memory(
         &mut self,
         book_id: &str,
-        title: String,
-        author: String,
-        series: String,
-        series_index: String,
-        isbn: String,
-        asin: String,
-        persist_now: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let mut changed = false;
-        let mut auto_lookup: Option<(String, String, String, String, String)> = None;
-        if let Some(book) = self.books.iter_mut().find(|book| {
+        edit: BookMetadataEdit,
+    ) -> bool {
+        let Some(book) = self.books.iter_mut().find(|book| {
             book.id == book_id
                 && self.active.as_deref() != Some(book.id.as_str())
                 && book.editable()
-        }) {
-            let title_changed = book.title != title;
-            let author_changed = book.author != author;
-            let series_changed = book.series != series || book.series_index != series_index;
-            let output_meta_changed = title_changed || author_changed || series_changed;
-            let isbn_changed = book.isbn != isbn;
-            let asin_changed = book.asin != asin;
-            let effective_asin_changed = crate::engine::metadata::normalize_asin(&book.asin)
-                != crate::engine::metadata::normalize_asin(&asin);
+        }) else {
+            return false;
+        };
+        let title_changed = book.title != edit.title;
+        let author_changed = book.author != edit.author;
+        let series_changed = book.series != edit.series || book.series_index != edit.series_index;
+        let isbn_changed = book.isbn != edit.isbn;
+        let asin_changed = book.asin != edit.asin;
+        let effective_asin_changed = crate::engine::metadata::normalize_asin(&book.asin)
+            != crate::engine::metadata::normalize_asin(&edit.asin);
+        let extra_meta_changed = book.description != edit.description
+            || book.publisher != edit.publisher
+            || book.pub_date != edit.pub_date
+            || book.language != edit.language
+            || book.tags != edit.tags
+            || book.sort_title != edit.sort_title
+            || book.author_sort != edit.author_sort;
+        let output_meta_changed =
+            title_changed || author_changed || series_changed || extra_meta_changed;
+        if !(output_meta_changed || isbn_changed || asin_changed) {
+            return false;
+        }
+        book.title = edit.title;
+        if author_changed {
+            book.author = edit.author;
+            book.author_edited = true;
+        }
+        if series_changed {
+            book.series = edit.series;
+            book.series_index = edit.series_index;
+            book.series_edited = true;
+        }
+        if isbn_changed {
+            book.isbn = edit.isbn;
+            book.isbn_edited = true;
+            book.isbn_pending_lookup = true;
+        }
+        if asin_changed {
+            book.asin = edit.asin;
+            book.asin_edited = true;
+        }
+        book.description = edit.description;
+        book.publisher = edit.publisher;
+        book.pub_date = edit.pub_date;
+        book.language = edit.language;
+        book.tags = edit.tags;
+        book.sort_title = edit.sort_title;
+        book.author_sort = edit.author_sort;
+        if output_meta_changed || effective_asin_changed {
+            book.invalidate_output_on_edit();
+        }
+        true
+    }
 
-            if output_meta_changed || isbn_changed || asin_changed {
-                book.title = title;
-                if author_changed {
-                    book.author = author;
-                    book.author_edited = true;
-                }
-                if series_changed {
-                    book.series = series;
-                    book.series_index = series_index;
-                    book.series_edited = true;
-                }
-                if isbn_changed {
-                    book.isbn = isbn;
-                    book.isbn_edited = true;
-                    book.isbn_pending_lookup = true;
-                }
-                if asin_changed {
-                    book.asin = asin;
-                    book.asin_edited = true;
-                }
-                if output_meta_changed || effective_asin_changed {
-                    book.invalidate_output_on_edit();
-                }
-                changed = true;
-            }
-
-            if persist_now && book.isbn_pending_lookup {
-                book.isbn_pending_lookup = false;
-                if !book.lookup_pending
-                    && book.asin.trim().is_empty()
-                    && crate::engine::metadata::normalize_isbn(&book.isbn).is_some()
-                {
-                    book.lookup_pending = true;
-                    book.manual_lookup = true;
-                    book.asin_edited = false;
-                    auto_lookup = Some((
-                        book.id.clone(),
-                        book.title.clone(),
-                        book.author.clone(),
-                        book.isbn.clone(),
-                        book.asin.clone(),
-                    ));
-                }
+    pub(super) fn apply_book_metadata_edit_full(
+        &mut self,
+        book_id: &str,
+        edit: BookMetadataEdit,
+        persist_now: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.apply_book_metadata_edit_in_memory(book_id, edit);
+        let mut auto_lookup: Option<(String, String, String, String, String)> = None;
+        if persist_now
+            && let Some(book) = self.books.iter_mut().find(|book| {
+                book.id == book_id
+                    && self.active.as_deref() != Some(book.id.as_str())
+                    && book.editable()
+            })
+            && book.isbn_pending_lookup
+        {
+            book.isbn_pending_lookup = false;
+            if !book.lookup_pending
+                && book.asin.trim().is_empty()
+                && crate::engine::metadata::normalize_isbn(&book.isbn).is_some()
+            {
+                book.lookup_pending = true;
+                book.manual_lookup = true;
+                book.asin_edited = false;
+                auto_lookup = Some((
+                    book.id.clone(),
+                    book.title.clone(),
+                    book.author.clone(),
+                    book.isbn.clone(),
+                    book.asin.clone(),
+                ));
             }
         }
         let lookup_triggered = auto_lookup.is_some();
@@ -1086,6 +1442,7 @@ impl KindleThing {
         }
         if changed {
             self.invalidate_book_caches();
+            self.sync_preview_window(cx);
         }
         if persist_now {
             self.persist();
@@ -1096,6 +1453,799 @@ impl KindleThing {
         if changed || lookup_triggered {
             cx.notify();
         }
+    }
+
+    pub(super) fn update_book_overrides(
+        &mut self,
+        book_id: &str,
+        mut overrides: BookOverrides,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref mut g) = overrides.comic_gamma_pct {
+            *g = (*g).clamp(MIN_COMIC_GAMMA_PCT, MAX_COMIC_GAMMA_PCT);
+        }
+        let mut changed = false;
+        if let Some(book) = self.books.iter_mut().find(|book| {
+            book.id == book_id
+                && self.active.as_deref() != Some(book.id.as_str())
+                && self.splitting_id.as_deref() != Some(book.id.as_str())
+                && book.editable()
+        }) {
+            if book.overrides.pdf_mode != overrides.pdf_mode {
+                overrides.pdf_reflow = None;
+            }
+            let is_pdf = resolved_source_extension(&book.source) == "pdf";
+            let overrides_changed = book.overrides != overrides;
+            if overrides_changed {
+                book.overrides = overrides;
+            }
+            let mut kind_changed = false;
+            if is_pdf {
+                let effective = book.effective_pdf_mode(&self.settings);
+                let next_kind = if effective == PdfMode::Comic {
+                    "comic"
+                } else {
+                    "book"
+                };
+                if book.kind != next_kind {
+                    book.kind = next_kind.into();
+                    if effective != PdfMode::Comic {
+                        book.direction = "ltr".into();
+                    }
+                    kind_changed = true;
+                }
+            }
+            if overrides_changed || kind_changed {
+                book.invalidate_output_on_edit();
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_book_pdf_mode(
+        &mut self,
+        id: &str,
+        mode: Option<PdfMode>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if let Some(book) = self.books.iter_mut().find(|book| {
+            book.id == id
+                && self.active.as_deref() != Some(book.id.as_str())
+                && self.splitting_id.as_deref() != Some(book.id.as_str())
+                && book.editable()
+                && resolved_source_extension(&book.source) == "pdf"
+        }) {
+            let prev_mode = book.overrides.pdf_mode;
+            let prev_reflow = book.overrides.pdf_reflow;
+            book.overrides.pdf_mode = mode;
+            book.overrides.pdf_reflow = None;
+            let effective = book.effective_pdf_mode(&self.settings);
+            let next_kind = if effective == PdfMode::Comic {
+                "comic"
+            } else {
+                "book"
+            };
+            let kind_changed = book.kind != next_kind;
+            if prev_mode != mode || prev_reflow.is_some() || kind_changed {
+                book.kind = next_kind.into();
+                if effective != PdfMode::Comic {
+                    book.direction = "ltr".into();
+                }
+                book.invalidate_output_on_edit();
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window_for(Some(id), false, cx);
+            self.sync_preview_window(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_book_comic_trim(
+        &mut self,
+        book_id: &str,
+        trim_leading: usize,
+        trim_trailing: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if let Some(book) = self.books.iter_mut().find(|book| {
+            book.id == book_id
+                && self.active.as_deref() != Some(book.id.as_str())
+                && book.editable()
+                && book.kind == "comic"
+        }) {
+            let (lead, trail) = if book.pages > 0 {
+                let max_trim = book.pages.saturating_sub(1);
+                let lead = trim_leading.min(max_trim);
+                let trail = trim_trailing.min(max_trim.saturating_sub(lead));
+                (lead, trail)
+            } else {
+                (trim_leading, trim_trailing)
+            };
+            if book.trim_leading_pages != lead || book.trim_trailing_pages != trail {
+                book.trim_leading_pages = lead;
+                book.trim_trailing_pages = trail;
+                book.invalidate_output_on_edit();
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_book_comic_image_overrides(
+        &mut self,
+        book_id: &str,
+        sharpen: Option<ComicSharpen>,
+        gamma_pct: Option<u16>,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped_gamma = gamma_pct.map(|g| g.clamp(MIN_COMIC_GAMMA_PCT, MAX_COMIC_GAMMA_PCT));
+        let mut changed = false;
+        if let Some(book) = self.books.iter_mut().find(|book| {
+            book.id == book_id
+                && self.active.as_deref() != Some(book.id.as_str())
+                && book.editable()
+                && book.kind == "comic"
+        }) {
+            if let Some(s) = sharpen
+                && book.overrides.comic_sharpen != Some(s)
+            {
+                book.overrides.comic_sharpen = Some(s);
+                changed = true;
+            }
+            if let Some(g) = clamped_gamma
+                && book.overrides.comic_gamma_pct != Some(g)
+            {
+                book.overrides.comic_gamma_pct = Some(g);
+                changed = true;
+            }
+            if changed {
+                book.invalidate_output_on_edit();
+            }
+        }
+        if changed {
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window_for(Some(book_id), false, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_book_comic_clean_scans(
+        &mut self,
+        id: &str,
+        clean_scans: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let desired = if clean_scans == self.settings.clean_scans {
+            None
+        } else {
+            Some(clean_scans)
+        };
+        let Some(book) = self.books.iter_mut().find(|book| {
+            book.id == id
+                && book.kind == "comic"
+                && book.editable()
+                && self.active.as_deref() != Some(book.id.as_str())
+                && self.splitting_id.as_deref() != Some(book.id.as_str())
+        }) else {
+            return false;
+        };
+        if book.overrides.clean_scans != desired {
+            book.overrides.clean_scans = desired;
+            book.invalidate_output_on_edit();
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window_for(Some(id), false, cx);
+            cx.notify();
+        }
+        true
+    }
+
+    pub(super) fn set_comic_page_as_cover(
+        &mut self,
+        book_id: &str,
+        page_index: usize,
+        crop_to_kindle: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.engine_ready() {
+            return false;
+        }
+        let target = self
+            .books
+            .iter()
+            .find(|b| {
+                b.id == book_id
+                    && b.kind == "comic"
+                    && b.editable()
+                    && self.active.as_deref() != Some(b.id.as_str())
+            })
+            .map(|b| (b.id.clone(), b.source.clone()));
+        if let Some((id, source)) = target {
+            let sent = self.send(Request::SetComicPageAsCover {
+                id,
+                source,
+                page_index,
+                crop_to_kindle,
+            });
+            if sent {
+                self.notice = Some(format!("Setting page {} as cover…", page_index + 1));
+            }
+            cx.notify();
+            return sent;
+        }
+        false
+    }
+
+    pub(super) fn close_metadata_modal(&mut self) {
+        self.metadata_modal = None;
+        self.metadata_modal_subs.clear();
+    }
+
+    pub(super) fn close_bulk_modal(&mut self) {
+        self.bulk_modal = None;
+        self.bulk_modal_subs.clear();
+    }
+
+    pub(super) fn open_metadata_match_modal(
+        &mut self,
+        book_id: &str,
+        start_on_covers: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() || !self.is_book_editable_now(book_id) {
+            return;
+        }
+        let target_id = book_id.to_owned();
+        let main_window = self.main_window;
+        cx.spawn(async move |this, cx| {
+            let _ = main_window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.open_metadata_match_modal_in(&target_id, start_on_covers, window, cx);
+                });
+                window.activate_window();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_metadata_match_modal_in(
+        &mut self,
+        book_id: &str,
+        start_on_covers: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() {
+            return;
+        }
+        let Some(book) = self
+            .books
+            .iter()
+            .find(|b| {
+                b.id == book_id && b.editable() && self.active.as_deref() != Some(b.id.as_str())
+            })
+            .cloned()
+        else {
+            return;
+        };
+        self.command_palette.close();
+        self.close_bulk_modal();
+        let state = MetadataMatchModalState::new(&book, start_on_covers, window, cx);
+        let mut subs = Vec::with_capacity(3);
+        for input in [&state.title_input, &state.author_input, &state.isbn_input] {
+            subs.push(cx.subscribe_in(input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.trigger_metadata_modal_search(cx);
+                }
+            }));
+        }
+        self.metadata_modal_subs = subs;
+        self.metadata_modal = Some(state);
+        self.trigger_metadata_modal_search(cx);
+    }
+
+    pub(super) fn trigger_metadata_modal_search(&mut self, cx: &mut Context<Self>) {
+        let Some((book_id, is_comic, tab, title, author, isbn)) =
+            self.metadata_modal.as_ref().map(|m| {
+                (
+                    m.book_id.clone(),
+                    m.is_comic,
+                    m.active_tab,
+                    m.title_input.read(cx).value().trim().to_owned(),
+                    m.author_input.read(cx).value().trim().to_owned(),
+                    m.isbn_input.read(cx).value().trim().to_owned(),
+                )
+            })
+        else {
+            return;
+        };
+        if !self.engine_ready() {
+            if let Some(m) = self.metadata_modal.as_mut() {
+                m.loading_meta = false;
+                m.loading_covers = false;
+            }
+            cx.notify();
+            return;
+        }
+        match tab {
+            MetadataModalTab::Metadata => {
+                self.meta_search_gen = self.meta_search_gen.wrapping_add(1);
+                let search_id = self.meta_search_gen;
+                if let Some(m) = self.metadata_modal.as_mut() {
+                    m.loading_meta = true;
+                }
+                let sent = self.send(Request::SearchMetadata {
+                    id: book_id,
+                    search_id,
+                    query: crate::engine::metadata::MetadataSearchQuery {
+                        title,
+                        author,
+                        isbn,
+                        is_comic,
+                    },
+                });
+                if !sent && let Some(m) = self.metadata_modal.as_mut() {
+                    m.loading_meta = false;
+                }
+            }
+            MetadataModalTab::Covers => {
+                self.cover_search_gen = self.cover_search_gen.wrapping_add(1);
+                let search_id = self.cover_search_gen;
+                if let Some(m) = self.metadata_modal.as_mut() {
+                    m.loading_covers = true;
+                }
+                let sent = self.send(Request::FetchCoverCandidates {
+                    id: book_id,
+                    search_id,
+                    title,
+                    author,
+                    isbn,
+                    is_comic,
+                });
+                if !sent && let Some(m) = self.metadata_modal.as_mut() {
+                    m.loading_covers = false;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn switch_metadata_modal_tab(
+        &mut self,
+        tab: MetadataModalTab,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.metadata_modal.as_mut() else {
+            return;
+        };
+        if modal.active_tab == tab {
+            return;
+        }
+        modal.active_tab = tab;
+        let should_search = match tab {
+            MetadataModalTab::Covers => modal.cover_candidates.is_empty() && !modal.loading_covers,
+            MetadataModalTab::Metadata => modal.candidates.is_empty() && !modal.loading_meta,
+        };
+        if should_search {
+            self.trigger_metadata_modal_search(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn apply_metadata_modal_selection(&mut self, cx: &mut Context<Self>) {
+        let Some((book_id, candidate, fields, crop_to_kindle)) =
+            self.metadata_modal.as_ref().and_then(|modal| {
+                modal.selected().cloned().map(|cand| {
+                    (
+                        modal.book_id.clone(),
+                        cand,
+                        modal.fields.clone(),
+                        modal.crop_cover_to_kindle,
+                    )
+                })
+            })
+        else {
+            return;
+        };
+        let cover_url = if let Some(book) = self.books.iter_mut().find(|b| {
+            b.id == book_id && b.editable() && self.active.as_deref() != Some(b.id.as_str())
+        }) {
+            apply_candidate_to_book(book, &candidate, &fields)
+        } else {
+            self.close_metadata_modal();
+            cx.notify();
+            return;
+        };
+        self.close_metadata_modal();
+        self.invalidate_book_caches();
+        self.persist();
+        self.sync_book_window_for(Some(&book_id), true, cx);
+        self.sync_preview_window(cx);
+        if let Some(url) = cover_url
+            && self.engine_ready()
+        {
+            if self.send(Request::ApplyCoverUrl {
+                id: book_id,
+                url,
+                crop_to_kindle,
+            }) {
+                self.notice = Some("Metadata applied · downloading matched cover…".into());
+            }
+        } else {
+            self.notice = Some("Metadata applied.".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn apply_cover_url_for_book(
+        &mut self,
+        book_id: &str,
+        url: String,
+        crop_to_kindle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() || !self.is_book_editable_now(book_id) {
+            return;
+        }
+        self.close_metadata_modal();
+        if self.send(Request::ApplyCoverUrl {
+            id: book_id.to_owned(),
+            url,
+            crop_to_kindle,
+        }) {
+            self.notice = Some("Downloading cover…".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn crop_book_cover_to_kindle(&mut self, book_id: &str, cx: &mut Context<Self>) {
+        if !self.engine_ready() {
+            return;
+        }
+        let cover_path = self
+            .books
+            .iter()
+            .find(|b| {
+                b.id == book_id && b.editable() && self.active.as_deref() != Some(b.id.as_str())
+            })
+            .and_then(|b| {
+                b.custom_cover
+                    .as_ref()
+                    .filter(|p| p.is_file())
+                    .or_else(|| b.cover.as_ref().filter(|p| p.is_file()))
+                    .cloned()
+            });
+        let Some(path) = cover_path else {
+            self.notice = Some("This book doesn't have a cover image to crop.".into());
+            cx.notify();
+            return;
+        };
+        let id = book_id.to_owned();
+        self.notice = Some("Cropping cover to Kindle 2:3 ratio…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let read_res = cx
+                .background_executor()
+                .spawn(async move { std::fs::read(&path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if !app.is_book_editable_now(&id) {
+                    return;
+                }
+                match read_res {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        app.send(Request::ApplyCoverBytes {
+                            id,
+                            bytes,
+                            crop_to_kindle: true,
+                        });
+                        cx.notify();
+                    }
+                    Ok(_) => {
+                        app.notice = Some("The cover file is empty.".into());
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        app.notice = Some(format!("Couldn't read cover image: {err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_clipboard_cover_payload(
+        &mut self,
+        id: String,
+        payload: crate::platform::ClipboardPayload,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_book_editable_now(&id) {
+            return;
+        }
+        match payload {
+            crate::platform::ClipboardPayload::ImageBytes(bytes) => {
+                if self.send(Request::ApplyCoverBytes {
+                    id,
+                    bytes,
+                    crop_to_kindle: true,
+                }) {
+                    self.notice = Some("Applying cover image from clipboard…".into());
+                }
+                cx.notify();
+            }
+            crate::platform::ClipboardPayload::Files(paths) => {
+                if let Some(path) = paths
+                    .into_iter()
+                    .find(|p| p.is_file() && is_cover_image_path(p))
+                {
+                    self.apply_custom_cover(&id, path, cx);
+                } else {
+                    self.notice = Some("Clipboard does not contain an image or image URL.".into());
+                    cx.notify();
+                }
+            }
+            crate::platform::ClipboardPayload::Url(url) => {
+                if self.send(Request::ApplyCoverUrl {
+                    id,
+                    url,
+                    crop_to_kindle: true,
+                }) {
+                    self.notice = Some("Downloading cover image from clipboard URL…".into());
+                }
+                cx.notify();
+            }
+            crate::platform::ClipboardPayload::Empty => {
+                self.notice = Some("Clipboard does not contain an image or image URL.".into());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn paste_cover_for_book(&mut self, book_id: &str, cx: &mut Context<Self>) {
+        if !self.engine_ready() || !self.is_book_editable_now(book_id) {
+            return;
+        }
+        let id = book_id.to_owned();
+        if !crate::platform::read_system_clipboard_needs_background() {
+            let payload = crate::platform::read_system_clipboard();
+            self.apply_clipboard_cover_payload(id, payload, cx);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let payload = cx
+                .background_executor()
+                .spawn(async move { crate::platform::read_system_clipboard() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.apply_clipboard_cover_payload(id, payload, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn write_metadata_sidecar(&mut self, book_id: &str, cx: &mut Context<Self>) {
+        if !self.engine_ready() {
+            return;
+        }
+        let target = self
+            .books
+            .iter()
+            .find(|b| b.id == book_id && !b.kind.is_empty())
+            .map(|book| {
+                let meta = crate::engine::metadata::SidecarMetadata {
+                    title: book.title.clone(),
+                    author: book.author.clone(),
+                    series: book.series.clone(),
+                    series_index: book.series_index.clone(),
+                    isbn: book.isbn.clone(),
+                    asin: book.asin.clone(),
+                    description: book.description.clone(),
+                    publisher: book.publisher.clone(),
+                    pub_date: book.pub_date.clone(),
+                    language: book.language.clone(),
+                    tags: book.tags.clone(),
+                    sort_title: book.sort_title.clone(),
+                    author_sort: book.author_sort.clone(),
+                    direction: book.direction.clone(),
+                };
+                (
+                    book.id.clone(),
+                    book.source.clone(),
+                    book.kind == "comic",
+                    meta,
+                )
+            });
+        if let Some((id, source, is_comic, meta)) = target {
+            if self.send(Request::WriteMetadataSidecar {
+                id,
+                source,
+                is_comic,
+                meta,
+            }) {
+                self.notice = Some("Saving metadata sidecar…".into());
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn split_comic_volume(
+        &mut self,
+        book_id: &str,
+        mode: crate::engine::splitter::SplitMode,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() || self.active.is_some() || self.splitting_id.is_some() {
+            return;
+        }
+        let target = self
+            .books
+            .iter()
+            .find(|b| b.id == book_id && b.kind == "comic" && b.editable())
+            .map(|book| {
+                let dest_dir = book
+                    .source
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.root.join("splits"));
+                let raw_name = if !book.title.trim().is_empty() {
+                    book.title.trim().to_owned()
+                } else {
+                    book.source
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Comic")
+                        .to_owned()
+                };
+                let base_name = sanitize_file_base_name(&raw_name);
+                (
+                    book.id.clone(),
+                    book.source.clone(),
+                    dest_dir,
+                    base_name,
+                    book.trim_leading_pages,
+                    book.trim_trailing_pages,
+                )
+            });
+        if let Some((id, source, dest_dir, base_name, trim_leading, trim_trailing)) = target {
+            if self.send(Request::SplitComicVolume {
+                id: id.clone(),
+                source,
+                dest_dir,
+                base_name,
+                mode,
+                trim_leading,
+                trim_trailing,
+            }) {
+                self.splitting_id = Some(id);
+                self.notice = Some("Splitting comic volume…".into());
+                self.sync_book_window(false, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn inspect_book_toc(&mut self, book_id: &str, cx: &mut Context<Self>) {
+        if !self.engine_ready() || self.book_toc_loading.contains(book_id) {
+            return;
+        }
+        let Some(source) = self
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .map(|b| b.source.clone())
+        else {
+            return;
+        };
+        self.book_toc_loading.insert(book_id.to_owned());
+        if !self.send(Request::InspectBookToc {
+            id: book_id.to_owned(),
+            source,
+        }) {
+            self.book_toc_loading.remove(book_id);
+        }
+        self.sync_book_window_for(Some(book_id), false, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_live_typography_preview_for_book(
+        &mut self,
+        book_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((preset_id, assign_to_book_id)) =
+            self.books.iter().find(|b| b.id == book_id).map(|book| {
+                let preset_id = book.typography_preset_id.clone();
+                let assign = if preset_id.is_none()
+                    && book.editable()
+                    && book.kind != "comic"
+                    && self.active.as_deref() != Some(book.id.as_str())
+                {
+                    Some(book.id.clone())
+                } else {
+                    None
+                };
+                (preset_id, assign)
+            })
+        else {
+            return;
+        };
+        if let Some((_, cached_excerpt)) = self.book_toc_cache.get(book_id).cloned() {
+            self.pending_live_preview_book_id = None;
+            self.open_preset_editor_window_with_excerpt(
+                preset_id,
+                assign_to_book_id,
+                cached_excerpt,
+                cx,
+            );
+        } else {
+            self.pending_live_preview_book_id = Some(book_id.to_owned());
+            self.open_preset_editor_window_with_excerpt(preset_id, assign_to_book_id, None, cx);
+            self.inspect_book_toc(book_id, cx);
+        }
+    }
+
+    pub(super) fn cancel_active_job(&mut self, cx: &mut Context<Self>) {
+        if let Some(active_id) = self.active.clone() {
+            if self.cancelling_id.as_deref() == Some(active_id.as_str()) {
+                return;
+            }
+            self.cancelling_id = Some(active_id.clone());
+            self.running = false;
+            let cleared_pending = self.pending.len();
+            self.pending.clear();
+            self.batch_total = self.batch_total.saturating_sub(cleared_pending);
+            if let Some(book) = self.books.iter_mut().find(|b| b.id == active_id) {
+                book.message = "Cancelling…".into();
+            }
+            if !self.send(Request::Cancel { id: active_id }) {
+                self.cancelling_id = None;
+            }
+            self.sync_book_window(false, cx);
+            cx.notify();
+        } else if let Some(split_id) = self.splitting_id.clone() {
+            if self.cancelling_id.as_deref() == Some(split_id.as_str()) {
+                return;
+            }
+            self.cancelling_id = Some(split_id.clone());
+            if !self.send(Request::Cancel { id: split_id }) {
+                self.cancelling_id = None;
+            }
+            cx.notify();
+        }
+    }
+
+    fn is_book_editable_now(&self, id: &str) -> bool {
+        self.active.as_deref() != Some(id)
+            && self.splitting_id.as_deref() != Some(id)
+            && self
+                .books
+                .iter()
+                .find(|b| b.id == id)
+                .is_some_and(Book::editable)
     }
 
     pub(super) fn lookup_book_metadata(&mut self, book_id: &str, cx: &mut Context<Self>) {
@@ -1197,6 +2347,7 @@ impl KindleThing {
             self.invalidate_book_caches();
             self.persist();
             self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
             cx.notify();
         }
     }
@@ -1213,8 +2364,10 @@ impl KindleThing {
             changed = true;
         }
         if changed {
+            self.invalidate_book_caches();
             self.persist();
             self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
             cx.notify();
         }
     }
@@ -1287,7 +2440,14 @@ impl KindleThing {
         if self.active.is_some() {
             return;
         }
+        self.cancelling_id = None;
         if !self.running {
+            self.batch_total = 0;
+            self.batch_completed = 0;
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
             cx.notify();
             return;
         }
@@ -1306,14 +2466,16 @@ impl KindleThing {
                 book.status = Status::Converting;
                 book.progress = 0.01;
                 book.message = "Starting conversion".into();
-                book.to_convert_job(&self.settings)
+                book.to_convert_job_for_model(&self.settings, self.detected_kindle_model)
             };
             let request = Request::Run {
                 job,
                 copy: self.copy_mode,
+                folder_layout: self.settings.device_folder_layout,
             };
             if self.send(request) {
                 self.active = Some(identity);
+                self.cancelling_id = None;
             } else {
                 if let Some(book) = self.books.iter_mut().find(|book| book.id == identity) {
                     book.status = Status::Failed;
@@ -1326,32 +2488,56 @@ impl KindleThing {
             self.invalidate_book_caches();
             self.persist();
             self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
             cx.notify();
             return;
         }
         self.running = false;
+        self.cancelling_id = None;
         self.batch_total = 0;
         self.batch_completed = 0;
         self.invalidate_book_caches();
         self.persist();
         self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
         cx.notify();
     }
 
     pub(super) fn remove_book(&mut self, identity: &str, cx: &mut Context<Self>) {
-        if self.active.as_deref() == Some(identity) {
+        if self.active.as_deref() == Some(identity)
+            || self.splitting_id.as_deref() == Some(identity)
+        {
             return;
         }
-        let removed_cover = self
-            .books
-            .iter()
-            .find(|b| b.id == identity)
-            .and_then(|b| b.cover.clone());
+        let Some(target_book) = self.books.iter().find(|b| b.id == identity) else {
+            return;
+        };
+        if target_book.status.active() {
+            return;
+        }
+        let removed_cover = target_book.cover.clone();
         if let Some(cov) = removed_cover {
             self.cover_cache.invalidate(&cov, cx);
         }
         self.pending_inspects.retain(|(id, _)| id != identity);
-        self.in_flight_inspects.remove(identity);
+        // Never remove `identity` from `in_flight_inspects` here — `finish_inspect` frees the slot
+        // once the worker replies so concurrency remains strictly bounded and pending inspects pump.
+        self.selected_queue_ids.remove(identity);
+        self.selected_completed_ids.remove(identity);
+        self.selection_anchor = None;
+        self.focused_row_index = None;
+        self.book_toc_cache.remove(identity);
+        self.book_toc_loading.remove(identity);
+        if self.pending_live_preview_book_id.as_deref() == Some(identity) {
+            self.pending_live_preview_book_id = None;
+        }
+        if self
+            .metadata_modal
+            .as_ref()
+            .is_some_and(|m| m.book_id == identity)
+        {
+            self.close_metadata_modal();
+        }
         let before_pending = self.pending.len();
         self.pending.retain(|id| id != identity);
         let removed_pending = before_pending - self.pending.len();
@@ -1363,6 +2549,7 @@ impl KindleThing {
         self.invalidate_book_caches();
         self.persist();
         self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
         cx.notify();
     }
 
@@ -1382,10 +2569,12 @@ impl KindleThing {
         } else {
             return;
         }
+        self.selected_completed_ids.remove(identity);
         self.completed_view = false;
         self.invalidate_book_caches();
         self.persist();
-        self.sync_book_window(true, cx);
+        self.sync_book_window_for(Some(identity), true, cx);
+        self.sync_preview_window(cx);
         cx.notify();
     }
 
@@ -1426,22 +2615,61 @@ impl KindleThing {
     fn toggle_pdf_reflow(&mut self, cx: &mut Context<Self>) {
         self.settings.pdf_reflow = !self.settings.pdf_reflow;
         self.persist_settings();
+        let auto_detect_comics = self.settings.auto_detect_pdf_comics;
         let mut changed = false;
         for book in &mut self.books {
             if book.status == Status::Ready
                 && self.active.as_deref() != Some(book.id.as_str())
-                && book
-                    .source
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                && book.overrides.pdf_mode.is_none()
+                && book.overrides.pdf_reflow.is_none()
+                && !(book.pdf_detected_comic && auto_detect_comics)
+                && resolved_source_extension(&book.source) == "pdf"
             {
                 book.invalidate_output_on_edit();
                 changed = true;
             }
         }
         if changed {
+            self.invalidate_book_caches();
             self.persist();
+        }
+        self.sync_book_window(false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_detect_pdf_comics(&mut self, cx: &mut Context<Self>) {
+        self.settings.auto_detect_pdf_comics = !self.settings.auto_detect_pdf_comics;
+        self.persist_settings();
+        let auto_detect = self.settings.auto_detect_pdf_comics;
+        let mut changed = false;
+        for book in &mut self.books {
+            if book.editable()
+                && self.active.as_deref() != Some(book.id.as_str())
+                && self.splitting_id.as_deref() != Some(book.id.as_str())
+                && resolved_source_extension(&book.source) == "pdf"
+                && book.pdf_detected_comic
+                && book.overrides.pdf_mode.is_none()
+                && book.overrides.pdf_reflow.is_none()
+            {
+                book.kind = if auto_detect {
+                    "comic".into()
+                } else {
+                    "book".into()
+                };
+                if !auto_detect {
+                    book.direction = "ltr".into();
+                }
+                book.invalidate_output_on_edit();
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+        } else {
+            self.sync_book_window(false, cx);
         }
         cx.notify();
     }
@@ -1449,6 +2677,28 @@ impl KindleThing {
     fn toggle_auto_generate_covers(&mut self, cx: &mut Context<Self>) {
         self.settings.auto_generate_covers = !self.settings.auto_generate_covers;
         self.persist_settings();
+        let mut changed = false;
+        for book in &mut self.books {
+            if book.status == Status::Ready
+                && self.active.as_deref() != Some(book.id.as_str())
+                && book.kind != "comic"
+                && book.custom_cover.is_none()
+                && !self
+                    .root
+                    .join("books")
+                    .join(&book.id)
+                    .join("cover-thumb.jpg")
+                    .is_file()
+            {
+                book.invalidate_output_on_edit();
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_book_caches();
+            self.persist();
+        }
+        self.sync_book_window(false, cx);
         cx.notify();
     }
 
@@ -1458,6 +2708,21 @@ impl KindleThing {
         assign_to_book_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.pending_live_preview_book_id = None;
+        self.open_preset_editor_window_with_excerpt(preset_id, assign_to_book_id, None, cx);
+    }
+
+    fn open_preset_editor_window_with_excerpt(
+        &mut self,
+        preset_id: Option<String>,
+        assign_to_book_id: Option<String>,
+        initial_excerpt: Option<crate::engine::typography::LiveBookExcerpt>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preset_window_opening {
+            return;
+        }
+        self.preset_window_opening = true;
         cx.spawn(async move |this, cx| {
             let Ok((existing_win, existing)) = this.read_with(cx, |app, _| {
                 let existing = preset_id
@@ -1471,13 +2736,16 @@ impl KindleThing {
             if let Some((win_handle, view)) = existing_win {
                 let existing_u = existing.clone();
                 let assign_u = assign_to_book_id.clone();
+                let excerpt_u = initial_excerpt.clone();
                 let reused = win_handle.update(cx, |_, window, cx| {
                     view.update(cx, |win, cx| {
                         win.load_preset(existing_u, assign_u, window, cx);
+                        win.set_book_excerpt(excerpt_u, cx);
                     });
                     window.activate_window();
                 });
                 if reused.is_ok() {
+                    let _ = this.update(cx, |app, _| app.preset_window_opening = false);
                     return;
                 }
                 let _ = this.update(cx, |app, _| app.preset_window = None);
@@ -1503,28 +2771,61 @@ impl KindleThing {
                     cx,
                     move |window, cx| {
                         cx.new(|cx| {
-                            PresetEditorWindow::new(parent, existing, assign_to_book_id, window, cx)
+                            let mut win = PresetEditorWindow::new(
+                                parent,
+                                existing,
+                                assign_to_book_id,
+                                window,
+                                cx,
+                            );
+                            if initial_excerpt.is_some() {
+                                win.set_book_excerpt(initial_excerpt, cx);
+                            }
+                            win
                         })
                     },
                 )
             });
-            let _ = this.update(cx, |app, cx| match opened {
-                Ok(handle) => app.preset_window = Some(handle),
-                Err(err) => {
-                    app.notice = Some(format!("Couldn't open preset editor: {err}"));
-                    cx.notify();
-                }
-            });
+            let late_excerpt = this
+                .update(cx, |app, cx| {
+                    app.preset_window_opening = false;
+                    match opened {
+                        Ok(handle) => {
+                            app.preset_window = Some(handle.clone());
+                            // If `Event::BookTocReady` arrived while the window was opening,
+                            // deliver the cached excerpt immediately.
+                            if let Some(book_id) = app.pending_live_preview_book_id.as_deref()
+                                && let Some((_, cached_excerpt)) =
+                                    app.book_toc_cache.get(book_id).cloned()
+                            {
+                                app.pending_live_preview_book_id = None;
+                                return Some((handle, cached_excerpt));
+                            }
+                            None
+                        }
+                        Err(err) => {
+                            app.notice = Some(format!("Couldn't open preset editor: {err}"));
+                            cx.notify();
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(((win_handle, view), excerpt)) = late_excerpt {
+                let _ = win_handle.update(cx, |_, _, cx| {
+                    view.update(cx, |win, cx| win.set_book_excerpt(excerpt, cx));
+                });
+            }
         })
         .detach();
     }
 
-    pub(super) fn upsert_typography_preset(
+    fn upsert_typography_preset_in_memory(
         &mut self,
         preset: SavedTypographyPreset,
         assign_to_book_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let preset_id = preset.id.clone();
         if let Some(existing) = self
             .settings
@@ -1536,7 +2837,6 @@ impl KindleThing {
         } else {
             self.settings.typography_presets.push(preset);
         }
-        self.persist_settings();
 
         let mut books_changed = false;
         if let Some(book_id) = assign_to_book_id
@@ -1560,6 +2860,17 @@ impl KindleThing {
                 books_changed = true;
             }
         }
+        books_changed
+    }
+
+    pub(super) fn upsert_typography_preset(
+        &mut self,
+        preset: SavedTypographyPreset,
+        assign_to_book_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let books_changed = self.upsert_typography_preset_in_memory(preset, assign_to_book_id);
+        self.persist_settings();
         if books_changed {
             self.persist();
         }
@@ -1628,6 +2939,7 @@ impl KindleThing {
             self.calibre_view = true;
             self.device_view = false;
             self.settings_view = false;
+            self.reader_notes_view = false;
             cx.notify();
             return;
         }
@@ -1699,20 +3011,30 @@ impl KindleThing {
 
     fn scan_calibre_library(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.engine_ready() {
+            if self.engine_state == EngineState::Starting {
+                self.pending_calibre_scan = Some(root);
+            }
             return;
         }
+        self.pending_calibre_scan = None;
+        self.calibre_scan_gen = self.calibre_scan_gen.wrapping_add(1);
+        let scan_id = self.calibre_scan_gen;
         self.calibre_view = true;
         self.device_view = false;
         self.settings_view = false;
+        self.reader_notes_view = false;
         self.calibre_loading = true;
         self.calibre_books.clear();
+        self.selected_calibre_dirs.clear();
+        self.selection_anchor = None;
+        self.focused_row_index = None;
         self.calibre_total_candidates = 0;
         self.calibre_root = Some(root.clone());
         self.calibre_scroll.scroll_to_top();
         self.invalidate_calibre_cache();
         self.calibre_search_input
             .update(cx, |input, cx| input.set_value(String::new(), window, cx));
-        if !self.send(Request::ScanCalibreLibrary { root }) {
+        if !self.send(Request::ScanCalibreLibrary { scan_id, root }) {
             self.calibre_loading = false;
         }
         cx.notify();
@@ -1856,12 +3178,9 @@ impl KindleThing {
     }
 
     fn apply_custom_cover(&mut self, book_id: &str, path: PathBuf, cx: &mut Context<Self>) {
-        let folder = self.root.join("books").join(book_id);
-        let _ = std::fs::create_dir_all(&folder);
-        let thumb_path = folder.join(format!(
-            "custom-cover-{}.jpg",
-            &uuid::Uuid::new_v4().simple().to_string()[..6]
-        ));
+        if !self.is_book_editable_now(book_id) || uuid::Uuid::parse_str(book_id).is_err() {
+            return;
+        }
         let cov_bytes = match crate::engine::covers::load_custom_cover_jpeg(&path) {
             Ok(b) => b,
             Err(err) => {
@@ -1870,11 +3189,31 @@ impl KindleThing {
                 return;
             }
         };
+        let folder = self.root.join("books").join(book_id);
+        let _ = std::fs::create_dir_all(&folder);
+        if let Ok(rd) = std::fs::read_dir(&folder) {
+            for entry in rd.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("custom-cover") && n.ends_with(".jpg"))
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let thumb_path = folder.join(format!(
+            "custom-cover-{}.jpg",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
         if std::fs::write(&thumb_path, &cov_bytes).is_err() {
+            self.notice = Some("Couldn't save custom cover image.".into());
+            cx.notify();
             return;
         }
         if let Some(book) = self.books.iter_mut().find(|b| b.id == book_id)
             && book.editable()
+            && self.active.as_deref() != Some(book_id)
         {
             if let Some(prev) = book.cover.clone() {
                 self.cover_cache.invalidate(&prev, cx);
@@ -1884,27 +3223,49 @@ impl KindleThing {
             book.invalidate_output_on_edit();
             self.invalidate_book_caches();
             self.persist();
-            self.sync_book_window(false, cx);
+            self.sync_book_window_for(Some(book_id), false, cx);
             cx.notify();
         }
     }
 
     pub(super) fn clear_custom_cover_for_book(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.is_book_editable_now(id) {
+            return;
+        }
+        let folder = self.root.join("books").join(id);
+        let restored_thumb = folder.join("cover-thumb.jpg");
+        let restored_cover = restored_thumb.is_file().then_some(restored_thumb);
         if let Some(book) = self.books.iter_mut().find(|b| b.id == id)
             && book.editable()
+            && self.active.as_deref() != Some(id)
         {
             if let Some(prev) = book.cover.clone() {
                 self.cover_cache.invalidate(&prev, cx);
             }
             book.custom_cover = None;
+            book.cover = restored_cover;
             book.invalidate_output_on_edit();
+            if uuid::Uuid::parse_str(id).is_ok()
+                && let Ok(rd) = std::fs::read_dir(&folder)
+            {
+                for entry in rd.flatten() {
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("custom-cover") && n.ends_with(".jpg"))
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
             self.invalidate_book_caches();
             self.persist();
-            self.sync_book_window(false, cx);
+            self.sync_book_window_for(Some(id), false, cx);
             cx.notify();
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn fetch_open_library_cover_for_book(&mut self, id: &str, cx: &mut Context<Self>) {
         if !self.engine_ready() {
             return;
@@ -2043,42 +3404,33 @@ impl KindleThing {
         cx.notify();
     }
 
-    fn merge_queued_books(&mut self, is_comic: bool, cx: &mut Context<Self>) {
-        if !self.engine_ready() || self.active.is_some() {
+    fn dispatch_merge_books(
+        &mut self,
+        matching_indices: &[usize],
+        is_comic: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if matching_indices.len() < 2 {
             return;
         }
-        let matching: Vec<&Book> = self
-            .books
-            .iter()
-            .filter(|b| {
-                b.status != Status::Complete
-                    && !b.kind.is_empty()
-                    && (if is_comic {
-                        b.kind == "comic"
-                    } else {
-                        b.kind == "book"
-                            && crate::engine::doc_formats::detect_doc_format(&b.source).is_some()
-                    })
-            })
-            .collect();
-        if matching.len() < 2 {
-            return;
-        }
-        let first = matching[0];
+        let first = &self.books[matching_indices[0]];
         let title = if !first.series.trim().is_empty() {
             format!("{} — Collected Volume", first.series.trim())
         } else {
             format!(
                 "{} — Anthology ({} parts)",
                 first.title.trim(),
-                matching.len()
+                matching_indices.len()
             )
         };
         let author = first.author.clone();
         let series = first.series.clone();
         let volume = first.series_index.clone();
         let direction = first.direction.clone();
-        let paths: Vec<PathBuf> = matching.iter().map(|b| b.source.clone()).collect();
+        let paths: Vec<PathBuf> = matching_indices
+            .iter()
+            .map(|&ix| self.books[ix].source.clone())
+            .collect();
         self.notice = Some(format!(
             "Merging {} {} into one volume…",
             paths.len(),
@@ -2096,56 +3448,210 @@ impl KindleThing {
         cx.notify();
     }
 
-    pub(super) fn open_comic_preview_window_for(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.engine_ready() {
+    fn merge_queued_books(&mut self, is_comic: bool, cx: &mut Context<Self>) {
+        if !self.engine_ready() || self.active.is_some() {
             return;
         }
-        let target_id = id.to_owned();
-        cx.spawn(async move |this, cx| {
-            let Ok((existing_win, book_info)) = this.read_with(cx, |app, _| {
-                let info = app
-                    .books
-                    .iter()
-                    .find(|b| b.id == target_id && b.kind == "comic")
-                    .map(|b| (b.id.clone(), b.title.clone(), b.pages.max(1)));
-                (app.preview_window.clone(), info)
-            }) else {
-                return;
-            };
-            let Some((book_id, book_title, total_pages)) = book_info else {
-                return;
-            };
+        let matching: Vec<usize> = self
+            .books
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.status != Status::Complete
+                    && !b.kind.is_empty()
+                    && (if is_comic {
+                        b.kind == "comic"
+                    } else {
+                        b.kind == "book"
+                            && crate::engine::doc_formats::detect_doc_format(&b.source).is_some()
+                    })
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        self.dispatch_merge_books(&matching, is_comic, cx);
+    }
 
-            if let Some((win_handle, view)) = existing_win {
-                let book_id_u = book_id.clone();
-                let book_title_u = book_title.clone();
-                let reused = win_handle.update(cx, |_, window, cx| {
-                    let win_title = format!("{book_title_u} · Preview");
-                    window.set_window_title(&win_title);
-                    let state = view.update(cx, |win_view, cx| {
-                        win_view.load_book(book_id_u, book_title_u, total_pages, cx)
-                    });
-                    window.activate_window();
-                    state
+    fn comic_render_signature(&self, book: &Book) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (book.direction == "rtl").hash(&mut hasher);
+        std::mem::discriminant(&book.panel_mode.unwrap_or(self.settings.panel_mode))
+            .hash(&mut hasher);
+        book.overrides
+            .crop_margins
+            .unwrap_or(self.settings.crop_margins)
+            .hash(&mut hasher);
+        book.overrides
+            .rainbow_eraser
+            .unwrap_or(self.settings.rainbow_eraser)
+            .hash(&mut hasher);
+        book.overrides
+            .clean_scans
+            .unwrap_or(self.settings.clean_scans)
+            .hash(&mut hasher);
+        book.overrides
+            .auto_contrast
+            .unwrap_or(self.settings.auto_contrast)
+            .hash(&mut hasher);
+        book.overrides
+            .comic_sharpen
+            .unwrap_or(self.settings.comic_sharpen)
+            .as_str()
+            .hash(&mut hasher);
+        book.overrides
+            .comic_gamma_pct
+            .unwrap_or(self.settings.comic_gamma_pct)
+            .clamp(MIN_COMIC_GAMMA_PCT, MAX_COMIC_GAMMA_PCT)
+            .hash(&mut hasher);
+        book.overrides
+            .kindle_model
+            .unwrap_or(self.settings.kindle_model)
+            .resolve(self.detected_kindle_model)
+            .as_str()
+            .hash(&mut hasher);
+        book.compress.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn comic_preview_init(&self, id: &str) -> Option<ComicPreviewInit> {
+        let book = self
+            .books
+            .iter()
+            .find(|b| b.id == id && b.kind == "comic")?;
+        Some(ComicPreviewInit {
+            book_id: book.id.clone(),
+            book_title: book.title.clone(),
+            total_pages: book.pages,
+            sharpen: book
+                .overrides
+                .comic_sharpen
+                .unwrap_or(self.settings.comic_sharpen),
+            gamma_pct: book
+                .overrides
+                .comic_gamma_pct
+                .unwrap_or(self.settings.comic_gamma_pct)
+                .clamp(MIN_COMIC_GAMMA_PCT, MAX_COMIC_GAMMA_PCT),
+            clean_scans: book
+                .overrides
+                .clean_scans
+                .unwrap_or(self.settings.clean_scans),
+            trim_leading: book.trim_leading_pages,
+            trim_trailing: book.trim_trailing_pages,
+            editable: book.editable()
+                && self.active.as_deref() != Some(book.id.as_str())
+                && self.splitting_id.as_deref() != Some(book.id.as_str()),
+            render_signature: self.comic_render_signature(book),
+        })
+    }
+
+    pub(super) fn sync_preview_window(&mut self, cx: &mut Context<Self>) {
+        if self.preview_window.is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let Ok(Some((win_handle, view))) =
+                this.read_with(cx, |app, _| app.preview_window.clone())
+            else {
+                return;
+            };
+            let book_id = view.read_with(cx, |win, _| win.book_id.clone());
+            let Ok(init) = this.read_with(cx, |app, _| app.comic_preview_init(&book_id)) else {
+                return;
+            };
+            let Some(init) = init else {
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    view.update(cx, |win, cx| win.clear_resources(cx));
+                    window.remove_window();
                 });
-                if let Ok((page_index, apply_filters, show_panels)) = reused {
-                    let _ = this.update(cx, |app, cx| {
-                        app.request_comic_preview_for_book(
-                            &book_id,
-                            page_index,
-                            apply_filters,
-                            show_panels,
+                let _ = this.update(cx, |app, _| app.preview_window = None);
+                return;
+            };
+            if win_handle
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |win, cx| {
+                        win.sync_book_state(
+                            &init.book_id,
+                            &init.book_title,
+                            init.total_pages,
+                            init.sharpen,
+                            init.gamma_pct,
+                            init.clean_scans,
+                            init.trim_leading,
+                            init.trim_trailing,
+                            init.editable,
+                            init.render_signature,
+                            window,
                             cx,
                         );
                     });
+                })
+                .is_err()
+            {
+                let _ = this.update(cx, |app, _| app.preview_window = None);
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn open_comic_preview_window_for(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.engine_ready() || self.preview_window_opening {
+            return;
+        }
+        self.preview_window_opening = true;
+        let target_id = id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let Ok((existing_win, init)) = this.read_with(cx, |app, _| {
+                (
+                    app.preview_window.clone(),
+                    app.comic_preview_init(&target_id),
+                )
+            }) else {
+                return;
+            };
+            let Some(init) = init else {
+                let _ = this.update(cx, |app, _| app.preview_window_opening = false);
+                return;
+            };
+            let book_id = init.book_id.clone();
+
+            if let Some((win_handle, view)) = existing_win {
+                let init_u = init.clone();
+                let reused = win_handle.update(cx, |_, window, cx| {
+                    let state =
+                        view.update(cx, |win_view, cx| win_view.load_book(init_u, window, cx));
+                    window.activate_window();
+                    state
+                });
+                if let Ok((request_id, page_index, apply_filters, show_panels)) = reused {
+                    let sent = this
+                        .update(cx, |app, cx| {
+                            app.preview_window_opening = false;
+                            app.request_comic_preview_for_book(
+                                &book_id,
+                                request_id,
+                                page_index,
+                                apply_filters,
+                                show_panels,
+                                cx,
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !sent {
+                        let _ = win_handle.update(cx, |_, _, cx| {
+                            view.update(cx, |win, cx| win.set_loading_failed(cx));
+                        });
+                    }
                     return;
                 }
                 let _ = this.update(cx, |app, _| app.preview_window = None);
             }
 
             let parent = this.clone();
-            let win_title = format!("{book_title} · Preview");
-            let book_id_w = book_id.clone();
+            let win_title = if init.book_title.trim().is_empty() {
+                "Comic · Preview".to_owned()
+            } else {
+                format!("{} · Preview", init.book_title.trim())
+            };
             let opened = cx.update(|cx| {
                 let bounds = Bounds::centered(None, size(px(760.), px(860.)), cx);
                 gpui_kit::open_window(
@@ -2160,29 +3666,46 @@ impl KindleThing {
                     },
                     cx,
                     move |window, cx| {
-                        cx.new(|cx| {
-                            ComicPreviewWindow::new(
-                                parent,
-                                book_id_w,
-                                book_title,
-                                total_pages,
-                                window,
-                                cx,
-                            )
-                        })
+                        cx.new(|cx| ComicPreviewWindow::new(parent, init, window, cx))
                     },
                 )
             });
-            let _ = this.update(cx, |app, cx| match opened {
-                Ok(handle) => {
-                    app.preview_window = Some(handle);
-                    app.request_comic_preview_for_book(&book_id, 0, true, true, cx);
+            let opened_req = match opened {
+                Ok((win_handle, view)) => {
+                    let req_id = win_handle
+                        .update(cx, |_, _, cx| {
+                            view.update(cx, |win, cx| win.begin_request(cx))
+                        })
+                        .ok();
+                    let sent = this
+                        .update(cx, |app, cx| {
+                            app.preview_window_opening = false;
+                            app.preview_window = Some((win_handle, view.clone()));
+                            if let Some(request_id) = req_id {
+                                app.request_comic_preview_for_book(
+                                    &book_id, request_id, 0, true, true, cx,
+                                )
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    Some((win_handle, view, sent))
                 }
                 Err(err) => {
-                    app.notice = Some(format!("Couldn't open preview window: {err}"));
-                    cx.notify();
+                    let _ = this.update(cx, |app, cx| {
+                        app.preview_window_opening = false;
+                        app.notice = Some(format!("Couldn't open preview window: {err}"));
+                        cx.notify();
+                    });
+                    None
                 }
-            });
+            };
+            if let Some((win_handle, view, false)) = opened_req {
+                let _ = win_handle.update(cx, |_, _, cx| {
+                    view.update(cx, |win, cx| win.set_loading_failed(cx));
+                });
+            }
         })
         .detach();
     }
@@ -2190,40 +3713,74 @@ impl KindleThing {
     pub(super) fn request_comic_preview_for_book(
         &mut self,
         book_id: &str,
+        request_id: u64,
         page_index: usize,
         apply_filters: bool,
         show_panel_boxes: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.engine_ready() {
-            return;
+            return false;
         }
         let Some(book) = self
             .books
             .iter()
             .find(|b| b.id == book_id && b.kind == "comic")
         else {
-            return;
+            return false;
         };
         let source = book.source.clone();
-        let total = book.pages.max(1);
-        let clamped = page_index.min(total - 1);
+        let clamped = if book.pages > 0 {
+            page_index.min(book.pages - 1)
+        } else {
+            page_index
+        };
         let req = crate::engine::preview::ComicPreviewRequest {
             page_index: clamped,
             rtl: book.direction == "rtl",
             panel_mode: book.panel_mode.unwrap_or(self.settings.panel_mode),
-            crop_margins: self.settings.crop_margins,
-            rainbow_eraser: self.settings.rainbow_eraser,
-            auto_contrast: self.settings.auto_contrast,
+            crop_margins: book
+                .overrides
+                .crop_margins
+                .unwrap_or(self.settings.crop_margins),
+            rainbow_eraser: book
+                .overrides
+                .rainbow_eraser
+                .unwrap_or(self.settings.rainbow_eraser),
+            clean_scans: book
+                .overrides
+                .clean_scans
+                .unwrap_or(self.settings.clean_scans),
+            auto_contrast: book
+                .overrides
+                .auto_contrast
+                .unwrap_or(self.settings.auto_contrast),
+            comic_sharpen: book
+                .overrides
+                .comic_sharpen
+                .unwrap_or(self.settings.comic_sharpen),
+            comic_gamma_pct: book
+                .overrides
+                .comic_gamma_pct
+                .unwrap_or(self.settings.comic_gamma_pct)
+                .clamp(MIN_COMIC_GAMMA_PCT, MAX_COMIC_GAMMA_PCT),
+            kindle_model: book
+                .overrides
+                .kindle_model
+                .unwrap_or(self.settings.kindle_model)
+                .resolve(self.detected_kindle_model),
+            compress: book.compress,
             apply_filters,
             show_panel_boxes,
         };
-        self.send(Request::PreviewComicPage {
+        let sent = self.send(Request::PreviewComicPage {
             book_id: book_id.to_owned(),
+            request_id,
             source,
             request: req,
         });
         cx.notify();
+        sent
     }
 
     fn refresh_device_manager(&mut self, cx: &mut Context<Self>) {
@@ -2238,14 +3795,1391 @@ impl KindleThing {
     }
 
     fn delete_device_book(&mut self, filename: String, cx: &mut Context<Self>) {
-        if !self.engine_ready() || self.active.is_some() {
+        if !self.engine_ready() || self.active.is_some() || self.device_loading {
             return;
         }
+        self.selected_device_paths.remove(&filename);
+        self.selection_anchor = None;
+        self.focused_row_index = None;
         self.device_loading = true;
         if !self.send(Request::DeleteDeviceBook { filename }) {
             self.device_loading = false;
         }
         cx.notify();
+    }
+
+    pub(super) fn open_device_view(&mut self, cx: &mut Context<Self>) {
+        self.device_view = true;
+        self.calibre_view = false;
+        self.settings_view = false;
+        self.reader_notes_view = false;
+        self.selection_anchor = None;
+        self.focused_row_index = None;
+        self.refresh_sdr_backups(cx);
+        if self.is_device_online() && !self.device_loading && self.active.is_none() {
+            self.refresh_device_manager(cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_reader_notes_view(&mut self, cx: &mut Context<Self>) {
+        self.reader_notes_view = true;
+        self.settings_view = false;
+        self.calibre_view = false;
+        self.device_view = false;
+        self.selection_anchor = None;
+        self.focused_row_index = None;
+        if self.is_device_online()
+            && !self.reader_notes.loaded_once
+            && !self.reader_notes.loading
+            && self.active.is_none()
+            && self.engine_ready()
+        {
+            self.refresh_reader_notes(cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn refresh_reader_notes(&mut self, cx: &mut Context<Self>) {
+        if !self.engine_ready() || self.active.is_some() || self.reader_notes.loading {
+            return;
+        }
+        self.reader_notes.loading = true;
+        if !self.send(Request::LoadClippingsAndVocab) {
+            self.reader_notes.loading = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn pick_export_reader_clippings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() {
+            return;
+        }
+        let query = self.reader_notes.search_input.read(cx).value();
+        let books = if query.trim().is_empty() {
+            self.reader_notes.clippings.clone()
+        } else {
+            crate::engine::clippings::filter_clippings(&self.reader_notes.clippings, &query)
+        };
+        if books.is_empty() {
+            self.notice = Some("No highlights or notes to export.".into());
+            cx.notify();
+            return;
+        }
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Export".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picker.await
+                && let Some(dest_dir) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some("Exporting highlights…".into());
+                    view.send(Request::ExportClippingsData { books, dest_dir });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn pick_export_reader_vocab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.engine_ready() {
+            return;
+        }
+        let query = self.reader_notes.search_input.read(cx).value();
+        let indices = reader_notes_view::filtered_vocab_indices(
+            &self.reader_notes.vocab,
+            &query,
+            self.reader_notes.vocab_filter,
+        );
+        let entries: Vec<crate::engine::vocab::VocabEntry> = indices
+            .into_iter()
+            .filter_map(|ix| self.reader_notes.vocab.get(ix).cloned())
+            .collect();
+        if entries.is_empty() {
+            self.notice = Some(
+                if self.reader_notes.vocab_filter != VocabFilter::All || !query.trim().is_empty() {
+                    "No vocabulary entries match the active filter."
+                } else {
+                    "No vocabulary entries to export."
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Export".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picker.await
+                && let Some(dest_dir) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some("Exporting vocabulary…".into());
+                    view.send(Request::ExportVocab { entries, dest_dir });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_sdr_backups(&mut self, cx: &mut Context<Self>) {
+        if !self.engine_ready() {
+            return;
+        }
+        self.send(Request::ListSdrBackups);
+        cx.notify();
+    }
+
+    pub(super) fn backup_device_sdrs(&mut self, cx: &mut Context<Self>) {
+        if !self.engine_ready() || self.active.is_some() || self.sdr_busy {
+            return;
+        }
+        self.sdr_busy = true;
+        self.notice = Some("Backing up Kindle .sdr reading state…".into());
+        if !self.send(Request::BackupDeviceSdrs) {
+            self.sdr_busy = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn restore_device_sdrs(&mut self, backup_dir: PathBuf, cx: &mut Context<Self>) {
+        if !self.engine_ready() || self.active.is_some() || self.sdr_busy {
+            return;
+        }
+        self.sdr_busy = true;
+        self.notice = Some("Restoring Kindle .sdr reading state…".into());
+        if !self.send(Request::RestoreDeviceSdrs { backup_dir }) {
+            self.sdr_busy = false;
+        }
+        cx.notify();
+    }
+
+    // ========================================================================
+    // Multi-Select, Bulk Actions & Clipboard Paste
+    // ========================================================================
+
+    pub(super) fn toggle_queue_selection(
+        &mut self,
+        row_ix: usize,
+        book_id: String,
+        modifiers: Modifiers,
+        completed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if completed {
+            self.ensure_completed_cache(cx);
+        } else {
+            self.ensure_queue_cache(cx);
+        }
+        if modifiers.shift {
+            let anchor = self.selection_anchor.unwrap_or(row_ix);
+            let (start, end) = if anchor <= row_ix {
+                (anchor, row_ix)
+            } else {
+                (row_ix, anchor)
+            };
+            let indices = if completed {
+                self.completed_cache.indices.clone()
+            } else {
+                self.queue_cache.indices.clone()
+            };
+            let set = if completed {
+                &mut self.selected_completed_ids
+            } else {
+                &mut self.selected_queue_ids
+            };
+            for &book_ix in indices
+                .iter()
+                .skip(start)
+                .take(end.saturating_sub(start).saturating_add(1))
+            {
+                if let Some(book) = self.books.get(book_ix) {
+                    set.insert(book.id.clone());
+                }
+            }
+            self.selection_anchor = Some(anchor);
+        } else {
+            let set = if completed {
+                &mut self.selected_completed_ids
+            } else {
+                &mut self.selected_queue_ids
+            };
+            if !set.remove(&book_id) {
+                set.insert(book_id);
+            }
+            self.selection_anchor = Some(row_ix);
+        }
+        self.focused_row_index = Some(row_ix);
+        cx.notify();
+    }
+
+    pub(super) fn clear_current_selection(&mut self, cx: &mut Context<Self>) {
+        if self.settings_view || self.reader_notes_view {
+            return;
+        }
+        if self.device_view {
+            self.selected_device_paths.clear();
+        } else if self.calibre_view {
+            self.selected_calibre_dirs.clear();
+        } else if self.completed_view {
+            self.selected_completed_ids.clear();
+        } else {
+            self.selected_queue_ids.clear();
+        }
+        self.selection_anchor = None;
+        cx.notify();
+    }
+
+    pub(super) fn selected_active_book_ids(&self) -> Vec<String> {
+        if self.settings_view || self.device_view || self.calibre_view || self.reader_notes_view {
+            return Vec::new();
+        }
+        let set = if self.completed_view {
+            &self.selected_completed_ids
+        } else {
+            &self.selected_queue_ids
+        };
+        if set.is_empty() {
+            return Vec::new();
+        }
+        self.books
+            .iter()
+            .filter(|b| {
+                let in_view = if self.completed_view {
+                    b.status == Status::Complete
+                } else {
+                    b.status != Status::Complete
+                };
+                in_view && set.contains(&b.id)
+            })
+            .map(|b| b.id.clone())
+            .collect()
+    }
+
+    pub(super) fn start_batch_for_ids(
+        &mut self,
+        ids: Vec<String>,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active.is_some() || !self.engine_ready() || ids.is_empty() {
+            return;
+        }
+        let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let pending: VecDeque<String> = self
+            .books
+            .iter()
+            .filter(|book| {
+                targets.contains(book.id.as_str())
+                    && !book.kind.is_empty()
+                    && matches!(book.status, Status::Queued | Status::Failed | Status::Ready)
+                    && (copy || book.status != Status::Ready)
+            })
+            .map(|book| book.id.clone())
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        self.copy_mode = copy;
+        self.notice = None;
+        self.pending = pending;
+        self.batch_total = self.pending.len();
+        self.batch_completed = 0;
+        self.running = true;
+        self.dispatch_next(cx);
+    }
+
+    pub(super) fn bulk_retry_selected(&mut self, cx: &mut Context<Self>) {
+        if self.active.is_some() || !self.engine_ready() {
+            return;
+        }
+        let selected_ids = self.selected_active_book_ids();
+        if selected_ids.is_empty() {
+            return;
+        }
+        let targets: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+        let mut inspect_targets: Vec<(String, PathBuf)> = Vec::new();
+        let mut convert_ids: Vec<String> = Vec::new();
+        let mut any_has_output = false;
+        for book in &mut self.books {
+            if !targets.contains(book.id.as_str()) || book.status != Status::Failed {
+                continue;
+            }
+            if book.kind.is_empty() {
+                book.status = Status::Inspecting;
+                book.progress = 0.0;
+                book.message = "Reading book details".into();
+                inspect_targets.push((book.id.clone(), book.source.clone()));
+            } else {
+                if book.output.is_some() {
+                    any_has_output = true;
+                }
+                convert_ids.push(book.id.clone());
+            }
+        }
+        let had_inspects = !inspect_targets.is_empty();
+        for (id, source) in inspect_targets {
+            self.enqueue_inspect(id, source);
+        }
+        if had_inspects {
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window(false, cx);
+        }
+        if !convert_ids.is_empty() {
+            let copy = self.copy_mode || any_has_output;
+            self.start_batch_for_ids(convert_ids, copy, cx);
+        } else if had_inspects {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn bulk_remove_selected(&mut self, cx: &mut Context<Self>) {
+        let selected_ids = self.selected_active_book_ids();
+        if selected_ids.is_empty() {
+            return;
+        }
+        let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+        let remove_ids: HashSet<String> = self
+            .books
+            .iter()
+            .filter(|b| {
+                selected_set.contains(b.id.as_str())
+                    && !b.status.active()
+                    && self.active.as_deref() != Some(b.id.as_str())
+                    && self.splitting_id.as_deref() != Some(b.id.as_str())
+            })
+            .map(|b| b.id.clone())
+            .collect();
+        if remove_ids.is_empty() {
+            return;
+        }
+        let removed_covers: Vec<PathBuf> = self
+            .books
+            .iter()
+            .filter(|b| remove_ids.contains(&b.id))
+            .filter_map(|b| b.cover.clone())
+            .collect();
+        for cov in removed_covers {
+            self.cover_cache.invalidate(&cov, cx);
+        }
+        self.pending_inspects
+            .retain(|(id, _)| !remove_ids.contains(id));
+        for id in &remove_ids {
+            // Leave `in_flight_inspects` intact; `finish_inspect` frees slots when workers finish.
+            self.selected_queue_ids.remove(id);
+            self.selected_completed_ids.remove(id);
+            self.book_toc_cache.remove(id);
+            self.book_toc_loading.remove(id);
+            if uuid::Uuid::parse_str(id).is_ok() {
+                let _ = std::fs::remove_dir_all(self.root.join("books").join(id));
+            }
+        }
+        if self
+            .pending_live_preview_book_id
+            .as_ref()
+            .is_some_and(|id| remove_ids.contains(id))
+        {
+            self.pending_live_preview_book_id = None;
+        }
+        if self
+            .metadata_modal
+            .as_ref()
+            .is_some_and(|m| remove_ids.contains(&m.book_id))
+        {
+            self.close_metadata_modal();
+        }
+        let before_pending = self.pending.len();
+        self.pending.retain(|id| !remove_ids.contains(id));
+        let removed_pending = before_pending - self.pending.len();
+        self.batch_total = self.batch_total.saturating_sub(removed_pending);
+        self.books.retain(|book| !remove_ids.contains(&book.id));
+        self.selection_anchor = None;
+        self.focused_row_index = None;
+        self.invalidate_book_caches();
+        self.persist();
+        self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
+        cx.notify();
+    }
+
+    pub(super) fn bulk_assign_preset_to_selected(
+        &mut self,
+        preset_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let valid_preset = preset_id.filter(|pid| self.settings.preset_by_id(pid).is_some());
+        let selected_ids = self.selected_active_book_ids();
+        if selected_ids.is_empty() {
+            return;
+        }
+        let targets: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+        let mut changed = 0usize;
+        for book in &mut self.books {
+            if targets.contains(book.id.as_str())
+                && self.active.as_deref() != Some(book.id.as_str())
+                && book.editable()
+                && book.kind != "comic"
+                && book.typography_preset_id != valid_preset
+            {
+                book.typography_preset_id = valid_preset.clone();
+                book.invalidate_output_on_edit();
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window(false, cx);
+            self.notice = Some(format!(
+                "Updated reading preset on {changed} book{}.",
+                if changed == 1 { "" } else { "s" }
+            ));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn bulk_merge_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.engine_ready() || self.active.is_some() {
+            return;
+        }
+        let selected_ids = self.selected_active_book_ids();
+        if selected_ids.len() < 2 {
+            self.notice = Some("Select at least 2 comics or 2 documents to merge.".into());
+            cx.notify();
+            return;
+        }
+        let targets: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+        let comics: Vec<usize> = self
+            .books
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                targets.contains(b.id.as_str()) && b.status != Status::Complete && b.kind == "comic"
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        if comics.len() >= 2 {
+            self.dispatch_merge_books(&comics, true, cx);
+            return;
+        }
+        let docs: Vec<usize> = self
+            .books
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                targets.contains(b.id.as_str())
+                    && b.status != Status::Complete
+                    && b.kind == "book"
+                    && crate::engine::doc_formats::detect_doc_format(&b.source).is_some()
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        if docs.len() >= 2 {
+            self.dispatch_merge_books(&docs, false, cx);
+        } else {
+            self.notice =
+                Some("Select at least 2 comics or 2 convertible documents to merge.".into());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn open_bulk_metadata_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editable_ids: Vec<String> = self
+            .selected_active_book_ids()
+            .into_iter()
+            .filter(|id| self.is_book_editable_now(id))
+            .collect();
+        if editable_ids.is_empty() {
+            self.notice = Some("Select editable queued books to bulk edit.".into());
+            cx.notify();
+            return;
+        }
+        self.command_palette.close();
+        self.close_metadata_modal();
+        let state = BulkMetadataModalState::new(&self.books, editable_ids, window, cx);
+        let sub_author =
+            cx.subscribe_in(&state.author_input, window, |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change)
+                    && !input.read(cx).value().trim().is_empty()
+                    && let Some(modal) = this.bulk_modal.as_mut()
+                    && !modal.apply_author
+                {
+                    modal.apply_author = true;
+                    cx.notify();
+                }
+            });
+        let sub_series =
+            cx.subscribe_in(&state.series_input, window, |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change)
+                    && !input.read(cx).value().trim().is_empty()
+                    && let Some(modal) = this.bulk_modal.as_mut()
+                    && !modal.apply_series
+                {
+                    modal.apply_series = true;
+                    cx.notify();
+                }
+            });
+        self.bulk_modal_subs = vec![sub_author, sub_series];
+        self.bulk_modal = Some(state);
+        cx.notify();
+    }
+
+    pub(super) fn apply_bulk_metadata_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.bulk_modal.take() else {
+            return;
+        };
+        self.bulk_modal_subs.clear();
+        let author_val = modal
+            .apply_author
+            .then(|| modal.author_input.read(cx).value().to_string());
+        let series_val = modal
+            .apply_series
+            .then(|| modal.series_input.read(cx).value().to_string());
+        let auto_number_start = modal.auto_number_volumes.then_some(modal.start_volume);
+        let preset_override = modal.apply_preset.then(|| {
+            modal
+                .preset_id
+                .filter(|pid| self.settings.preset_by_id(pid).is_some())
+        });
+        let active_id = self.active.clone();
+        let split_id = self.splitting_id.clone();
+        let target_ids: Vec<String> = modal
+            .book_ids
+            .into_iter()
+            .filter(|id| {
+                active_id.as_deref() != Some(id.as_str())
+                    && split_id.as_deref() != Some(id.as_str())
+            })
+            .collect();
+        let modified = apply_bulk_metadata_to_books(
+            &mut self.books,
+            &target_ids,
+            author_val.as_deref(),
+            series_val.as_deref(),
+            auto_number_start,
+            modal.direction.as_deref(),
+            modal.panel_mode,
+            preset_override,
+        );
+        if modified > 0 {
+            let sync_open_inputs = self
+                .book_window_id
+                .as_deref()
+                .is_some_and(|wid| target_ids.iter().any(|t| t == wid));
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window(sync_open_inputs, cx);
+            self.sync_preview_window(cx);
+            self.notice = Some(format!(
+                "Updated metadata on {modified} book{}.",
+                if modified == 1 { "" } else { "s" }
+            ));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_calibre_selection(
+        &mut self,
+        row_ix: usize,
+        book_dir: PathBuf,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_calibre_cache(cx);
+        if modifiers.shift {
+            let anchor = self.selection_anchor.unwrap_or(row_ix);
+            let (start, end) = if anchor <= row_ix {
+                (anchor, row_ix)
+            } else {
+                (row_ix, anchor)
+            };
+            let indices = self.calibre_cache.indices.clone();
+            for &book_ix in indices
+                .iter()
+                .skip(start)
+                .take(end.saturating_sub(start).saturating_add(1))
+            {
+                if let Some(entry) = self.calibre_books.get(book_ix) {
+                    self.selected_calibre_dirs.insert(entry.book_dir.clone());
+                }
+            }
+            self.selection_anchor = Some(anchor);
+        } else {
+            if !self.selected_calibre_dirs.remove(&book_dir) {
+                self.selected_calibre_dirs.insert(book_dir);
+            }
+            self.selection_anchor = Some(row_ix);
+        }
+        self.focused_row_index = Some(row_ix);
+        cx.notify();
+    }
+
+    pub(super) fn import_selected_calibre_entries(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_calibre_dirs.is_empty() {
+            return;
+        }
+        let entries: Vec<CalibreBookEntry> = self
+            .calibre_books
+            .iter()
+            .filter(|entry| {
+                self.selected_calibre_dirs.contains(&entry.book_dir)
+                    && !self.is_calibre_entry_in_queue(entry)
+            })
+            .cloned()
+            .collect();
+        self.selected_calibre_dirs.clear();
+        self.selection_anchor = None;
+        if entries.is_empty() {
+            self.notice = Some("All selected Calibre books are already in your queue.".into());
+            cx.notify();
+        } else {
+            self.import_calibre_entries(entries, true, window, cx);
+        }
+    }
+
+    pub(super) fn toggle_device_selection(
+        &mut self,
+        row_ix: usize,
+        key: String,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_device_cache(cx);
+        if modifiers.shift {
+            let anchor = self.selection_anchor.unwrap_or(row_ix);
+            let (start, end) = if anchor <= row_ix {
+                (anchor, row_ix)
+            } else {
+                (row_ix, anchor)
+            };
+            let indices = self.device_cache.indices.clone();
+            for &entry_ix in indices
+                .iter()
+                .skip(start)
+                .take(end.saturating_sub(start).saturating_add(1))
+            {
+                if let Some(entry) = self.device_books.get(entry_ix) {
+                    self.selected_device_paths.insert(device_entry_key(entry));
+                }
+            }
+            self.selection_anchor = Some(anchor);
+        } else {
+            if !self.selected_device_paths.remove(&key) {
+                self.selected_device_paths.insert(key);
+            }
+            self.selection_anchor = Some(row_ix);
+        }
+        self.focused_row_index = Some(row_ix);
+        cx.notify();
+    }
+
+    pub(super) fn bulk_delete_selected_device_books(&mut self, cx: &mut Context<Self>) {
+        if !self.engine_ready()
+            || self.active.is_some()
+            || self.device_loading
+            || self.selected_device_paths.is_empty()
+        {
+            return;
+        }
+        let keys: Vec<String> = self
+            .device_books
+            .iter()
+            .map(device_entry_key)
+            .filter(|key| self.selected_device_paths.contains(key))
+            .collect();
+        self.selected_device_paths.clear();
+        self.selection_anchor = None;
+        self.focused_row_index = None;
+        if keys.is_empty() {
+            cx.notify();
+            return;
+        }
+        let count = keys.len();
+        self.device_loading = true;
+        if self.send(Request::DeleteDeviceBooks { filenames: keys }) {
+            self.notice = Some(format!(
+                "Removing {count} book{} from your Kindle…",
+                if count == 1 { "" } else { "s" }
+            ));
+        } else {
+            self.device_loading = false;
+        }
+        cx.notify();
+    }
+
+    fn on_queue_view(&self) -> bool {
+        !self.completed_view
+            && !self.device_view
+            && !self.calibre_view
+            && !self.settings_view
+            && !self.reader_notes_view
+    }
+
+    fn paste_cover_target_book_id(&mut self, cx: &App) -> Option<String> {
+        if self.on_queue_view() {
+            if self.selected_queue_ids.len() == 1
+                && let Some(id) = self.selected_queue_ids.iter().next()
+                && self.is_book_editable_now(id)
+            {
+                return Some(id.clone());
+            }
+            if let Some(row_ix) = self.focused_row_index {
+                self.ensure_queue_cache(cx);
+                if let Some(&book_ix) = self.queue_cache.indices.get(row_ix)
+                    && let Some(book) = self.books.get(book_ix)
+                    && book.editable()
+                    && self.active.as_deref() != Some(book.id.as_str())
+                {
+                    return Some(book.id.clone());
+                }
+            }
+        }
+        if let Some(id) = self.book_window_id.as_deref()
+            && self.is_book_editable_now(id)
+        {
+            return Some(id.to_owned());
+        }
+        None
+    }
+
+    fn apply_clipboard_payload(
+        &mut self,
+        payload: crate::platform::ClipboardPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match payload {
+            crate::platform::ClipboardPayload::Files(paths) => {
+                if paths.is_empty() {
+                    self.notice =
+                        Some("Clipboard has no files, URL, or cover image to paste.".into());
+                    cx.notify();
+                } else {
+                    self.import_paths(paths, window, cx);
+                }
+            }
+            crate::platform::ClipboardPayload::Url(url) => {
+                self.url_input
+                    .update(cx, |input, cx| input.set_value(url, window, cx));
+                self.submit_web_article_url(window, cx);
+            }
+            crate::platform::ClipboardPayload::ImageBytes(bytes) => {
+                if let Some(book_id) = self.paste_cover_target_book_id(cx) {
+                    if self.engine_ready()
+                        && self.send(Request::ApplyCoverBytes {
+                            id: book_id,
+                            bytes,
+                            crop_to_kindle: true,
+                        })
+                    {
+                        self.notice = Some("Pasted cover image onto book.".into());
+                    }
+                } else {
+                    self.notice = Some("Select a book first to paste a cover image.".into());
+                }
+                cx.notify();
+            }
+            crate::platform::ClipboardPayload::Empty => {
+                self.notice = Some("Clipboard has no files, URL, or cover image to paste.".into());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::platform::read_system_clipboard_needs_background() {
+            let payload = crate::platform::read_system_clipboard();
+            self.apply_clipboard_payload(payload, window, cx);
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let payload = cx
+                .background_executor()
+                .spawn(async move { crate::platform::read_system_clipboard() })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.apply_clipboard_payload(payload, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    // ========================================================================
+    // Command Palette & Keyboard Shortcuts
+    // ========================================================================
+
+    pub(super) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.open {
+            self.command_palette.close();
+            self.focus.focus(window, cx);
+        } else {
+            self.close_metadata_modal();
+            self.close_bulk_modal();
+            self.command_palette.open_and_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn filtered_palette_items(&self, cx: &App) -> Vec<PaletteItem> {
+        let selected_editable_count = if !self.on_queue_view() || self.selected_queue_ids.is_empty()
+        {
+            0
+        } else {
+            self.books
+                .iter()
+                .filter(|b| {
+                    b.status != Status::Complete
+                        && b.editable()
+                        && self.active.as_deref() != Some(b.id.as_str())
+                        && self.splitting_id.as_deref() != Some(b.id.as_str())
+                        && self.selected_queue_ids.contains(&b.id)
+                })
+                .count()
+        };
+        let items = build_palette_items(
+            &self.books,
+            &self.settings.typography_presets,
+            self.is_device_online(),
+            self.active.is_some(),
+            selected_editable_count,
+        );
+        let query = self.command_palette.search_input.read(cx).value();
+        filter_palette_items(&items, &query)
+    }
+
+    pub(super) fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_palette.close();
+        self.focus.focus(window, cx);
+        match action {
+            PaletteAction::SwitchToQueue => {
+                self.settings_view = false;
+                self.device_view = false;
+                self.calibre_view = false;
+                self.reader_notes_view = false;
+                self.completed_view = false;
+                self.selection_anchor = None;
+                self.focused_row_index = None;
+                cx.notify();
+            }
+            PaletteAction::SwitchToCompleted => {
+                self.settings_view = false;
+                self.device_view = false;
+                self.calibre_view = false;
+                self.reader_notes_view = false;
+                self.completed_view = true;
+                self.selection_anchor = None;
+                self.focused_row_index = None;
+                cx.notify();
+            }
+            PaletteAction::SwitchToDevice => {
+                self.open_device_view(cx);
+            }
+            PaletteAction::SwitchToCalibre => {
+                self.reader_notes_view = false;
+                self.selection_anchor = None;
+                self.focused_row_index = None;
+                self.open_or_pick_calibre(window, cx);
+            }
+            PaletteAction::SwitchToReaderNotes => {
+                self.open_reader_notes_view(cx);
+            }
+            PaletteAction::OpenSettings => {
+                self.open_settings(cx);
+            }
+            PaletteAction::AddBookFiles => {
+                self.pick(false, window, cx);
+            }
+            PaletteAction::AddComicFolder => {
+                self.pick(true, window, cx);
+            }
+            PaletteAction::ToggleWebUrlBar => {
+                self.settings_view = false;
+                self.device_view = false;
+                self.calibre_view = false;
+                self.reader_notes_view = false;
+                self.completed_view = false;
+                self.toggle_url_bar(window, cx);
+            }
+            PaletteAction::PasteFromClipboard => {
+                self.paste_from_clipboard(window, cx);
+            }
+            PaletteAction::ConvertAndCopyAll => {
+                self.start_batch(true, cx);
+            }
+            PaletteAction::ConvertOnlyAll => {
+                self.start_batch(false, cx);
+            }
+            PaletteAction::CancelActiveJob => {
+                self.cancel_active_job(cx);
+            }
+            PaletteAction::BackupSdrs => {
+                self.backup_device_sdrs(cx);
+            }
+            PaletteAction::LoadHighlightsAndVocab => {
+                self.open_reader_notes_view(cx);
+                self.refresh_reader_notes(cx);
+            }
+            PaletteAction::NewTypographyPreset => {
+                self.open_preset_editor_window(None, None, cx);
+            }
+            PaletteAction::BulkEditSelected => {
+                self.open_bulk_metadata_modal(window, cx);
+            }
+            PaletteAction::OpenBookDetails(id) => {
+                self.open_book_details_window(id, cx);
+            }
+            PaletteAction::MatchBookMetadata(id) => {
+                self.open_metadata_match_modal_in(&id, false, window, cx);
+            }
+            PaletteAction::PreviewComicBook(id) => {
+                self.open_comic_preview_window_for(&id, cx);
+            }
+            PaletteAction::EditPreset(id) => {
+                self.open_preset_editor_window(Some(id), None, cx);
+            }
+        }
+    }
+
+    pub(super) fn focus_active_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.open {
+            self.command_palette
+                .search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else if let Some(ref modal) = self.metadata_modal {
+            modal
+                .title_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else if let Some(ref bulk) = self.bulk_modal {
+            bulk.author_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else if self.settings_view {
+            self.preset_search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else if self.reader_notes_view {
+            self.reader_notes
+                .search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else if self.device_view {
+            self.device_search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else if self.calibre_view {
+            self.calibre_search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else if self.completed_view {
+            self.completed_search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.queue_search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_select_all(&mut self, cx: &mut Context<Self>) {
+        if self.command_palette.open
+            || self.metadata_modal.is_some()
+            || self.bulk_modal.is_some()
+            || self.settings_view
+            || self.reader_notes_view
+        {
+            return;
+        }
+        if self.device_view {
+            self.ensure_device_cache(cx);
+            let indices = self.device_cache.indices.clone();
+            for &ix in indices.iter() {
+                if let Some(entry) = self.device_books.get(ix) {
+                    self.selected_device_paths.insert(device_entry_key(entry));
+                }
+            }
+        } else if self.calibre_view {
+            self.ensure_calibre_cache(cx);
+            let indices = self.calibre_cache.indices.clone();
+            for &ix in indices.iter() {
+                if let Some(entry) = self.calibre_books.get(ix) {
+                    self.selected_calibre_dirs.insert(entry.book_dir.clone());
+                }
+            }
+        } else if self.completed_view {
+            self.ensure_completed_cache(cx);
+            let indices = self.completed_cache.indices.clone();
+            for &ix in indices.iter() {
+                if let Some(book) = self.books.get(ix) {
+                    self.selected_completed_ids.insert(book.id.clone());
+                }
+            }
+        } else {
+            self.ensure_queue_cache(cx);
+            let indices = self.queue_cache.indices.clone();
+            for &ix in indices.iter() {
+                if let Some(book) = self.books.get(ix) {
+                    self.selected_queue_ids.insert(book.id.clone());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_preview_selected(&mut self, cx: &mut Context<Self>) {
+        if self.command_palette.open
+            || self.metadata_modal.is_some()
+            || self.bulk_modal.is_some()
+            || self.settings_view
+            || self.device_view
+            || self.calibre_view
+            || self.reader_notes_view
+        {
+            return;
+        }
+        let mut target: Option<(String, bool)> = None;
+        if let Some(row_ix) = self.focused_row_index {
+            let book_ix = if self.completed_view {
+                self.ensure_completed_cache(cx);
+                self.completed_cache.indices.get(row_ix).copied()
+            } else {
+                self.ensure_queue_cache(cx);
+                self.queue_cache.indices.get(row_ix).copied()
+            };
+            if let Some(ix) = book_ix
+                && let Some(book) = self.books.get(ix)
+            {
+                target = Some((book.id.clone(), book.kind == "comic"));
+            }
+        }
+        if target.is_none()
+            && let Some(first_id) = self.selected_active_book_ids().into_iter().next()
+            && let Some(book) = self.books.iter().find(|b| b.id == first_id)
+        {
+            target = Some((book.id.clone(), book.kind == "comic"));
+        }
+        if let Some((id, is_comic)) = target {
+            if is_comic {
+                self.open_comic_preview_window_for(&id, cx);
+            } else {
+                self.open_book_details_window(id, cx);
+            }
+        }
+    }
+
+    pub(super) fn handle_delete_selected(&mut self, cx: &mut Context<Self>) {
+        if self.command_palette.open
+            || self.metadata_modal.is_some()
+            || self.bulk_modal.is_some()
+            || self.settings_view
+            || self.calibre_view
+            || self.reader_notes_view
+        {
+            return;
+        }
+        if self.device_view {
+            if !self.selected_device_paths.is_empty() {
+                self.bulk_delete_selected_device_books(cx);
+            } else if let Some(row_ix) = self.focused_row_index {
+                self.ensure_device_cache(cx);
+                if let Some(&entry_ix) = self.device_cache.indices.get(row_ix)
+                    && let Some(entry) = self.device_books.get(entry_ix)
+                {
+                    let key = device_entry_key(entry);
+                    self.delete_device_book(key, cx);
+                }
+            }
+            return;
+        }
+        if !self.selected_active_book_ids().is_empty() {
+            self.bulk_remove_selected(cx);
+        } else if let Some(row_ix) = self.focused_row_index {
+            let book_ix = if self.completed_view {
+                self.ensure_completed_cache(cx);
+                self.completed_cache.indices.get(row_ix).copied()
+            } else {
+                self.ensure_queue_cache(cx);
+                self.queue_cache.indices.get(row_ix).copied()
+            };
+            if let Some(ix) = book_ix
+                && let Some(book) = self.books.get(ix)
+                && !book.status.active()
+                && self.active.as_deref() != Some(book.id.as_str())
+                && self.splitting_id.as_deref() != Some(book.id.as_str())
+            {
+                let id = book.id.clone();
+                self.remove_book(&id, cx);
+            }
+        }
+    }
+
+    pub(super) fn handle_move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.command_palette.open {
+            let len = self.filtered_palette_items(cx).len();
+            if delta < 0 {
+                self.command_palette.move_up(len);
+            } else if delta > 0 {
+                self.command_palette.move_down(len);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(ref mut modal) = self.metadata_modal {
+            if modal.active_tab == MetadataModalTab::Metadata && !modal.candidates.is_empty() {
+                let len = modal.candidates.len();
+                modal.selected_candidate = if delta < 0 {
+                    command_palette::step_selection_up(modal.selected_candidate, len)
+                } else if delta > 0 {
+                    command_palette::step_selection_down(modal.selected_candidate, len)
+                } else {
+                    modal.selected_candidate
+                };
+                modal
+                    .candidates_scroll
+                    .scroll_to_item(modal.selected_candidate);
+                cx.notify();
+            }
+            return;
+        }
+        if self.bulk_modal.is_some() {
+            return;
+        }
+        if self.settings_view {
+            let step = px(80.);
+            self.presets_scroll
+                .scroll_by(if delta < 0 { step } else { -step });
+            cx.notify();
+            return;
+        }
+        if self.reader_notes_view {
+            let step = px(80.);
+            window_vlist::scroll_handle_by(
+                &self.reader_notes.scroll_handle,
+                if delta < 0 { step } else { -step },
+            );
+            cx.notify();
+            return;
+        }
+        let len = if self.device_view {
+            self.ensure_device_cache(cx);
+            self.device_cache.indices.len()
+        } else if self.calibre_view {
+            self.ensure_calibre_cache(cx);
+            self.calibre_cache.indices.len()
+        } else if self.completed_view {
+            self.ensure_completed_cache(cx);
+            self.completed_cache.indices.len()
+        } else {
+            self.ensure_queue_cache(cx);
+            self.queue_cache.indices.len()
+        };
+        if len == 0 {
+            self.focused_row_index = None;
+            cx.notify();
+            return;
+        }
+        let step = delta.unsigned_abs();
+        let next = match self.focused_row_index {
+            None => {
+                if delta < 0 {
+                    len - 1
+                } else {
+                    0
+                }
+            }
+            Some(cur) => {
+                if delta < 0 {
+                    cur.saturating_sub(step).min(len - 1)
+                } else {
+                    cur.saturating_add(step).min(len - 1)
+                }
+            }
+        };
+        self.focused_row_index = Some(next);
+        if self.device_view {
+            self.device_scroll.scroll_to_item(next);
+        } else if self.calibre_view {
+            self.calibre_scroll.scroll_to_item(next);
+        } else if self.completed_view {
+            self.completed_scroll.scroll_to_item(next);
+        } else {
+            self.queue_scroll.scroll_to_item(next);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_scroll_page(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.command_palette.open || self.metadata_modal.is_some() || self.bulk_modal.is_some() {
+            return;
+        }
+        if self.settings_view {
+            self.presets_scroll.scroll_page(down);
+        } else if self.reader_notes_view {
+            window_vlist::scroll_handle_page(&self.reader_notes.scroll_handle, down);
+        } else if self.device_view {
+            self.device_scroll.scroll_page(down);
+        } else if self.calibre_view {
+            self.calibre_scroll.scroll_page(down);
+        } else if self.completed_view {
+            self.completed_scroll.scroll_page(down);
+        } else {
+            self.queue_scroll.scroll_page(down);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_scroll_edge(&mut self, to_bottom: bool, cx: &mut Context<Self>) {
+        if self.command_palette.open || self.metadata_modal.is_some() || self.bulk_modal.is_some() {
+            return;
+        }
+        if self.settings_view {
+            if to_bottom {
+                self.presets_scroll.scroll_to_bottom();
+            } else {
+                self.presets_scroll.scroll_to_top();
+            }
+        } else if self.reader_notes_view {
+            if to_bottom {
+                window_vlist::scroll_handle_to_bottom(&self.reader_notes.scroll_handle);
+            } else {
+                window_vlist::scroll_handle_to_top(&self.reader_notes.scroll_handle);
+            }
+        } else {
+            let handle = if self.device_view {
+                &self.device_scroll
+            } else if self.calibre_view {
+                &self.calibre_scroll
+            } else if self.completed_view {
+                &self.completed_scroll
+            } else {
+                &self.queue_scroll
+            };
+            if to_bottom {
+                handle.scroll_to_bottom();
+            } else {
+                handle.scroll_to_top();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.open {
+            self.command_palette.close();
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.metadata_modal.is_some() {
+            self.close_metadata_modal();
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.bulk_modal.is_some() {
+            self.close_bulk_modal();
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.url_bar_open && self.on_queue_view() {
+            self.url_bar_open = false;
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let search_focused = [
+            &self.queue_search_input,
+            &self.completed_search_input,
+            &self.device_search_input,
+            &self.calibre_search_input,
+            &self.preset_search_input,
+            &self.reader_notes.search_input,
+            &self.url_input,
+        ]
+        .iter()
+        .any(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        if search_focused {
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let has_selection = if self.settings_view || self.reader_notes_view {
+            false
+        } else if self.device_view {
+            !self.selected_device_paths.is_empty()
+        } else if self.calibre_view {
+            !self.selected_calibre_dirs.is_empty()
+        } else if self.completed_view {
+            !self.selected_completed_ids.is_empty()
+        } else {
+            !self.selected_queue_ids.is_empty()
+        };
+        if has_selection {
+            self.clear_current_selection(cx);
+            return;
+        }
+        if self.reader_notes_view || self.settings_view || self.device_view || self.calibre_view {
+            self.reader_notes_view = false;
+            self.settings_view = false;
+            self.device_view = false;
+            self.calibre_view = false;
+            self.selection_anchor = None;
+            self.focused_row_index = None;
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.focused_row_index.is_some() {
+            self.focused_row_index = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_convert_all_shortcut(&mut self, cx: &mut Context<Self>) {
+        if !self.engine_ready()
+            || self.active.is_some()
+            || self.command_palette.open
+            || self.metadata_modal.is_some()
+            || self.bulk_modal.is_some()
+        {
+            return;
+        }
+        let copy = self.is_device_online();
+        if !self.completed_view
+            && !self.device_view
+            && !self.calibre_view
+            && !self.settings_view
+            && !self.reader_notes_view
+            && !self.selected_queue_ids.is_empty()
+        {
+            let ids = self.selected_active_book_ids();
+            if !ids.is_empty() {
+                self.start_batch_for_ids(ids, copy, cx);
+                return;
+            }
+        }
+        self.start_batch(copy, cx);
     }
 
     fn pick_install_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2331,7 +5265,68 @@ impl KindleThing {
             }
         }
         if changed {
+            self.invalidate_book_caches();
             self.persist();
+        }
+    }
+
+    pub(super) fn set_kindle_model(&mut self, model: KindleModel, cx: &mut Context<Self>) {
+        if self.settings.kindle_model != model {
+            self.settings.kindle_model = model;
+            self.persist_settings();
+            let mut changed = false;
+            for book in &mut self.books {
+                if book.status == Status::Ready
+                    && self.active.as_deref() != Some(book.id.as_str())
+                    && book.overrides.kindle_model.is_none()
+                    && (book.kind == "comic" || resolved_source_extension(&book.source) == "pdf")
+                {
+                    book.invalidate_output_on_edit();
+                    changed = true;
+                }
+            }
+            if changed {
+                self.invalidate_book_caches();
+                self.persist();
+            }
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_device_folder_layout(
+        &mut self,
+        layout: DeviceFolderLayout,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.device_folder_layout != layout {
+            self.settings.device_folder_layout = layout;
+            self.persist_settings();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_comic_sharpen(&mut self, sharpen: ComicSharpen, cx: &mut Context<Self>) {
+        if self.settings.comic_sharpen != sharpen {
+            self.settings.comic_sharpen = sharpen;
+            self.persist_settings();
+            self.invalidate_ready_comics();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_comic_gamma_pct(&mut self, pct: u16, cx: &mut Context<Self>) {
+        let clamped = pct.clamp(MIN_COMIC_GAMMA_PCT, MAX_COMIC_GAMMA_PCT);
+        if self.settings.comic_gamma_pct != clamped {
+            self.settings.comic_gamma_pct = clamped;
+            self.persist_settings();
+            self.invalidate_ready_comics();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+            cx.notify();
         }
     }
 
@@ -2340,6 +5335,8 @@ impl KindleThing {
             self.settings.spread_mode = mode;
             self.persist_settings();
             self.invalidate_ready_comics();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
             cx.notify();
         }
     }
@@ -2348,6 +5345,8 @@ impl KindleThing {
         self.settings.crop_margins = !self.settings.crop_margins;
         self.persist_settings();
         self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
         cx.notify();
     }
 
@@ -2355,6 +5354,8 @@ impl KindleThing {
         self.settings.slice_webtoons = !self.settings.slice_webtoons;
         self.persist_settings();
         self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
         cx.notify();
     }
 
@@ -2362,6 +5363,17 @@ impl KindleThing {
         self.settings.rainbow_eraser = !self.settings.rainbow_eraser;
         self.persist_settings();
         self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_clean_scans(&mut self, cx: &mut Context<Self>) {
+        self.settings.clean_scans = !self.settings.clean_scans;
+        self.persist_settings();
+        self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
         cx.notify();
     }
 
@@ -2371,6 +5383,7 @@ impl KindleThing {
             self.persist_settings();
             self.invalidate_ready_comics();
             self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
             cx.notify();
         }
     }
@@ -2379,6 +5392,7 @@ impl KindleThing {
         self.settings.facing_pages = !self.settings.facing_pages;
         self.persist_settings();
         self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
         cx.notify();
     }
 
@@ -2386,6 +5400,7 @@ impl KindleThing {
         self.settings.webtoon_scroll = !self.settings.webtoon_scroll;
         self.persist_settings();
         self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
         cx.notify();
     }
 
@@ -2393,6 +5408,7 @@ impl KindleThing {
         self.settings.hdv_tiles = !self.settings.hdv_tiles;
         self.persist_settings();
         self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
         cx.notify();
     }
 
@@ -2400,6 +5416,7 @@ impl KindleThing {
         self.settings.thumbnails = !self.settings.thumbnails;
         self.persist_settings();
         self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
         cx.notify();
     }
 
@@ -2407,6 +5424,8 @@ impl KindleThing {
         self.settings.auto_contrast = !self.settings.auto_contrast;
         self.persist_settings();
         self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
         cx.notify();
     }
 
@@ -2416,6 +5435,9 @@ impl KindleThing {
         mode: ComicPanelMode,
         cx: &mut Context<Self>,
     ) {
+        if self.active.as_deref() == Some(id) {
+            return;
+        }
         let default_mode = self.settings.panel_mode;
         if let Some(book) = self.books.iter_mut().find(|b| b.id == id)
             && book.editable()
@@ -2423,8 +5445,10 @@ impl KindleThing {
         {
             book.panel_mode = Some(mode);
             book.invalidate_output_on_edit();
+            self.invalidate_book_caches();
             self.persist();
-            self.sync_book_window(false, cx);
+            self.sync_book_window_for(Some(id), false, cx);
+            self.sync_preview_window(cx);
             cx.notify();
         }
     }
@@ -2582,7 +5606,7 @@ impl KindleThing {
 
     #[cfg(feature = "fake-ui")]
     fn fake_reset(&mut self, cx: &mut Context<Self>) {
-        if self.active.is_some() {
+        if self.active.is_some() || self.splitting_id.is_some() {
             return;
         }
         if let Some(cancel) = self.update_cancel.take() {
@@ -2594,20 +5618,217 @@ impl KindleThing {
         let _ = std::fs::remove_dir_all(self.root.join("books"));
         let _ = std::fs::remove_dir_all(self.root.join("fake-sources"));
         let _ = std::fs::remove_dir_all(self.root.join("fake-covers"));
+        let _ = std::fs::remove_dir_all(self.root.join("fake-calibre"));
+        let _ = std::fs::remove_dir_all(self.root.join("sdr-backups"));
         self.cover_cache.clear(cx);
+        self.clear_remote_covers(cx);
         self.pending_inspects.clear();
         self.in_flight_inspects.clear();
+        self.selected_queue_ids.clear();
+        self.selected_completed_ids.clear();
+        self.selected_calibre_dirs.clear();
+        self.selected_device_paths.clear();
+        self.selection_anchor = None;
+        self.focused_row_index = None;
+        self.close_metadata_modal();
+        self.close_bulk_modal();
+        self.command_palette.close();
         self.books = crate::engine::fake::seed_sample_books(&self.root);
         self.completed_view = false;
         self.device_view = false;
         self.calibre_view = false;
+        self.reader_notes_view = false;
+        self.device_books.clear();
+        self.device_loading = false;
+        self.calibre_root = None;
+        self.calibre_books.clear();
+        self.calibre_total_candidates = 0;
+        self.calibre_loading = false;
+        self.pending_calibre_scan = None;
+        self.reader_notes.loading = false;
+        self.reader_notes.loaded_once = false;
+        self.reader_notes.clippings.clear();
+        self.reader_notes.vocab.clear();
+        self.sdr_backups.clear();
+        self.sdr_busy = false;
+        self.book_toc_cache.clear();
+        self.book_toc_loading.clear();
+        self.pending_live_preview_book_id = None;
+        self.cancelling_id = None;
+        self.splitting_id = None;
         self.notice = None;
         self.fake_sample_seq = 0;
         self.invalidate_book_caches();
+        self.invalidate_device_cache();
+        self.invalidate_calibre_cache();
         self.persist();
         self.sync_book_window(true, cx);
+        self.sync_preview_window(cx);
         cx.notify();
     }
+}
+
+fn resolved_source_extension(source: &Path) -> String {
+    if source.is_dir()
+        && crate::engine::calibre::is_calibre_book_folder(source)
+        && let Ok(entry) = crate::engine::calibre::parse_calibre_book_folder(source)
+    {
+        return entry
+            .primary_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+    }
+    source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+pub(super) fn device_entry_key(entry: &crate::engine::device::RemoteBookEntry) -> String {
+    if entry.relative_path.is_empty() {
+        entry.filename.clone()
+    } else {
+        entry.relative_path.clone()
+    }
+}
+
+fn is_cover_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "gif"
+            )
+        })
+}
+
+fn sanitize_file_base_name(raw: &str) -> String {
+    let filtered: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(
+                c,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+            ) || c.is_control()
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches([' ', '.']);
+    let truncated: String = trimmed.chars().take(80).collect();
+    let clean = truncated.trim_matches([' ', '.']);
+    if clean.is_empty() {
+        "Comic".to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
+fn normalize_match_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn remote_filename_stem(filename: &str) -> &str {
+    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let stem = match leaf.rsplit_once('.') {
+        Some((s, ext)) if !s.is_empty() && !ext.is_empty() => s,
+        _ => leaf,
+    };
+    if let Some((prefix, suffix)) = stem.rsplit_once('-')
+        && !prefix.is_empty()
+        && suffix.len() == 16
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        prefix
+    } else {
+        stem
+    }
+}
+
+fn author_match_tokens(raw: &str) -> Vec<String> {
+    raw.split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| tok.chars().count() >= 2)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn authors_loosely_match(a: &str, b: &str) -> bool {
+    let norm_a = normalize_match_key(a);
+    let norm_b = normalize_match_key(b);
+    if norm_a.is_empty() || norm_b.is_empty() {
+        return true;
+    }
+    if norm_a == norm_b || norm_a.contains(&norm_b) || norm_b.contains(&norm_a) {
+        return true;
+    }
+    let tok_a = author_match_tokens(a);
+    let tok_b = author_match_tokens(b);
+    if tok_a.is_empty() || tok_b.is_empty() {
+        return norm_a == norm_b;
+    }
+    let (shorter, longer) = if tok_a.len() <= tok_b.len() {
+        (&tok_a, &tok_b)
+    } else {
+        (&tok_b, &tok_a)
+    };
+    shorter.iter().all(|t| longer.contains(t))
+}
+
+pub(super) fn matches_remote_device_books(
+    title: &str,
+    author: &str,
+    asin: &str,
+    remote_books: &[crate::engine::device::RemoteBookEntry],
+) -> bool {
+    if remote_books.is_empty() {
+        return false;
+    }
+    if let Some(target_asin) = crate::engine::metadata::normalize_asin(asin)
+        && remote_books.iter().any(|entry| {
+            entry
+                .asin
+                .as_deref()
+                .and_then(crate::engine::metadata::normalize_asin)
+                .as_deref()
+                == Some(target_asin.as_str())
+        })
+    {
+        return true;
+    }
+    let norm_title = normalize_match_key(title);
+    if norm_title.is_empty() {
+        return false;
+    }
+    let has_author = !author.trim().is_empty();
+    for entry in remote_books {
+        let remote_title_raw = if entry.title.trim().is_empty() {
+            remote_filename_stem(&entry.filename)
+        } else {
+            entry.title.as_str()
+        };
+        let remote_title = normalize_match_key(remote_title_raw);
+        if remote_title.is_empty() || remote_title != norm_title {
+            continue;
+        }
+        let author_ok = !has_author
+            || entry.author.trim().is_empty()
+            || authors_loosely_match(author, &entry.author);
+        if author_ok {
+            return true;
+        }
+    }
+    false
 }
 
 fn search_tokens(query: &str) -> Vec<String> {
@@ -2627,6 +5848,9 @@ fn book_matches_tokens(book: &Book, preset_name: Option<&str>, tokens: &[String]
     let series = book.series.to_lowercase();
     let isbn = book.isbn.to_lowercase();
     let asin = book.asin.to_lowercase();
+    let publisher = book.publisher.to_lowercase();
+    let language = book.language.to_lowercase();
+    let tags: Vec<String> = book.tags.iter().map(|tag| tag.to_lowercase()).collect();
     let status = book.status.label().to_lowercase();
     let message = book.message.to_lowercase();
     let kind_label = if book.kind == "comic" {
@@ -2653,6 +5877,9 @@ fn book_matches_tokens(book: &Book, preset_name: Option<&str>, tokens: &[String]
             || series.contains(t)
             || isbn.contains(t)
             || asin.contains(t)
+            || publisher.contains(t)
+            || language.contains(t)
+            || tags.iter().any(|tag| tag.contains(t))
             || kind_label.contains(t)
             || status.contains(t)
             || message.contains(t)
@@ -2676,9 +5903,14 @@ fn preset_matches_tokens(preset: &SavedTypographyPreset, tokens: &[String]) -> b
 
 #[cfg(test)]
 mod list_search_tests {
-    use super::{book_matches_tokens, preset_matches_tokens, search_tokens};
+    use super::{
+        book_matches_tokens, matches_remote_device_books, preset_matches_tokens, search_tokens,
+    };
     use crate::{
-        engine::typography::{ReadingPreset, TypographyConfig},
+        engine::{
+            device::RemoteBookEntry,
+            typography::{ReadingPreset, TypographyConfig},
+        },
         model::Book,
         settings::SavedTypographyPreset,
     };
@@ -2693,6 +5925,9 @@ mod list_search_tests {
         book.series = "Dune Chronicles".into();
         book.isbn = "9780441172719".into();
         book.asin = "B00B7NPRY8".into();
+        book.publisher = "Ace Books".into();
+        book.language = "en".into();
+        book.tags = vec!["Science Fiction".into(), "Space Opera".into()];
 
         assert!(book_matches_tokens(&book, Some("Classic Novel"), &[]));
         assert!(book_matches_tokens(
@@ -2705,10 +5940,25 @@ mod list_search_tests {
             None,
             &search_tokens("b00b7npry8 chronicles")
         ));
+        assert!(book_matches_tokens(
+            &book,
+            None,
+            &search_tokens("ace opera")
+        ));
+        assert!(book_matches_tokens(
+            &book,
+            None,
+            &search_tokens("science en")
+        ));
         assert!(!book_matches_tokens(
             &book,
             Some("Classic Novel"),
             &search_tokens("frank manga")
+        ));
+        assert!(!book_matches_tokens(
+            &book,
+            None,
+            &search_tokens("ace fantasy")
         ));
 
         let preset = SavedTypographyPreset::new(
@@ -2720,5 +5970,94 @@ mod list_search_tests {
             &search_tokens("night novel")
         ));
         assert!(!preset_matches_tokens(&preset, &search_tokens("technical")));
+    }
+
+    #[test]
+    fn matches_remote_device_books_handles_asin_title_author_filename_and_empty_guards() {
+        let remote = vec![
+            RemoteBookEntry {
+                handle: 1,
+                filename: "Dune-0123456789abcdef.kfx".into(),
+                size: 1024,
+                relative_path: "Frank Herbert/Dune-0123456789abcdef.kfx".into(),
+                title: "Dune".into(),
+                author: "Herbert, Frank".into(),
+                format: "KFX".into(),
+                asin: Some("B00B7NPRY8".into()),
+                hash_prefix: Some("0123456789abcdef".into()),
+                cover_jpeg: None,
+            },
+            RemoteBookEntry {
+                handle: 2,
+                filename: "The_Hobbit-fedcba9876543210.kfx".into(),
+                size: 2048,
+                relative_path: "The_Hobbit-fedcba9876543210.kfx".into(),
+                title: String::new(),
+                author: String::new(),
+                format: "KFX".into(),
+                asin: None,
+                hash_prefix: Some("fedcba9876543210".into()),
+                cover_jpeg: None,
+            },
+            RemoteBookEntry {
+                handle: 3,
+                filename: "Foundation.kfx".into(),
+                size: 1500,
+                relative_path: "Foundation.kfx".into(),
+                title: "Foundation".into(),
+                author: "Isaac Asimov".into(),
+                format: "KFX".into(),
+                asin: None,
+                hash_prefix: None,
+                cover_jpeg: None,
+            },
+        ];
+
+        // ASIN match (case-insensitive & even if title differs)
+        assert!(matches_remote_device_books(
+            "Dune (Deluxe Edition)",
+            "Someone Else",
+            "b00b7npry8",
+            &remote
+        ));
+
+        // Title + author match across "First Last" vs "Last, First"
+        assert!(matches_remote_device_books(
+            "Dune!",
+            "Frank Herbert",
+            "",
+            &remote
+        ));
+
+        // Filename stem fallback when remote title is empty (stripping Kindle Thing hash suffix)
+        assert!(matches_remote_device_books(
+            "The Hobbit",
+            "J. R. R. Tolkien",
+            "",
+            &remote
+        ));
+
+        // Non-match when same title has a different author
+        assert!(!matches_remote_device_books(
+            "Foundation",
+            "Jane Doe",
+            "",
+            &remote
+        ));
+        assert!(!matches_remote_device_books(
+            "Dune",
+            "Brian Herbert",
+            "",
+            &remote
+        ));
+
+        // Empty guards
+        assert!(!matches_remote_device_books("", "", "", &remote));
+        assert!(!matches_remote_device_books(
+            "Dune",
+            "Frank Herbert",
+            "B00B7NPRY8",
+            &[]
+        ));
     }
 }

@@ -108,12 +108,340 @@ impl ComicPanelMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdfMode {
+    PrintReplica,
+    Reflow,
+    Comic,
+}
+
+impl PdfMode {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::PrintReplica => "print_replica",
+            Self::Reflow => "reflow",
+            Self::Comic => "comic",
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::PrintReplica => "Print Replica",
+            Self::Reflow => "Reflowable",
+            Self::Comic => "Comic",
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
 
+fn default_gamma_pct() -> u16 {
+    100
+}
+
+pub const MIN_COMIC_GAMMA_PCT: u16 = 60;
+pub const MAX_COMIC_GAMMA_PCT: u16 = 180;
+
+/// Target Kindle screen profile used to tune image downscaling, DPI, and color preservation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KindleModel {
+    #[default]
+    Auto,
+    Paperwhite11,
+    Paperwhite12,
+    Colorsoft,
+    Scribe,
+    ScribeColorsoft,
+    Basic,
+    Oasis,
+}
+
+const ALL_KINDLE_MODELS: [KindleModel; 8] = [
+    KindleModel::Auto,
+    KindleModel::Paperwhite12,
+    KindleModel::Paperwhite11,
+    KindleModel::Colorsoft,
+    KindleModel::Scribe,
+    KindleModel::ScribeColorsoft,
+    KindleModel::Basic,
+    KindleModel::Oasis,
+];
+
+impl KindleModel {
+    pub const fn all() -> &'static [Self] {
+        &ALL_KINDLE_MODELS
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Paperwhite11 => "paperwhite_11",
+            Self::Paperwhite12 => "paperwhite_12",
+            Self::Colorsoft => "colorsoft",
+            Self::Scribe => "scribe",
+            Self::ScribeColorsoft => "scribe_colorsoft",
+            Self::Basic => "basic",
+            Self::Oasis => "oasis",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto-detect",
+            Self::Paperwhite11 => "Paperwhite 11th Gen (6.8\")",
+            Self::Paperwhite12 => "Paperwhite 12th Gen (7\")",
+            Self::Colorsoft => "Kindle Colorsoft (7\" Color)",
+            Self::Scribe => "Kindle Scribe (10.2\")",
+            Self::ScribeColorsoft => "Kindle Scribe Colorsoft (11\" Color)",
+            Self::Basic => "Kindle Basic (6\")",
+            Self::Oasis => "Kindle Oasis (7\")",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Paperwhite11 => "PW 11",
+            Self::Paperwhite12 => "PW 12",
+            Self::Colorsoft => "Colorsoft",
+            Self::Scribe => "Scribe",
+            Self::ScribeColorsoft => "Scribe CS",
+            Self::Basic => "Basic",
+            Self::Oasis => "Oasis",
+        }
+    }
+
+    /// Native portrait pixel dimensions `(width, height)` for the target device.
+    pub const fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Auto | Self::Paperwhite12 | Self::Colorsoft | Self::Oasis => (1264, 1680),
+            Self::Paperwhite11 => (1236, 1648),
+            Self::Scribe => (1860, 2480),
+            Self::ScribeColorsoft => (1980, 2640),
+            Self::Basic => (1072, 1448),
+        }
+    }
+
+    pub const fn is_color(self) -> bool {
+        matches!(self, Self::Colorsoft | Self::ScribeColorsoft)
+    }
+
+    /// Resolve `Auto` against an auto-detected connected Kindle model (falling back to Paperwhite 12th Gen).
+    pub const fn resolve(self, detected: Option<Self>) -> Self {
+        match self {
+            Self::Auto => match detected {
+                Some(Self::Auto) | None => Self::Paperwhite12,
+                Some(m) => m,
+            },
+            other => other,
+        }
+    }
+
+    /// Best-effort detection of a Kindle model from USB product name, USB PID, or `system/version.txt`.
+    pub fn detect_from_device_info(
+        product: &str,
+        version_txt: Option<&str>,
+        usb_pid: Option<u16>,
+    ) -> Option<Self> {
+        let lower = product.to_ascii_lowercase();
+        let ver_lower = version_txt.unwrap_or("").to_ascii_lowercase();
+        let has_scribe = lower.contains("scribe") || ver_lower.contains("scribe");
+        let has_colorsoft = lower.contains("colorsoft") || ver_lower.contains("colorsoft");
+        if has_scribe && has_colorsoft {
+            return Some(Self::ScribeColorsoft);
+        }
+        if has_colorsoft {
+            return Some(Self::Colorsoft);
+        }
+        if has_scribe {
+            return Some(Self::Scribe);
+        }
+        if lower.contains("oasis") || ver_lower.contains("oasis") {
+            return Some(Self::Oasis);
+        }
+        // Check exact Amazon USB Product IDs (VID 0x1949) before falling back from a generic
+        // "paperwhite" string to Paperwhite 11th Gen, so a PW12 identified by PID isn't downgraded.
+        let pid_model = match usb_pid {
+            Some(0x9981 | 0x0971 | 0x0972) => Some(Self::Scribe),
+            Some(0x9982 | 0x9983) => Some(Self::Colorsoft),
+            Some(0x9980 | 0x0524) => Some(Self::Paperwhite12),
+            Some(0x0004 | 0x0006 | 0x0324) => Some(Self::Paperwhite11),
+            Some(0x0008 | 0x0224) => Some(Self::Oasis),
+            _ => None,
+        };
+        if lower.contains("paperwhite") || ver_lower.contains("paperwhite") {
+            if lower.contains("12")
+                || lower.contains("2024")
+                || lower.contains("pw6")
+                || ver_lower.contains("12th")
+                || ver_lower.contains("paperwhite 12")
+                || ver_lower.contains("pw6")
+                || ver_lower.contains("2024")
+            {
+                return Some(Self::Paperwhite12);
+            }
+            if matches!(pid_model, Some(Self::Paperwhite12 | Self::Paperwhite11)) {
+                return pid_model;
+            }
+            return Some(Self::Paperwhite11);
+        }
+        if lower.contains("basic") {
+            return Some(Self::Basic);
+        }
+        pid_model
+    }
+}
+
+/// How Kindle Thing organizes copied books inside `documents/Kindle Thing/` on the Kindle.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceFolderLayout {
+    #[default]
+    Flat,
+    ByAuthor,
+    BySeries,
+    ByAuthorSeries,
+}
+
+const ALL_FOLDER_LAYOUTS: [DeviceFolderLayout; 4] = [
+    DeviceFolderLayout::Flat,
+    DeviceFolderLayout::ByAuthor,
+    DeviceFolderLayout::BySeries,
+    DeviceFolderLayout::ByAuthorSeries,
+];
+
+impl DeviceFolderLayout {
+    pub const fn all() -> &'static [Self] {
+        &ALL_FOLDER_LAYOUTS
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Flat => "Flat",
+            Self::ByAuthor => "Author",
+            Self::BySeries => "Series",
+            Self::ByAuthorSeries => "Author / Series",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Flat => "documents/Kindle Thing/<Book>.kfx",
+            Self::ByAuthor => "documents/Kindle Thing/<Author>/<Book>.kfx",
+            Self::BySeries => "documents/Kindle Thing/<Series>/<Book>.kfx",
+            Self::ByAuthorSeries => "documents/Kindle Thing/<Author>/<Series>/<Book>.kfx",
+        }
+    }
+
+    /// Compute sanitized relative subfolder segments beneath `documents/Kindle Thing/`.
+    pub fn subfolders(self, author: &str, series: &str) -> Vec<String> {
+        let clean = |raw: &str| -> Option<String> {
+            let primary = raw.split(';').next().unwrap_or("").trim();
+            let filtered: String = primary
+                .chars()
+                .filter(|c| c.is_alphanumeric() || matches!(c, '_' | ' ' | '.' | '-'))
+                .collect();
+            let trimmed = filtered.trim_matches(|c| c == ' ' || c == '.');
+            let trunc: String = trimmed.chars().take(60).collect();
+            let final_seg = trunc.trim_matches(|c| c == ' ' || c == '.');
+            if final_seg.is_empty() {
+                None
+            } else if crate::engine::device::is_windows_reserved_name(final_seg) {
+                Some(format!("{final_seg}_"))
+            } else {
+                Some(final_seg.to_owned())
+            }
+        };
+        let mut parts = Vec::new();
+        match self {
+            Self::Flat => {}
+            Self::ByAuthor => {
+                if let Some(a) = clean(author) {
+                    parts.push(a);
+                }
+            }
+            Self::BySeries => {
+                if let Some(s) = clean(series) {
+                    parts.push(s);
+                }
+            }
+            Self::ByAuthorSeries => {
+                if let Some(a) = clean(author) {
+                    parts.push(a);
+                }
+                if let Some(s) = clean(series) {
+                    parts.push(s);
+                }
+            }
+        }
+        parts
+    }
+}
+
+/// Unsharp-mask sharpening preset applied to comic pages after resizing for crisp E-Ink line art.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ComicSharpen {
+    #[default]
+    Off,
+    Subtle,
+    Medium,
+    Crisp,
+}
+
+const ALL_COMIC_SHARPENS: [ComicSharpen; 4] = [
+    ComicSharpen::Off,
+    ComicSharpen::Subtle,
+    ComicSharpen::Medium,
+    ComicSharpen::Crisp,
+];
+
+impl ComicSharpen {
+    pub const fn all() -> &'static [Self] {
+        &ALL_COMIC_SHARPENS
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Subtle => "subtle",
+            Self::Medium => "medium",
+            Self::Crisp => "crisp",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Subtle => "Subtle",
+            Self::Medium => "Medium",
+            Self::Crisp => "Crisp",
+        }
+    }
+
+    /// Unsharp mask blend strength (`0.0` = disabled).
+    pub const fn amount(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Subtle => 0.35,
+            Self::Medium => 0.65,
+            Self::Crisp => 1.0,
+        }
+    }
+}
+
+const CURRENT_SETTINGS_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Settings {
+    #[serde(default)]
+    pub settings_version: u32,
     #[serde(default)]
     pub spread_mode: SpreadMode,
     #[serde(default = "default_true")]
@@ -122,20 +450,32 @@ pub struct Settings {
     pub slice_webtoons: bool,
     #[serde(default = "default_true")]
     pub rainbow_eraser: bool,
+    #[serde(default = "default_true")]
+    pub clean_scans: bool,
     #[serde(default)]
     pub panel_mode: ComicPanelMode,
     #[serde(default = "default_true")]
     pub facing_pages: bool,
     #[serde(default)]
     pub webtoon_scroll: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub hdv_tiles: bool,
     #[serde(default = "default_true")]
     pub thumbnails: bool,
     #[serde(default)]
     pub auto_contrast: bool,
     #[serde(default)]
+    pub comic_sharpen: ComicSharpen,
+    #[serde(default = "default_gamma_pct")]
+    pub comic_gamma_pct: u16,
+    #[serde(default)]
+    pub kindle_model: KindleModel,
+    #[serde(default)]
+    pub device_folder_layout: DeviceFolderLayout,
+    #[serde(default)]
     pub pdf_reflow: bool,
+    #[serde(default = "default_true")]
+    pub auto_detect_pdf_comics: bool,
     #[serde(default = "default_true")]
     pub auto_generate_covers: bool,
     #[serde(default)]
@@ -149,17 +489,24 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             spread_mode: SpreadMode::Keep,
             crop_margins: true,
             slice_webtoons: true,
             rainbow_eraser: true,
+            clean_scans: true,
             panel_mode: ComicPanelMode::VirtualPanels,
             facing_pages: true,
             webtoon_scroll: false,
-            hdv_tiles: true,
+            hdv_tiles: false,
             thumbnails: true,
             auto_contrast: false,
+            comic_sharpen: ComicSharpen::Off,
+            comic_gamma_pct: default_gamma_pct(),
+            kindle_model: KindleModel::Auto,
+            device_folder_layout: DeviceFolderLayout::Flat,
             pdf_reflow: false,
+            auto_detect_pdf_comics: true,
             auto_generate_covers: true,
             typography: crate::engine::typography::TypographyConfig::default(),
             typography_presets: Vec::new(),
@@ -189,14 +536,39 @@ impl Settings {
         if !path.exists() {
             return Ok(Self::default());
         }
-        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+        let mut settings: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        if settings.settings_version < CURRENT_SETTINGS_VERSION {
+            // Migrate v0.2.0 configs where hdv_tiles defaulted to true: fixed-layout KFX comics
+            // use monolithic $165 JPEGs under yj_non_pdf_fixed_layout (HDV tiling hard-locks
+            // Kindle Scribe Colorsoft on >1920px pages).
+            settings.hdv_tiles = false;
+            settings.settings_version = CURRENT_SETTINGS_VERSION;
+        }
+        Ok(settings)
     }
 
     pub fn save(&self, root: &Path) -> anyhow::Result<()> {
+        use std::io::Write as _;
         std::fs::create_dir_all(root)?;
-        let temporary = root.join("settings.tmp");
-        std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
-        crate::platform::replace_file(&temporary, &root.join("settings.json"))?;
+        let temporary = root.join(format!(
+            "settings.{}.tmp",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let payload = serde_json::to_vec_pretty(self)?;
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&temporary)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(err.into());
+        }
+        if let Err(err) = crate::platform::replace_file(&temporary, &root.join("settings.json")) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(err.into());
+        }
         Ok(())
     }
 }
@@ -216,19 +588,47 @@ mod tests {
         assert!(defaults.crop_margins);
         assert!(defaults.slice_webtoons);
         assert!(defaults.rainbow_eraser);
+        assert!(defaults.clean_scans);
+        assert!(defaults.auto_detect_pdf_comics);
+
+        assert_eq!(PdfMode::PrintReplica.as_str(), "print_replica");
+        assert_eq!(PdfMode::Reflow.as_str(), "reflow");
+        assert_eq!(PdfMode::Comic.as_str(), "comic");
+        assert_eq!(PdfMode::PrintReplica.label(), "Print Replica");
+        assert_eq!(PdfMode::Reflow.label(), "Reflowable");
+        assert_eq!(PdfMode::Comic.label(), "Comic");
+        assert_eq!(
+            serde_json::from_str::<PdfMode>("\"print_replica\"").unwrap(),
+            PdfMode::PrintReplica
+        );
+        assert_eq!(
+            serde_json::from_str::<PdfMode>("\"reflow\"").unwrap(),
+            PdfMode::Reflow
+        );
+        assert_eq!(
+            serde_json::from_str::<PdfMode>("\"comic\"").unwrap(),
+            PdfMode::Comic
+        );
 
         let updated = Settings {
+            settings_version: CURRENT_SETTINGS_VERSION,
             spread_mode: SpreadMode::Split,
             crop_margins: false,
             slice_webtoons: true,
             rainbow_eraser: false,
+            clean_scans: false,
             panel_mode: ComicPanelMode::GuidedView,
             facing_pages: false,
             webtoon_scroll: true,
-            hdv_tiles: false,
+            hdv_tiles: true,
             thumbnails: false,
             auto_contrast: true,
+            comic_sharpen: ComicSharpen::Medium,
+            comic_gamma_pct: 85,
+            kindle_model: KindleModel::Colorsoft,
+            device_folder_layout: DeviceFolderLayout::ByAuthorSeries,
             pdf_reflow: true,
+            auto_detect_pdf_comics: false,
             auto_generate_covers: false,
             typography: crate::engine::typography::TypographyConfig::from_preset(
                 crate::engine::typography::ReadingPreset::Novel,
@@ -251,10 +651,10 @@ mod tests {
         );
         assert!(reloaded.typography_for_preset(None).is_noop());
 
-        // Legacy settings.json without new fields must still load with defaults.
+        // Legacy v0.2.0 settings.json (including persisted hdv_tiles: true) migrates hdv_tiles -> false.
         std::fs::write(
             root.join("settings.json"),
-            r#"{"spread_mode":"rotate","crop_margins":false}"#,
+            r#"{"spread_mode":"rotate","crop_margins":false,"hdv_tiles":true}"#,
         )
         .unwrap();
         let legacy = Settings::load(&root).unwrap();
@@ -263,10 +663,42 @@ mod tests {
         assert_eq!(legacy.panel_mode, ComicPanelMode::VirtualPanels);
         assert!(legacy.facing_pages);
         assert!(!legacy.webtoon_scroll);
-        assert!(legacy.hdv_tiles);
+        assert!(!legacy.hdv_tiles);
+        assert_eq!(legacy.settings_version, CURRENT_SETTINGS_VERSION);
         assert!(legacy.thumbnails);
         assert!(!legacy.auto_contrast);
+        assert!(legacy.clean_scans);
+        assert!(legacy.auto_detect_pdf_comics);
         assert!(legacy.typography.is_noop());
+
+        // Scribe Colorsoft detection must not be misclassified as 7" Colorsoft.
+        assert_eq!(
+            KindleModel::detect_from_device_info("Kindle Scribe Colorsoft", None, None),
+            Some(KindleModel::ScribeColorsoft)
+        );
+        assert_eq!(KindleModel::ScribeColorsoft.dimensions(), (1980, 2640));
+        assert!(KindleModel::ScribeColorsoft.is_color());
+
+        // PW12 USB PID must win over generic "Kindle Paperwhite" PW11 fallback,
+        // and firmware strings like "5.12.2" on PW11 must not trigger PW12.
+        assert_eq!(
+            KindleModel::detect_from_device_info("Kindle Paperwhite", None, Some(0x9980)),
+            Some(KindleModel::Paperwhite12)
+        );
+        assert_eq!(
+            KindleModel::detect_from_device_info(
+                "Kindle Paperwhite",
+                Some("Kindle 5.12.2 (Paperwhite 11th Gen)"),
+                None,
+            ),
+            Some(KindleModel::Paperwhite11)
+        );
+
+        // Windows reserved device names must be safely suffixed in folder layouts.
+        let folders = DeviceFolderLayout::ByAuthorSeries.subfolders("CON", "AUX");
+        assert_eq!(folders.len(), 2);
+        assert!(!folders[0].eq_ignore_ascii_case("CON"));
+        assert!(!folders[1].eq_ignore_ascii_case("AUX"));
 
         let _ = std::fs::remove_dir_all(root);
     }

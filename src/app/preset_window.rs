@@ -7,7 +7,10 @@ use super::{
 };
 use crate::{
     appearance,
-    engine::typography::{ReadingPreset, TypographyConfig},
+    engine::typography::{
+        LiveBookExcerpt, PreviewRenderOptions, PreviewTheme, PreviewViewport, ReadingPreset,
+        TypographyConfig, render_live_typography_preview,
+    },
     settings::SavedTypographyPreset,
 };
 use gpui_kit::{
@@ -16,6 +19,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
+        scroll::Scrollbar,
         switch::Switch,
     },
     prelude::FluentBuilder,
@@ -31,6 +35,11 @@ pub struct PresetEditorWindow {
     /// Optional book to auto-assign this preset to upon saving (when created from Book details).
     assign_to_book_id: Option<String>,
     config: TypographyConfig,
+    viewport: PreviewViewport,
+    preview_theme: PreviewTheme,
+    font_scale_pct: u16,
+    book_excerpt: Option<LiveBookExcerpt>,
+    use_book_excerpt: bool,
     syncing_inputs: bool,
     dirty: bool,
     discarding: bool,
@@ -41,6 +50,8 @@ pub struct PresetEditorWindow {
     name_input: Entity<InputState>,
     css_editor: Entity<EditorState>,
     preview_view: Entity<CachedTypographyPreviewView>,
+    editor_scroll: ScrollHandle,
+    preview_scroll: ScrollHandle,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -55,6 +66,14 @@ fn format_preset_title(raw_name: &str, is_new: bool) -> String {
         }
     } else {
         format!("{trimmed} · Preset")
+    }
+}
+
+fn viewport_caption(viewport: PreviewViewport) -> &'static str {
+    match viewport {
+        PreviewViewport::Paperwhite => "Paperwhite · 1264×1680",
+        PreviewViewport::Scribe => "Scribe · 1860×2480",
+        PreviewViewport::Basic => "Basic · 1072×1448",
     }
 }
 
@@ -84,6 +103,8 @@ impl PresetEditorWindow {
                 Some(Rc::new(move |window, cx| {
                     let _ = weak_close_bar.update(cx, |this, cx| {
                         this.auto_save_on_close(cx);
+                        this.clear_resources(cx);
+                        this.notify_parent_closed(cx);
                     });
                     window.remove_window();
                 })),
@@ -158,6 +179,8 @@ impl PresetEditorWindow {
         window.on_window_should_close(cx, move |_, cx| {
             let _ = weak_close.update(cx, |this, cx| {
                 this.auto_save_on_close(cx);
+                this.clear_resources(cx);
+                this.notify_parent_closed(cx);
             });
             true
         });
@@ -175,6 +198,11 @@ impl PresetEditorWindow {
             is_new,
             assign_to_book_id,
             config,
+            viewport: PreviewViewport::Paperwhite,
+            preview_theme: PreviewTheme::EInkLight,
+            font_scale_pct: 100,
+            book_excerpt: None,
+            use_book_excerpt: false,
             syncing_inputs: false,
             dirty: false,
             discarding: false,
@@ -185,11 +213,54 @@ impl PresetEditorWindow {
             name_input,
             css_editor,
             preview_view,
+            editor_scroll: ScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
             focus,
             _subscriptions: subscriptions,
         };
         win.schedule_preview_render(false, cx);
         win
+    }
+
+    pub fn clear_resources(&mut self, cx: &mut Context<Self>) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.preview_view
+            .update(cx, |view, cx| view.set_image(None, cx));
+    }
+
+    fn notify_parent_closed(&self, cx: &mut Context<Self>) {
+        let _ = self.parent.update(cx, |app, _| {
+            app.on_preset_window_closed();
+        });
+    }
+
+    /// Synchronously extract any unsaved preset for `KindleThing::can_close` without re-entering
+    /// the parent entity.
+    pub fn take_pending_preset_on_close(
+        &mut self,
+        cx: &App,
+    ) -> Option<(SavedTypographyPreset, Option<String>)> {
+        if self.discarding || self.saved_once {
+            return None;
+        }
+        self.config.custom_css = self.css_editor.read(cx).value().to_string();
+        let has_name = !self.name_input.read(cx).value().trim().is_empty();
+        if self.is_new && !has_name && self.config.is_noop() {
+            return None;
+        }
+        if !self.dirty && !self.is_new {
+            return None;
+        }
+        let preset = SavedTypographyPreset {
+            id: self.preset_id.clone(),
+            name: self.resolved_name(cx),
+            typography: self.config.clone(),
+        };
+        let assign_book = self.assign_to_book_id.take();
+        self.is_new = false;
+        self.dirty = false;
+        self.saved_once = true;
+        Some((preset, assign_book))
     }
 
     pub fn load_preset(
@@ -199,6 +270,18 @@ impl PresetEditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // If re-opening the exact same preset that's already loaded, preserve any unsaved edits
+        // and simply update `assign_to_book_id` if provided.
+        if let Some(ref p) = existing
+            && !self.is_new
+            && self.preset_id == p.id
+        {
+            if assign_to_book_id.is_some() {
+                self.assign_to_book_id = assign_to_book_id;
+            }
+            return;
+        }
+
         // Auto-save any pending edits on the previous preset before switching!
         self.auto_save_on_close(cx);
 
@@ -218,6 +301,8 @@ impl PresetEditorWindow {
         };
         self.preset_id = preset_id;
         self.config = config;
+        super::window_vlist::scroll_handle_to_top(&self.editor_scroll);
+        super::window_vlist::scroll_handle_to_top(&self.preview_scroll);
         let css = self.config.custom_css.clone();
         self.syncing_inputs = true;
         self.name_input
@@ -231,6 +316,13 @@ impl PresetEditorWindow {
             self.name_input
                 .update(cx, |input, cx| input.focus(window, cx));
         }
+        cx.notify();
+    }
+
+    pub fn set_book_excerpt(&mut self, excerpt: Option<LiveBookExcerpt>, cx: &mut Context<Self>) {
+        self.book_excerpt = excerpt;
+        self.use_book_excerpt = self.book_excerpt.is_some();
+        self.refresh_preview(cx);
         cx.notify();
     }
 
@@ -249,6 +341,16 @@ impl PresetEditorWindow {
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let generation = self.preview_gen;
         let cfg = self.config.clone();
+        let opts = PreviewRenderOptions {
+            viewport: self.viewport,
+            theme: self.preview_theme,
+            font_scale_pct: self.font_scale_pct,
+            custom_excerpt: if self.use_book_excerpt {
+                self.book_excerpt.clone()
+            } else {
+                None
+            },
+        };
         cx.spawn(async move |this, cx| {
             if debounce {
                 cx.background_executor()
@@ -263,7 +365,10 @@ impl PresetEditorWindow {
             }
             let image = cx
                 .background_executor()
-                .spawn(async move { rgb_to_render_image(&cfg.render_live_preview_rgb()) })
+                .spawn(async move {
+                    let rgb = render_live_typography_preview(&cfg, &opts);
+                    rgb_to_render_image(&rgb)
+                })
                 .await;
             let _ = this.update(cx, |win, cx| {
                 if win.preview_gen != generation {
@@ -312,8 +417,8 @@ impl PresetEditorWindow {
         }
         self.config.custom_css = self.css_editor.read(cx).value().to_string();
         let has_name = !self.name_input.read(cx).value().trim().is_empty();
-        // If brand new and completely untouched (no name & default config), don't save a blank preset.
-        if self.is_new && !has_name && self.config.is_noop() && !self.dirty {
+        // If brand new with no name and default no-op config, don't save a blank preset.
+        if self.is_new && !has_name && self.config.is_noop() {
             return;
         }
         if self.dirty || self.is_new {
@@ -323,11 +428,15 @@ impl PresetEditorWindow {
 
     fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_to_parent(cx);
+        self.clear_resources(cx);
+        self.notify_parent_closed(cx);
         window.remove_window();
     }
 
-    fn cancel_and_close(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    fn cancel_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.discarding = true;
+        self.clear_resources(cx);
+        self.notify_parent_closed(cx);
         window.remove_window();
     }
 
@@ -337,6 +446,8 @@ impl PresetEditorWindow {
         let _ = self.parent.update(cx, |app, cx| {
             app.delete_typography_preset(&id, cx);
         });
+        self.clear_resources(cx);
+        self.notify_parent_closed(cx);
         window.remove_window();
     }
 
@@ -415,11 +526,45 @@ impl PresetEditorWindow {
 
     fn reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config = TypographyConfig::default();
+        self.syncing_inputs = true;
         self.css_editor
             .update(cx, |editor, cx| editor.set_value(String::new(), window, cx));
+        self.syncing_inputs = false;
         self.dirty = true;
         self.refresh_preview(cx);
         cx.notify();
+    }
+
+    fn set_viewport(&mut self, viewport: PreviewViewport, cx: &mut Context<Self>) {
+        if self.viewport != viewport {
+            self.viewport = viewport;
+            self.refresh_preview(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_preview_theme(&mut self, theme: PreviewTheme, cx: &mut Context<Self>) {
+        if self.preview_theme != theme {
+            self.preview_theme = theme;
+            self.refresh_preview(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_font_scale_pct(&mut self, pct: u16, cx: &mut Context<Self>) {
+        if self.font_scale_pct != pct {
+            self.font_scale_pct = pct;
+            self.refresh_preview(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_use_book_excerpt(&mut self, use_excerpt: bool, cx: &mut Context<Self>) {
+        if self.use_book_excerpt != use_excerpt {
+            self.use_book_excerpt = use_excerpt;
+            self.refresh_preview(cx);
+            cx.notify();
+        }
     }
 }
 
@@ -428,9 +573,24 @@ impl Render for PresetEditorWindow {
         let colors = cx.theme().colors;
         let cfg = &self.config;
         let active_preset = cfg.preset;
+        let active_viewport = self.viewport;
+        let active_theme = self.preview_theme;
+        let active_font_scale = self.font_scale_pct;
+        let has_book_excerpt = self.book_excerpt.is_some();
+        let use_book_excerpt = self.use_book_excerpt;
+        let excerpt_caption = self.book_excerpt.as_ref().and_then(|ex| {
+            let book = ex.book_title.trim();
+            let chapter = ex.chapter_title.trim();
+            match (book.is_empty(), chapter.is_empty()) {
+                (false, false) => Some(format!("{book} · {chapter}")),
+                (false, true) => Some(book.to_owned()),
+                (true, false) => Some(chapter.to_owned()),
+                (true, true) => None,
+            }
+        });
 
         type PillAction = Box<dyn Fn(&mut PresetEditorWindow, &mut Context<PresetEditorWindow>)>;
-        let pill = |id: &'static str, label: &'static str, selected: bool, on_click: PillAction| {
+        let pill = |id: &'static str, label: SharedString, selected: bool, on_click: PillAction| {
             div()
                 .id(id)
                 .h(px(26.))
@@ -466,7 +626,7 @@ impl Render for PresetEditorWindow {
                 };
                 pill(
                     id,
-                    preset.label(),
+                    preset.label().into(),
                     active_preset == preset,
                     Box::new(move |this, cx| this.set_template(preset, cx)),
                 )
@@ -476,109 +636,308 @@ impl Render for PresetEditorWindow {
         let align_pills = [
             pill(
                 "pe-align-auto",
-                "Auto",
+                "Auto".into(),
                 cfg.justify_text.is_none(),
                 Box::new(|this, cx| this.set_justify(None, cx)),
             ),
             pill(
                 "pe-align-justify",
-                "Justify",
+                "Justify".into(),
                 cfg.justify_text == Some(true),
                 Box::new(|this, cx| this.set_justify(Some(true), cx)),
             ),
             pill(
                 "pe-align-left",
-                "Left",
+                "Left".into(),
                 cfg.justify_text == Some(false),
                 Box::new(|this, cx| this.set_justify(Some(false), cx)),
             ),
         ];
 
-        let lh_pills: Vec<_> = [
-            ("pe-lh-auto", "Auto", 0u16),
+        const LH_OPTIONS: [(&str, &str, u16); 6] = [
+            ("pe-lh-auto", "Auto", 0),
             ("pe-lh-132", "1.32×", 132),
             ("pe-lh-150", "1.5×", 150),
             ("pe-lh-165", "1.65×", 165),
             ("pe-lh-175", "1.75×", 175),
             ("pe-lh-200", "2.0×", 200),
-        ]
-        .into_iter()
-        .map(|(id, label, pct)| {
-            pill(
-                id,
-                label,
-                cfg.line_height_pct == pct,
+        ];
+        let mut lh_pills: Vec<_> = LH_OPTIONS
+            .into_iter()
+            .map(|(id, label, pct)| {
+                pill(
+                    id,
+                    label.into(),
+                    cfg.line_height_pct == pct,
+                    Box::new(move |this, cx| this.set_line_height(pct, cx)),
+                )
+            })
+            .collect();
+        if !LH_OPTIONS.iter().any(|(_, _, v)| *v == cfg.line_height_pct) {
+            let pct = cfg.line_height_pct;
+            lh_pills.push(pill(
+                "pe-lh-custom",
+                format!("{:.2}×", pct as f32 / 100.0).into(),
+                true,
                 Box::new(move |this, cx| this.set_line_height(pct, cx)),
-            )
-        })
-        .collect();
+            ));
+        }
 
-        let indent_pills: Vec<_> = [
-            ("pe-ind-0", "0", 0u16),
+        const INDENT_OPTIONS: [(&str, &str, u16); 4] = [
+            ("pe-ind-0", "0", 0),
             ("pe-ind-100", "1.0em", 100),
             ("pe-ind-120", "1.2em", 120),
             ("pe-ind-150", "1.5em", 150),
-        ]
-        .into_iter()
-        .map(|(id, label, pct)| {
-            pill(
-                id,
-                label,
-                cfg.paragraph_indent_pct == pct,
+        ];
+        let mut indent_pills: Vec<_> = INDENT_OPTIONS
+            .into_iter()
+            .map(|(id, label, pct)| {
+                pill(
+                    id,
+                    label.into(),
+                    cfg.paragraph_indent_pct == pct,
+                    Box::new(move |this, cx| this.set_para_indent(pct, cx)),
+                )
+            })
+            .collect();
+        if !INDENT_OPTIONS
+            .iter()
+            .any(|(_, _, v)| *v == cfg.paragraph_indent_pct)
+        {
+            let pct = cfg.paragraph_indent_pct;
+            indent_pills.push(pill(
+                "pe-ind-custom",
+                format!("{:.2}em", pct as f32 / 100.0).into(),
+                true,
                 Box::new(move |this, cx| this.set_para_indent(pct, cx)),
-            )
-        })
-        .collect();
+            ));
+        }
 
-        let spacing_pills: Vec<_> = [
-            ("pe-sp-0", "0", 0u16),
+        const SPACING_OPTIONS: [(&str, &str, u16); 4] = [
+            ("pe-sp-0", "0", 0),
             ("pe-sp-20", "0.2em", 20),
             ("pe-sp-60", "0.6em", 60),
             ("pe-sp-85", "0.85em", 85),
-        ]
-        .into_iter()
-        .map(|(id, label, pct)| {
-            pill(
-                id,
-                label,
-                cfg.paragraph_spacing_pct == pct,
+        ];
+        let mut spacing_pills: Vec<_> = SPACING_OPTIONS
+            .into_iter()
+            .map(|(id, label, pct)| {
+                pill(
+                    id,
+                    label.into(),
+                    cfg.paragraph_spacing_pct == pct,
+                    Box::new(move |this, cx| this.set_para_spacing(pct, cx)),
+                )
+            })
+            .collect();
+        if !SPACING_OPTIONS
+            .iter()
+            .any(|(_, _, v)| *v == cfg.paragraph_spacing_pct)
+        {
+            let pct = cfg.paragraph_spacing_pct;
+            spacing_pills.push(pill(
+                "pe-sp-custom",
+                format!("{:.2}em", pct as f32 / 100.0).into(),
+                true,
                 Box::new(move |this, cx| this.set_para_spacing(pct, cx)),
-            )
-        })
-        .collect();
+            ));
+        }
 
-        let tracking_pills: Vec<_> = [
-            ("pe-ls-0", "0", 0u16),
+        const TRACKING_OPTIONS: [(&str, &str, u16); 4] = [
+            ("pe-ls-0", "0", 0),
             ("pe-ls-20", "+0.02em", 20),
             ("pe-ls-30", "+0.03em", 30),
             ("pe-ls-50", "+0.05em", 50),
-        ]
-        .into_iter()
-        .map(|(id, label, ms)| {
-            pill(
-                id,
-                label,
-                cfg.letter_spacing_milli_em == ms,
+        ];
+        let mut tracking_pills: Vec<_> = TRACKING_OPTIONS
+            .into_iter()
+            .map(|(id, label, ms)| {
+                pill(
+                    id,
+                    label.into(),
+                    cfg.letter_spacing_milli_em == ms,
+                    Box::new(move |this, cx| this.set_letter_spacing(ms, cx)),
+                )
+            })
+            .collect();
+        if !TRACKING_OPTIONS
+            .iter()
+            .any(|(_, _, v)| *v == cfg.letter_spacing_milli_em)
+        {
+            let ms = cfg.letter_spacing_milli_em;
+            tracking_pills.push(pill(
+                "pe-ls-custom",
+                format!("+{:.3}em", ms as f32 / 1000.0).into(),
+                true,
                 Box::new(move |this, cx| this.set_letter_spacing(ms, cx)),
-            )
-        })
-        .collect();
+            ));
+        }
 
-        let code_pills: Vec<_> = [
-            ("pe-code-85", "85%", 85u16),
+        const CODE_OPTIONS: [(&str, &str, u16); 3] = [
+            ("pe-code-85", "85%", 85),
             ("pe-code-92", "92%", 92),
             ("pe-code-100", "100%", 100),
+        ];
+        let mut code_pills: Vec<_> = CODE_OPTIONS
+            .into_iter()
+            .map(|(id, label, pct)| {
+                pill(
+                    id,
+                    label.into(),
+                    cfg.code_font_scale_pct == pct,
+                    Box::new(move |this, cx| this.set_code_scale(pct, cx)),
+                )
+            })
+            .collect();
+        if !CODE_OPTIONS
+            .iter()
+            .any(|(_, _, v)| *v == cfg.code_font_scale_pct)
+        {
+            let pct = cfg.code_font_scale_pct;
+            code_pills.push(pill(
+                "pe-code-custom",
+                format!("{pct}%").into(),
+                true,
+                Box::new(move |this, cx| this.set_code_scale(pct, cx)),
+            ));
+        }
+
+        let viewport_pills: Vec<_> = PreviewViewport::all()
+            .iter()
+            .copied()
+            .map(|vp| {
+                let id: &'static str = match vp {
+                    PreviewViewport::Paperwhite => "pe-vp-paperwhite",
+                    PreviewViewport::Scribe => "pe-vp-scribe",
+                    PreviewViewport::Basic => "pe-vp-basic",
+                };
+                pill(
+                    id,
+                    vp.label().into(),
+                    active_viewport == vp,
+                    Box::new(move |this, cx| this.set_viewport(vp, cx)),
+                )
+            })
+            .collect();
+
+        let theme_pills: Vec<_> = PreviewTheme::all()
+            .iter()
+            .copied()
+            .map(|theme| {
+                let (id, label): (&'static str, &'static str) = match theme {
+                    PreviewTheme::EInkLight => ("pe-theme-light", "Light"),
+                    PreviewTheme::EInkWarm => ("pe-theme-warm", "Warm"),
+                    PreviewTheme::EInkDark => ("pe-theme-dark", "Dark"),
+                };
+                pill(
+                    id,
+                    label.into(),
+                    active_theme == theme,
+                    Box::new(move |this, cx| this.set_preview_theme(theme, cx)),
+                )
+            })
+            .collect();
+
+        let font_scale_pills: Vec<_> = [
+            ("pe-fscale-85", "85%", 85u16),
+            ("pe-fscale-100", "100%", 100),
+            ("pe-fscale-115", "115%", 115),
+            ("pe-fscale-130", "130%", 130),
         ]
         .into_iter()
         .map(|(id, label, pct)| {
             pill(
                 id,
-                label,
-                cfg.code_font_scale_pct == pct,
-                Box::new(move |this, cx| this.set_code_scale(pct, cx)),
+                label.into(),
+                active_font_scale == pct,
+                Box::new(move |this, cx| this.set_font_scale_pct(pct, cx)),
             )
         })
         .collect();
+
+        let excerpt_section = if has_book_excerpt {
+            let excerpt_pills = [
+                pill(
+                    "pe-text-excerpt",
+                    "Book excerpt".into(),
+                    use_book_excerpt,
+                    Box::new(|this, cx| this.set_use_book_excerpt(true, cx)),
+                ),
+                pill(
+                    "pe-text-sample",
+                    "Sample prose".into(),
+                    !use_book_excerpt,
+                    Box::new(|this, cx| this.set_use_book_excerpt(false, cx)),
+                ),
+            ];
+            Some(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.muted_foreground)
+                            .child("Preview text"),
+                    )
+                    .child(SegmentedGroup::new(excerpt_pills))
+                    .when_some(excerpt_caption, |el, text| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_1()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .text_center()
+                                .truncate()
+                                .child(text),
+                        )
+                    }),
+            )
+        } else {
+            None
+        };
+
+        let preview_group = |label: &'static str, control: SegmentedGroup| {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.muted_foreground)
+                        .child(label),
+                )
+                .child(control)
+        };
+
+        let stacked_row = |title: &'static str, subtitle: &'static str, control: SegmentedGroup| {
+            div()
+                .p_4()
+                .border_b_1()
+                .border_color(colors.border)
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                        .child(MutedText::new(subtitle)),
+                )
+                .child(control)
+        };
 
         let is_noop = cfg.is_noop();
         let is_existing = !self.is_new;
@@ -592,10 +951,46 @@ impl Render for PresetEditorWindow {
             .bg(colors.background)
             .text_color(colors.foreground)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key.as_str() == "escape" {
-                    this.auto_save_on_close(cx);
-                    window.remove_window();
+                if event.keystroke.modifiers.modified() {
+                    return;
                 }
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        this.cancel_and_close(window, cx);
+                    }
+                    "pageup" if this.focus.is_focused(window) => {
+                        super::window_vlist::scroll_handle_page(&this.editor_scroll, false);
+                        cx.notify();
+                    }
+                    "pagedown" if this.focus.is_focused(window) => {
+                        super::window_vlist::scroll_handle_page(&this.editor_scroll, true);
+                        cx.notify();
+                    }
+                    "home" if this.focus.is_focused(window) => {
+                        super::window_vlist::scroll_handle_to_top(&this.editor_scroll);
+                        cx.notify();
+                    }
+                    "end" if this.focus.is_focused(window) => {
+                        super::window_vlist::scroll_handle_to_bottom(&this.editor_scroll);
+                        cx.notify();
+                    }
+                    "up" if this.focus.is_focused(window) => {
+                        super::window_vlist::scroll_handle_by(&this.editor_scroll, px(72.));
+                        cx.notify();
+                    }
+                    "down" if this.focus.is_focused(window) => {
+                        super::window_vlist::scroll_handle_by(&this.editor_scroll, px(-72.));
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::Quit, _, cx| {
+                let _ = this.parent.update(cx, |app, cx| {
+                    if app.can_close(cx) {
+                        cx.quit();
+                    }
+                });
             }))
             .child(
                 self.title_bar_view
@@ -604,155 +999,239 @@ impl Render for PresetEditorWindow {
             )
             .child(
                 div()
-                    .px_6()
-                    .py_4()
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .bg(colors.background)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_5()
+                    .overflow_hidden()
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_3p5()
+                            .h_full()
+                            .min_h_0()
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    .id("preset-editor-scroll")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.editor_scroll)
+                                    .px_6()
+                                    .py_5()
+                                    .child(
+                                div()
+                                    .w_full()
                                     .flex()
                                     .flex_col()
-                                    .gap_1p5()
+                                    .gap_5()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(colors.muted_foreground)
-                                            .child("Preset name"),
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3p5()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(colors.muted_foreground)
+                                                            .child("Preset name"),
+                                                    )
+                                                    .child(Input::new(&self.name_input)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .items_start()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(colors.muted_foreground)
+                                                            .child("Starting template"),
+                                                    )
+                                                    .child(
+                                                        SegmentedGroup::new(template_pills).wrap(),
+                                                    )
+                                                    .child(MutedText::new(
+                                                        active_preset.description(),
+                                                    )),
+                                            ),
                                     )
-                                    .child(Input::new(&self.name_input)),
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(colors.border)
+                                            .bg(colors.background)
+                                            .flex()
+                                            .flex_col()
+                                            .child(stacked_row(
+                                                "Line height",
+                                                "Vertical spacing between lines of body text",
+                                                SegmentedGroup::new(lh_pills).wrap(),
+                                            ))
+                                            .child(SettingRow::new(
+                                                "Paragraph alignment",
+                                                "Override book justification or keep publisher style",
+                                                SegmentedGroup::new(align_pills),
+                                            ))
+                                            .child(stacked_row(
+                                                "Paragraph indent",
+                                                "First-line indentation at the start of each paragraph",
+                                                SegmentedGroup::new(indent_pills).wrap(),
+                                            ))
+                                            .child(stacked_row(
+                                                "Paragraph spacing",
+                                                "Vertical gap added below each paragraph",
+                                                SegmentedGroup::new(spacing_pills).wrap(),
+                                            ))
+                                            .child(SettingRow::new(
+                                                "Chapter drop caps",
+                                                "Style the first letter of each chapter's opening paragraph as a 3-line drop cap",
+                                                Switch::new("pe-drop-caps")
+                                                    .checked(cfg.drop_caps)
+                                                    .color(colors.primary)
+                                                    .accessibility_label("Chapter drop caps")
+                                                    .on_change(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_drop_caps(cx)
+                                                    })),
+                                            ))
+                                            .child(stacked_row(
+                                                "Letter spacing",
+                                                "Extra horizontal tracking between characters to improve readability",
+                                                SegmentedGroup::new(tracking_pills).wrap(),
+                                            ))
+                                            .child(stacked_row(
+                                                "Code font size",
+                                                "Scale of monospace code blocks and inline code relative to body text",
+                                                SegmentedGroup::new(code_pills).wrap(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .p_4()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .child("Custom CSS"),
+                                                    )
+                                                    .child(
+                                                        Editor::new(&self.css_editor)
+                                                            .h(px(160.))
+                                                            .w_full()
+                                                            .overflow_hidden()
+                                                            .bordered(true)
+                                                            .aria_label("Custom CSS"),
+                                                    )
+                                                    .child(MutedText::new(
+                                                        "Applied on top of the book's styles and the overrides above (e.g. p { hyphens: auto; }).",
+                                                    )),
+                                            ),
+                                    ),
+                                ),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_start()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(colors.muted_foreground)
-                                            .child("Starting template"),
-                                    )
-                                    .child(SegmentedGroup::new(template_pills).wrap())
-                                    .child(MutedText::new(active_preset.description())),
+                                div().absolute().inset_0().child(
+                                    Scrollbar::vertical(&self.editor_scroll)
+                                        .id("preset-editor-scrollbar")
+                                        .viewport_from_layout(),
+                                ),
                             ),
                     )
                     .child(
                         div()
+                            .relative()
+                            .w(px(300.))
+                            .h_full()
+                            .min_h_0()
                             .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                self.preview_view
-                                    .clone()
-                                    .cached(CachedTypographyPreviewView::cache_style()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child("Live preview"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("preset-editor-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_6()
-                    .py_5()
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded_lg()
-                            .border_1()
+                            .overflow_hidden()
+                            .border_l_1()
                             .border_color(colors.border)
-                            .bg(colors.background)
-                            .flex()
-                            .flex_col()
-                            .child(SettingRow::new(
-                                "Line height",
-                                "Vertical spacing between lines of body text",
-                                SegmentedGroup::new(lh_pills).wrap(),
-                            ))
-                            .child(SettingRow::new(
-                                "Paragraph alignment",
-                                "Override book justification or keep publisher style",
-                                SegmentedGroup::new(align_pills),
-                            ))
-                            .child(SettingRow::new(
-                                "Paragraph indent",
-                                "First-line indentation at the start of each paragraph",
-                                SegmentedGroup::new(indent_pills),
-                            ))
-                            .child(SettingRow::new(
-                                "Paragraph spacing",
-                                "Vertical gap added below each paragraph",
-                                SegmentedGroup::new(spacing_pills),
-                            ))
-                            .child(SettingRow::new(
-                                "Chapter drop caps",
-                                "Style the first letter of each chapter's opening paragraph as a 3-line drop cap",
-                                Switch::new("pe-drop-caps")
-                                    .checked(cfg.drop_caps)
-                                    .color(colors.primary)
-                                    .accessibility_label("Chapter drop caps")
-                                    .on_change(cx.listener(|this, _, _, cx| {
-                                        this.toggle_drop_caps(cx)
-                                    })),
-                            ))
-                            .child(SettingRow::new(
-                                "Letter spacing",
-                                "Extra horizontal tracking between characters to improve readability",
-                                SegmentedGroup::new(tracking_pills),
-                            ))
-                            .child(SettingRow::new(
-                                "Code font size",
-                                "Scale of monospace code blocks and inline code relative to body text",
-                                SegmentedGroup::new(code_pills),
-                            ))
+                            .bg(colors.secondary)
                             .child(
                                 div()
+                                    .id("preset-preview-scroll")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.preview_scroll)
                                     .p_4()
+                                    .child(
+                                div()
+                                    .w_full()
                                     .flex()
                                     .flex_col()
-                                    .gap_2()
+                                    .items_center()
+                                    .gap_3()
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("Custom CSS"),
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(colors.foreground)
+                                                    .child("Live Kindle preview"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(colors.muted_foreground)
+                                                    .text_center()
+                                                    .truncate()
+                                                    .child(format!(
+                                                        "{} · {}",
+                                                        viewport_caption(active_viewport),
+                                                        active_theme.label()
+                                                    )),
+                                            ),
                                     )
                                     .child(
-                                        Editor::new(&self.css_editor)
-                                            .h(px(160.))
-                                            .w_full()
-                                            .overflow_hidden()
-                                            .bordered(true)
-                                            .aria_label("Custom CSS"),
+                                        self.preview_view
+                                            .clone()
+                                            .cached(CachedTypographyPreviewView::cache_style()),
                                     )
-                                    .child(MutedText::new(
-                                        "Applied on top of the book's styles and the overrides above (e.g. p { hyphens: auto; }).",
-                                    )),
+                                    .child(preview_group(
+                                        "Device viewport",
+                                        SegmentedGroup::new(viewport_pills),
+                                    ))
+                                    .child(preview_group(
+                                        "E-Ink theme",
+                                        SegmentedGroup::new(theme_pills),
+                                    ))
+                                    .child(preview_group(
+                                        "Font size",
+                                        SegmentedGroup::new(font_scale_pills),
+                                    ))
+                                    .when_some(excerpt_section, |col, section| col.child(section)),
+                                ),
+                            )
+                            .child(
+                                div().absolute().inset_0().child(
+                                    Scrollbar::vertical(&self.preview_scroll)
+                                        .id("preset-preview-scrollbar")
+                                        .viewport_from_layout(),
+                                ),
                             ),
                     ),
             )

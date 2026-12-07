@@ -88,9 +88,10 @@ fn latex_symbol_to_mathml(cmd: &str) -> Option<(&'static str, &'static str)> {
         "nu" => Some(("mi", "\u{03BD}")),
         "xi" => Some(("mi", "\u{03BE}")),
         "pi" => Some(("mi", "\u{03C0}")),
-        "rho" => Some(("mi", "\u{03C1}")),
-        "sigma" => Some(("mi", "\u{03C3}")),
+        "rho" | "varrho" => Some(("mi", "\u{03C1}")),
+        "sigma" | "varsigma" => Some(("mi", "\u{03C3}")),
         "tau" => Some(("mi", "\u{03C4}")),
+        "upsilon" => Some(("mi", "\u{03C5}")),
         "phi" | "varphi" => Some(("mi", "\u{03C6}")),
         "chi" => Some(("mi", "\u{03C7}")),
         "psi" => Some(("mi", "\u{03C8}")),
@@ -99,28 +100,47 @@ fn latex_symbol_to_mathml(cmd: &str) -> Option<(&'static str, &'static str)> {
         "Delta" => Some(("mi", "\u{0394}")),
         "Theta" => Some(("mi", "\u{0398}")),
         "Lambda" => Some(("mi", "\u{039B}")),
+        "Xi" => Some(("mi", "\u{039E}")),
         "Pi" => Some(("mi", "\u{03A0}")),
         "Sigma" => Some(("mi", "\u{03A3}")),
+        "Upsilon" => Some(("mi", "\u{03A5}")),
         "Phi" => Some(("mi", "\u{03A6}")),
         "Psi" => Some(("mi", "\u{03A8}")),
         "Omega" => Some(("mi", "\u{03A9}")),
         "infty" => Some(("mi", "\u{221E}")),
+        "hbar" => Some(("mi", "\u{210F}")),
+        "ell" => Some(("mi", "\u{2113}")),
+        "Re" => Some(("mi", "\u{211C}")),
+        "Im" => Some(("mi", "\u{2111}")),
         "partial" => Some(("mo", "\u{2202}")),
         "nabla" => Some(("mo", "\u{2207}")),
         "sum" => Some(("mo", "\u{2211}")),
         "prod" => Some(("mo", "\u{220F}")),
         "int" => Some(("mo", "\u{222B}")),
+        "oint" => Some(("mo", "\u{222E}")),
         "pm" => Some(("mo", "\u{00B1}")),
         "mp" => Some(("mo", "\u{2213}")),
         "times" => Some(("mo", "\u{00D7}")),
         "cdot" => Some(("mo", "\u{22C5}")),
         "div" => Some(("mo", "\u{00F7}")),
+        "circ" | "degree" => Some(("mo", "\u{00B0}")),
         "le" | "leq" => Some(("mo", "\u{2264}")),
         "ge" | "geq" => Some(("mo", "\u{2265}")),
         "ne" | "neq" => Some(("mo", "\u{2260}")),
         "approx" => Some(("mo", "\u{2248}")),
         "equiv" => Some(("mo", "\u{2261}")),
         "sim" => Some(("mo", "\u{223C}")),
+        "propto" => Some(("mo", "\u{221D}")),
+        "perp" => Some(("mo", "\u{22A5}")),
+        "parallel" => Some(("mo", "\u{2225}")),
+        "angle" => Some(("mo", "\u{2220}")),
+        "langle" => Some(("mo", "\u{27E8}")),
+        "rangle" => Some(("mo", "\u{27E9}")),
+        "lfloor" => Some(("mo", "\u{230A}")),
+        "rfloor" => Some(("mo", "\u{230B}")),
+        "lceil" => Some(("mo", "\u{2308}")),
+        "rceil" => Some(("mo", "\u{2309}")),
+        "mid" => Some(("mo", "\u{2223}")),
         "to" | "rightarrow" => Some(("mo", "\u{2192}")),
         "leftarrow" => Some(("mo", "\u{2190}")),
         "Rightarrow" | "implies" => Some(("mo", "\u{21D2}")),
@@ -133,10 +153,51 @@ fn latex_symbol_to_mathml(cmd: &str) -> Option<(&'static str, &'static str)> {
         "subseteq" => Some(("mo", "\u{2286}")),
         "cup" => Some(("mo", "\u{222A}")),
         "cap" => Some(("mo", "\u{2229}")),
-        "emptyset" => Some(("mi", "\u{2205}")),
+        "emptyset" | "varnothing" => Some(("mi", "\u{2205}")),
         "ldots" | "cdots" | "dots" => Some(("mo", "\u{2026}")),
+        // Standard upright math function names (multi-char <mi> renders upright per MathML spec)
+        "log" => Some(("mi", "log")),
+        "ln" => Some(("mi", "ln")),
+        "exp" => Some(("mi", "exp")),
+        "sin" => Some(("mi", "sin")),
+        "cos" => Some(("mi", "cos")),
+        "tan" => Some(("mi", "tan")),
+        "sec" => Some(("mi", "sec")),
+        "csc" => Some(("mi", "csc")),
+        "cot" => Some(("mi", "cot")),
+        "sinh" => Some(("mi", "sinh")),
+        "cosh" => Some(("mi", "cosh")),
+        "tanh" => Some(("mi", "tanh")),
+        "arcsin" => Some(("mi", "arcsin")),
+        "arccos" => Some(("mi", "arccos")),
+        "arctan" => Some(("mi", "arctan")),
+        "lim" => Some(("mi", "lim")),
+        "max" => Some(("mi", "max")),
+        "min" => Some(("mi", "min")),
+        "sup" => Some(("mi", "sup")),
+        "inf" => Some(("mi", "inf")),
+        "det" => Some(("mi", "det")),
+        "arg" => Some(("mi", "arg")),
+        "deg" => Some(("mi", "deg")),
+        "gcd" => Some(("mi", "gcd")),
+        "Pr" => Some(("mi", "Pr")),
         _ => None,
     }
+}
+
+fn is_big_operator_token(token: &str) -> bool {
+    matches!(
+        token,
+        "<mo>\u{2211}</mo>"
+            | "<mo>\u{220F}</mo>"
+            | "<mo>\u{222B}</mo>"
+            | "<mo>\u{222E}</mo>"
+            | "<mi>lim</mi>"
+            | "<mi>max</mi>"
+            | "<mi>min</mi>"
+            | "<mi>sup</mi>"
+            | "<mi>inf</mi>"
+    )
 }
 
 fn convert_math_seq(s: &str) -> String {
@@ -153,11 +214,41 @@ fn convert_math_seq(s: &str) -> String {
         if b == b'^' || b == b'_' {
             let is_sup = b == b'^';
             let base = tokens.pop().unwrap_or_else(|| "<mrow/>".into());
-            if let Some((arg, next)) = read_braced_group(s, i + 1) {
-                let script = format!("<mrow>{}</mrow>", convert_math_seq(&arg));
-                let tag = if is_sup { "msup" } else { "msub" };
+            if let Some((first_arg, next1)) = read_braced_group(s, i + 1) {
+                let mut peek = next1;
+                while peek < bytes.len() && bytes[peek].is_ascii_whitespace() {
+                    peek += 1;
+                }
+                let opposite = if is_sup { b'_' } else { b'^' };
+                if bytes.get(peek) == Some(&opposite)
+                    && let Some((second_arg, next2)) = read_braced_group(s, peek + 1)
+                {
+                    let (sub_arg, sup_arg) = if is_sup {
+                        (second_arg, first_arg)
+                    } else {
+                        (first_arg, second_arg)
+                    };
+                    let sub_ml = format!("<mrow>{}</mrow>", convert_math_seq(&sub_arg));
+                    let sup_ml = format!("<mrow>{}</mrow>", convert_math_seq(&sup_arg));
+                    let tag = if is_big_operator_token(&base) {
+                        "munderover"
+                    } else {
+                        "msubsup"
+                    };
+                    tokens.push(format!("<{tag}>{base}{sub_ml}{sup_ml}</{tag}>"));
+                    i = next2;
+                    continue;
+                }
+                let script = format!("<mrow>{}</mrow>", convert_math_seq(&first_arg));
+                let tag = if is_sup {
+                    "msup"
+                } else if is_big_operator_token(&base) {
+                    "munder"
+                } else {
+                    "msub"
+                };
                 tokens.push(format!("<{tag}>{base}{script}</{tag}>"));
-                i = next;
+                i = next1;
                 continue;
             }
             i += 1;
@@ -169,6 +260,11 @@ fn convert_math_seq(s: &str) -> String {
                 i = next;
                 continue;
             }
+            i += 1;
+            continue;
+        }
+        if b == b'&' {
+            // Alignment tab inside \begin{align}...\end{align}
             i += 1;
             continue;
         }
@@ -202,16 +298,112 @@ fn convert_math_seq(s: &str) -> String {
                     }
                 }
                 "sqrt" => {
-                    // Skip optional [n] root index
                     let mut cur = i;
-                    if bytes.get(cur) == Some(&b'[')
-                        && let Some(close) = s[cur + 1..].find(']')
-                    {
-                        cur += close + 2;
+                    while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                        cur += 1;
+                    }
+                    let mut root_idx: Option<&str> = None;
+                    if bytes.get(cur) == Some(&b'[') {
+                        let idx_start = cur + 1;
+                        let mut depth = 1usize;
+                        let mut k = idx_start;
+                        while k < bytes.len() && depth > 0 {
+                            if bytes[k] == b'[' {
+                                depth += 1;
+                            } else if bytes[k] == b']' {
+                                depth -= 1;
+                            }
+                            k += 1;
+                        }
+                        if depth == 0 {
+                            let idx_str = s[idx_start..k - 1].trim();
+                            if !idx_str.is_empty() {
+                                root_idx = Some(idx_str);
+                            }
+                            cur = k;
+                        }
                     }
                     if let Some((arg, next)) = read_braced_group(s, cur) {
+                        if let Some(n_str) = root_idx {
+                            tokens.push(format!(
+                                "<mroot><mrow>{}</mrow><mrow>{}</mrow></mroot>",
+                                convert_math_seq(&arg),
+                                convert_math_seq(n_str)
+                            ));
+                        } else {
+                            tokens.push(format!(
+                                "<msqrt><mrow>{}</mrow></msqrt>",
+                                convert_math_seq(&arg)
+                            ));
+                        }
+                        i = next;
+                        continue;
+                    }
+                }
+                "hat" | "widehat" => {
+                    if let Some((arg, next)) = read_braced_group(s, i) {
                         tokens.push(format!(
-                            "<msqrt><mrow>{}</mrow></msqrt>",
+                            "<mover><mrow>{}</mrow><mo>^</mo></mover>",
+                            convert_math_seq(&arg)
+                        ));
+                        i = next;
+                        continue;
+                    }
+                }
+                "bar" | "overline" => {
+                    if let Some((arg, next)) = read_braced_group(s, i) {
+                        tokens.push(format!(
+                            "<mover><mrow>{}</mrow><mo>\u{00AF}</mo></mover>",
+                            convert_math_seq(&arg)
+                        ));
+                        i = next;
+                        continue;
+                    }
+                }
+                "vec" => {
+                    if let Some((arg, next)) = read_braced_group(s, i) {
+                        tokens.push(format!(
+                            "<mover><mrow>{}</mrow><mo>\u{2192}</mo></mover>",
+                            convert_math_seq(&arg)
+                        ));
+                        i = next;
+                        continue;
+                    }
+                }
+                "tilde" | "widetilde" => {
+                    if let Some((arg, next)) = read_braced_group(s, i) {
+                        tokens.push(format!(
+                            "<mover><mrow>{}</mrow><mo>\u{02DC}</mo></mover>",
+                            convert_math_seq(&arg)
+                        ));
+                        i = next;
+                        continue;
+                    }
+                }
+                "dot" => {
+                    if let Some((arg, next)) = read_braced_group(s, i) {
+                        tokens.push(format!(
+                            "<mover><mrow>{}</mrow><mo>\u{02D9}</mo></mover>",
+                            convert_math_seq(&arg)
+                        ));
+                        i = next;
+                        continue;
+                    }
+                }
+                "ddot" => {
+                    if let Some((arg, next)) = read_braced_group(s, i) {
+                        tokens.push(format!(
+                            "<mover><mrow>{}</mrow><mo>\u{00A8}</mo></mover>",
+                            convert_math_seq(&arg)
+                        ));
+                        i = next;
+                        continue;
+                    }
+                }
+                "underline" => {
+                    if let Some((arg, next)) = read_braced_group(s, i) {
+                        tokens.push(format!(
+                            "<munder><mrow>{}</mrow><mo>_</mo></munder>",
                             convert_math_seq(&arg)
                         ));
                         i = next;
@@ -225,7 +417,19 @@ fn convert_math_seq(s: &str) -> String {
                         continue;
                     }
                 }
-                "left" | "right" | "quad" | "qquad" | "," | ";" | "!" => {}
+                "left" | "right" => {
+                    let mut cur = i;
+                    while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                        cur += 1;
+                    }
+                    if bytes.get(cur) == Some(&b'.') {
+                        i = cur + 1;
+                    }
+                }
+                "quad" | "qquad" | "," | ";" | ":" | "!" | " " | "\\" => {}
+                "|" => {
+                    tokens.push("<mo>\u{2225}</mo>".into());
+                }
                 "{" | "}" | "%" | "$" | "&" | "_" => {
                     tokens.push(format!("<mo>{}</mo>", xml_escape(cmd)));
                 }
@@ -373,12 +577,13 @@ pub(crate) fn parse_markdown_str(
         let clean_id = format!("md_fn_{}", n + 1);
         fn_id_map.insert(label.clone(), clean_id.clone());
     }
-    for label in &fn_order {
+    for (n, label) in fn_order.iter().enumerate() {
         if let (Some(clean_id), Some(body)) = (fn_id_map.get(label), fn_defs.get(label)) {
             let rendered = render_md_inline(body, base_dir, &mut book.images, &fn_id_map);
+            let num = n + 1;
             book.footnotes.push(NormalizedFootnote {
                 id: clean_id.clone(),
-                body_xhtml: format!("<p>{rendered}</p>"),
+                body_xhtml: format!("<p><strong>{num}.</strong> {rendered}</p>"),
             });
         }
     }
@@ -404,6 +609,14 @@ pub(crate) fn parse_markdown_str(
             } else {
                 "~~~"
             };
+            let fence_char = fence.as_bytes()[0];
+            let fence_len = trimmed.bytes().take_while(|&b| b == fence_char).count();
+            let info = trimmed[fence_len..].trim();
+            let lang_token = info
+                .split(|c: char| c.is_whitespace() || c == ',' || c == '{' || c == ';')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('.');
             i += 1;
             let mut code = String::new();
             while i < kept_lines.len() && !kept_lines[i].trim_start().starts_with(fence) {
@@ -414,7 +627,19 @@ pub(crate) fn parse_markdown_str(
             if i < kept_lines.len() {
                 i += 1;
             }
-            cur_html.push_str(&format!("<pre><code>{}</code></pre>\n", xml_escape(&code)));
+            if !lang_token.is_empty()
+                && lang_token
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '#' | '-' | '_'))
+            {
+                cur_html.push_str(&format!(
+                    "<pre><code class=\"language-{}\">{}</code></pre>\n",
+                    xml_escape(&lang_token.to_ascii_lowercase()),
+                    xml_escape(&code)
+                ));
+            } else {
+                cur_html.push_str(&format!("<pre><code>{}</code></pre>\n", xml_escape(&code)));
+            }
             continue;
         }
 
@@ -1303,7 +1528,7 @@ fn parse_rtf_bytes(raw: &[u8], fallback_title: &str) -> Result<NormalizedBook> {
                             let num = book.footnotes.len() + 1;
                             book.footnotes.push(NormalizedFootnote {
                                 id: id.clone(),
-                                body_xhtml: format!("<p>{ftext}</p>"),
+                                body_xhtml: format!("<p><strong>{num}.</strong> {ftext}</p>"),
                             });
                             cur_para.push_str(&format!(
                                 "<a epub:type=\"noteref\" href=\"notes.xhtml#{id}\"><sup>{num}</sup></a>"
@@ -2011,5 +2236,55 @@ Energy satisfies $E = \frac{1}{2} m v^2$ as shown[^e1].
                 .contains("class=\"chapter-lead\"")
         );
         assert!(!book.chapters[1].body_xhtml.contains("Footer text"));
+    }
+
+    #[test]
+    fn converts_latex_math_accents_big_ops_functions_roots_and_md_code_langs() {
+        let fourier = latex_math_to_mathml(
+            r"\hat{L}(k_x, k_y) = \sum_{x=0}^{N-1} \sum^{N-1}_{y=0} L(x, y) \log N",
+            true,
+        );
+        assert!(
+            fourier.contains("<mover><mrow><mi>L</mi></mrow><mo>^</mo></mover>"),
+            "expected <mover> for \\hat{{L}}: {fourier}"
+        );
+        assert!(
+            fourier.contains("<munderover><mo>\u{2211}</mo>"),
+            "expected <munderover> for \\sum with _ and ^: {fourier}"
+        );
+        assert!(
+            fourier.contains("<mi>log</mi>"),
+            "expected upright <mi>log</mi>: {fourier}"
+        );
+
+        let deg = latex_math_to_mathml(r"45^\circ", false);
+        assert!(
+            deg.contains("<mo>\u{00B0}</mo>"),
+            "expected degree sign: {deg}"
+        );
+
+        let root = latex_math_to_mathml(r"\sqrt[3]{f_x^2 + \hbar}", false);
+        assert!(root.contains("<mroot>"), "expected <mroot>: {root}");
+        assert!(
+            root.contains("<msubsup>"),
+            "expected <msubsup> for f_x^2: {root}"
+        );
+        assert!(root.contains("\u{210F}"), "expected hbar: {root}");
+
+        let dir = std::env::temp_dir().join(format!("kindle-md-lang-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let md = "# Code\n\n```rust\npub fn f() {}\n```\n\n```\nplain text\n```\n";
+        let book = parse_markdown_str(md, &dir, "Code").unwrap();
+        assert!(
+            book.chapters[0]
+                .body_xhtml
+                .contains("<pre><code class=\"language-rust\">")
+        );
+        assert!(
+            book.chapters[0]
+                .body_xhtml
+                .contains("<pre><code>plain text")
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

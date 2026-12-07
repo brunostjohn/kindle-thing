@@ -1,18 +1,35 @@
 use crate::{
     engine::{
-        Event, Request, Stage,
-        books::{InspectedSource, inspect_source},
-        images::{is_comic_source, save_cover_thumbnail_from_bytes},
+        ErrorScope, Event, Request, Stage,
+        books::{
+            ConvertJob, InspectedSource, apply_custom_cover_bytes, export_book_bundle,
+            inspect_source,
+        },
+        clippings::{BookClippings, ClippingEntry, ClippingKind, export_clippings_to_dir},
+        device::RemoteBookEntry,
+        doc_formats::xml_escape,
+        images::{encode_opaque_jpeg_rgb, is_comic_source, save_cover_thumbnail_from_bytes},
+        metadata::{
+            CoverCandidate, MetadataCandidate, MetadataSearchQuery, clean_search_title,
+            compute_author_sort, compute_sort_title, normalize_asin, normalize_isbn,
+            parse_filename_metadata, write_metadata_sidecar,
+        },
+        preview::{extract_comic_page_as_cover_jpeg, render_comic_page_preview},
+        sdr_backup::{SdrBackupSummary, list_sdr_backups},
+        splitter::{SplitMode, split_comic_into_cbz_volumes},
+        typography::{LiveBookExcerpt, TocEntry, inspect_epub_toc_and_excerpt},
+        vocab::{VocabEntry, export_vocab_bundle_to_dir},
     },
-    model::{Book, Status},
-    settings::{ComicPanelMode, SpreadMode},
+    model::{Book, BookOverrides, Status},
+    settings::{KindleModel, Settings},
 };
 use async_channel::Sender;
-use image::{DynamicImage, Rgb, RgbImage};
+use chrono::Utc;
+use image::{Rgb, RgbImage};
 use std::{
     collections::VecDeque,
-    fs,
-    io::Cursor,
+    fs::{self, File},
+    io::Write as _,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -31,9 +48,9 @@ const PALETTES: &[([u8; 3], [u8; 3], [u8; 3])] = &[
     ([20, 184, 166], [37, 99, 235], [251, 146, 60]), // teal -> cobalt
 ];
 
-fn generate_fake_cover(dest: &Path, palette_idx: usize) -> Option<PathBuf> {
+fn build_fake_cover_rgb(palette_idx: usize) -> RgbImage {
     let (top, bot, accent) = PALETTES[palette_idx % PALETTES.len()];
-    let (w, h) = (220u32, 320u32);
+    let (w, h) = (220u32, 330u32);
     let mut img = RgbImage::new(w, h);
     for y in 0..h {
         let fy = y as f32 / (h - 1) as f32;
@@ -47,13 +64,13 @@ fn generate_fake_cover(dest: &Path, palette_idx: usize) -> Option<PathBuf> {
         }
     }
     // Crisp accent stripe & centerpiece diamond
-    for y in 34..68 {
+    for y in 36..70 {
         for x in 20..(w - 20) {
             img.put_pixel(x, y, Rgb(accent));
         }
     }
-    let (cx, cy) = (w as i32 / 2, 175i32);
-    for y in 110..240 {
+    let (cx, cy) = (w as i32 / 2, 180i32);
+    for y in 115..245 {
         for x in 45..(w - 45) {
             let d = (x as i32 - cx).abs() + (y as i32 - cy).abs();
             if d < 36 {
@@ -63,18 +80,26 @@ fn generate_fake_cover(dest: &Path, palette_idx: usize) -> Option<PathBuf> {
             }
         }
     }
-    for y in 268..288 {
+    for y in 274..294 {
         for x in 20..(w - 20) {
             img.put_pixel(x, y, Rgb([255, 255, 255]));
         }
     }
+    img
+}
 
-    let mut png_buf = Vec::new();
-    DynamicImage::ImageRgb8(img)
-        .write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png)
-        .ok()?;
-    save_cover_thumbnail_from_bytes(&png_buf, dest).ok()?;
+fn generate_fake_cover_jpeg(palette_idx: usize) -> Option<Vec<u8>> {
+    encode_opaque_jpeg_rgb(&build_fake_cover_rgb(palette_idx), 88).ok()
+}
+
+fn generate_fake_cover(dest: &Path, palette_idx: usize) -> Option<PathBuf> {
+    let jpeg = generate_fake_cover_jpeg(palette_idx)?;
+    save_cover_thumbnail_from_bytes(&jpeg, dest).ok()?;
     Some(dest.to_path_buf())
+}
+
+fn fake_meta_key(job: &ConvertJob) -> String {
+    serde_json::to_string(job).unwrap_or_default()
 }
 
 /// Seed a realistic set of sample books covering every UI state (Queued comic, Queued EPUB,
@@ -106,54 +131,14 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
     let ready_out = ready_dir.join("book.kfx");
     let _ = fs::create_dir_all(&ready_dir);
     let _ = fs::write(&ready_out, b"FAKE_KFX_READY");
-    let _ = fs::write(
-        ready_dir.join(".fake-meta"),
-        fake_meta_key(
-            "Bakemonogatari Vol. 1",
-            "Nisio Isin",
-            "B01N25I983",
-            "ltr",
-            true,
-            SpreadMode::Keep,
-            true,
-            true,
-            true,
-            ComicPanelMode::VirtualPanels,
-            true,
-            false,
-            true,
-            true,
-            false,
-        ),
-    );
 
     let done_id = Uuid::new_v4().to_string();
     let done_dir = root.join("books").join(&done_id);
     let done_out = done_dir.join("book.kfx");
     let _ = fs::create_dir_all(&done_dir);
     let _ = fs::write(&done_out, b"FAKE_KFX_DONE");
-    let _ = fs::write(
-        done_dir.join(".fake-meta"),
-        fake_meta_key(
-            "Project Hail Mary",
-            "Andy Weir",
-            "B08FHBV4ZX",
-            "ltr",
-            true,
-            SpreadMode::Keep,
-            true,
-            true,
-            true,
-            ComicPanelMode::VirtualPanels,
-            true,
-            false,
-            true,
-            true,
-            false,
-        ),
-    );
 
-    vec![
+    let books = vec![
         Book {
             id: Uuid::new_v4().to_string(),
             source: make_src("Akira Vol. 1", true),
@@ -164,10 +149,26 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             series_index: "1".into(),
             isbn: "9781935429005".into(),
             asin: String::new(),
+            description: "Sample cyberpunk manga volume set in a rebuilt futuristic metropolis, showcasing high-contrast panels and right-to-left page flow.".into(),
+            publisher: "Kodansha Comics".into(),
+            pub_date: "1984".into(),
+            language: "en".into(),
+            tags: vec![
+                "Manga".into(),
+                "Cyberpunk".into(),
+                "Science Fiction".into(),
+                "Seinen".into(),
+            ],
+            sort_title: "Akira Vol. 1".into(),
+            author_sort: "Otomo, Katsuhiro".into(),
             direction: "rtl".into(),
             compress: true,
             panel_mode: None,
             typography_preset_id: None,
+            overrides: BookOverrides::default(),
+            trim_leading_pages: 0,
+            trim_trailing_pages: 0,
+            pdf_detected_comic: false,
             pages: 364,
             source_bytes: 192_937_984,
             output_bytes: 0,
@@ -195,10 +196,25 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             series_index: "1".into(),
             isbn: "9780441172719".into(),
             asin: "B00B7NPRY8".into(),
+            description: "Sample desert-world science fiction epic exploring ecology, interstellar trade, and dynastic strategy across harsh arid dunes.".into(),
+            publisher: "Ace Books".into(),
+            pub_date: "1965".into(),
+            language: "en".into(),
+            tags: vec![
+                "Science Fiction".into(),
+                "Classic".into(),
+                "Space Opera".into(),
+            ],
+            sort_title: "Dune".into(),
+            author_sort: "Herbert, Frank".into(),
             direction: "ltr".into(),
             compress: true,
             panel_mode: None,
             typography_preset_id: None,
+            overrides: BookOverrides::default(),
+            trim_leading_pages: 0,
+            trim_trailing_pages: 0,
+            pdf_detected_comic: false,
             pages: 0,
             source_bytes: 4_404_019,
             output_bytes: 0,
@@ -226,10 +242,25 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             series_index: "1".into(),
             isbn: "9781942993889".into(),
             asin: "B01N25I983".into(),
+            description: "Sample supernatural light novel blending sharp wordplay, urban folklore, and character-driven mystery chapters.".into(),
+            publisher: "Vertical".into(),
+            pub_date: "2016-12-20".into(),
+            language: "en".into(),
+            tags: vec![
+                "Light Novel".into(),
+                "Supernatural".into(),
+                "Mystery".into(),
+            ],
+            sort_title: "Bakemonogatari Vol. 1".into(),
+            author_sort: "Isin, Nisio".into(),
             direction: "ltr".into(),
             compress: true,
             panel_mode: None,
             typography_preset_id: None,
+            overrides: BookOverrides::default(),
+            trim_leading_pages: 0,
+            trim_trailing_pages: 0,
+            pdf_detected_comic: false,
             pages: 0,
             source_bytes: 2_306_867,
             output_bytes: 1_887_436,
@@ -257,10 +288,21 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             series_index: String::new(),
             isbn: String::new(),
             asin: String::new(),
+            description: "Sample protected AZW3 item demonstrating DRM detection and retry messaging in Fake UI mode.".into(),
+            publisher: "Test Publisher".into(),
+            pub_date: "2024".into(),
+            language: "en".into(),
+            tags: vec!["Sample".into()],
+            sort_title: "DRM Sample Book".into(),
+            author_sort: "Publisher, Test".into(),
             direction: "ltr".into(),
             compress: true,
             panel_mode: None,
             typography_preset_id: None,
+            overrides: BookOverrides::default(),
+            trim_leading_pages: 0,
+            trim_trailing_pages: 0,
+            pdf_detected_comic: false,
             pages: 0,
             source_bytes: 1_450_000,
             output_bytes: 0,
@@ -290,10 +332,25 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             series_index: String::new(),
             isbn: "9780593135204".into(),
             asin: "B08FHBV4ZX".into(),
+            description: "Sample hard science fiction survival story aboard an interstellar research vessel racing to solve a solar anomaly.".into(),
+            publisher: "Ballantine Books".into(),
+            pub_date: "2021-05-04".into(),
+            language: "en".into(),
+            tags: vec![
+                "Science Fiction".into(),
+                "Hard Sci-Fi".into(),
+                "First Contact".into(),
+            ],
+            sort_title: "Project Hail Mary".into(),
+            author_sort: "Weir, Andy".into(),
             direction: "ltr".into(),
             compress: true,
             panel_mode: None,
             typography_preset_id: None,
+            overrides: BookOverrides::default(),
+            trim_leading_pages: 0,
+            trim_trailing_pages: 0,
+            pdf_detected_comic: false,
             pages: 0,
             source_bytes: 2_936_012,
             output_bytes: 2_333_955,
@@ -311,7 +368,19 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             isbn_pending_lookup: false,
             manual_lookup: false,
         },
-    ]
+    ];
+
+    let default_settings = Settings::default();
+    let _ = fs::write(
+        ready_dir.join(".fake-meta"),
+        fake_meta_key(&books[2].to_convert_job_for_model(&default_settings, None)),
+    );
+    let _ = fs::write(
+        done_dir.join(".fake-meta"),
+        fake_meta_key(&books[4].to_convert_job_for_model(&default_settings, None)),
+    );
+
+    books
 }
 
 /// Create a fresh virtual sample comic or EPUB source path for the "+ Sample" button in fake mode.
@@ -332,12 +401,8 @@ pub fn create_extra_sample_source(root: &Path, seq: usize) -> PathBuf {
     } else {
         String::new()
     };
-    let name = if let Some((stem, ext)) = base.rsplit_once('.') {
-        if !is_dir {
-            format!("{stem}{suffix}.{ext}")
-        } else {
-            format!("{base}{suffix}")
-        }
+    let name = if !is_dir && let Some((stem, ext)) = base.rsplit_once('.') {
+        format!("{stem}{suffix}.{ext}")
     } else {
         format!("{base}{suffix}")
     };
@@ -366,6 +431,10 @@ fn fake_lookup_ids(
         (Some("9781607066019"), Some("B015XE4620"))
     } else if lower.contains("dune") {
         (Some("9780441172719"), Some("B00B7NPRY8"))
+    } else if lower.contains("nausicaa") {
+        (Some("9781421550640"), Some("B00AK78D56"))
+    } else if lower.contains("batman") {
+        (Some("9781401207526"), Some("B0064W652A"))
     } else {
         (Some("9780143127741"), None)
     };
@@ -382,122 +451,1211 @@ fn fake_lookup_ids(
     (isbn, asin)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fake_meta_key(
-    title: &str,
-    author: &str,
-    asin: &str,
-    direction: &str,
-    compress: bool,
-    spread_mode: SpreadMode,
-    crop_margins: bool,
-    slice_webtoons: bool,
-    rainbow_eraser: bool,
-    panel_mode: ComicPanelMode,
-    facing_pages: bool,
-    webtoon_scroll: bool,
-    hdv_tiles: bool,
-    thumbnails: bool,
-    auto_contrast: bool,
-) -> String {
-    format!(
-        "{title}\n{author}\n{asin}\n{direction}\n{compress}\n{}\n{crop_margins}\n{slice_webtoons}\n{rainbow_eraser}\n{}\n{facing_pages}\n{webtoon_scroll}\n{hdv_tiles}\n{thumbnails}\n{auto_contrast}",
-        spread_mode.as_str(),
-        panel_mode.as_str()
-    )
+fn fake_inspect_source(source: &Path, folder: &Path, cover_seq: &mut usize) -> InspectedSource {
+    let raw_title = source
+        .file_stem()
+        .or_else(|| source.file_name())
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let lower = raw_title.to_ascii_lowercase();
+    let is_pdf = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let pdf_detected_comic =
+        is_pdf && (lower.contains("comic") || lower.contains("manga") || lower.contains("humble"));
+    let is_comic = is_comic_source(source) || pdf_detected_comic;
+    let cover_path = folder.join("cover-thumb.jpg");
+    let cover = generate_fake_cover(&cover_path, *cover_seq)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    *cover_seq += 1;
+
+    let is_ltr_comic = lower.contains("western")
+        || lower.contains("dc comics")
+        || lower.contains("manhwa")
+        || lower.contains("saga")
+        || lower.contains("batman")
+        || lower.contains("humble")
+        || (pdf_detected_comic && !lower.contains("manga"));
+    let direction = if is_comic && !is_ltr_comic {
+        "rtl"
+    } else {
+        "ltr"
+    };
+
+    let parsed = parse_filename_metadata(&raw_title);
+    let (title, author, series, series_index, description, publisher, pub_date, language, tags) =
+        if lower.contains("akira") {
+            (
+                raw_title.clone(),
+                "Katsuhiro Otomo".to_owned(),
+                "Akira".to_owned(),
+                if parsed.series_index.is_empty() {
+                    "1".to_owned()
+                } else {
+                    parsed.series_index
+                },
+                "Sample cyberpunk manga volume set in a rebuilt futuristic metropolis with dense architectural inkwork.".to_owned(),
+                "Kodansha Comics".to_owned(),
+                "1984".to_owned(),
+                "en".to_owned(),
+                vec!["Manga".into(), "Cyberpunk".into(), "Science Fiction".into()],
+            )
+        } else if lower.contains("dune") {
+            (
+                raw_title.clone(),
+                "Frank Herbert".to_owned(),
+                "Dune Chronicles".to_owned(),
+                if parsed.series_index.is_empty() {
+                    "1".to_owned()
+                } else {
+                    parsed.series_index
+                },
+                "Sample desert-world science fiction classic examining arid ecology, diplomacy, and planetary stewardship.".to_owned(),
+                "Ace Books".to_owned(),
+                "1965".to_owned(),
+                "en".to_owned(),
+                vec!["Science Fiction".into(), "Classic".into(), "Space Opera".into()],
+            )
+        } else if lower.contains("bakemonogatari") {
+            (
+                raw_title.clone(),
+                "Nisio Isin".to_owned(),
+                "Monogatari".to_owned(),
+                if parsed.series_index.is_empty() {
+                    "1".to_owned()
+                } else {
+                    parsed.series_index
+                },
+                "Sample supernatural light novel featuring sharp dialogue and folklore-inspired mysteries.".to_owned(),
+                "Vertical".to_owned(),
+                "2016-12-20".to_owned(),
+                "en".to_owned(),
+                vec!["Light Novel".into(), "Supernatural".into(), "Mystery".into()],
+            )
+        } else if lower.contains("chainsaw man") {
+            (
+                raw_title.clone(),
+                "Tatsuki Fujimoto".to_owned(),
+                "Chainsaw Man".to_owned(),
+                if parsed.series_index.is_empty() {
+                    "1".to_owned()
+                } else {
+                    parsed.series_index
+                },
+                "Sample dark-action shonen manga featuring kinetic ink brushwork and fast-paced supernatural battles.".to_owned(),
+                "VIZ Media".to_owned(),
+                "2020-10-06".to_owned(),
+                "en".to_owned(),
+                vec!["Manga".into(), "Action".into(), "Dark Fantasy".into()],
+            )
+        } else if lower.contains("saga") {
+            (
+                raw_title.clone(),
+                "Brian K. Vaughan; Fiona Staples".to_owned(),
+                "Saga".to_owned(),
+                if parsed.series_index.is_empty() {
+                    "1".to_owned()
+                } else {
+                    parsed.series_index
+                },
+                "Sample full-color space-fantasy graphic novel formatted in left-to-right western comic layout.".to_owned(),
+                "Image Comics".to_owned(),
+                "2012-10-10".to_owned(),
+                "en".to_owned(),
+                vec!["Graphic Novel".into(), "Science Fiction".into(), "Fantasy".into()],
+            )
+        } else if lower.contains("three-body") {
+            (
+                "The Three-Body Problem".to_owned(),
+                "Cixin Liu".to_owned(),
+                "Remembrance of Earth's Past".to_owned(),
+                "1".to_owned(),
+                "Sample hard science fiction novel spanning orbital mechanics, astrophysics, and interstellar contact.".to_owned(),
+                "Tor Books".to_owned(),
+                "2014-11-11".to_owned(),
+                "en".to_owned(),
+                vec!["Science Fiction".into(), "Hard Sci-Fi".into(), "First Contact".into()],
+            )
+        } else if lower.contains("nausicaa") {
+            (
+                raw_title.clone(),
+                "Hayao Miyazaki".to_owned(),
+                "Nausicaä of the Valley of the Wind".to_owned(),
+                if parsed.series_index.is_empty() {
+                    "1".to_owned()
+                } else {
+                    parsed.series_index
+                },
+                "Sample hand-inked ecological fantasy manga exploring ancient forests, gliders, and fragile frontier kingdoms.".to_owned(),
+                "VIZ Media".to_owned(),
+                "1984".to_owned(),
+                "en".to_owned(),
+                vec!["Manga".into(), "Fantasy".into(), "Adventure".into()],
+            )
+        } else if lower.contains("batman") {
+            (
+                "Batman: Year One".to_owned(),
+                "Frank Miller; David Mazzucchelli".to_owned(),
+                "Batman".to_owned(),
+                "1".to_owned(),
+                "Sample noir graphic novel with stark shadow work and grounded urban detective storytelling.".to_owned(),
+                "DC Comics".to_owned(),
+                "1987".to_owned(),
+                "en".to_owned(),
+                vec!["Comics".into(), "Noir".into(), "Mystery".into()],
+            )
+        } else if lower.contains("piranesi") {
+            (
+                raw_title.clone(),
+                "Susanna Clarke".to_owned(),
+                String::new(),
+                String::new(),
+                "Sample atmospheric fantasy novel chronicling tide-swept marble halls, statues, and quiet journal entries.".to_owned(),
+                "Bloomsbury Publishing".to_owned(),
+                "2020-09-15".to_owned(),
+                "en".to_owned(),
+                vec!["Fantasy".into(), "Mystery".into(), "Literary Fiction".into()],
+            )
+        } else if lower.contains("left hand of darkness") {
+            (
+                raw_title.clone(),
+                "Ursula K. Le Guin".to_owned(),
+                "Hainish Cycle".to_owned(),
+                "4".to_owned(),
+                "Sample anthropological science fiction novel set on an ice-bound planet during an envoy's winter crossing.".to_owned(),
+                "Ace Books".to_owned(),
+                "1969".to_owned(),
+                "en".to_owned(),
+                vec!["Science Fiction".into(), "Classic".into()],
+            )
+        } else if lower.contains("data-intensive") {
+            (
+                raw_title.clone(),
+                "Martin Kleppmann".to_owned(),
+                String::new(),
+                String::new(),
+                "Sample technical handbook covering replication, partitioning, consensus, and reliable storage engines.".to_owned(),
+                "O'Reilly Media".to_owned(),
+                "2017-03-16".to_owned(),
+                "en".to_owned(),
+                vec!["Technical".into(), "Distributed Systems".into(), "Databases".into()],
+            )
+        } else {
+            let clean_title = if parsed.title.is_empty() {
+                raw_title
+            } else {
+                parsed.title
+            };
+            let fallback_author = if !parsed.author.is_empty() {
+                parsed.author
+            } else if is_comic {
+                if is_ltr_comic {
+                    "Sample Writer".to_owned()
+                } else {
+                    "Sample Mangaka".to_owned()
+                }
+            } else {
+                "Sample Author".to_owned()
+            };
+            let fallback_desc = if is_comic {
+                "Sample comic volume prepared in Fake UI mode for testing page layout, panel detection, and metadata editing.".to_owned()
+            } else {
+                "Sample reflowable e-book prepared in Fake UI mode for testing typography presets, metadata, and Kindle transfer.".to_owned()
+            };
+            let fallback_tags = if is_comic {
+                vec!["Comic".into(), "Illustrated".into()]
+            } else {
+                vec!["Fiction".into(), "Sample".into()]
+            };
+            (
+                clean_title,
+                fallback_author,
+                parsed.series,
+                parsed.series_index,
+                fallback_desc,
+                "Kindle Thing Sample Press".to_owned(),
+                if parsed.year.is_empty() {
+                    "2024".to_owned()
+                } else {
+                    parsed.year
+                },
+                "en".to_owned(),
+                fallback_tags,
+            )
+        };
+
+    let sort_title = compute_sort_title(&title);
+    let author_sort = compute_author_sort(&author);
+
+    InspectedSource {
+        kind: if is_comic {
+            "comic".into()
+        } else {
+            "book".into()
+        },
+        title,
+        author,
+        series,
+        series_index,
+        isbn: String::new(),
+        asin: String::new(),
+        description,
+        publisher,
+        pub_date,
+        language,
+        tags,
+        sort_title,
+        author_sort,
+        direction: direction.into(),
+        pages: if is_comic { 196 } else { 0 },
+        source_bytes: if is_comic { 128_450_560 } else { 3_460_300 },
+        cover,
+        custom_cover: None,
+        pdf_detected_comic,
+    }
+}
+
+fn fake_metadata_candidates(query: &MetadataSearchQuery) -> Vec<MetadataCandidate> {
+    let cleaned = clean_search_title(&query.title);
+    let parsed = parse_filename_metadata(&cleaned);
+    let display_title = if !cleaned.is_empty() {
+        cleaned
+    } else if !query.isbn.trim().is_empty() {
+        format!("Catalog Edition ({})", query.isbn.trim())
+    } else {
+        "Untitled Sample Book".to_owned()
+    };
+    let primary_author = if !query.author.trim().is_empty() {
+        query.author.trim().to_owned()
+    } else if !parsed.author.is_empty() {
+        parsed.author.clone()
+    } else if query.is_comic {
+        "Katsuhiro Otomo".to_owned()
+    } else {
+        "Frank Herbert".to_owned()
+    };
+    let series_name = if !parsed.series.is_empty() {
+        parsed.series.clone()
+    } else if query.is_comic {
+        display_title.clone()
+    } else {
+        String::new()
+    };
+    let series_idx = if !parsed.series_index.is_empty() {
+        parsed.series_index.clone()
+    } else if !series_name.is_empty() {
+        "1".to_owned()
+    } else {
+        String::new()
+    };
+
+    let (looked_isbn, looked_asin) = fake_lookup_ids(&display_title, &query.isbn, "");
+    let base_isbn = normalize_isbn(&query.isbn)
+        .or(looked_isbn)
+        .unwrap_or_else(|| "9780441172719".to_owned());
+    let base_asin = looked_asin.unwrap_or_else(|| "B00B7NPRY8".to_owned());
+    let slug = sanitize_url_slug(&display_title);
+
+    let sort_title = compute_sort_title(&display_title);
+    let author_sort = compute_author_sort(&primary_author);
+
+    if query.is_comic {
+        vec![
+            MetadataCandidate {
+                source: "AniList".into(),
+                title: display_title.clone(),
+                author: primary_author.clone(),
+                series: series_name.clone(),
+                series_index: series_idx.clone(),
+                description: format!(
+                    "Annotated catalog summary for {display_title}, detailing serialization history, art style, and volume structure."
+                ),
+                publisher: "Kodansha Comics".into(),
+                pub_date: if parsed.year.is_empty() {
+                    "2020-04-15".into()
+                } else {
+                    parsed.year.clone()
+                },
+                language: "ja".into(),
+                tags: vec![
+                    "Manga".into(),
+                    "Action".into(),
+                    "Science Fiction".into(),
+                    "Seinen".into(),
+                ],
+                isbn: base_isbn.clone(),
+                asin: base_asin.clone(),
+                sort_title: sort_title.clone(),
+                author_sort: author_sort.clone(),
+                edition_note: "Manga · Completed".into(),
+                cover_url: Some(format!(
+                    "https://s4.anilist.co/file/anilistcdn/media/manga/cover/large/{slug}.jpg"
+                )),
+                score: 96,
+            },
+            MetadataCandidate {
+                source: "MangaDex".into(),
+                title: format!("{display_title} (Digital Tankōbon)"),
+                author: primary_author.clone(),
+                series: series_name.clone(),
+                series_index: series_idx.clone(),
+                description: format!(
+                    "High-resolution digital tankōbon metadata record for {display_title} with genre classifications and original publication year."
+                ),
+                publisher: "VIZ Media".into(),
+                pub_date: "2021".into(),
+                language: "en".into(),
+                tags: vec!["Manga".into(), "Adventure".into(), "Drama".into()],
+                isbn: String::new(),
+                asin: String::new(),
+                sort_title: compute_sort_title(&format!("{display_title} (Digital Tankōbon)")),
+                author_sort: author_sort.clone(),
+                edition_note: "Ongoing · Official English".into(),
+                cover_url: Some(format!(
+                    "https://uploads.mangadex.org/covers/{slug}/volume-1.512.jpg"
+                )),
+                score: 89,
+            },
+            MetadataCandidate {
+                source: "Open Library".into(),
+                title: format!("{display_title}: Collector's Edition"),
+                author: primary_author,
+                series: series_name,
+                series_index: series_idx,
+                description: format!(
+                    "Omnibus and hardcover bibliographic record for {display_title}, including ISBN and Kindle digital identifiers."
+                ),
+                publisher: "Vertical Comics".into(),
+                pub_date: "2022".into(),
+                language: "en".into(),
+                tags: vec!["Graphic Novels".into(), "Comics".into()],
+                isbn: base_isbn,
+                asin: base_asin,
+                sort_title,
+                author_sort,
+                edition_note: "14 editions".into(),
+                cover_url: Some(format!(
+                    "https://covers.openlibrary.org/b/id/{}-L.jpg",
+                    10_521_200 + (slug.len() % 70)
+                )),
+                score: 82,
+            },
+        ]
+    } else {
+        vec![
+            MetadataCandidate {
+                source: "Open Library".into(),
+                title: display_title.clone(),
+                author: primary_author.clone(),
+                series: series_name.clone(),
+                series_index: series_idx.clone(),
+                description: format!(
+                    "Authoritative bibliographic record for {display_title} by {primary_author}, matched with ISBN-13 and Kindle Store ASIN."
+                ),
+                publisher: "Ace Books".into(),
+                pub_date: if parsed.year.is_empty() {
+                    "2019".into()
+                } else {
+                    parsed.year.clone()
+                },
+                language: "en".into(),
+                tags: vec!["Science Fiction".into(), "Classic".into(), "Fiction".into()],
+                isbn: base_isbn.clone(),
+                asin: base_asin.clone(),
+                sort_title: sort_title.clone(),
+                author_sort: author_sort.clone(),
+                edition_note: "Kindle eBook · 28 editions".into(),
+                cover_url: Some(format!(
+                    "https://covers.openlibrary.org/b/isbn/{base_isbn}-L.jpg?default=false"
+                )),
+                score: 97,
+            },
+            MetadataCandidate {
+                source: "Google Books".into(),
+                title: format!("{display_title} (Deluxe Edition)"),
+                author: primary_author.clone(),
+                series: series_name.clone(),
+                series_index: series_idx.clone(),
+                description: format!(
+                    "Expanded publisher synopsis for {display_title}, covering major story arcs, edition notes, and editorial reviews."
+                ),
+                publisher: "Ballantine Books".into(),
+                pub_date: "2021-05-04".into(),
+                language: "en".into(),
+                tags: vec!["Fiction".into(), "Speculative".into(), "Bestseller".into()],
+                isbn: base_isbn.clone(),
+                asin: String::new(),
+                sort_title: compute_sort_title(&format!("{display_title} (Deluxe Edition)")),
+                author_sort: author_sort.clone(),
+                edition_note: "496 pp.".into(),
+                cover_url: Some(format!(
+                    "https://books.google.com/books/content?id={slug}&printsec=frontcover&img=1&zoom=2"
+                )),
+                score: 90,
+            },
+            MetadataCandidate {
+                source: "Open Library".into(),
+                title: format!("{display_title}: Annotated Trade Paperback"),
+                author: primary_author,
+                series: series_name,
+                series_index: series_idx,
+                description: format!(
+                    "Annotated trade edition of {display_title} featuring appendix notes, glossary, and updated typesetting."
+                ),
+                publisher: "Tor Books".into(),
+                pub_date: "2023".into(),
+                language: "en".into(),
+                tags: vec!["Literature".into(), "Annotated".into()],
+                isbn: base_isbn,
+                asin: base_asin,
+                sort_title,
+                author_sort,
+                edition_note: "Trade Paperback · 9 editions".into(),
+                cover_url: Some(format!(
+                    "https://covers.openlibrary.org/b/id/{}-L.jpg",
+                    12_400_100 + (slug.len() % 90)
+                )),
+                score: 83,
+            },
+        ]
+    }
+}
+
+fn fake_cover_candidates(title: &str, isbn: &str, is_comic: bool) -> Vec<CoverCandidate> {
+    let display_title = {
+        let clean = clean_search_title(title);
+        if clean.is_empty() {
+            "Sample Book".to_owned()
+        } else {
+            clean
+        }
+    };
+    let slug = sanitize_url_slug(&display_title);
+    let clean_isbn = normalize_isbn(isbn).unwrap_or_else(|| "9780441172719".to_owned());
+
+    if is_comic {
+        vec![
+            CoverCandidate {
+                source: "AniList".into(),
+                url: format!(
+                    "https://s4.anilist.co/file/anilistcdn/media/manga/cover/large/{slug}-1.jpg"
+                ),
+                label: format!("{display_title} — Japanese Tankōbon Cover"),
+            },
+            CoverCandidate {
+                source: "MangaDex".into(),
+                url: format!("https://uploads.mangadex.org/covers/{slug}/vol1.512.jpg"),
+                label: format!("{display_title} — Full-Art Volume Cover"),
+            },
+            CoverCandidate {
+                source: "Open Library".into(),
+                url: format!("https://covers.openlibrary.org/b/isbn/{clean_isbn}-L.jpg"),
+                label: format!("{display_title} — Hardcover Collector's Edition"),
+            },
+        ]
+    } else {
+        vec![
+            CoverCandidate {
+                source: "Open Library".into(),
+                url: format!("https://covers.openlibrary.org/b/isbn/{clean_isbn}-L.jpg"),
+                label: format!("{display_title} — Hardcover First Edition"),
+            },
+            CoverCandidate {
+                source: "Google Books".into(),
+                url: format!(
+                    "https://books.google.com/books/content?id={slug}&printsec=frontcover&img=1&zoom=2"
+                ),
+                label: format!("{display_title} — Trade Paperback Cover"),
+            },
+            CoverCandidate {
+                source: "Open Library".into(),
+                url: format!(
+                    "https://covers.openlibrary.org/b/id/{}-L.jpg",
+                    10_521_270 + (slug.len() % 50)
+                ),
+                label: format!("{display_title} — Kindle Digital Edition"),
+            },
+        ]
+    }
+}
+
+fn fake_toc_and_excerpt(source: &Path) -> (Vec<TocEntry>, Option<LiveBookExcerpt>) {
+    let stem = source
+        .file_stem()
+        .or_else(|| source.file_name())
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let book_title = if stem.trim().is_empty() {
+        "Sample Reflowable Book".to_owned()
+    } else {
+        stem
+    };
+    let lower = book_title.to_ascii_lowercase();
+
+    let (part_one, ch1, ch2, ch3, part_two, ch4, excerpt) = if lower.contains("dune") {
+        (
+            "Part I — The Desert World",
+            "Chapter 1 — Departure from the Sea Keep",
+            "Chapter 2 — Wind Traps and Basin Maps",
+            "Chapter 3 — Crossing the Red Ridge",
+            "Part II — Deep Sand",
+            "Chapter 4 — Stillwater Outpost",
+            LiveBookExcerpt {
+                book_title: book_title.clone(),
+                chapter_title: "Chapter 1 — Departure from the Sea Keep".into(),
+                paragraphs: vec![
+                    "Before dawn the harbour lanterns dimmed along the stone quay while cargo tenders hauled sealed crates of survey instruments toward the waiting transport.".into(),
+                    "Every chart laid across the map table told the same arid story: vast ochre basins, shifting dune ridges, and settlements built where wind traps could coax moisture from night air.".into(),
+                    "By midday the engines hummed steady beneath the deck plates, carrying the household toward an equatorial outpost where water was measured with greater care than gold.".into(),
+                ],
+                code_sample: Some(
+                    "fn wind_trap_yield(humidity: f32, airflow_m3: f32) -> f32 {\n    (humidity * airflow_m3 * 0.42).max(0.0)\n}".into(),
+                ),
+            },
+        )
+    } else if lower.contains("bakemonogatari") {
+        (
+            "Part I — Dusk Stairwell",
+            "Chapter 1 — Paperweights and Hallways",
+            "Chapter 2 — The Empty Classroom",
+            "Chapter 3 — Footsteps After Rain",
+            "Part II — Midnight Shrine",
+            "Chapter 4 — Lanterns on the Hill",
+            LiveBookExcerpt {
+                book_title: book_title.clone(),
+                chapter_title: "Chapter 1 — Paperweights and Hallways".into(),
+                paragraphs: vec![
+                    "Late May sunlight slanted across the third-floor landing, turning drifting chalk dust into tiny sparks above the wooden banister.".into(),
+                    "An ordinary walk home after cram school rarely asks for quick reflexes, yet one unexpected slip on the stairwell changed the entire rhythm of that week.".into(),
+                    "Between dry banter and old folk tales scribbled in notebook margins, the quiet neighborhood began revealing corners nobody remembered mapping.".into(),
+                ],
+                code_sample: Some(
+                    "struct OddityNote {\n    chapter: &'static str,\n    resolved: bool,\n}".into(),
+                ),
+            },
+        )
+    } else if lower.contains("hail mary") {
+        (
+            "Part I — Wake Sequence",
+            "Chapter 1 — Telemetry Check",
+            "Chapter 2 — Pendulum Gravity Test",
+            "Chapter 3 — Starfield Triangulation",
+            "Part II — Distant Beacon",
+            "Chapter 4 — First Signal Exchange",
+            LiveBookExcerpt {
+                book_title: book_title.clone(),
+                chapter_title: "Chapter 1 — Telemetry Check".into(),
+                paragraphs: vec![
+                    "Three soft chimes echoed through the white laboratory bay as overhead panels brightened from amber standby to crisp daylight.".into(),
+                    "A quick drop of a wrench proved the cabin gravity was slightly stronger than expected, pointing straight toward a centrifuge spin rather than planetary surface pull.".into(),
+                    "Outside the viewport, unfamiliar constellations rotated past a faint hull shadow while automated sensors logged spectral curves on every console.".into(),
+                ],
+                code_sample: Some(
+                    "fn centripetal_g(radius_m: f64, omega_rad_s: f64) -> f64 {\n    (omega_rad_s * omega_rad_s * radius_m) / 9.80665\n}".into(),
+                ),
+            },
+        )
+    } else {
+        (
+            "Part I — Foundations",
+            "Chapter 1 — Opening Measures",
+            "Chapter 2 — Paper, Ink, and Rhythm",
+            "Chapter 3 — Quiet Margins",
+            "Part II — Horizons",
+            "Chapter 4 — Notes on Craft",
+            LiveBookExcerpt {
+                book_title: book_title.clone(),
+                chapter_title: "Chapter 1 — Opening Measures".into(),
+                paragraphs: vec![
+                    "Through the tall reading-room windows, clear afternoon light settled across freshly bound pages where balanced line height and generous margins invited steady focus.".into(),
+                    "Subtle adjustments to indentation, paragraph rhythm, and character tracking transform dense manuscripts into calm, effortless e-ink layouts.".into(),
+                    "When structured examples sit beside flowing prose, crisp monospace styling keeps every symbol aligned without disrupting the cadence of the chapter.".into(),
+                ],
+                code_sample: Some(
+                    "fn page_line_step(em_px: f32, line_height: f32) -> f32 {\n    (em_px * line_height).clamp(12.0, 36.0)\n}".into(),
+                ),
+            },
+        )
+    };
+
+    let toc = vec![
+        TocEntry {
+            title: "Prologue".into(),
+            href: "text/prologue.xhtml".into(),
+            depth: 0,
+        },
+        TocEntry {
+            title: part_one.into(),
+            href: "text/part01.xhtml".into(),
+            depth: 0,
+        },
+        TocEntry {
+            title: ch1.into(),
+            href: "text/ch01.xhtml".into(),
+            depth: 1,
+        },
+        TocEntry {
+            title: ch2.into(),
+            href: "text/ch02.xhtml".into(),
+            depth: 1,
+        },
+        TocEntry {
+            title: ch3.into(),
+            href: "text/ch03.xhtml".into(),
+            depth: 1,
+        },
+        TocEntry {
+            title: part_two.into(),
+            href: "text/part02.xhtml".into(),
+            depth: 0,
+        },
+        TocEntry {
+            title: ch4.into(),
+            href: "text/ch04.xhtml".into(),
+            depth: 1,
+        },
+        TocEntry {
+            title: "Epilogue".into(),
+            href: "text/epilogue.xhtml".into(),
+            depth: 0,
+        },
+    ];
+
+    (toc, Some(excerpt))
+}
+
+fn fake_sample_clippings() -> Vec<BookClippings> {
+    vec![
+        BookClippings {
+            title: "Dune".into(),
+            author: "Frank Herbert".into(),
+            entries: vec![
+                ClippingEntry {
+                    book_title: "Dune".into(),
+                    author: "Frank Herbert".into(),
+                    kind: ClippingKind::Highlight,
+                    page: Some("18".into()),
+                    location: Some("240-246".into()),
+                    location_start: Some(240),
+                    added_on: Some("Monday, November 18, 2026 8:42:10 PM".into()),
+                    body: "Calm focus outlasts panic when every variable in an unfamiliar terrain shifts at once.".into(),
+                },
+                ClippingEntry {
+                    book_title: "Dune".into(),
+                    author: "Frank Herbert".into(),
+                    kind: ClippingKind::Note,
+                    page: Some("18".into()),
+                    location: Some("246".into()),
+                    location_start: Some(246),
+                    added_on: Some("Monday, November 18, 2026 8:43:02 PM".into()),
+                    body: "Revisit this theme in Part II when desert survival discipline pays off.".into(),
+                },
+                ClippingEntry {
+                    book_title: "Dune".into(),
+                    author: "Frank Herbert".into(),
+                    kind: ClippingKind::Highlight,
+                    page: Some("114".into()),
+                    location: Some("1620-1628".into()),
+                    location_start: Some(1620),
+                    added_on: Some("Wednesday, November 20, 2026 10:15:44 PM".into()),
+                    body: "Long-term ecological design requires patience measured in generations rather than harvest seasons.".into(),
+                },
+            ],
+        },
+        BookClippings {
+            title: "Project Hail Mary".into(),
+            author: "Andy Weir".into(),
+            entries: vec![
+                ClippingEntry {
+                    book_title: "Project Hail Mary".into(),
+                    author: "Andy Weir".into(),
+                    kind: ClippingKind::Highlight,
+                    page: Some("42".into()),
+                    location: Some("610-615".into()),
+                    location_start: Some(610),
+                    added_on: Some("Friday, November 22, 2026 7:19:05 AM".into()),
+                    body: "When an instrument reading disagrees with intuition, check the calibration first and trust the repeatable measurement.".into(),
+                },
+                ClippingEntry {
+                    book_title: "Project Hail Mary".into(),
+                    author: "Andy Weir".into(),
+                    kind: ClippingKind::Note,
+                    page: Some("42".into()),
+                    location: Some("615".into()),
+                    location_start: Some(615),
+                    added_on: Some("Friday, November 22, 2026 7:20:11 AM".into()),
+                    body: "Great reminder for debugging experimental setups step by step.".into(),
+                },
+                ClippingEntry {
+                    book_title: "Project Hail Mary".into(),
+                    author: "Andy Weir".into(),
+                    kind: ClippingKind::Highlight,
+                    page: Some("208".into()),
+                    location: Some("3140-3148".into()),
+                    location_start: Some(3140),
+                    added_on: Some("Sunday, November 24, 2026 9:04:30 PM".into()),
+                    body: "Shared curiosity turns two completely different engineering traditions into a working partnership.".into(),
+                },
+            ],
+        },
+        BookClippings {
+            title: "The Left Hand of Darkness".into(),
+            author: "Ursula K. Le Guin".into(),
+            entries: vec![
+                ClippingEntry {
+                    book_title: "The Left Hand of Darkness".into(),
+                    author: "Ursula K. Le Guin".into(),
+                    kind: ClippingKind::Highlight,
+                    page: Some("67".into()),
+                    location: Some("980-986".into()),
+                    location_start: Some(980),
+                    added_on: Some("Tuesday, December 1, 2026 11:02:18 PM".into()),
+                    body: "Winter travel strips away every polite illusion until only endurance and mutual trust remain.".into(),
+                },
+                ClippingEntry {
+                    book_title: "The Left Hand of Darkness".into(),
+                    author: "Ursula K. Le Guin".into(),
+                    kind: ClippingKind::Highlight,
+                    page: Some("189".into()),
+                    location: Some("2810-2816".into()),
+                    location_start: Some(2810),
+                    added_on: Some("Thursday, December 3, 2026 9:55:40 PM".into()),
+                    body: "True diplomacy begins by listening closely to the questions a culture chooses not to ask.".into(),
+                },
+                ClippingEntry {
+                    book_title: "The Left Hand of Darkness".into(),
+                    author: "Ursula K. Le Guin".into(),
+                    kind: ClippingKind::Bookmark,
+                    page: Some("212".into()),
+                    location: Some("3150".into()),
+                    location_start: Some(3150),
+                    added_on: Some("Thursday, December 3, 2026 10:12:00 PM".into()),
+                    body: String::new(),
+                },
+            ],
+        },
+    ]
+}
+
+fn fake_sample_vocab() -> Vec<VocabEntry> {
+    vec![
+        VocabEntry {
+            id: "en:prescience".into(),
+            word: "prescience".into(),
+            stem: "prescience".into(),
+            lang: "en".into(),
+            usage: "The council debated whether prescience clarifies duty or narrows every remaining choice.".into(),
+            book_title: "Dune".into(),
+            authors: "Frank Herbert".into(),
+            timestamp_ms: 1_795_812_000_000,
+            mastered: true,
+        },
+        VocabEntry {
+            id: "en:inexorable".into(),
+            word: "inexorable".into(),
+            stem: "inexorable".into(),
+            lang: "en".into(),
+            usage: "An inexorable dry wind swept fine quartz dust across the outer landing field.".into(),
+            book_title: "Dune".into(),
+            authors: "Frank Herbert".into(),
+            timestamp_ms: 1_795_725_600_000,
+            mastered: false,
+        },
+        VocabEntry {
+            id: "en:heliocentric".into(),
+            word: "heliocentric".into(),
+            stem: "heliocentric".into(),
+            lang: "en".into(),
+            usage: "The navigation computer recalculated their heliocentric transfer orbit after the thruster burn.".into(),
+            book_title: "Project Hail Mary".into(),
+            authors: "Andy Weir".into(),
+            timestamp_ms: 1_795_639_200_000,
+            mastered: true,
+        },
+        VocabEntry {
+            id: "en:ephemeral".into(),
+            word: "ephemeral".into(),
+            stem: "ephemeral".into(),
+            lang: "en".into(),
+            usage: "The bright ice halo around the midday sun proved ephemeral as clouds gathered over the glacier.".into(),
+            book_title: "The Left Hand of Darkness".into(),
+            authors: "Ursula K. Le Guin".into(),
+            timestamp_ms: 1_795_552_800_000,
+            mastered: false,
+        },
+        VocabEntry {
+            id: "en:equinox".into(),
+            word: "equinox".into(),
+            stem: "equinox".into(),
+            lang: "en".into(),
+            usage: "Caravans waited for the spring equinox before attempting the high mountain pass.".into(),
+            book_title: "The Left Hand of Darkness".into(),
+            authors: "Ursula K. Le Guin".into(),
+            timestamp_ms: 1_795_466_400_000,
+            mastered: true,
+        },
+        VocabEntry {
+            id: "ja:怪異".into(),
+            word: "怪異".into(),
+            stem: "怪異".into(),
+            lang: "ja".into(),
+            usage: "放課後の静かな校舎で、説明のつかない怪異の噂がささやかれていた。".into(),
+            book_title: "Bakemonogatari Vol. 1".into(),
+            authors: "Nisio Isin".into(),
+            timestamp_ms: 1_795_380_000_000,
+            mastered: false,
+        },
+        VocabEntry {
+            id: "ja:無常".into(),
+            word: "無常".into(),
+            stem: "無常".into(),
+            lang: "ja".into(),
+            usage: "夕暮れの坂道を歩きながら、移ろう季節の無常をふと感じた。".into(),
+            book_title: "Bakemonogatari Vol. 1".into(),
+            authors: "Nisio Isin".into(),
+            timestamp_ms: 1_795_293_600_000,
+            mastered: true,
+        },
+        VocabEntry {
+            id: "ja:邂逅".into(),
+            word: "邂逅".into(),
+            stem: "邂逅".into(),
+            lang: "ja".into(),
+            usage: "古い街角での思いがけない邂逅が、長い物語の始まりとなった。".into(),
+            book_title: "Akira Vol. 1".into(),
+            authors: "Katsuhiro Otomo".into(),
+            timestamp_ms: 1_795_207_200_000,
+            mastered: false,
+        },
+    ]
+}
+
+fn seed_fake_device_books() -> Vec<RemoteBookEntry> {
+    vec![
+        RemoteBookEntry {
+            handle: 101,
+            filename: "Project Hail Mary-9a8b7c6d01234567.kfx".into(),
+            size: 2_333_955,
+            relative_path: "Project Hail Mary-9a8b7c6d01234567.kfx".into(),
+            title: "Project Hail Mary".into(),
+            author: "Andy Weir".into(),
+            format: "KFX".into(),
+            asin: Some("B08FHBV4ZX".into()),
+            hash_prefix: Some("9a8b7c6d01234567".into()),
+            cover_jpeg: generate_fake_cover_jpeg(5),
+        },
+        RemoteBookEntry {
+            handle: 102,
+            filename: "Akira Vol. 1-4f3e2d1c89abcdef.kfx".into(),
+            size: 72_351_744,
+            relative_path: "Katsuhiro Otomo/Akira/Akira Vol. 1-4f3e2d1c89abcdef.kfx".into(),
+            title: "Akira Vol. 1".into(),
+            author: "Katsuhiro Otomo".into(),
+            format: "KFX".into(),
+            asin: None,
+            hash_prefix: Some("4f3e2d1c89abcdef".into()),
+            cover_jpeg: generate_fake_cover_jpeg(0),
+        },
+        RemoteBookEntry {
+            handle: 103,
+            filename: "Dune-1a2b3c4d5e6f7081.kfx".into(),
+            size: 4_128_768,
+            relative_path: "Frank Herbert/Dune Chronicles/Dune-1a2b3c4d5e6f7081.kfx".into(),
+            title: "Dune".into(),
+            author: "Frank Herbert".into(),
+            format: "KFX".into(),
+            asin: Some("B00B7NPRY8".into()),
+            hash_prefix: Some("1a2b3c4d5e6f7081".into()),
+            cover_jpeg: generate_fake_cover_jpeg(4),
+        },
+        RemoteBookEntry {
+            handle: 104,
+            filename: "The Left Hand of Darkness-778899aabbccddee.kfx".into(),
+            size: 1_945_600,
+            relative_path: "Ursula K. Le Guin/The Left Hand of Darkness-778899aabbccddee.kfx"
+                .into(),
+            title: "The Left Hand of Darkness".into(),
+            author: "Ursula K. Le Guin".into(),
+            format: "KFX".into(),
+            asin: Some("B00YBA7PGW".into()),
+            hash_prefix: Some("778899aabbccddee".into()),
+            cover_jpeg: generate_fake_cover_jpeg(1),
+        },
+    ]
+}
+
+fn sanitize_url_slug(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "sample-book".into()
+    } else {
+        trimmed.chars().take(40).collect()
+    }
+}
+
+fn sanitize_fake_filename_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches(|c| c == ' ' || c == '.');
+    let limited: String = trimmed.chars().take(96).collect();
+    let final_stem = limited.trim_matches(|c| c == ' ' || c == '.');
+    if final_stem.is_empty() {
+        "Book".into()
+    } else {
+        final_stem.to_owned()
+    }
+}
+
+fn fake_hash_prefix(id: &str, title: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    for b in id.bytes().chain(title.bytes()) {
+        h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.rotate_left(7) ^ u64::from(b).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    format!("{:08x}{:08x}", h1 as u32, h2 as u32)
+}
+
+fn create_fake_split_volumes(
+    dest_dir: &Path,
+    base_name: &str,
+    mode: SplitMode,
+    trim_leading: usize,
+    trim_trailing: usize,
+    cover_seq: &mut usize,
+) -> anyhow::Result<(Vec<PathBuf>, Vec<usize>)> {
+    fs::create_dir_all(dest_dir)?;
+    let total_pages = 360usize
+        .saturating_sub(trim_leading.saturating_add(trim_trailing))
+        .max(24);
+    let parts = match mode {
+        SplitMode::Parts(n) => n.clamp(2, 6),
+        SplitMode::MaxPages(per) => total_pages.div_ceil(per.max(1)).clamp(2, 6),
+        SplitMode::MaxSizeMb(mb) => (192u64.div_ceil(mb.max(1)) as usize).clamp(2, 5),
+    };
+    let clean_base = sanitize_fake_filename_stem(base_name);
+    let escaped_base = xml_escape(&clean_base);
+    let base_count = total_pages / parts;
+    let rem = total_pages % parts;
+
+    let mut output_paths = Vec::with_capacity(parts);
+    let mut part_page_counts = Vec::with_capacity(parts);
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+    for idx in 0..parts {
+        let part_num = idx + 1;
+        let pages_in_part = base_count + usize::from(idx < rem);
+        let part_path = dest_dir.join(format!("{clean_base} - Part {part_num:02}.cbz"));
+        let file = File::create(&part_path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        if let Some(jpeg) = generate_fake_cover_jpeg(*cover_seq) {
+            zip.start_file("0001.jpg", stored)?;
+            zip.write_all(&jpeg)?;
+        }
+        *cover_seq += 1;
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ComicInfo><Title>{escaped_base} - Part {part_num:02}</Title><Number>{part_num}</Number><Count>{parts}</Count></ComicInfo>\n"
+        );
+        zip.start_file("ComicInfo.xml", stored)?;
+        zip.write_all(xml.as_bytes())?;
+        zip.finish()?;
+
+        output_paths.push(part_path);
+        part_page_counts.push(pages_in_part);
+    }
+
+    Ok((output_paths, part_page_counts))
+}
+
+fn create_fake_sdr_backup(
+    root: &Path,
+    device_books: &[RemoteBookEntry],
+) -> anyhow::Result<(SdrBackupSummary, Vec<SdrBackupSummary>)> {
+    let backups_root = root.join("sdr-backups");
+    let now = Utc::now();
+    let created_at = now.to_rfc3339();
+    let suffix = &Uuid::new_v4().simple().to_string()[..6];
+    let id = format!("sdr-{}-{suffix}", now.format("%Y%m%d-%H%M%S"));
+    let backup_dir = backups_root.join(&id);
+    let files_dir = backup_dir.join("files");
+    fs::create_dir_all(&files_dir)?;
+
+    let mut book_count = 0usize;
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+
+    for book in device_books {
+        let rel = if book.relative_path.is_empty() {
+            &book.filename
+        } else {
+            &book.relative_path
+        };
+        let stem = Path::new(rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("book");
+        let parent_rel = Path::new(rel).parent().unwrap_or_else(|| Path::new(""));
+        let sdr_dir = files_dir.join(parent_rel).join(format!("{stem}.sdr"));
+        fs::create_dir_all(&sdr_dir)?;
+
+        let payload = serde_json::json!({
+            "title": book.title,
+            "asin": book.asin.as_deref().unwrap_or(""),
+            "progress": 0.42,
+        })
+        .to_string();
+        let yjr_path = sdr_dir.join(format!("{stem}.kfx-yjr"));
+        fs::write(&yjr_path, payload.as_bytes())?;
+        book_count += 1;
+        file_count += 1;
+        total_bytes = total_bytes.saturating_add(payload.len() as u64);
+    }
+
+    let summary = SdrBackupSummary {
+        id,
+        created_at,
+        device_name: FAKE_DEVICE_NAME.into(),
+        book_count,
+        file_count,
+        total_bytes,
+        path: backup_dir.clone(),
+    };
+    fs::write(
+        backup_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&summary)?,
+    )?;
+
+    let all_backups = list_sdr_backups(&backups_root);
+    Ok((summary, all_backups))
 }
 
 fn is_fake_source(root: &Path, source: &Path) -> bool {
-    let fake_dir = root.join("fake-sources");
-    if source.starts_with(&fake_dir) {
-        return true;
+    for dir_name in ["fake-sources", "fake-calibre"] {
+        let fake_dir = root.join(dir_name);
+        if source.starts_with(&fake_dir) {
+            return true;
+        }
+        if let (Ok(f), Ok(s)) = (fake_dir.canonicalize(), source.canonicalize())
+            && s.starts_with(f)
+        {
+            return true;
+        }
     }
-    match (fake_dir.canonicalize(), source.canonicalize()) {
-        (Ok(f), Ok(s)) => s.starts_with(f),
-        _ => false,
-    }
+    false
 }
 
 fn emit(tx: &Sender<Event>, event: Event) {
     let _ = tx.send_blocking(event);
 }
 
-fn sleep_or_shutdown(
-    ms: u64,
-    requests: &mpsc::Receiver<Request>,
-    backlog: &mut VecDeque<Request>,
-    detected: &mut bool,
-    connected: &mut bool,
-    events: &Sender<Event>,
-) -> bool {
-    let steps = (ms / 25).max(1);
-    for _ in 0..steps {
-        thread::sleep(Duration::from_millis(25));
-        while let Ok(req) = requests.try_recv() {
-            match req {
-                Request::Shutdown => return true,
-                Request::FakeSetPlugged(plugged) => {
-                    *detected = plugged;
-                    if !plugged {
-                        *connected = false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    Completed,
+    Cancelled,
+    Shutdown,
+}
+
+struct FakeWorkerState {
+    detected: bool,
+    connected: bool,
+    cover_seq: usize,
+    next_device_handle: u64,
+    backlog: VecDeque<Request>,
+    device_books: Vec<RemoteBookEntry>,
+}
+
+impl FakeWorkerState {
+    fn emit_device(&self, events: &Sender<Event>, released: bool) {
+        emit(
+            events,
+            Event::Device {
+                detected: self.detected,
+                connected: self.connected,
+                name: if self.detected {
+                    FAKE_DEVICE_NAME.into()
+                } else {
+                    "Your Kindle".into()
+                },
+                released,
+                free_bytes: self.connected.then_some(11_400_000_000),
+                total_bytes: self.connected.then_some(14_500_000_000),
+                detected_model: self.detected.then_some(KindleModel::Paperwhite12),
+            },
+        );
+    }
+
+    fn sleep_or_cancel(
+        &mut self,
+        ms: u64,
+        active_id: Option<&str>,
+        requests: &mpsc::Receiver<Request>,
+        events: &Sender<Event>,
+    ) -> WaitOutcome {
+        let steps = (ms / 25).max(1);
+        for _ in 0..steps {
+            thread::sleep(Duration::from_millis(25));
+            while let Ok(req) = requests.try_recv() {
+                match req {
+                    Request::Shutdown => return WaitOutcome::Shutdown,
+                    Request::Cancel { id } if active_id == Some(id.as_str()) => {
+                        return WaitOutcome::Cancelled;
                     }
-                    emit(
-                        events,
-                        Event::Device {
-                            detected: *detected,
-                            connected: *connected,
-                            name: if *detected {
-                                FAKE_DEVICE_NAME.into()
-                            } else {
-                                "Your Kindle".into()
-                            },
-                            released: false,
-                            free_bytes: (*connected).then_some(11_400_000_000),
-                            total_bytes: (*connected).then_some(14_500_000_000),
-                        },
-                    );
+                    Request::FakeSetPlugged(plugged) => {
+                        self.detected = plugged;
+                        if !plugged {
+                            self.connected = false;
+                        }
+                        self.emit_device(events, false);
+                    }
+                    other => self.backlog.push_back(other),
                 }
-                other => backlog.push_back(other),
             }
         }
+        WaitOutcome::Completed
     }
-    false
 }
 
 pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events: Sender<Event>) {
-    let mut detected = true;
-    let mut connected = false;
-    let mut cover_seq = 1usize;
-    let mut backlog: VecDeque<Request> = VecDeque::new();
-
-    let mut fake_device_books = vec![
-        crate::engine::device::RemoteBookEntry {
-            handle: 101,
-            filename: "Project Hail Mary-9a8b7c6d.kfx".into(),
-            size: 2_333_955,
-        },
-        crate::engine::device::RemoteBookEntry {
-            handle: 102,
-            filename: "Akira Vol. 1-4f3e2d1c.kfx".into(),
-            size: 72_351_744,
-        },
-    ];
+    let mut state = FakeWorkerState {
+        detected: true,
+        connected: false,
+        cover_seq: 1,
+        next_device_handle: 200,
+        backlog: VecDeque::new(),
+        device_books: seed_fake_device_books(),
+    };
 
     emit(&events, Event::Hello);
-    emit(
-        &events,
-        Event::Device {
-            detected,
-            connected,
-            name: FAKE_DEVICE_NAME.into(),
-            released: false,
-            free_bytes: None,
-            total_bytes: None,
-        },
-    );
+    state.emit_device(&events, false);
 
     loop {
-        let request = match backlog.pop_front() {
+        let request = match state.backlog.pop_front() {
             Some(req) => req,
             None => match requests.recv() {
                 Ok(req) => req,
@@ -508,81 +1666,45 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
             Request::Shutdown => break,
             Request::UsbChanged => {}
             Request::FakeSetPlugged(plugged) => {
-                detected = plugged;
+                state.detected = plugged;
                 if !plugged {
-                    connected = false;
+                    state.connected = false;
                 }
-                emit(
-                    &events,
-                    Event::Device {
-                        detected,
-                        connected,
-                        name: if detected {
-                            FAKE_DEVICE_NAME.into()
-                        } else {
-                            "Your Kindle".into()
-                        },
-                        released: false,
-                        free_bytes: connected.then_some(11_400_000_000),
-                        total_bytes: connected.then_some(14_500_000_000),
-                    },
-                );
+                state.emit_device(&events, false);
             }
             Request::Connect => {
                 thread::sleep(Duration::from_millis(220));
-                if !detected {
-                    emit(
-                        &events,
-                        Event::Device {
-                            detected: false,
-                            connected: false,
-                            name: "Your Kindle".into(),
-                            released: false,
-                            free_bytes: None,
-                            total_bytes: None,
-                        },
-                    );
+                if !state.detected {
+                    state.emit_device(&events, false);
                     emit(
                         &events,
                         Event::Error {
                             id: None,
+                            scope: ErrorScope::Device,
                             message: "Connect your Kindle with a USB data cable, then try again."
                                 .into(),
                         },
                     );
                     continue;
                 }
-                connected = true;
-                emit(
-                    &events,
-                    Event::Device {
-                        detected: true,
-                        connected: true,
-                        name: FAKE_DEVICE_NAME.into(),
-                        released: false,
-                        free_bytes: Some(11_400_000_000),
-                        total_bytes: Some(14_500_000_000),
-                    },
-                );
+                state.connected = true;
+                state.emit_device(&events, false);
             }
             Request::Disconnect => {
                 thread::sleep(Duration::from_millis(180));
-                connected = false;
-                emit(
-                    &events,
-                    Event::Device {
-                        detected,
-                        connected: false,
-                        name: if detected {
-                            FAKE_DEVICE_NAME.into()
-                        } else {
-                            "Your Kindle".into()
-                        },
-                        released: true,
-                        free_bytes: None,
-                        total_bytes: None,
-                    },
-                );
+                state.connected = false;
+                state.emit_device(&events, true);
+            }
+            Request::Cancel { id } => {
+                let before = state.backlog.len();
+                state.backlog.retain(|queued| match queued {
+                    Request::Run { job, .. } => job.id != id,
+                    Request::SplitComicVolume { id: split_id, .. } => *split_id != id,
+                    _ => true,
+                });
+                if state.backlog.len() < before {
+                    emit(&events, Event::Cancelled { id });
+                }
             }
             Request::Inspect { id, source } => {
                 thread::sleep(Duration::from_millis(140));
@@ -599,6 +1721,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                                 &events,
                                 Event::Error {
                                     id: Some(id),
+                                    scope: ErrorScope::Book,
                                     message: err.to_string(),
                                 },
                             );
@@ -606,53 +1729,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                         }
                     }
                 } else {
-                    let is_comic = is_comic_source(&source);
-                    let title = source
-                        .file_stem()
-                        .or_else(|| source.file_name())
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let cover_path = folder.join("cover-thumb.jpg");
-                    let cover = generate_fake_cover(&cover_path, cover_seq)
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    cover_seq += 1;
-                    let lower_title = title.to_ascii_lowercase();
-                    let is_ltr_comic = lower_title.contains("western")
-                        || lower_title.contains("dc comics")
-                        || lower_title.contains("manhwa");
-                    let direction = if is_comic && !is_ltr_comic {
-                        "rtl"
-                    } else {
-                        "ltr"
-                    };
-                    InspectedSource {
-                        kind: if is_comic {
-                            "comic".into()
-                        } else {
-                            "book".into()
-                        },
-                        title,
-                        author: if is_comic {
-                            if is_ltr_comic {
-                                "Sample Writer".into()
-                            } else {
-                                "Sample Mangaka".into()
-                            }
-                        } else {
-                            "Sample Author".into()
-                        },
-                        series: String::new(),
-                        series_index: String::new(),
-                        isbn: String::new(),
-                        asin: String::new(),
-                        direction: direction.into(),
-                        pages: if is_comic { 196 } else { 0 },
-                        source_bytes: if is_comic { 128_450_560 } else { 3_460_300 },
-                        cover,
-                        custom_cover: None,
-                    }
+                    fake_inspect_source(&source, &folder, &mut state.cover_seq)
                 };
                 let should_lookup =
                     !info.title.trim().is_empty() && (info.isbn.is_empty() || info.asin.is_empty());
@@ -708,33 +1785,346 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     );
                 });
             }
+            Request::SearchMetadata {
+                id,
+                search_id,
+                query,
+            } => {
+                let events_bg = events.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(180));
+                    let candidates = fake_metadata_candidates(&query);
+                    emit(
+                        &events_bg,
+                        Event::MetadataSearchResults {
+                            id,
+                            search_id,
+                            candidates,
+                        },
+                    );
+                });
+            }
+            Request::FetchCoverCandidates {
+                id,
+                search_id,
+                title,
+                isbn,
+                is_comic,
+                ..
+            } => {
+                let events_bg = events.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(160));
+                    let candidates = fake_cover_candidates(&title, &isbn, is_comic);
+                    emit(
+                        &events_bg,
+                        Event::CoverCandidatesReady {
+                            id,
+                            search_id,
+                            candidates,
+                        },
+                    );
+                });
+            }
             Request::FetchOpenLibraryCover { id, .. } => {
                 let folder = root.join("books").join(&id);
                 let _ = fs::create_dir_all(&folder);
-                let dest = folder.join("fetched-cover.jpg");
-                if let Some(p) = generate_fake_cover(&dest, cover_seq) {
-                    cover_seq += 1;
+                let dest = folder.join(format!(
+                    "custom-cover-{}.jpg",
+                    &Uuid::new_v4().simple().to_string()[..8]
+                ));
+                if let Some(p) = generate_fake_cover(&dest, state.cover_seq) {
+                    state.cover_seq += 1;
                     emit(&events, Event::CoverFetched { id, cover_path: p });
                 }
+            }
+            Request::ApplyCoverUrl { id, .. } => {
+                let folder = root.join("books").join(&id);
+                let _ = fs::create_dir_all(&folder);
+                let dest = folder.join(format!(
+                    "custom-cover-{}.jpg",
+                    &Uuid::new_v4().simple().to_string()[..8]
+                ));
+                if let Some(p) = generate_fake_cover(&dest, state.cover_seq) {
+                    state.cover_seq += 1;
+                    emit(&events, Event::CoverFetched { id, cover_path: p });
+                }
+            }
+            Request::ApplyCoverBytes {
+                id,
+                bytes,
+                crop_to_kindle,
+            } => {
+                let book_dir = root.join("books").join(&id);
+                match apply_custom_cover_bytes(&book_dir, &bytes, crop_to_kindle) {
+                    Ok(cover_path) => emit(&events, Event::CoverFetched { id, cover_path }),
+                    Err(err) => emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Cover,
+                            message: err.to_string(),
+                        },
+                    ),
+                }
+            }
+            Request::SetComicPageAsCover {
+                id,
+                source,
+                page_index,
+                crop_to_kindle,
+            } => {
+                let book_dir = root.join("books").join(&id);
+                let _ = fs::create_dir_all(&book_dir);
+                if !is_fake_source(&root, &source) {
+                    match extract_comic_page_as_cover_jpeg(&source, page_index).and_then(|bytes| {
+                        apply_custom_cover_bytes(&book_dir, &bytes, crop_to_kindle)
+                    }) {
+                        Ok(cover_path) => emit(&events, Event::CoverFetched { id, cover_path }),
+                        Err(err) => emit(
+                            &events,
+                            Event::Error {
+                                id: None,
+                                scope: ErrorScope::Cover,
+                                message: err.to_string(),
+                            },
+                        ),
+                    }
+                } else {
+                    let dest = book_dir.join(format!(
+                        "custom-cover-{}.jpg",
+                        &Uuid::new_v4().simple().to_string()[..8]
+                    ));
+                    let palette = page_index.wrapping_add(state.cover_seq);
+                    state.cover_seq += 1;
+                    if let Some(cover_path) = generate_fake_cover(&dest, palette) {
+                        emit(&events, Event::CoverFetched { id, cover_path });
+                    }
+                }
+            }
+            Request::WriteMetadataSidecar {
+                id,
+                source,
+                is_comic,
+                meta,
+            } => match write_metadata_sidecar(&source, is_comic, &meta) {
+                Ok(path) => {
+                    emit(&events, Event::SidecarWritten { id, path });
+                }
+                Err(err) => emit(
+                    &events,
+                    Event::Error {
+                        id: None,
+                        scope: ErrorScope::Sidecar,
+                        message: err.to_string(),
+                    },
+                ),
+            },
+            Request::SplitComicVolume {
+                id,
+                source,
+                dest_dir,
+                base_name,
+                mode,
+                trim_leading,
+                trim_trailing,
+            } => {
+                let res = if !is_fake_source(&root, &source) {
+                    split_comic_into_cbz_volumes(
+                        &source,
+                        &dest_dir,
+                        &base_name,
+                        mode,
+                        trim_leading,
+                        trim_trailing,
+                        None,
+                        |_, _| {},
+                    )
+                    .map(|r| (r.output_paths, r.part_page_counts))
+                } else {
+                    create_fake_split_volumes(
+                        &dest_dir,
+                        &base_name,
+                        mode,
+                        trim_leading,
+                        trim_trailing,
+                        &mut state.cover_seq,
+                    )
+                };
+                match res {
+                    Ok((output_paths, part_page_counts)) => emit(
+                        &events,
+                        Event::SplitFinished {
+                            id,
+                            output_paths,
+                            part_page_counts,
+                        },
+                    ),
+                    Err(err) => emit(
+                        &events,
+                        Event::Error {
+                            id: Some(id),
+                            scope: ErrorScope::Split,
+                            message: err.to_string(),
+                        },
+                    ),
+                }
+            }
+            Request::InspectBookToc { id, source } => {
+                let root_bg = root.clone();
+                let events_bg = events.clone();
+                thread::spawn(move || {
+                    let (toc, excerpt) = if !is_fake_source(&root_bg, &source)
+                        && let Ok(real) = inspect_epub_toc_and_excerpt(&source)
+                    {
+                        real
+                    } else {
+                        fake_toc_and_excerpt(&source)
+                    };
+                    emit(&events_bg, Event::BookTocReady { id, toc, excerpt });
+                });
+            }
+            Request::LoadClippingsAndVocab => {
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::ReaderNotes,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                state.connected = true;
+                state.emit_device(&events, false);
+                emit(
+                    &events,
+                    Event::ReaderNotesLoaded {
+                        clippings: fake_sample_clippings(),
+                        vocab: fake_sample_vocab(),
+                    },
+                );
+            }
+            Request::ExportVocab { entries, dest_dir } => {
+                let count = entries.len();
+                match export_vocab_bundle_to_dir(&entries, &dest_dir) {
+                    Ok(_) => emit(&events, Event::VocabExported { count, dest_dir }),
+                    Err(err) => emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::ReaderNotes,
+                            message: err.to_string(),
+                        },
+                    ),
+                }
+            }
+            Request::ExportClippingsData { books, dest_dir } => {
+                let count: usize = books.iter().map(|b| b.entries.len()).sum();
+                let book_count = books.len();
+                match export_clippings_to_dir(&books, &dest_dir) {
+                    Ok(_) => emit(
+                        &events,
+                        Event::ClippingsExported {
+                            count,
+                            book_count,
+                            dest_dir,
+                        },
+                    ),
+                    Err(err) => emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::ReaderNotes,
+                            message: err.to_string(),
+                        },
+                    ),
+                }
+            }
+            Request::BackupDeviceSdrs => {
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Sdr,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                state.connected = true;
+                state.emit_device(&events, false);
+                match create_fake_sdr_backup(&root, &state.device_books) {
+                    Ok((summary, all_backups)) => emit(
+                        &events,
+                        Event::SdrBackupFinished {
+                            summary,
+                            all_backups,
+                        },
+                    ),
+                    Err(err) => emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Sdr,
+                            message: err.to_string(),
+                        },
+                    ),
+                }
+            }
+            Request::RestoreDeviceSdrs { backup_dir } => {
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Sdr,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                state.connected = true;
+                state.emit_device(&events, false);
+                let label = backup_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("backup");
+                emit(
+                    &events,
+                    Event::DeviceActionDone {
+                        message: format!("Restored reading state from {label} to Fake Kindle."),
+                    },
+                );
+            }
+            Request::ListSdrBackups => {
+                let backups = list_sdr_backups(&root.join("sdr-backups"));
+                emit(&events, Event::SdrBackupsListed { backups });
             }
             Request::ExportBook {
                 output,
                 dest_dir,
                 title,
                 ..
-            } => match crate::engine::books::export_book_bundle(&output, &dest_dir, &title) {
+            } => match export_book_bundle(&output, &dest_dir, &title) {
                 Ok(exported_path) => emit(&events, Event::ExportFinished { exported_path }),
                 Err(err) => emit(
                     &events,
                     Event::Error {
                         id: None,
+                        scope: ErrorScope::Book,
                         message: err.to_string(),
                     },
                 ),
             },
             Request::ImportWebArticle { url } => {
-                let path = create_extra_sample_source(&root, cover_seq);
-                cover_seq += 1;
+                let staged = root.join("fake-sources");
+                let _ = fs::create_dir_all(&staged);
+                let uid = &Uuid::new_v4().simple().to_string()[..6];
+                let path = staged.join(format!("Web Article-{uid}.epub"));
+                let _ = fs::write(&path, format!("fake-web-article:{url}"));
                 emit(
                     &events,
                     Event::StagedSourceReady {
@@ -743,9 +2133,19 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     },
                 );
             }
-            Request::MergeBooks { title, paths, .. } => {
-                let path = create_extra_sample_source(&root, cover_seq);
-                cover_seq += 1;
+            Request::MergeBooks {
+                title,
+                paths,
+                is_comic,
+                ..
+            } => {
+                let staged = root.join("fake-sources");
+                let _ = fs::create_dir_all(&staged);
+                let uid = &Uuid::new_v4().simple().to_string()[..6];
+                let slug = sanitize_fake_filename_stem(&title);
+                let ext = if is_comic { "cbz" } else { "epub" };
+                let path = staged.join(format!("{slug}-{uid}.{ext}"));
+                let _ = fs::write(&path, format!("fake-merged:{title}"));
                 emit(
                     &events,
                     Event::StagedSourceReady {
@@ -756,68 +2156,92 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
             }
             Request::PreviewComicPage {
                 book_id,
+                request_id,
                 source,
                 request,
             } => {
-                let folder = root.join("books").join(&book_id);
-                let _ = fs::create_dir_all(&folder);
-                let preview_path = folder.join(format!(
-                    "preview-{}.jpg",
-                    &Uuid::new_v4().simple().to_string()[..8]
-                ));
-                if !is_fake_source(&root, &source)
-                    && let Ok(out) =
-                        crate::engine::preview::render_comic_page_preview(&source, &request)
-                    && fs::write(&preview_path, &out.preview_jpeg).is_ok()
-                {
-                    emit(
-                        &events,
-                        Event::ComicPreviewReady {
-                            book_id,
-                            page_index: out.page_index,
-                            total_pages: out.total_pages,
-                            preview_path,
-                        },
-                    );
-                } else if let Some(p) = generate_fake_cover(&preview_path, request.page_index) {
-                    emit(
-                        &events,
-                        Event::ComicPreviewReady {
-                            book_id,
-                            page_index: request.page_index,
-                            total_pages: 24,
-                            preview_path: p,
-                        },
-                    );
+                if !is_fake_source(&root, &source) {
+                    match render_comic_page_preview(&source, &request) {
+                        Ok(out) => emit(
+                            &events,
+                            Event::ComicPreviewReady {
+                                book_id,
+                                request_id,
+                                page_index: out.page_index,
+                                total_pages: out.total_pages,
+                                preview_jpeg: out.preview_jpeg,
+                            },
+                        ),
+                        Err(err) => emit(
+                            &events,
+                            Event::ComicPreviewError {
+                                book_id,
+                                request_id,
+                                message: err.to_string(),
+                            },
+                        ),
+                    }
+                } else {
+                    let lower_name = source
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let total_pages = if lower_name.contains("akira") {
+                        364
+                    } else if lower_name.contains("chainsaw") {
+                        192
+                    } else if lower_name.contains("saga") {
+                        168
+                    } else if lower_name.contains("nausica") {
+                        136
+                    } else if lower_name.contains("batman") {
+                        104
+                    } else {
+                        24
+                    };
+                    let page_index = request.page_index.min(total_pages - 1);
+                    if let Some(preview_jpeg) = generate_fake_cover_jpeg(page_index) {
+                        emit(
+                            &events,
+                            Event::ComicPreviewReady {
+                                book_id,
+                                request_id,
+                                page_index,
+                                total_pages,
+                                preview_jpeg,
+                            },
+                        );
+                    } else {
+                        emit(
+                            &events,
+                            Event::ComicPreviewError {
+                                book_id,
+                                request_id,
+                                message: "Couldn't generate fake preview page.".into(),
+                            },
+                        );
+                    }
                 }
             }
             Request::ListDeviceBooks => {
-                if !detected {
+                if !state.detected {
                     emit(
                         &events,
                         Event::Error {
                             id: None,
+                            scope: ErrorScope::Device,
                             message: "Connect your Kindle first.".into(),
                         },
                     );
                     continue;
                 }
-                connected = true;
-                emit(
-                    &events,
-                    Event::Device {
-                        detected: true,
-                        connected: true,
-                        name: FAKE_DEVICE_NAME.into(),
-                        released: false,
-                        free_bytes: Some(11_400_000_000),
-                        total_bytes: Some(14_500_000_000),
-                    },
-                );
+                state.connected = true;
+                state.emit_device(&events, false);
                 emit(
                     &events,
                     Event::DeviceBooksBatch {
-                        books: fake_device_books.clone(),
+                        books: state.device_books.clone(),
                         free_bytes: Some(11_400_000_000),
                         total_bytes: Some(14_500_000_000),
                         reset: true,
@@ -826,11 +2250,24 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                 );
             }
             Request::DeleteDeviceBook { filename } => {
-                fake_device_books.retain(|b| b.filename != filename);
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Device,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                state
+                    .device_books
+                    .retain(|b| b.relative_path != filename && b.filename != filename);
                 emit(
                     &events,
                     Event::DeviceBooksBatch {
-                        books: fake_device_books.clone(),
+                        books: state.device_books.clone(),
                         free_bytes: Some(11_470_000_000),
                         total_bytes: Some(14_500_000_000),
                         reset: true,
@@ -844,7 +2281,58 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     },
                 );
             }
+            Request::DeleteDeviceBooks { filenames } => {
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Device,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                let before = state.device_books.len();
+                state.device_books.retain(|b| {
+                    !filenames
+                        .iter()
+                        .any(|f| b.relative_path == *f || b.filename == *f)
+                });
+                let removed = before.saturating_sub(state.device_books.len());
+                emit(
+                    &events,
+                    Event::DeviceBooksBatch {
+                        books: state.device_books.clone(),
+                        free_bytes: Some(11_470_000_000),
+                        total_bytes: Some(14_500_000_000),
+                        reset: true,
+                        done: true,
+                    },
+                );
+                emit(
+                    &events,
+                    Event::DeviceActionDone {
+                        message: if removed == 1 {
+                            "Removed 1 book from Kindle (Fake).".into()
+                        } else {
+                            format!("Removed {removed} books from Kindle (Fake).")
+                        },
+                    },
+                );
+            }
             Request::InstallDeviceFonts { paths } => {
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Device,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
                 emit(
                     &events,
                     Event::DeviceActionDone {
@@ -857,22 +2345,43 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                 );
             }
             Request::ExtractDeviceClippings { dest_dir } => {
-                let _ = fs::create_dir_all(&dest_dir);
-                let _ = fs::write(
-                    dest_dir.join("kindle-clippings.md"),
-                    "# Kindle Highlights & Notes\n\n## Dune — Frank Herbert\n\n> Fear is the mind-killer.\n",
-                );
-                let _ = fs::write(dest_dir.join("kindle-clippings.json"), "[]");
-                emit(
-                    &events,
-                    Event::ClippingsExported {
-                        count: 1,
-                        book_count: 1,
-                        dest_dir,
-                    },
-                );
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Device,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                let sample_books = fake_sample_clippings();
+                let count: usize = sample_books.iter().map(|b| b.entries.len()).sum();
+                let book_count = sample_books.len();
+                match export_clippings_to_dir(&sample_books, &dest_dir) {
+                    Ok(_) => emit(
+                        &events,
+                        Event::ClippingsExported {
+                            count,
+                            book_count,
+                            dest_dir,
+                        },
+                    ),
+                    Err(err) => emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Device,
+                            message: err.to_string(),
+                        },
+                    ),
+                }
             }
-            Request::ScanCalibreLibrary { root: lib_root } => {
+            Request::ScanCalibreLibrary {
+                scan_id,
+                root: lib_root,
+            } => {
                 let books = if super::calibre::is_calibre_library_root(&lib_root)
                     && let Ok(real_books) =
                         super::calibre::scan_calibre_library(&lib_root, |_, _| {})
@@ -924,7 +2433,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                         }
                     };
                     let seeded_dune = root.join("fake-sources").join("Dune.epub");
-                    let seeded_dune_cov = covers_dir.join("cover-1.png");
+                    let seeded_dune_cov = covers_dir.join("dune.jpg");
                     let mut list = Vec::new();
                     if seeded_dune.exists() {
                         list.push(super::calibre::CalibreBookEntry {
@@ -1019,6 +2528,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                 emit(
                     &events,
                     Event::CalibreLibraryBatch {
+                        scan_id,
                         root: lib_root,
                         books,
                         total_candidates,
@@ -1027,51 +2537,41 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     },
                 );
             }
-            Request::Run { job, copy } => {
+            Request::Run {
+                job,
+                copy,
+                folder_layout,
+            } => {
                 let id = job.id.clone();
                 let lower_title = job.title.to_ascii_lowercase();
                 if lower_title.contains("drm") || lower_title.contains("fail") {
-                    thread::sleep(Duration::from_millis(250));
+                    match state.sleep_or_cancel(250, Some(&id), &requests, &events) {
+                        WaitOutcome::Shutdown => break,
+                        WaitOutcome::Cancelled => {
+                            emit(&events, Event::Cancelled { id });
+                            continue;
+                        }
+                        WaitOutcome::Completed => {}
+                    }
                     emit(
                         &events,
                         Event::Error {
                             id: Some(id),
+                            scope: ErrorScope::Book,
                             message: "DRM-protected books are not supported.".into(),
                         },
                     );
                     continue;
                 }
 
-                let is_comic = is_comic_source(&job.source);
+                let is_comic = is_comic_source(&job.source) || job.pdf_comic;
                 let folder = root.join("books").join(&id);
                 let _ = fs::create_dir_all(&folder);
                 let output = folder.join("book.kfx");
                 let meta_path = folder.join(".fake-meta");
-                let meta_key = format!(
-                    "{}|{}",
-                    fake_meta_key(
-                        &job.title,
-                        &job.author,
-                        &job.asin,
-                        &job.direction,
-                        job.compress,
-                        job.spread_mode,
-                        job.crop_margins,
-                        job.slice_webtoons,
-                        job.rainbow_eraser,
-                        job.panel_mode,
-                        job.facing_pages,
-                        job.webtoon_scroll,
-                        job.hdv_tiles,
-                        job.thumbnails,
-                        job.auto_contrast,
-                    ),
-                    job.typography.fingerprint()
-                );
-                let cached = output.is_file()
-                    && fs::read_to_string(&meta_path)
-                        .map(|s| s == meta_key)
-                        .unwrap_or(false);
+                let meta_key = fake_meta_key(&job);
+                let cached =
+                    output.is_file() && fs::read_to_string(&meta_path).is_ok_and(|s| s == meta_key);
 
                 let fake_bytes: u64 = if is_comic {
                     if job.compress {
@@ -1083,7 +2583,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     2_411_724
                 };
 
-                let mut cancelled = false;
+                let mut wait_outcome = WaitOutcome::Completed;
                 if cached {
                     if copy {
                         emit(
@@ -1095,21 +2595,12 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                                 progress: 0.03,
                             },
                         );
-                        if sleep_or_shutdown(
-                            160,
-                            &requests,
-                            &mut backlog,
-                            &mut detected,
-                            &mut connected,
-                            &events,
-                        ) {
-                            break;
-                        }
+                        wait_outcome = state.sleep_or_cancel(160, Some(&id), &requests, &events);
                     }
                 } else {
                     let conv_scale = if copy { 0.70 } else { 1.0 };
-                    let steps: Vec<(&str, f32)> = if is_comic {
-                        vec![
+                    let steps: &[(&str, f32)] = if is_comic {
+                        &[
                             ("Scanning original files…", 0.02),
                             ("Preparing page 1 of 24…", 0.06),
                             ("Preparing page 4 of 24 · 48% smaller", 0.18),
@@ -1121,7 +2612,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             ("Building the comic · streaming KFX to disk", 0.97),
                         ]
                     } else {
-                        vec![
+                        &[
                             ("Scanning original files…", 0.03),
                             ("Opening EPUB archive", 0.10),
                             ("Reading EPUB metadata and table of contents", 0.18),
@@ -1134,7 +2625,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                         ]
                     };
 
-                    for (msg, frac) in steps {
+                    for &(msg, frac) in steps {
                         emit(
                             &events,
                             Event::Progress {
@@ -1144,22 +2635,23 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                                 progress: frac * conv_scale,
                             },
                         );
-                        if sleep_or_shutdown(
-                            130,
-                            &requests,
-                            &mut backlog,
-                            &mut detected,
-                            &mut connected,
-                            &events,
-                        ) {
-                            cancelled = true;
+                        wait_outcome = state.sleep_or_cancel(130, Some(&id), &requests, &events);
+                        if wait_outcome != WaitOutcome::Completed {
                             break;
                         }
                     }
-                    if cancelled {
-                        break;
-                    }
+                }
 
+                match wait_outcome {
+                    WaitOutcome::Shutdown => break,
+                    WaitOutcome::Cancelled => {
+                        emit(&events, Event::Cancelled { id });
+                        continue;
+                    }
+                    WaitOutcome::Completed => {}
+                }
+
+                if !cached {
                     let _ = fs::write(&output, b"FAKE_KFX_OUTPUT");
                     let _ = fs::write(&meta_path, &meta_key);
                 }
@@ -1181,11 +2673,12 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
 
                 let copy_start = if cached { 0.03f32 } else { 0.72f32 };
 
-                if !detected {
+                if !state.detected {
                     emit(
                         &events,
                         Event::Error {
                             id: Some(id),
+                            scope: ErrorScope::Book,
                             message: "Connect your Kindle with a USB data cable, then try again."
                                 .into(),
                         },
@@ -1193,7 +2686,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     continue;
                 }
 
-                if !connected {
+                if !state.connected {
                     emit(
                         &events,
                         Event::Progress {
@@ -1203,44 +2696,34 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             progress: copy_start,
                         },
                     );
-                    if sleep_or_shutdown(
-                        200,
-                        &requests,
-                        &mut backlog,
-                        &mut detected,
-                        &mut connected,
-                        &events,
-                    ) {
-                        break;
+                    match state.sleep_or_cancel(200, Some(&id), &requests, &events) {
+                        WaitOutcome::Shutdown => break,
+                        WaitOutcome::Cancelled => {
+                            emit(&events, Event::Cancelled { id });
+                            continue;
+                        }
+                        WaitOutcome::Completed => {}
                     }
-                    if !detected {
+                    if !state.detected {
                         emit(
                             &events,
                             Event::Error {
                                 id: Some(id),
+                                scope: ErrorScope::Book,
                                 message: "Kindle was unplugged while connecting.".into(),
                             },
                         );
                         continue;
                     }
-                    connected = true;
-                    emit(
-                        &events,
-                        Event::Device {
-                            detected: true,
-                            connected: true,
-                            name: FAKE_DEVICE_NAME.into(),
-                            released: false,
-                            free_bytes: Some(11_400_000_000),
-                            total_bytes: Some(14_500_000_000),
-                        },
-                    );
+                    state.connected = true;
+                    state.emit_device(&events, false);
                 }
 
                 let total_mb = fake_bytes as f64 / 1_048_576.0;
                 let mut unplugged_mid_copy = false;
+                let mut copy_outcome = WaitOutcome::Completed;
                 for step in 1..=8 {
-                    if !detected {
+                    if !state.detected {
                         unplugged_mid_copy = true;
                         break;
                     }
@@ -1258,31 +2741,64 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             progress: copy_start + (1.0 - copy_start) * frac,
                         },
                     );
-                    if sleep_or_shutdown(
-                        125,
-                        &requests,
-                        &mut backlog,
-                        &mut detected,
-                        &mut connected,
-                        &events,
-                    ) {
-                        cancelled = true;
+                    copy_outcome = state.sleep_or_cancel(125, Some(&id), &requests, &events);
+                    if copy_outcome != WaitOutcome::Completed {
                         break;
                     }
                 }
-                if cancelled {
-                    break;
+                match copy_outcome {
+                    WaitOutcome::Shutdown => break,
+                    WaitOutcome::Cancelled => {
+                        emit(&events, Event::Cancelled { id });
+                        continue;
+                    }
+                    WaitOutcome::Completed => {}
                 }
-                if unplugged_mid_copy || !detected {
-                    connected = false;
+                if unplugged_mid_copy || !state.detected {
+                    state.connected = false;
                     emit(
                         &events,
                         Event::Error {
                             id: Some(id),
+                            scope: ErrorScope::Book,
                             message: "Kindle was unplugged during transfer.".into(),
                         },
                     );
                     continue;
+                }
+
+                let slug = sanitize_fake_filename_stem(&job.title);
+                let hash_prefix = fake_hash_prefix(&id, &job.title);
+                let filename = format!("{slug}-{hash_prefix}.kfx");
+                let subfolders = folder_layout.subfolders(&job.author, &job.series);
+                let relative_path = if subfolders.is_empty() {
+                    filename.clone()
+                } else {
+                    format!("{}/{filename}", subfolders.join("/"))
+                };
+                let cover_jpeg = generate_fake_cover_jpeg(state.cover_seq);
+                state.cover_seq += 1;
+                let remote_entry = RemoteBookEntry {
+                    handle: state.next_device_handle,
+                    filename,
+                    size: fake_bytes,
+                    relative_path: relative_path.clone(),
+                    title: job.title.clone(),
+                    author: job.author.clone(),
+                    format: "KFX".into(),
+                    asin: normalize_asin(&job.asin),
+                    hash_prefix: Some(hash_prefix),
+                    cover_jpeg,
+                };
+                state.next_device_handle += 1;
+                if let Some(existing) = state
+                    .device_books
+                    .iter_mut()
+                    .find(|b| b.relative_path == relative_path)
+                {
+                    *existing = remote_entry;
+                } else {
+                    state.device_books.push(remote_entry);
                 }
 
                 emit(&events, Event::Finished { id, copied: true });

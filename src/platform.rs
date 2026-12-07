@@ -12,7 +12,7 @@ use uuid::Uuid;
 #[cfg_attr(feature = "fake-ui", allow(dead_code))]
 const INSTANCE_IPC_FILE: &str = "app.ipc";
 #[cfg_attr(feature = "fake-ui", allow(dead_code))]
-const MAX_IPC_BYTES: u64 = 64 * 1024;
+const MAX_IPC_BYTES: u64 = 4 * 1024 * 1024;
 
 #[cfg_attr(feature = "fake-ui", allow(dead_code))]
 #[derive(Deserialize, Serialize)]
@@ -119,30 +119,122 @@ pub fn notify_running_instance(root: &Path, paths: &[PathBuf]) -> bool {
     matches!(stream.read(&mut ack), Ok(n) if n > 0)
 }
 
-/// Convert a `file://` URL (e.g. from macOS Finder/Dock drops) into a local filesystem path.
-pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
-    let rest = url
-        .strip_prefix("file://localhost")
-        .or_else(|| url.strip_prefix("file://"))?;
-    let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
-    let mut decoded = crate::engine::books::percent_decode(without_query);
-    if decoded.is_empty() {
+fn is_bare_filesystem_path(s: &str) -> bool {
+    if s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with(r"\\")
+        || s.starts_with(r".\")
+        || s.starts_with(r"..\")
+    {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Convert a `file://` URL (e.g. from macOS Finder/Dock drops) or an existing bare filesystem path
+/// into a local `PathBuf`.
+pub fn file_url_to_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    // Strip leading '/' before a Windows drive letter like "/C:/Users/..."
-    let bytes = decoded.as_bytes();
-    if bytes.len() >= 4
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-        && (bytes[3] == b'/' || bytes[3] == b'\\')
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
     {
-        decoded.remove(0);
+        let after_scheme = &trimmed[7..];
+        let rest_preview = if after_scheme
+            .get(..9)
+            .is_some_and(|h| h.eq_ignore_ascii_case("localhost"))
+            && after_scheme.as_bytes().get(9).is_none_or(|&b| b == b'/')
+        {
+            &after_scheme[9..]
+        } else {
+            after_scheme
+        };
+        if rest_preview
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .is_empty()
+        {
+            return None;
+        }
+        if let Ok(parsed) = url::Url::parse(trimmed)
+            && parsed.scheme().eq_ignore_ascii_case("file")
+            && let Ok(path) = parsed.to_file_path()
+        {
+            if let Some(s) = path.to_str() {
+                let mut normalized = s.to_owned();
+                let bytes = normalized.as_bytes();
+                if bytes.len() >= 4
+                    && bytes[0] == b'/'
+                    && bytes[1].is_ascii_alphabetic()
+                    && bytes[2] == b':'
+                    && (bytes[3] == b'/' || bytes[3] == b'\\')
+                {
+                    normalized.remove(0);
+                }
+                while normalized.len() > 1
+                    && normalized.ends_with('/')
+                    && !normalized.ends_with(":/")
+                {
+                    normalized.pop();
+                }
+                return Some(clean_path(PathBuf::from(normalized)));
+            }
+            return Some(clean_path(path));
+        }
+        // Fallback for non-standard `file://` strings (e.g. unescaped spaces or Windows paths on POSIX tests).
+        let after_scheme = &trimmed[7..];
+        let rest = if after_scheme
+            .get(..9)
+            .is_some_and(|h| h.eq_ignore_ascii_case("localhost"))
+            && after_scheme.as_bytes().get(9).is_none_or(|&b| b == b'/')
+        {
+            &after_scheme[9..]
+        } else {
+            after_scheme
+        };
+        let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
+        let mut decoded = crate::engine::books::percent_decode(without_query);
+        if decoded.is_empty() {
+            return None;
+        }
+        // Strip leading '/' before a Windows drive letter like "/C:/Users/..."
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 4
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && (bytes[3] == b'/' || bytes[3] == b'\\')
+        {
+            decoded.remove(0);
+        }
+        while decoded.len() > 1 && decoded.ends_with('/') && !decoded.ends_with(":/") {
+            decoded.pop();
+        }
+        return Some(clean_path(PathBuf::from(decoded)));
     }
-    while decoded.len() > 1 && decoded.ends_with('/') && !decoded.ends_with(":/") {
-        decoded.pop();
+
+    let candidate = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    if is_bare_filesystem_path(candidate) && Path::new(candidate).exists() {
+        return Some(clean_path(PathBuf::from(candidate)));
     }
-    Some(clean_path(PathBuf::from(decoded)))
+    None
 }
 
 /// Strip Windows verbatim path prefixes (`\\?\C:\...`, `\\?\UNC\server\share`) so paths
@@ -195,7 +287,8 @@ pub fn replace_file(tmp: &Path, dst: &Path) -> io::Result<()> {
         #[cfg(windows)]
         Err(err) => {
             // On Windows, replacing an existing file can fail if the target was briefly locked
-            // or marked read-only; try removing the destination once and renaming again.
+            // or marked read-only. Never delete `dst` before `tmp` is safely in place: move `dst`
+            // aside to a temporary sibling backup and restore it if the rename still fails.
             if dst.exists() {
                 if let Ok(meta) = fs::metadata(dst) {
                     let mut perms = meta.permissions();
@@ -204,8 +297,41 @@ pub fn replace_file(tmp: &Path, dst: &Path) -> io::Result<()> {
                         let _ = fs::set_permissions(dst, perms);
                     }
                 }
-                if fs::remove_file(dst).is_ok() {
-                    return fs::rename(tmp, dst);
+                let backup = dst.with_file_name(format!(
+                    ".{}.bak-{}",
+                    dst.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("replace"),
+                    &Uuid::new_v4().simple().to_string()[..8]
+                ));
+                let mut moved_aside = false;
+                for attempt in 0..4 {
+                    if fs::rename(dst, &backup).is_ok() {
+                        moved_aside = true;
+                        break;
+                    }
+                    if attempt < 3 {
+                        std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+                    }
+                }
+                if moved_aside {
+                    let mut last_err = None;
+                    for attempt in 0..4 {
+                        match fs::rename(tmp, dst) {
+                            Ok(()) => {
+                                let _ = fs::remove_file(&backup);
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                last_err = Some(e);
+                                if attempt < 3 {
+                                    std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+                                }
+                            }
+                        }
+                    }
+                    let _ = fs::rename(&backup, dst);
+                    return Err(last_err.unwrap_or(err));
                 }
             }
             Err(err)
@@ -245,6 +371,347 @@ pub const fn settings_keybinding() -> &'static str {
     #[cfg(not(target_os = "macos"))]
     {
         "ctrl-,"
+    }
+}
+
+#[allow(dead_code)]
+pub const fn command_palette_keybinding() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "cmd-k"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "ctrl-k"
+    }
+}
+
+#[allow(dead_code)]
+pub const fn search_keybinding() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "cmd-f"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "ctrl-f"
+    }
+}
+
+#[allow(dead_code)]
+pub const fn paste_keybinding() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "cmd-v"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "ctrl-v"
+    }
+}
+
+#[allow(dead_code)]
+pub const fn convert_keybinding() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "cmd-enter"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "ctrl-enter"
+    }
+}
+
+#[allow(dead_code)]
+pub const fn select_all_keybinding() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "cmd-a"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "ctrl-a"
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    Files(Vec<PathBuf>),
+    ImageBytes(Vec<u8>),
+    Url(String),
+    Empty,
+}
+
+/// Parse plain clipboard text into file paths (`file://` URLs or existing local paths)
+/// or a single `http://` / `https://` web URL.
+#[allow(dead_code)]
+pub fn parse_clipboard_text_payload(text: &str) -> ClipboardPayload {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return ClipboardPayload::Empty;
+    }
+
+    let raw_lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if raw_lines.is_empty() {
+        return ClipboardPayload::Empty;
+    }
+
+    // RFC 2483 `text/uri-list` allows `#` comment lines alongside `file://` URIs.
+    let has_file_uri = raw_lines.iter().any(|l| {
+        l.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    });
+    let path_lines: Vec<&str> = if has_file_uri {
+        raw_lines
+            .iter()
+            .copied()
+            .filter(|l| !l.starts_with('#'))
+            .collect()
+    } else {
+        raw_lines.clone()
+    };
+
+    if !path_lines.is_empty() {
+        let mut paths = Vec::with_capacity(path_lines.len());
+        let mut all_paths = true;
+        for line in &path_lines {
+            if let Some(path) = file_url_to_path(line) {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            } else {
+                all_paths = false;
+                break;
+            }
+        }
+        if all_paths && !paths.is_empty() {
+            return ClipboardPayload::Files(paths);
+        }
+    }
+
+    if raw_lines.len() == 1 {
+        let candidate = raw_lines[0];
+        if !candidate.chars().any(char::is_whitespace)
+            && let Ok(parsed) = url::Url::parse(candidate)
+            && matches!(parsed.scheme(), "http" | "https")
+            && parsed.host_str().is_some()
+        {
+            return ClipboardPayload::Url(candidate.to_owned());
+        }
+    }
+
+    ClipboardPayload::Empty
+}
+
+/// Returns `true` when `read_system_clipboard()` spawns external helper processes and should run
+/// on a background thread (Windows/Linux), and `false` on macOS where `NSPasteboard` must be
+/// accessed on the main thread.
+#[allow(dead_code)]
+pub const fn read_system_clipboard_needs_background() -> bool {
+    !cfg!(target_os = "macos")
+}
+
+/// Read the OS system clipboard for `Cmd+V` / `Ctrl+V` import:
+/// copied files/folders, cover image bytes, or a web URL.
+#[allow(dead_code)]
+pub fn read_system_clipboard() -> ClipboardPayload {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+        use objc2_app_kit::NSPasteboard;
+        use objc2_foundation::{NSArray, NSString, NSURL};
+
+        let pb = NSPasteboard::generalPasteboard();
+
+        // 1. Copied file/folder URLs (e.g. Cmd+C in Finder)
+        let file_url_type = NSString::from_str("public.file-url");
+        // SAFETY: `-[NSPasteboard pasteboardItems]` returns an optional `NSArray<NSPasteboardItem *>`.
+        let items: Option<Retained<NSArray<AnyObject>>> =
+            unsafe { msg_send![&*pb, pasteboardItems] };
+        if let Some(items) = items {
+            let mut paths = Vec::new();
+            for idx in 0..items.count() {
+                let item = items.objectAtIndex(idx);
+                // SAFETY: `-[NSPasteboardItem stringForType:]` accepts an `NSString *` UTI
+                // and returns an optional `NSString *`.
+                let raw_url: Option<Retained<NSString>> =
+                    unsafe { msg_send![&*item, stringForType: &*file_url_type] };
+                if let Some(raw_url) = raw_url
+                    && let Some(url) = NSURL::URLWithString(&raw_url)
+                {
+                    let resolved = url.filePathURL().unwrap_or(url);
+                    if resolved.isFileURL()
+                        && let Some(path) = resolved.to_file_path()
+                        && path.exists()
+                    {
+                        let cleaned = clean_path(path);
+                        if !paths.contains(&cleaned) {
+                            paths.push(cleaned);
+                        }
+                    }
+                }
+            }
+            if !paths.is_empty() {
+                return ClipboardPayload::Files(paths);
+            }
+        }
+
+        // 2. Copied image data (screenshots, browser "Copy Image", etc.)
+        for uti in ["public.png", "public.jpeg", "public.tiff"] {
+            let ty = NSString::from_str(uti);
+            if let Some(data) = pb.dataForType(&ty) {
+                let bytes = data.to_vec();
+                if !bytes.is_empty() {
+                    return ClipboardPayload::ImageBytes(bytes);
+                }
+            }
+        }
+
+        // 3. Copied plain text / URLs
+        for uti in ["public.utf8-plain-text", "public.url"] {
+            let ty = NSString::from_str(uti);
+            if let Some(text) = pb.stringForType(&ty) {
+                let payload = parse_clipboard_text_payload(&text.to_string());
+                if payload != ClipboardPayload::Empty {
+                    return payload;
+                }
+            }
+        }
+
+        ClipboardPayload::Empty
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let mut drop_cmd = Command::new("powershell.exe");
+        drop_cmd
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; (Get-Clipboard -Format FileDropList) | ForEach-Object { $_.FullName }",
+            ])
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = drop_cmd.output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut paths = Vec::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let path = clean_path(PathBuf::from(trimmed));
+                    if path.exists() && !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+            if !paths.is_empty() {
+                return ClipboardPayload::Files(paths);
+            }
+        }
+
+        // Check for a copied bitmap/image (screenshots, browser "Copy Image", etc.)
+        let clip_png = std::env::temp_dir().join(format!(
+            "kindle-thing-clip-{}.png",
+            &Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let mut img_cmd = Command::new("powershell.exe");
+        img_cmd
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$img = Get-Clipboard -Format Image; if ($null -ne $img) { $img.Save($env:KT_CLIP_PNG, [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose() }",
+            ])
+            .env("KT_CLIP_PNG", &clip_png)
+            .creation_flags(CREATE_NO_WINDOW);
+        let img_ok = img_cmd.output().is_ok_and(|out| out.status.success());
+        let img_bytes = if img_ok {
+            fs::read(&clip_png).ok().filter(|b| !b.is_empty())
+        } else {
+            None
+        };
+        let _ = fs::remove_file(&clip_png);
+        if let Some(bytes) = img_bytes {
+            return ClipboardPayload::ImageBytes(bytes);
+        }
+
+        let mut text_cmd = Command::new("powershell.exe");
+        text_cmd
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard",
+            ])
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = text_cmd.output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_clipboard_text_payload(&text);
+        }
+
+        ClipboardPayload::Empty
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        fn run_clip(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+            let out = Command::new(program).args(args).output().ok()?;
+            if out.status.success() && !out.stdout.is_empty() {
+                Some(out.stdout)
+            } else {
+                None
+            }
+        }
+
+        let prefer_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let read_mime = |mime: Option<&str>| -> Option<Vec<u8>> {
+            let try_wl = || match mime {
+                Some(m) => run_clip("wl-paste", &["--no-newline", "--type", m]),
+                None => run_clip("wl-paste", &["--no-newline"]),
+            };
+            let try_xclip = || match mime {
+                Some(m) => run_clip("xclip", &["-selection", "clipboard", "-o", "-t", m]),
+                None => run_clip("xclip", &["-selection", "clipboard", "-o"]),
+            };
+            if prefer_wayland {
+                try_wl().or_else(try_xclip)
+            } else {
+                try_xclip().or_else(try_wl)
+            }
+        };
+
+        if let Some(raw) = read_mime(Some("text/uri-list")) {
+            let text = String::from_utf8_lossy(&raw);
+            if let ClipboardPayload::Files(paths) = parse_clipboard_text_payload(&text) {
+                let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+                if !existing.is_empty() {
+                    return ClipboardPayload::Files(existing);
+                }
+            }
+        }
+
+        if let Some(png) = read_mime(Some("image/png")) {
+            return ClipboardPayload::ImageBytes(png);
+        }
+
+        if let Some(raw) = read_mime(None) {
+            let text = String::from_utf8_lossy(&raw);
+            return parse_clipboard_text_payload(&text);
+        }
+
+        ClipboardPayload::Empty
     }
 }
 
@@ -797,5 +1264,108 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_url_to_path_also_handles_existing_bare_filesystem_paths() {
+        let dir = std::env::temp_dir().join(format!("kt-bare-path-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let epub = dir.join("My Book.epub");
+        fs::write(&epub, b"epub").unwrap();
+
+        let raw = epub.to_string_lossy().into_owned();
+        assert_eq!(file_url_to_path(&raw), Some(clean_path(epub.clone())));
+        assert_eq!(
+            file_url_to_path(&format!("  \"{raw}\"  ")),
+            Some(clean_path(epub.clone()))
+        );
+        assert_eq!(
+            file_url_to_path(&format!("'{raw}'")),
+            Some(clean_path(epub.clone()))
+        );
+        assert_eq!(
+            file_url_to_path(&dir.join("does-not-exist.epub").to_string_lossy()),
+            None
+        );
+        assert_eq!(file_url_to_path("   "), None);
+        assert_eq!(file_url_to_path("file://"), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_clipboard_text_payload_for_files_urls_and_plain_text() {
+        assert_eq!(parse_clipboard_text_payload(""), ClipboardPayload::Empty);
+        assert_eq!(
+            parse_clipboard_text_payload("   \n\t  "),
+            ClipboardPayload::Empty
+        );
+
+        // RFC 2483 text/uri-list with comments and duplicates
+        assert_eq!(
+            parse_clipboard_text_payload(
+                "# copied from file manager\r\nfile:///tmp/Dune%201.epub\r\nfile:///tmp/Akira.cbz\r\nfile:///tmp/Dune%201.epub\r\n"
+            ),
+            ClipboardPayload::Files(vec![
+                PathBuf::from("/tmp/Dune 1.epub"),
+                PathBuf::from("/tmp/Akira.cbz"),
+            ])
+        );
+
+        // Existing bare filesystem paths
+        let dir = std::env::temp_dir().join(format!("kt-clip-paths-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.epub");
+        let b = dir.join("b.cbz");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+        let multi = format!("{}\n{}\n", a.display(), b.display());
+        assert_eq!(
+            parse_clipboard_text_payload(&multi),
+            ClipboardPayload::Files(vec![clean_path(a), clean_path(b)])
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Web URLs
+        assert_eq!(
+            parse_clipboard_text_payload("  https://example.com/articles/ebook?page=2#top  "),
+            ClipboardPayload::Url("https://example.com/articles/ebook?page=2#top".into())
+        );
+        assert_eq!(
+            parse_clipboard_text_payload("http://localhost:8080/post"),
+            ClipboardPayload::Url("http://localhost:8080/post".into())
+        );
+
+        // Non-web URLs, prose, and malformed URLs yield Empty
+        assert_eq!(
+            parse_clipboard_text_payload("ftp://example.com/book.epub"),
+            ClipboardPayload::Empty
+        );
+        assert_eq!(
+            parse_clipboard_text_payload("https://"),
+            ClipboardPayload::Empty
+        );
+        assert_eq!(
+            parse_clipboard_text_payload("Just a normal sentence copied from a webpage."),
+            ClipboardPayload::Empty
+        );
+        assert_eq!(
+            parse_clipboard_text_payload("https://example.com/one\nhttps://example.com/two"),
+            ClipboardPayload::Empty
+        );
+    }
+
+    #[test]
+    fn platform_keybindings_use_expected_modifier() {
+        let prefix = if cfg!(target_os = "macos") {
+            "cmd-"
+        } else {
+            "ctrl-"
+        };
+        assert_eq!(command_palette_keybinding(), format!("{prefix}k"));
+        assert_eq!(search_keybinding(), format!("{prefix}f"));
+        assert_eq!(paste_keybinding(), format!("{prefix}v"));
+        assert_eq!(convert_keybinding(), format!("{prefix}enter"));
+        assert_eq!(select_all_keybinding(), format!("{prefix}a"));
     }
 }

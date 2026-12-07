@@ -1,7 +1,10 @@
 use crate::engine::{
     doc_tech::{parse_asciidoc_file, parse_latex_file, parse_org_file},
     doc_text::{parse_html_file, parse_markdown_file, parse_rtf_file, parse_txt_file},
-    doc_xml::{parse_docx_file, parse_fb2_file, parse_fb2_zip_file, parse_odt_file},
+    doc_xml::{
+        inspect_docx_file, inspect_fb2_file, inspect_fb2_zip_file, inspect_odt_file,
+        parse_docx_file, parse_fb2_file, parse_fb2_zip_file, parse_odt_file,
+    },
     epub_kfx::{EpubCompileOverrides, compile_epub_to_kfx_with_overrides},
     kfx::ValidationSummary,
     metadata::{extract_isbn_from_text, normalize_asin, normalize_isbn},
@@ -143,24 +146,39 @@ pub fn detect_doc_format(path: &Path) -> Option<DocFormat> {
     }
 }
 
-pub fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c if c.is_control() && !matches!(c, '\n' | '\r' | '\t') => {}
-            c => out.push(c),
+pub(crate) fn xml_escape_into(s: &str, out: &mut String) {
+    let mut last = 0usize;
+    for (i, ch) in s.char_indices() {
+        let rep = match ch {
+            '&' => Some("&amp;"),
+            '<' => Some("&lt;"),
+            '>' => Some("&gt;"),
+            '"' => Some("&quot;"),
+            '\'' => Some("&#39;"),
+            c if c.is_control() && !matches!(c, '\n' | '\r' | '\t') => Some(""),
+            _ => None,
+        };
+        if let Some(r) = rep {
+            if i > last {
+                out.push_str(&s[last..i]);
+            }
+            out.push_str(r);
+            last = i + ch.len_utf8();
         }
     }
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
+pub fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    xml_escape_into(s, &mut out);
     out
 }
 
-/// Pure-Rust base64 decoder ignoring ASCII whitespace (for FB2 `<binary>` & HTML `data:` URIs).
-pub fn decode_base64(input: &str) -> Vec<u8> {
+/// Pure-Rust base64 decoder operating directly on raw ASCII bytes (ignoring ASCII whitespace).
+pub(crate) fn decode_base64_bytes(input: &[u8]) -> Vec<u8> {
     const B64_LUT: [u8; 256] = {
         let mut t = [0xFFu8; 256];
         let mut i = b'A';
@@ -189,7 +207,7 @@ pub fn decode_base64(input: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut acc = 0u32;
     let mut bits = 0u8;
-    for &b in input.as_bytes() {
+    for &b in input {
         let val = B64_LUT[b as usize];
         if val < 64 {
             acc = (acc << 6) | (val as u32);
@@ -203,6 +221,11 @@ pub fn decode_base64(input: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Pure-Rust base64 decoder ignoring ASCII whitespace (for FB2 `<binary>` & HTML `data:` URIs).
+pub fn decode_base64(input: &str) -> Vec<u8> {
+    decode_base64_bytes(input.as_bytes())
 }
 
 /// Decode UTF-8 (with or without BOM), UTF-16 LE/BE (with BOM), or Windows-1252 bytes into UTF-8.
@@ -410,6 +433,22 @@ pub fn parse_doc_file(path: &Path, fallback_title: &str) -> Result<NormalizedBoo
 
 /// Fast metadata + cover inspection for `.fb2`, `.fb2.zip`, `.docx`, `.odt`, `.md`, `.html`, `.rtf`, `.txt`.
 pub fn inspect_doc_file(path: &Path, fallback_title: &str) -> Result<InspectedDocBook> {
+    let format = detect_doc_format(path)
+        .ok_or_else(|| anyhow::anyhow!("Unsupported document format: {}", path.display()))?;
+    let len = fs::metadata(path)
+        .with_context(|| format!("Couldn't inspect {}", path.display()))?
+        .len();
+    if len > MAX_DOC_FILE_BYTES {
+        bail!("This document is larger than 256 MB and cannot be converted.");
+    }
+    match format {
+        DocFormat::Docx => return inspect_docx_file(path, fallback_title),
+        DocFormat::Odt => return inspect_odt_file(path, fallback_title),
+        DocFormat::Fb2 => return inspect_fb2_file(path, fallback_title),
+        DocFormat::Fb2Zip => return inspect_fb2_zip_file(path, fallback_title),
+        _ => {}
+    }
+
     let mut book = parse_doc_file(path, fallback_title)?;
     let cover_idx = book
         .cover_href

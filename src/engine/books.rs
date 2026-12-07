@@ -1,49 +1,60 @@
 use crate::{
     engine::{
         archives::{
-            CbtArchiveIndex, ComicArchiveKind, detect_comic_archive_kind,
-            extract_cbr_or_cb7_to_dir_with_progress, inspect_cbr_or_cb7, list_cbt_image_entries,
-            read_cbr_or_cb7_sample_page, read_cbt_comic_info,
+            CbtArchiveIndex, ComicArchiveKind, PreparedArchiveStream, detect_comic_archive_kind,
+            inspect_cbr_or_cb7, read_cbr_or_cb7_sample_pages,
         },
         calibre::{
             CalibreBookEntry, find_sibling_calibre_sidecar, is_calibre_book_folder,
             parse_calibre_book_folder,
         },
-        covers::{generate_typographic_cover_jpeg, load_custom_cover_jpeg},
+        covers::{
+            crop_cover_to_kindle_ratio, generate_typographic_cover_jpeg, load_custom_cover_jpeg,
+        },
         doc_formats::{compile_doc_to_kfx_with_overrides, detect_doc_format, inspect_doc_file},
         epub_kfx::{EpubCompileOverrides, compile_epub_to_kfx_with_overrides},
         epub_rich::parse_opf_rich_metadata,
+        filters::resize_rgb_fast,
         images::{
-            ComicPageInputs, ImageOptions, MediaSpool, OriginalRecord, cbz_image_entries,
-            image_paths, into_flatten_to_rgb, is_bw_page, is_comic_source,
-            prepare_comic_into_spool, read_cbz_entry, save_cover_thumbnail_from_bytes,
+            ComicPageInputs, DerivedAssetRequest, ImageOptions, MediaSpool, OriginalRecord,
+            PrepareStats, PreparedPage, cbz_scan_central_dir, check_cancelled, decode_cover_to_rgb,
+            encode_cover_thumbnail_from_rgb, encode_opaque_jpeg_rgb, image_paths,
+            into_flatten_to_rgb, is_bw_page, is_comic_source, is_pdf_path,
+            prepare_comic_with_derived_cancellable,
+            prepare_streamed_archive_with_derived_cancellable, save_cover_thumbnail_from_bytes,
             save_cover_thumbnail_from_file, source_fingerprint,
         },
         kfx::{CoverData, KfxContainer},
         kfx_comic::{
-            ComicExtraMetadata, ComicKfxOptions, ComicPageAnnotations, SpreadSide,
-            write_comic_kfx_with_options,
+            ComicExtraMetadata, ComicKfxOptions, ComicPageAnnotations, PrecomputedPageAssets,
+            SpreadSide, write_comic_kfx_with_options_cancellable,
         },
-        metadata::{extract_asin_from_url, extract_isbn_from_text, normalize_asin, normalize_isbn},
+        metadata::{
+            compute_author_sort, compute_sort_title, extract_asin_from_url, extract_isbn_from_text,
+            normalize_asin, normalize_isbn, parse_filename_metadata,
+        },
         mobi_kfx::compile_mobi_to_kfx_with_overrides,
+        pdf_comic::{PdfComicDocument, PdfPageOutput},
         pdf_kfx::{
-            compile_pdf_reflow_to_kfx_with_overrides, compile_pdf_to_kfx, extract_pdf_cover_jpeg,
-            inspect_pdf_with_cover,
+            compile_pdf_reflow_to_kfx_with_overrides, compile_pdf_to_kfx_with_overrides,
+            extract_pdf_cover_jpeg, inspect_pdf_full,
         },
-        sidecars::{KindleSidecarBundle, generate_sidecar_bundle},
+        sidecars::{KindleSidecarBundle, generate_sidecar_bundle, kindle_thumbnail_filename},
         typography::TypographyConfig,
     },
-    settings::{ComicPanelMode, SpreadMode},
+    settings::{ComicPanelMode, ComicSharpen, KindleModel, SpreadMode},
 };
 use anyhow::{Context, Result, bail};
 use image::{ColorType as ImgColorType, DynamicImage, ImageDecoder as _, ImageReader};
+use pic_scale::ResamplingFunction;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::Instant,
+    sync::{Mutex, atomic::AtomicBool},
+    time::{Instant, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -67,31 +78,7 @@ impl Drop for PendingFileGuard {
     }
 }
 
-struct TempDirGuard(Option<PathBuf>);
-
-impl TempDirGuard {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
-    }
-
-    fn path(&self) -> Option<&Path> {
-        self.0.as_deref()
-    }
-
-    fn cleanup(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_dir_all(path);
-        }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        self.cleanup();
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct InspectedSource {
     pub kind: String,
     pub title: String,
@@ -100,14 +87,23 @@ pub struct InspectedSource {
     pub series_index: String,
     pub isbn: String,
     pub asin: String,
+    pub description: String,
+    pub publisher: String,
+    pub pub_date: String,
+    pub language: String,
+    pub tags: Vec<String>,
+    pub sort_title: String,
+    pub author_sort: String,
     pub direction: String,
     pub pages: usize,
     pub source_bytes: u64,
     pub cover: String,
     pub custom_cover: Option<PathBuf>,
+    #[serde(default)]
+    pub pdf_detected_comic: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ConvertJob {
     pub id: String,
     pub source: PathBuf,
@@ -122,6 +118,20 @@ pub struct ConvertJob {
     #[serde(default)]
     pub asin: String,
     #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub pub_date: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub sort_title: String,
+    #[serde(default)]
+    pub author_sort: String,
+    #[serde(default)]
     pub custom_cover: Option<PathBuf>,
     pub direction: String,
     pub compress: bool,
@@ -133,6 +143,8 @@ pub struct ConvertJob {
     pub slice_webtoons: bool,
     #[serde(default)]
     pub rainbow_eraser: bool,
+    #[serde(default = "default_true")]
+    pub clean_scans: bool,
     #[serde(default)]
     pub panel_mode: ComicPanelMode,
     #[serde(default)]
@@ -146,15 +158,76 @@ pub struct ConvertJob {
     #[serde(default)]
     pub auto_contrast: bool,
     #[serde(default)]
+    pub comic_sharpen: ComicSharpen,
+    #[serde(default = "default_gamma_pct")]
+    pub comic_gamma_pct: u16,
+    #[serde(default)]
+    pub kindle_model: KindleModel,
+    #[serde(default)]
+    pub trim_leading_pages: usize,
+    #[serde(default)]
+    pub trim_trailing_pages: usize,
+    #[serde(default)]
     pub pdf_reflow: bool,
+    #[serde(default)]
+    pub pdf_comic: bool,
     #[serde(default = "default_true")]
     pub auto_generate_covers: bool,
     #[serde(default)]
     pub typography: TypographyConfig,
 }
 
+impl Default for ConvertJob {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            source: PathBuf::new(),
+            title: String::new(),
+            author: String::new(),
+            series: String::new(),
+            series_index: String::new(),
+            isbn: String::new(),
+            asin: String::new(),
+            description: String::new(),
+            publisher: String::new(),
+            pub_date: String::new(),
+            language: String::new(),
+            tags: Vec::new(),
+            sort_title: String::new(),
+            author_sort: String::new(),
+            custom_cover: None,
+            direction: String::new(),
+            compress: false,
+            spread_mode: SpreadMode::default(),
+            crop_margins: false,
+            slice_webtoons: false,
+            rainbow_eraser: false,
+            clean_scans: true,
+            panel_mode: ComicPanelMode::default(),
+            facing_pages: false,
+            webtoon_scroll: false,
+            hdv_tiles: false,
+            thumbnails: false,
+            auto_contrast: false,
+            comic_sharpen: ComicSharpen::default(),
+            comic_gamma_pct: 0,
+            kindle_model: KindleModel::default(),
+            trim_leading_pages: 0,
+            trim_trailing_pages: 0,
+            pdf_reflow: false,
+            pdf_comic: false,
+            auto_generate_covers: false,
+            typography: TypographyConfig::default(),
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn default_gamma_pct() -> u16 {
+    100
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -179,6 +252,123 @@ pub struct ConversionResult {
     pub cached: bool,
 }
 
+fn title_has_rip_tags(title: &str) -> bool {
+    title.contains('[') && title.contains(']')
+}
+
+fn ensure_sort_fields(info: &mut InspectedSource) {
+    if info.sort_title.trim().is_empty() && !info.title.trim().is_empty() {
+        info.sort_title = compute_sort_title(&info.title);
+    }
+    if info.author_sort.trim().is_empty() && !info.author.trim().is_empty() {
+        info.author_sort = compute_author_sort(&info.author);
+    }
+}
+
+fn apply_filename_fallback_and_sorts(info: &mut InspectedSource, raw_stem: &str) {
+    let raw_trimmed = raw_stem.trim();
+    let title_trimmed = info.title.trim();
+    let title_is_raw = title_trimmed.is_empty() || title_trimmed == raw_trimmed;
+    let title_has_tags = title_has_rip_tags(title_trimmed);
+
+    let parse_input = if !title_is_raw && title_has_tags {
+        title_trimmed
+    } else {
+        raw_trimmed
+    };
+    if !parse_input.is_empty() {
+        let parsed = parse_filename_metadata(parse_input);
+        if (title_is_raw || title_has_tags) && !parsed.title.is_empty() {
+            info.title = parsed.title;
+        }
+        if info.author.trim().is_empty() && !parsed.author.is_empty() {
+            info.author = parsed.author;
+        }
+        if info.series.trim().is_empty() && !parsed.series.is_empty() {
+            info.series = parsed.series;
+        }
+        if info.series_index.trim().is_empty() && !parsed.series_index.is_empty() {
+            info.series_index = parsed.series_index;
+        }
+        if info.pub_date.trim().is_empty() && !parsed.year.is_empty() {
+            info.pub_date = parsed.year;
+        }
+    }
+
+    ensure_sort_fields(info);
+}
+
+fn inspected_comic_from_info(
+    raw_stem: &str,
+    comic_info: ComicInfo,
+    direction: String,
+    pages: usize,
+    source_bytes: u64,
+    cover: String,
+) -> InspectedSource {
+    InspectedSource {
+        kind: "comic".into(),
+        title: comic_info.title.unwrap_or_else(|| raw_stem.to_owned()),
+        author: comic_info.writer.unwrap_or_default(),
+        series: comic_info.series.unwrap_or_default(),
+        series_index: comic_info.series_index.unwrap_or_default(),
+        isbn: comic_info.isbn.unwrap_or_default(),
+        asin: comic_info.asin.unwrap_or_default(),
+        description: comic_info.summary.unwrap_or_default(),
+        publisher: comic_info.publisher.unwrap_or_default(),
+        pub_date: comic_info.issue_date.unwrap_or_default(),
+        language: comic_info.language.unwrap_or_default(),
+        tags: comic_info.tags,
+        sort_title: String::new(),
+        author_sort: String::new(),
+        direction,
+        pages,
+        source_bytes,
+        cover,
+        custom_cover: None,
+        pdf_detected_comic: false,
+    }
+}
+
+fn apply_comic_info_enrichment(info: &mut InspectedSource, ci: &ComicInfo) {
+    if let Some(ref title) = ci.title {
+        info.title = title.clone();
+    }
+    if let Some(ref writer) = ci.writer {
+        info.author = writer.clone();
+    }
+    if let Some(ref series) = ci.series {
+        info.series = series.clone();
+    }
+    if let Some(ref si) = ci.series_index {
+        info.series_index = si.clone();
+    }
+    if let Some(ref isbn) = ci.isbn {
+        info.isbn = isbn.clone();
+    }
+    if let Some(ref asin) = ci.asin {
+        info.asin = asin.clone();
+    }
+    if let Some(ref summary) = ci.summary {
+        info.description = summary.clone();
+    }
+    if let Some(ref publisher) = ci.publisher {
+        info.publisher = publisher.clone();
+    }
+    if let Some(ref issue_date) = ci.issue_date {
+        info.pub_date = issue_date.clone();
+    }
+    if let Some(ref language) = ci.language {
+        info.language = language.clone();
+    }
+    if !ci.tags.is_empty() {
+        info.tags = ci.tags.clone();
+    }
+    if let Some(dir) = ci.direction {
+        info.direction = dir.into();
+    }
+}
+
 fn enrich_inspected_with_calibre(
     info: &mut InspectedSource,
     entry: &CalibreBookEntry,
@@ -187,16 +377,23 @@ fn enrich_inspected_with_calibre(
     fallback_title: Option<&str>,
     has_embedded_cover: bool,
 ) {
-    if !entry.title.trim().is_empty()
+    let new_title = entry.title.trim();
+    if !new_title.is_empty()
         && (prefer_calibre_all
             || info.title.trim().is_empty()
             || fallback_title.is_some_and(|ft| info.title == ft))
+        && info.title != new_title
     {
-        info.title = entry.title.trim().to_owned();
+        info.title = new_title.to_owned();
+        info.sort_title = compute_sort_title(&info.title);
     }
     let author_disp = entry.author_display();
-    if !author_disp.is_empty() && (prefer_calibre_all || info.author.trim().is_empty()) {
+    if !author_disp.is_empty()
+        && (prefer_calibre_all || info.author.trim().is_empty())
+        && info.author != author_disp
+    {
         info.author = author_disp;
+        info.author_sort = compute_author_sort(&info.author);
     }
     if let Some(ref series) = entry.series
         && !series.trim().is_empty()
@@ -222,6 +419,34 @@ fn enrich_inspected_with_calibre(
     {
         info.asin = asin.trim().to_owned();
     }
+    if let Some(ref desc) = entry.description
+        && !desc.trim().is_empty()
+        && (prefer_calibre_all || info.description.trim().is_empty())
+    {
+        info.description = desc.trim().to_owned();
+    }
+    if let Some(ref pub_name) = entry.publisher
+        && !pub_name.trim().is_empty()
+        && (prefer_calibre_all || info.publisher.trim().is_empty())
+    {
+        info.publisher = pub_name.trim().to_owned();
+    }
+    if let Some(ref lang) = entry.language
+        && !lang.trim().is_empty()
+        && (prefer_calibre_all || info.language.trim().is_empty())
+    {
+        info.language = lang.trim().to_owned();
+    }
+    if !entry.tags.is_empty() && (prefer_calibre_all || info.tags.is_empty()) {
+        info.tags = entry
+            .tags
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
     if let Some(ref cov_path) = entry.cover_path
         && (prefer_calibre_all || !has_embedded_cover)
     {
@@ -243,6 +468,7 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
             let entry = parse_calibre_book_folder(&path)?;
             let mut info = inspect_source(&entry.primary_file, folder)?;
             enrich_inspected_with_calibre(&mut info, &entry, folder, true, None, false);
+            ensure_sort_fields(&mut info);
             return Ok(info);
         }
         let pages = image_paths(&path)?;
@@ -250,7 +476,7 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         for p in &pages {
             total += fs::metadata(p)?.len();
         }
-        let title = path
+        let raw_stem = path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
@@ -263,81 +489,52 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         } else {
             pages[0].to_string_lossy().into_owned()
         };
-        return Ok(InspectedSource {
-            kind: "comic".into(),
-            title,
-            author: comic_info.writer.unwrap_or_default(),
-            series: comic_info.series.unwrap_or_default(),
-            series_index: comic_info.series_index.unwrap_or_default(),
-            isbn: comic_info.isbn.unwrap_or_default(),
-            asin: comic_info.asin.unwrap_or_default(),
-            direction,
-            pages: pages.len(),
-            source_bytes: total,
-            cover,
-            custom_cover: None,
-        });
+        let mut info =
+            inspected_comic_from_info(&raw_stem, comic_info, direction, pages.len(), total, cover);
+        apply_filename_fallback_and_sorts(&mut info, &raw_stem);
+        return Ok(info);
     }
 
     if let Some(archive_kind) = detect_comic_archive_kind(&path) {
         let source_bytes = fs::metadata(&path)?.len();
-        let title = path
+        let raw_stem = path
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
         let mut info = match archive_kind {
             ComicArchiveKind::Cbz => {
-                let entries = cbz_image_entries(&path)?;
-                let comic_info = read_comic_info_cbz(&path);
-                let direction = detect_comic_direction_cbz(&path, &entries, &comic_info);
-                let mut cover = String::new();
-                if let Ok(first_bytes) = read_cbz_entry(&path, &entries[0])
-                    && !first_bytes.is_empty()
-                {
-                    fs::create_dir_all(folder)?;
-                    let thumb_path = folder.join("cover-thumb.jpg");
-                    if save_cover_thumbnail_from_bytes(&first_bytes, &thumb_path).is_ok() {
-                        cover = thumb_path.to_string_lossy().into_owned();
-                    }
-                }
-                InspectedSource {
-                    kind: "comic".into(),
-                    title: title.clone(),
-                    author: comic_info.writer.unwrap_or_default(),
-                    series: comic_info.series.unwrap_or_default(),
-                    series_index: comic_info.series_index.unwrap_or_default(),
-                    isbn: comic_info.isbn.unwrap_or_default(),
-                    asin: comic_info.asin.unwrap_or_default(),
-                    direction,
-                    pages: entries.len(),
-                    source_bytes,
-                    cover,
-                    custom_cover: None,
-                }
-            }
-            ComicArchiveKind::Cbt => {
-                let cbt_index = CbtArchiveIndex::open(&path)?;
-                let entries = cbt_index.image_entries()?;
-                let mut cbt_file = File::open(&path)?;
-                let comic_info = cbt_index
-                    .read_comic_info_with_file(&mut cbt_file)
-                    .map(|raw| parse_comic_info_xml(&raw))
-                    .unwrap_or_default();
-                let sample_names: Vec<String> = entries.iter().take(16).cloned().collect();
+                let file = File::open(&path)
+                    .with_context(|| format!("Couldn't open CBZ archive {}", path.display()))?;
+                let mut archive = zip::ZipArchive::new(file)
+                    .with_context(|| format!("Couldn't read CBZ archive {}", path.display()))?;
+                let (entries, comic_info_entry) = cbz_scan_central_dir(&archive)?;
+                let embedded_ci =
+                    read_comic_info_from_zip(&mut archive, comic_info_entry.as_deref());
+                let comic_info = with_sibling_comic_info_fallback(embedded_ci, &path);
+                let sample_names: Vec<String> = entries
+                    .iter()
+                    .take(16)
+                    .map(|e| e.replace('\\', "/"))
+                    .collect();
+                let mut first_entry_cache: Option<Vec<u8>> = None;
                 let direction = detect_comic_direction_common(
                     &path,
                     entries.len(),
                     &sample_names,
                     &comic_info,
                     |idx| {
-                        cbt_index
-                            .read_entry_with_file(&mut cbt_file, &entries[idx])
-                            .ok()
+                        let bytes = read_zip_entry_bytes(&mut archive, &entries[idx])?;
+                        if idx == 0 && first_entry_cache.is_none() {
+                            first_entry_cache = Some(bytes.clone());
+                        }
+                        Some(bytes)
                     },
                 );
                 let mut cover = String::new();
-                if let Ok(first_bytes) = cbt_index.read_entry_with_file(&mut cbt_file, &entries[0])
+                let first_bytes =
+                    first_entry_cache.or_else(|| read_zip_entry_bytes(&mut archive, &entries[0]));
+                if let Some(first_bytes) = first_bytes
                     && !first_bytes.is_empty()
                 {
                     fs::create_dir_all(folder)?;
@@ -346,30 +543,76 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
                         cover = thumb_path.to_string_lossy().into_owned();
                     }
                 }
-                InspectedSource {
-                    kind: "comic".into(),
-                    title: title.clone(),
-                    author: comic_info.writer.unwrap_or_default(),
-                    series: comic_info.series.unwrap_or_default(),
-                    series_index: comic_info.series_index.unwrap_or_default(),
-                    isbn: comic_info.isbn.unwrap_or_default(),
-                    asin: comic_info.asin.unwrap_or_default(),
+                inspected_comic_from_info(
+                    &raw_stem,
+                    comic_info,
                     direction,
-                    pages: entries.len(),
+                    entries.len(),
                     source_bytes,
                     cover,
-                    custom_cover: None,
+                )
+            }
+            ComicArchiveKind::Cbt => {
+                let cbt_index = CbtArchiveIndex::open(&path)?;
+                let entries = cbt_index.image_entries()?;
+                let mut cbt_file = File::open(&path)?;
+                let embedded_ci = cbt_index
+                    .read_comic_info_with_file(&mut cbt_file)
+                    .map(|raw| parse_comic_info_xml(&raw))
+                    .unwrap_or_default();
+                let comic_info = with_sibling_comic_info_fallback(embedded_ci, &path);
+                let sample_names: Vec<String> = entries.iter().take(16).cloned().collect();
+                let mut first_entry_cache: Option<Vec<u8>> = None;
+                let direction = detect_comic_direction_common(
+                    &path,
+                    entries.len(),
+                    &sample_names,
+                    &comic_info,
+                    |idx| {
+                        let bytes = cbt_index
+                            .read_entry_with_file(&mut cbt_file, &entries[idx])
+                            .ok()?;
+                        if idx == 0 && first_entry_cache.is_none() {
+                            first_entry_cache = Some(bytes.clone());
+                        }
+                        Some(bytes)
+                    },
+                );
+                let mut cover = String::new();
+                let first_bytes = first_entry_cache.or_else(|| {
+                    cbt_index
+                        .read_entry_with_file(&mut cbt_file, &entries[0])
+                        .ok()
+                });
+                if let Some(first_bytes) = first_bytes
+                    && !first_bytes.is_empty()
+                {
+                    fs::create_dir_all(folder)?;
+                    let thumb_path = folder.join("cover-thumb.jpg");
+                    if save_cover_thumbnail_from_bytes(&first_bytes, &thumb_path).is_ok() {
+                        cover = thumb_path.to_string_lossy().into_owned();
+                    }
                 }
+                inspected_comic_from_info(
+                    &raw_stem,
+                    comic_info,
+                    direction,
+                    entries.len(),
+                    source_bytes,
+                    cover,
+                )
             }
             ComicArchiveKind::Cbr | ComicArchiveKind::Cb7 => {
                 let inspected = inspect_cbr_or_cb7(&path)?;
-                let comic_info = inspected
+                let embedded_ci = inspected
                     .comic_info_xml
                     .as_deref()
                     .map(parse_comic_info_xml)
                     .unwrap_or_default();
+                let comic_info = with_sibling_comic_info_fallback(embedded_ci, &path);
                 let sample_names: Vec<String> =
                     inspected.entries.iter().take(16).cloned().collect();
+                let mut batch_samples: Option<HashMap<String, Vec<u8>>> = None;
                 let direction = detect_comic_direction_common(
                     &path,
                     inspected.entries.len(),
@@ -382,7 +625,18 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
                             // Avoid decompressing an entire solid RAR/7z just for direction sampling
                             None
                         } else {
-                            read_cbr_or_cb7_sample_page(&path, &inspected.entries[idx])
+                            let cache = batch_samples.get_or_insert_with(|| {
+                                let keys: Vec<&str> =
+                                    visual_sample_indices(inspected.entries.len())
+                                        .into_iter()
+                                        .filter(|&i| i > 0)
+                                        .filter_map(|i| {
+                                            inspected.entries.get(i).map(String::as_str)
+                                        })
+                                        .collect();
+                                read_cbr_or_cb7_sample_pages(&path, &keys)
+                            });
+                            inspected.entries.get(idx).and_then(|key| cache.remove(key))
                         }
                     },
                 );
@@ -396,20 +650,14 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
                         cover = thumb_path.to_string_lossy().into_owned();
                     }
                 }
-                InspectedSource {
-                    kind: "comic".into(),
-                    title: title.clone(),
-                    author: comic_info.writer.unwrap_or_default(),
-                    series: comic_info.series.unwrap_or_default(),
-                    series_index: comic_info.series_index.unwrap_or_default(),
-                    isbn: comic_info.isbn.unwrap_or_default(),
-                    asin: comic_info.asin.unwrap_or_default(),
+                inspected_comic_from_info(
+                    &raw_stem,
+                    comic_info,
                     direction,
-                    pages: inspected.entries.len(),
+                    inspected.entries.len(),
                     source_bytes,
                     cover,
-                    custom_cover: None,
-                }
+                )
             }
         };
         if let Some(calibre_entry) = find_sibling_calibre_sidecar(&path) {
@@ -419,10 +667,11 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
                 &calibre_entry,
                 folder,
                 false,
-                Some(&title),
+                Some(&raw_stem),
                 has_cover,
             );
         }
+        apply_filename_fallback_and_sorts(&mut info, &raw_stem);
         return Ok(info);
     }
 
@@ -440,13 +689,14 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         .to_owned();
 
     if ext == "pdf" {
-        let (pdf_meta, extracted_pdf_cov) = inspect_pdf_with_cover(&path, &fallback_title)?;
+        let full = inspect_pdf_full(&path)?;
+        let pdf_meta = full.info;
+        let is_pdf_comic = full.is_comic;
+        let extracted_pdf_cov = full.cover_jpeg;
+
         let mut cover = String::new();
         let has_embedded_cover = extracted_pdf_cov.is_some();
-        let pdf_cov = extracted_pdf_cov.or_else(|| {
-            generate_typographic_cover_jpeg(&pdf_meta.title, &pdf_meta.author, None).ok()
-        });
-        if let Some(bytes) = pdf_cov
+        if let Some(bytes) = extracted_pdf_cov
             && !bytes.is_empty()
         {
             fs::create_dir_all(folder)?;
@@ -455,20 +705,53 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
                 cover = thumb_path.to_string_lossy().into_owned();
             }
         }
+
+        let sibling_ci = read_sibling_comic_info(&path);
+        let pages = pdf_meta.page_count;
+        let (kind, pdf_detected_comic, direction) = if is_pdf_comic {
+            let empty_ci = ComicInfo::default();
+            let ci_ref = sibling_ci.as_ref().unwrap_or(&empty_ci);
+            let mut lazy_doc: Option<Option<PdfComicDocument>> = None;
+            let dir = detect_comic_direction_common(&path, pages, &[], ci_ref, |idx| {
+                let doc_opt =
+                    lazy_doc.get_or_insert_with(|| PdfComicDocument::open_lazy(&path).ok());
+                let doc = doc_opt.as_ref()?;
+                let mut session = doc.new_worker_session().ok()?;
+                match doc.extract_page_output(idx, 600, &mut session).ok()? {
+                    PdfPageOutput::RawJpeg(bytes) => Some(bytes),
+                    PdfPageOutput::Rgb(rgb) => encode_opaque_jpeg_rgb(&rgb, 80).ok(),
+                }
+            });
+            ("comic".into(), true, dir)
+        } else {
+            ("book".into(), false, "ltr".into())
+        };
+
         let mut info = InspectedSource {
-            kind: "book".into(),
+            kind,
             title: pdf_meta.title,
             author: pdf_meta.author,
             series: String::new(),
             series_index: String::new(),
             isbn: String::new(),
             asin: String::new(),
-            direction: "ltr".into(),
-            pages: pdf_meta.page_count,
+            description: pdf_meta.subject.trim().to_owned(),
+            publisher: String::new(),
+            pub_date: String::new(),
+            language: String::new(),
+            tags: Vec::new(),
+            sort_title: String::new(),
+            author_sort: String::new(),
+            direction,
+            pages,
             source_bytes,
             cover,
             custom_cover: None,
+            pdf_detected_comic,
         };
+        if let Some(ref ci) = sibling_ci {
+            apply_comic_info_enrichment(&mut info, ci);
+        }
         if let Some(calibre_entry) = find_sibling_calibre_sidecar(&path) {
             enrich_inspected_with_calibre(
                 &mut info,
@@ -478,6 +761,17 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
                 Some(&fallback_title),
                 has_embedded_cover,
             );
+        }
+        apply_filename_fallback_and_sorts(&mut info, &fallback_title);
+        if info.cover.is_empty()
+            && let Ok(bytes) = generate_typographic_cover_jpeg(&info.title, &info.author, None)
+            && !bytes.is_empty()
+        {
+            fs::create_dir_all(folder)?;
+            let thumb_path = folder.join("cover-thumb.jpg");
+            if save_cover_thumbnail_from_bytes(&bytes, &thumb_path).is_ok() {
+                info.cover = thumb_path.to_string_lossy().into_owned();
+            }
         }
         return Ok(info);
     }
@@ -491,6 +785,13 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
             series_index: doc.series_index,
             isbn: doc.isbn,
             asin: doc.asin,
+            description: String::new(),
+            publisher: String::new(),
+            pub_date: String::new(),
+            language: String::new(),
+            tags: Vec::new(),
+            sort_title: String::new(),
+            author_sort: String::new(),
             direction: doc.direction,
             cover: doc.cover,
         }
@@ -507,19 +808,7 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
 
     let has_embedded_cover = parsed.cover.is_some();
     let mut cover = String::new();
-    let cover_payload = parsed.cover.or_else(|| {
-        let series_lbl = if parsed.series.is_empty() {
-            None
-        } else if parsed.series_index.is_empty() {
-            Some(parsed.series.clone())
-        } else {
-            Some(format!("{} · Book {}", parsed.series, parsed.series_index))
-        };
-        generate_typographic_cover_jpeg(&parsed.title, &parsed.author, series_lbl.as_deref())
-            .ok()
-            .map(|b| ("jpg", b))
-    });
-    if let Some((cover_ext, bytes)) = cover_payload
+    if let Some((cover_ext, bytes)) = parsed.cover
         && !bytes.is_empty()
     {
         fs::create_dir_all(folder)?;
@@ -541,11 +830,19 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         series_index: parsed.series_index,
         isbn: parsed.isbn,
         asin: parsed.asin,
+        description: parsed.description,
+        publisher: parsed.publisher,
+        pub_date: parsed.pub_date,
+        language: parsed.language,
+        tags: parsed.tags,
+        sort_title: parsed.sort_title,
+        author_sort: parsed.author_sort,
         direction: parsed.direction,
         pages: 0,
         source_bytes,
         cover,
         custom_cover: None,
+        pdf_detected_comic: false,
     };
     if let Some(calibre_entry) = find_sibling_calibre_sidecar(&path) {
         enrich_inspected_with_calibre(
@@ -557,13 +854,121 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
             has_embedded_cover,
         );
     }
+    apply_filename_fallback_and_sorts(&mut info, &fallback_title);
+    if info.cover.is_empty() {
+        let series_lbl = if info.series.is_empty() {
+            None
+        } else if info.series_index.is_empty() {
+            Some(info.series.clone())
+        } else {
+            Some(format!("{} · Book {}", info.series, info.series_index))
+        };
+        if let Ok(bytes) =
+            generate_typographic_cover_jpeg(&info.title, &info.author, series_lbl.as_deref())
+            && !bytes.is_empty()
+        {
+            fs::create_dir_all(folder)?;
+            let thumb_path = folder.join("cover-thumb.jpg");
+            if save_cover_thumbnail_from_bytes(&bytes, &thumb_path).is_ok() {
+                info.cover = thumb_path.to_string_lossy().into_owned();
+            } else {
+                let cover_path = folder.join("source-cover.jpg");
+                fs::write(&cover_path, bytes)?;
+                info.cover = cover_path.to_string_lossy().into_owned();
+            }
+        }
+    }
     Ok(info)
 }
 
-pub fn convert<F>(job: &ConvertJob, folder: &Path, mut raw_progress: F) -> Result<ConversionResult>
+const MAX_CUSTOM_COVER_BYTES: usize = 32 * 1024 * 1024;
+
+/// Normalize raw cover image bytes (optionally center-cropping to the 2:3 Kindle
+/// aspect ratio) and save as an opaque baseline JPEG at `folder/custom-cover.jpg`.
+pub fn apply_custom_cover_bytes(
+    folder: &Path,
+    raw_bytes: &[u8],
+    crop_to_kindle: bool,
+) -> Result<PathBuf> {
+    if raw_bytes.is_empty() {
+        bail!("Cover image data is empty.");
+    }
+    if raw_bytes.len() > MAX_CUSTOM_COVER_BYTES {
+        bail!("Cover image exceeds 32 MB limit.");
+    }
+    let normalized = if crop_to_kindle {
+        crop_cover_to_kindle_ratio(raw_bytes)?
+    } else {
+        let reader = ImageReader::new(Cursor::new(raw_bytes))
+            .with_guessed_format()
+            .context("Unsupported cover image format.")?;
+        let mut decoder = reader.into_decoder().context("Invalid cover image.")?;
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut img = DynamicImage::from_decoder(decoder)?;
+        if orientation != image::metadata::Orientation::NoTransforms {
+            img.apply_orientation(orientation);
+        }
+        let mut rgb = into_flatten_to_rgb(img);
+        if rgb.width() == 0 || rgb.height() == 0 {
+            bail!("Cover image has zero dimensions.");
+        }
+        if rgb.width() > 1200 || rgb.height() > 1800 {
+            let sx = 1200.0 / f64::from(rgb.width());
+            let sy = 1800.0 / f64::from(rgb.height());
+            let scale = sx.min(sy);
+            let nw = ((f64::from(rgb.width()) * scale).round() as u32).max(1);
+            let nh = ((f64::from(rgb.height()) * scale).round() as u32).max(1);
+            rgb = resize_rgb_fast(&rgb, nw, nh, ResamplingFunction::Lanczos3);
+        }
+        encode_opaque_jpeg_rgb(&rgb, 88)?
+    };
+    fs::create_dir_all(folder)
+        .with_context(|| format!("Couldn't create book folder {}", folder.display()))?;
+    // Use a unique filename so CachedBookCoverView always detects replacements/crops immediately,
+    // and prune prior `custom-cover*.jpg` files after committing the new cover.
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    let dest = folder.join(format!("custom-cover-{short_id}.jpg"));
+    let tmp = folder.join(format!("custom-cover-{short_id}.tmp"));
+    fs::write(&tmp, &normalized)
+        .with_context(|| format!("Couldn't write custom cover {}", dest.display()))?;
+    crate::platform::replace_file(&tmp, &dest)?;
+    if let Ok(entries) = fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p == dest {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && name.starts_with("custom-cover")
+                && name.ends_with(".jpg")
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    Ok(dest)
+}
+
+#[cfg(test)]
+pub fn convert<F>(job: &ConvertJob, folder: &Path, progress: F) -> Result<ConversionResult>
 where
-    F: FnMut(&str, &str, f32) + Send,
+    F: FnMut(&str, &str, f32),
 {
+    convert_cancellable(job, folder, None, progress)
+}
+
+pub fn convert_cancellable<F>(
+    job: &ConvertJob,
+    folder: &Path,
+    cancel: Option<&AtomicBool>,
+    mut raw_progress: F,
+) -> Result<ConversionResult>
+where
+    F: FnMut(&str, &str, f32),
+{
+    check_cancelled(cancel)?;
     let mut high_water = 0.0f32;
     let mut progress = move |stage: &str, msg: &str, frac: f32| {
         let clamped = frac.clamp(0.0, 1.0).max(high_water);
@@ -593,46 +998,75 @@ where
         .or(calibre_fallback_cover.as_deref());
     let normalized_asin = normalize_asin(&job.asin);
     let custom_cover_sig = effective_custom_cover.map(|p| {
-        let len = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        format!("{}:{len}", p.display())
+        let meta = fs::metadata(p).ok();
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}:{len}:{mtime}", p.display())
     });
     let typography_fp = job.typography.fingerprint();
     let settings = serde_json::json!({
         "asin": normalized_asin.as_deref().unwrap_or(""),
         "author": job.author,
+        "author_sort": job.author_sort,
         "auto_contrast": job.auto_contrast,
         "auto_generate_covers": job.auto_generate_covers,
+        "clean_scans": job.clean_scans,
+        "comic_gamma_pct": job.comic_gamma_pct,
+        "comic_sharpen": job.comic_sharpen.as_str(),
         "compress": job.compress,
         "crop_margins": job.crop_margins,
         "custom_cover": custom_cover_sig.as_deref().unwrap_or(""),
+        "description": job.description,
         "direction": job.direction,
-        "engine_version": 8,
+        "engine_version": 11,
         "facing_pages": job.facing_pages,
         "hdv_tiles": job.hdv_tiles,
+        "kindle_model": job.kindle_model.as_str(),
+        "language": job.language,
         "panel_mode": job.panel_mode.as_str(),
+        "pdf_comic": job.pdf_comic,
         "pdf_reflow": job.pdf_reflow,
+        "pub_date": job.pub_date,
+        "publisher": job.publisher,
         "rainbow_eraser": job.rainbow_eraser,
         "series": job.series,
         "series_index": job.series_index,
         "slice_webtoons": job.slice_webtoons,
+        "sort_title": job.sort_title,
         "spread_mode": job.spread_mode.as_str(),
+        "tags": job.tags,
         "thumbnails": job.thumbnails,
         "title": job.title,
+        "trim_leading_pages": job.trim_leading_pages,
+        "trim_trailing_pages": job.trim_trailing_pages,
         "typography": typography_fp,
         "webtoon_scroll": job.webtoon_scroll,
     });
     let settings_json = serde_json::to_string(&settings)?;
 
     progress("converting", "Scanning original files…", 0.01);
+    let folder_image_paths = if source.is_dir() {
+        image_paths(&source)?
+    } else {
+        Vec::new()
+    };
     let (paths, root) = if source.is_dir() {
-        (image_paths(&source)?, source.as_path())
+        (
+            comic_dir_fingerprint_paths_from(&source, &folder_image_paths),
+            source.as_path(),
+        )
     } else {
         (
-            vec![source.clone()],
+            file_fingerprint_paths(&source),
             source.parent().unwrap_or(Path::new("/")),
         )
     };
     let (fingerprint, originals) = source_fingerprint(&paths, root, &settings_json)?;
+    check_cancelled(cancel)?;
 
     let manifest_path = folder.join("manifest.json");
     if manifest_path.exists()
@@ -665,72 +1099,101 @@ where
         }
     }
 
+    check_cancelled(cancel)?;
     let started = Instant::now();
     let (final_output, pending, result_hash, result_bytes, result_pages, cover, img_src, img_out);
     let mut pending_guard;
 
-    if is_comic_source(&source) {
-        let archive_kind = detect_comic_archive_kind(&source);
-        let mut temp_extract_guard = TempDirGuard(None);
-        let mut extracted_paths: Vec<PathBuf> = Vec::new();
-        let cbz_entries = if archive_kind == Some(ComicArchiveKind::Cbz) {
-            Some(cbz_image_entries(&source)?)
+    let mut pending_cover_bytes: Option<Vec<u8>> = None;
+    let mut pending_ui_cover_jpeg: Option<Vec<u8>> = None;
+    let mut pending_sidecars: Option<KindleSidecarBundle> = None;
+
+    let is_pdf_comic = is_pdf_path(&source) && job.pdf_comic;
+    let treat_as_comic = is_comic_source(&source) || is_pdf_comic;
+
+    if treat_as_comic {
+        let archive_kind = if is_pdf_comic {
+            None
+        } else {
+            detect_comic_archive_kind(&source)
+        };
+        let pdf_doc = if is_pdf_comic {
+            progress("converting", "Opening comic PDF…", 0.02);
+            Some(PdfComicDocument::open_lazy(&source)?)
         } else {
             None
         };
-        let cbt_entries = if archive_kind == Some(ComicArchiveKind::Cbt) {
-            Some(list_cbt_image_entries(&source)?)
+        let (cbz_entries, cbz_comic_info) = if archive_kind == Some(ComicArchiveKind::Cbz) {
+            let file = File::open(&source)
+                .with_context(|| format!("Couldn't open CBZ archive {}", source.display()))?;
+            let mut archive = zip::ZipArchive::new(file)
+                .with_context(|| format!("Couldn't read CBZ archive {}", source.display()))?;
+            let (entries, ci_entry) = cbz_scan_central_dir(&archive)?;
+            let embedded = read_comic_info_from_zip(&mut archive, ci_entry.as_deref());
+            (Some(entries), Some(embedded))
         } else {
-            None
+            (None, None)
         };
-        let mut prep_base = 0.03f32;
-        if matches!(
+        let (cbt_index, cbt_entries, cbt_comic_info) =
+            if archive_kind == Some(ComicArchiveKind::Cbt) {
+                let idx = CbtArchiveIndex::open(&source)?;
+                let entries = idx.image_entries()?;
+                let mut cbt_file = File::open(&source)?;
+                let embedded = idx
+                    .read_comic_info_with_file(&mut cbt_file)
+                    .map(|raw| parse_comic_info_xml(&raw))
+                    .unwrap_or_default();
+                (Some(idx), Some(entries), Some(embedded))
+            } else {
+                (None, None, None)
+            };
+        let streamed_archive = if matches!(
             archive_kind,
             Some(ComicArchiveKind::Cbr | ComicArchiveKind::Cb7)
         ) {
             progress("converting", "Unpacking comic archive…", 0.02);
-            let tmp = folder.join(format!("extract-{}", Uuid::new_v4()));
-            temp_extract_guard = TempDirGuard::new(tmp.clone());
-            extract_cbr_or_cb7_to_dir_with_progress(&source, &tmp, |done, total| {
-                let frac = done as f32 / total.max(1) as f32;
-                progress(
-                    "converting",
-                    &format!("Unpacking archive ({done} of {total})…"),
-                    0.02 + 0.13 * frac,
-                );
-            })?;
-            extracted_paths = image_paths(&tmp)?;
-            prep_base = 0.15;
-        }
-
-        let comic_info = match archive_kind {
-            Some(ComicArchiveKind::Cbz) => read_comic_info_cbz(&source),
-            Some(ComicArchiveKind::Cbt) => read_cbt_comic_info(&source)
-                .map(|raw| parse_comic_info_xml(&raw))
-                .unwrap_or_default(),
-            Some(ComicArchiveKind::Cbr | ComicArchiveKind::Cb7) => temp_extract_guard
-                .path()
-                .map(read_comic_info_folder)
-                .unwrap_or_default(),
-            None => read_comic_info_folder(&source),
+            check_cancelled(cancel)?;
+            Some(PreparedArchiveStream::open(
+                &source,
+                job.trim_leading_pages,
+                job.trim_trailing_pages,
+            )?)
+        } else {
+            None
         };
 
-        let total_pages = cbz_entries.as_ref().or(cbt_entries.as_ref()).map_or_else(
-            || {
-                if !extracted_paths.is_empty() {
-                    extracted_paths.len()
-                } else {
-                    paths.len()
-                }
-            },
-            Vec::len,
-        );
+        let prep_base = 0.03f32;
+        let raw_total_pages = if let Some(ref doc) = pdf_doc {
+            doc.page_count()
+        } else if let Some(ref stream) = streamed_archive {
+            stream.raw_total_pages()
+        } else {
+            cbz_entries
+                .as_ref()
+                .or(cbt_entries.as_ref())
+                .map_or_else(|| folder_image_paths.len(), Vec::len)
+        };
+        let total_pages = raw_total_pages
+            .saturating_sub(job.trim_leading_pages)
+            .saturating_sub(job.trim_trailing_pages)
+            .max(1);
         progress(
             "converting",
             &format!("Preparing page 1 of {total_pages}…"),
             prep_base,
         );
+
         let compress = job.compress;
+        let kfx_defaults = ComicKfxOptions::default();
+        let derived_req = DerivedAssetRequest {
+            thumbnails: job.thumbnails,
+            guided_view: job.panel_mode == ComicPanelMode::GuidedView,
+            rtl: job.direction == "rtl",
+            hdv_tiles: job.hdv_tiles,
+            hdv_threshold: kfx_defaults.hdv_tile_threshold,
+            hdv_tile_size: kfx_defaults.hdv_tile_size,
+            hdv_tile_padding: kfx_defaults.hdv_tile_padding,
+        };
         let img_options = ImageOptions {
             compress,
             direction: job.direction.clone(),
@@ -738,64 +1201,143 @@ where
             crop_margins: job.crop_margins,
             slice_webtoons: job.slice_webtoons && !job.webtoon_scroll,
             rainbow_eraser: job.rainbow_eraser,
+            clean_scans: job.clean_scans,
+            comic_sharpen: job.comic_sharpen,
+            comic_gamma_pct: if job.comic_gamma_pct == 0 {
+                100
+            } else {
+                job.comic_gamma_pct
+            },
+            kindle_model: job.kindle_model,
+            trim_leading_pages: job.trim_leading_pages,
+            trim_trailing_pages: job.trim_trailing_pages,
+            derived: derived_req,
         };
-        let comic_inputs = if let Some(entries) = &cbz_entries {
-            ComicPageInputs::Cbz {
-                archive_path: &source,
-                entries,
-            }
-        } else if let Some(entries) = &cbt_entries {
-            ComicPageInputs::Cbt {
-                archive_path: &source,
-                entries,
-            }
-        } else if let Some(tmp) = temp_extract_guard.path() {
-            ComicPageInputs::Folder {
-                root: tmp,
-                paths: &extracted_paths,
-            }
-        } else {
-            ComicPageInputs::Folder {
-                root: &source,
-                paths: &paths,
-            }
-        };
+
+        // Single shared MediaSpool for both Stage 1 (pages) and Stage 2 (thumbnails / HDV tiles).
         let spool = Mutex::new(MediaSpool::new(folder.join("pages.spool")));
         let prep_span = 0.70 - prep_base;
-        let mut pages =
-            prepare_comic_into_spool(comic_inputs, &img_options, Some(&spool), |stats| {
-                let pct_note = if compress
-                    && stats.source_bytes > 0
-                    && stats.output_bytes < stats.source_bytes
-                {
-                    let saved =
-                        ((stats.source_bytes - stats.output_bytes) * 100) / stats.source_bytes;
-                    if saved >= 2 {
-                        format!(" · {saved}% smaller")
+        check_cancelled(cancel)?;
+        let (stats_tx, stats_rx) = std::sync::mpsc::channel::<PrepareStats>();
+        let (mut pages, mut precomputed, streamed_ci_xml) = std::thread::scope(
+            |s| -> Result<(
+                Vec<PreparedPage>,
+                Vec<PrecomputedPageAssets>,
+                Option<String>,
+            )> {
+                let spool_ref = &spool;
+                let opts_ref = &img_options;
+                let handle = if let Some(stream) = streamed_archive {
+                    s.spawn(move || {
+                        prepare_streamed_archive_with_derived_cancellable(
+                            stream,
+                            opts_ref,
+                            Some(spool_ref),
+                            cancel,
+                            move |stats| {
+                                let _ = stats_tx.send(stats);
+                            },
+                        )
+                    })
+                } else {
+                    let comic_inputs = if let Some(ref doc) = pdf_doc {
+                        let (mw, mh) = job.kindle_model.dimensions();
+                        let target_max_dim = mw.max(mh).max(1680);
+                        ComicPageInputs::Pdf {
+                            doc,
+                            target_max_dim,
+                        }
+                    } else if let Some(entries) = &cbz_entries {
+                        ComicPageInputs::Cbz {
+                            archive_path: &source,
+                            entries,
+                        }
+                    } else if let (Some(idx), Some(entries)) = (&cbt_index, &cbt_entries) {
+                        ComicPageInputs::CbtIndexed {
+                            archive_path: &source,
+                            index: idx,
+                            entries,
+                        }
+                    } else {
+                        ComicPageInputs::Folder {
+                            root: &source,
+                            paths: &folder_image_paths,
+                        }
+                    };
+                    s.spawn(move || {
+                        let (p, pre) = prepare_comic_with_derived_cancellable(
+                            comic_inputs,
+                            opts_ref,
+                            Some(spool_ref),
+                            cancel,
+                            move |stats| {
+                                let _ = stats_tx.send(stats);
+                            },
+                        )?;
+                        Ok((p, pre, None))
+                    })
+                };
+                while let Ok(stats) = stats_rx.recv() {
+                    let pct_note = if compress
+                        && stats.source_bytes > 0
+                        && stats.output_bytes < stats.source_bytes
+                    {
+                        let saved =
+                            ((stats.source_bytes - stats.output_bytes) * 100) / stats.source_bytes;
+                        if saved >= 2 {
+                            format!(" · {saved}% smaller")
+                        } else {
+                            String::new()
+                        }
                     } else {
                         String::new()
-                    }
-                } else {
-                    String::new()
-                };
-                progress(
-                    "converting",
-                    &format!("Preparing page {} of {}{pct_note}", stats.done, stats.total),
-                    prep_base + prep_span * (stats.done as f32 / stats.total.max(1) as f32),
-                );
-            })?;
-        temp_extract_guard.cleanup();
+                    };
+                    progress(
+                        "converting",
+                        &format!("Preparing page {} of {}{pct_note}", stats.done, stats.total),
+                        prep_base + prep_span * (stats.done as f32 / stats.total.max(1) as f32),
+                    );
+                }
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Comic preparation worker panicked."))?
+            },
+        )?;
+        drop(pdf_doc);
+        drop(cbt_index);
+        check_cancelled(cancel)?;
+        if pages.is_empty() {
+            bail!("A comic needs at least one image.");
+        }
 
-        // Save a lightweight UI cover thumbnail + Kindle system/thumbnails sidecar (custom cover overrides page 0)
+        let comic_info = if is_pdf_comic {
+            read_sibling_comic_info(&source).unwrap_or_default()
+        } else {
+            match archive_kind {
+                Some(ComicArchiveKind::Cbz) => {
+                    with_sibling_comic_info_fallback(cbz_comic_info.unwrap_or_default(), &source)
+                }
+                Some(ComicArchiveKind::Cbt) => {
+                    with_sibling_comic_info_fallback(cbt_comic_info.unwrap_or_default(), &source)
+                }
+                Some(ComicArchiveKind::Cbr | ComicArchiveKind::Cb7) => {
+                    let embedded = streamed_ci_xml
+                        .as_deref()
+                        .map(parse_comic_info_xml)
+                        .unwrap_or_default();
+                    with_sibling_comic_info_fallback(embedded, &source)
+                }
+                None => read_comic_info_folder(&source),
+            }
+        };
+
+        // Stage UI cover thumbnail + Kindle system/thumbnails sidecar in ONE cover decode
         let cover_path = folder.join("cover.jpg");
         let custom_cov_bytes = effective_custom_cover.and_then(|p| load_custom_cover_jpeg(p).ok());
-        let cover_bytes = match custom_cov_bytes {
-            Some(bytes) => bytes,
+        let cover_bytes = match custom_cov_bytes.as_ref() {
+            Some(bytes) => bytes.clone(),
             None => pages[0].blob.read_bytes()?,
         };
-        if save_cover_thumbnail_from_bytes(&cover_bytes, &cover_path).is_err() {
-            fs::write(&cover_path, &cover_bytes)?;
-        }
         img_src = Some(pages.iter().map(|p| p.source_bytes).sum());
         img_out = Some(pages.iter().map(|p| p.bytes).sum());
 
@@ -812,15 +1354,28 @@ where
                 "PDOC",
             ),
         };
-        let sidecar_bundle =
-            generate_sidecar_bundle("book", &eff_asin, eff_cde, Some(&cover_bytes), &[]);
-        drop(cover_bytes);
-        write_sidecar_bundle(folder, &sidecar_bundle);
+        check_cancelled(cancel)?;
+        let (sidecar_bundle, ui_thumb) =
+            build_cover_thumbnails_once(&cover_bytes, &eff_asin, eff_cde);
+        if let Some(thumb_jpg) = ui_thumb {
+            pending_ui_cover_jpeg = Some(thumb_jpg);
+        } else {
+            pending_cover_bytes = Some(cover_bytes);
+        }
+        pending_sidecars = Some(sidecar_bundle);
 
-        let mut page_annotations: Vec<ComicPageAnnotations> = (0..pages.len())
-            .map(|i| ComicPageAnnotations {
-                spread_side: comic_info.page_spread_sides.get(&i).copied(),
-                ..Default::default()
+        let mut page_annotations: Vec<ComicPageAnnotations> = pages
+            .iter()
+            .map(|page| {
+                let side = comic_info
+                    .page_spread_sides
+                    .get(&page.source_page_index)
+                    .copied()
+                    .filter(|s| !(page.was_split && *s == SpreadSide::Center));
+                ComicPageAnnotations {
+                    spread_side: side,
+                    ..Default::default()
+                }
             })
             .collect();
         if page_annotations.iter().all(|a| a.spread_side.is_none()) {
@@ -836,6 +1391,45 @@ where
         } else {
             comic_info.series_index
         };
+        let eff_language = if !job.language.trim().is_empty() {
+            Some(job.language.trim().to_owned())
+        } else {
+            comic_info.language
+        };
+        let eff_publisher = if !job.publisher.trim().is_empty() {
+            Some(job.publisher.trim().to_owned())
+        } else {
+            comic_info.publisher
+        };
+        let eff_description = if !job.description.trim().is_empty() {
+            Some(job.description.trim().to_owned())
+        } else {
+            comic_info.summary
+        };
+        let eff_issue_date = if !job.pub_date.trim().is_empty() {
+            Some(job.pub_date.trim().to_owned())
+        } else {
+            comic_info.issue_date
+        };
+        let eff_sort_title =
+            (!job.sort_title.trim().is_empty()).then(|| job.sort_title.trim().to_owned());
+        let eff_author_sort =
+            (!job.author_sort.trim().is_empty()).then(|| job.author_sort.trim().to_owned());
+        let eff_tags: Vec<String> = {
+            let job_tags: Vec<String> = job
+                .tags
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if !job_tags.is_empty() {
+                job_tags
+            } else {
+                comic_info.tags
+            }
+        };
         let facing = job.facing_pages && !job.webtoon_scroll;
         let comic_opts = ComicKfxOptions {
             panel_mode: job.panel_mode,
@@ -845,25 +1439,29 @@ where
             thumbnails: job.thumbnails,
             auto_crop: job.crop_margins,
             auto_contrast: job.auto_contrast,
-            conditional_orientation: facing,
             page_annotations,
             extra_metadata: ComicExtraMetadata {
-                language: comic_info.language,
-                publisher: comic_info.publisher,
-                description: comic_info.summary,
-                issue_date: comic_info.issue_date,
+                language: eff_language,
+                publisher: eff_publisher,
+                description: eff_description,
+                issue_date: eff_issue_date,
                 illustrator: comic_info.illustrator,
                 series_name: eff_series,
                 series_position: eff_series_pos,
+                sort_title: eff_sort_title,
+                author_sort: eff_author_sort,
+                tags: eff_tags,
                 ..Default::default()
             },
+            custom_cover_jpeg: custom_cov_bytes,
             ..Default::default()
         };
 
+        check_cancelled(cancel)?;
         final_output = folder.join("book.kfx");
         pending = folder.join("book.pending.kfx");
         pending_guard = PendingFileGuard::new(pending.clone());
-        let summary = write_comic_kfx_with_options(
+        let summary = write_comic_kfx_with_options_cancellable(
             &mut pages,
             &pending,
             &job.title,
@@ -872,10 +1470,14 @@ where
             &identity,
             normalized_asin.as_deref(),
             &comic_opts,
+            Some(&mut precomputed),
+            Some(&spool),
+            cancel,
             |msg, frac| {
                 progress("converting", msg, 0.70 + 0.28 * frac.clamp(0.0, 1.0));
             },
         )?;
+        drop(precomputed);
         drop(pages);
         drop(spool);
         result_hash = summary.content_hash;
@@ -893,6 +1495,13 @@ where
         let overrides = EpubCompileOverrides {
             series: (!job.series.trim().is_empty()).then_some(job.series.trim()),
             series_index: (!job.series_index.trim().is_empty()).then_some(job.series_index.trim()),
+            description: (!job.description.trim().is_empty()).then_some(job.description.trim()),
+            publisher: (!job.publisher.trim().is_empty()).then_some(job.publisher.trim()),
+            pub_date: (!job.pub_date.trim().is_empty()).then_some(job.pub_date.trim()),
+            language: (!job.language.trim().is_empty()).then_some(job.language.trim()),
+            tags: &job.tags,
+            sort_title: (!job.sort_title.trim().is_empty()).then_some(job.sort_title.trim()),
+            author_sort: (!job.author_sort.trim().is_empty()).then_some(job.author_sort.trim()),
             custom_cover_jpeg: custom_cov_bytes.as_deref(),
             auto_generate_cover: job.auto_generate_covers,
             override_css: (!override_css.is_empty()).then_some(override_css.as_str()),
@@ -900,13 +1509,12 @@ where
         };
         let mut updated_cover: Option<String> = None;
         if let Some(ref bytes) = custom_cov_bytes {
-            let cov_path = folder.join("cover.jpg");
-            if save_cover_thumbnail_from_bytes(bytes, &cov_path).is_ok() {
-                updated_cover = Some(cov_path.to_string_lossy().into_owned());
-            }
+            pending_cover_bytes = Some(bytes.clone());
+            updated_cover = Some(folder.join("cover.jpg").to_string_lossy().into_owned());
         }
         img_src = None;
         img_out = None;
+        check_cancelled(cancel)?;
 
         if detect_doc_format(&source).is_some() {
             final_output = folder.join("book.kfx");
@@ -914,6 +1522,7 @@ where
             pending_guard = PendingFileGuard::new(pending.clone());
             let job_uuid = Uuid::parse_str(&job.id).context("Invalid book identity")?;
             let identity = Uuid::new_v5(&job_uuid, fingerprint.as_bytes()).to_string();
+            check_cancelled(cancel)?;
             let (summary, sidecars) = compile_doc_to_kfx_with_overrides(
                 &source,
                 &pending,
@@ -926,7 +1535,8 @@ where
                     progress("converting", msg, 0.03 + 0.94 * frac.clamp(0.0, 1.0));
                 },
             )?;
-            write_sidecar_bundle(folder, &sidecars);
+            check_cancelled(cancel)?;
+            pending_sidecars = Some(sidecars);
             result_hash = summary.content_hash;
             result_bytes = summary.bytes;
             result_pages = summary.pages;
@@ -938,6 +1548,7 @@ where
                     pending_guard = PendingFileGuard::new(pending.clone());
                     let job_uuid = Uuid::parse_str(&job.id).context("Invalid book identity")?;
                     let identity = Uuid::new_v5(&job_uuid, fingerprint.as_bytes()).to_string();
+                    check_cancelled(cancel)?;
                     let (summary, sidecars) = compile_epub_to_kfx_with_overrides(
                         &source,
                         &pending,
@@ -950,7 +1561,8 @@ where
                             progress("converting", msg, 0.03 + 0.94 * frac.clamp(0.0, 1.0));
                         },
                     )?;
-                    write_sidecar_bundle(folder, &sidecars);
+                    check_cancelled(cancel)?;
+                    pending_sidecars = Some(sidecars);
                     result_hash = summary.content_hash;
                     result_bytes = summary.bytes;
                     result_pages = summary.pages;
@@ -961,6 +1573,7 @@ where
                     pending_guard = PendingFileGuard::new(pending.clone());
                     let job_uuid = Uuid::parse_str(&job.id).context("Invalid book identity")?;
                     let identity = Uuid::new_v5(&job_uuid, fingerprint.as_bytes()).to_string();
+                    check_cancelled(cancel)?;
                     let reflow_result = if job.pdf_reflow {
                         compile_pdf_reflow_to_kfx_with_overrides(
                             &source,
@@ -979,26 +1592,15 @@ where
                         None
                     };
                     if let Some((summary, sidecars)) = reflow_result {
-                        write_sidecar_bundle(folder, &sidecars);
+                        check_cancelled(cancel)?;
+                        pending_sidecars = Some(sidecars);
                         result_hash = summary.content_hash;
                         result_bytes = summary.bytes;
                         result_pages = summary.pages;
                     } else {
-                        let summary = compile_pdf_to_kfx(
-                            &source,
-                            &pending,
-                            &job.title,
-                            &job.author,
-                            &identity,
-                            normalized_asin.as_deref(),
-                            |msg, frac| {
-                                progress("converting", msg, 0.03 + 0.94 * frac.clamp(0.0, 1.0));
-                            },
-                        )?;
-                        let pdf_cov = custom_cov_bytes
-                            .clone()
-                            .or_else(|| extract_pdf_cover_jpeg(&source))
-                            .or_else(|| {
+                        check_cancelled(cancel)?;
+                        let extracted_pdf_cov = if custom_cov_bytes.is_none() {
+                            extract_pdf_cover_jpeg(&source).or_else(|| {
                                 job.auto_generate_covers
                                     .then(|| {
                                         generate_typographic_cover_jpeg(
@@ -1009,8 +1611,32 @@ where
                                         .ok()
                                     })
                                     .flatten()
-                            });
-                        if let Some(ref cov_bytes) = pdf_cov {
+                            })
+                        } else {
+                            None
+                        };
+                        let pdf_cov_slice: Option<&[u8]> =
+                            custom_cov_bytes.as_deref().or(extracted_pdf_cov.as_deref());
+                        let mut pdf_overrides = overrides;
+                        if pdf_overrides.custom_cover_jpeg.is_none()
+                            && let Some(cov_bytes) = pdf_cov_slice
+                        {
+                            pdf_overrides.custom_cover_jpeg = Some(cov_bytes);
+                        }
+                        let summary = compile_pdf_to_kfx_with_overrides(
+                            &source,
+                            &pending,
+                            &job.title,
+                            &job.author,
+                            &identity,
+                            normalized_asin.as_deref(),
+                            &pdf_overrides,
+                            |msg, frac| {
+                                progress("converting", msg, 0.03 + 0.94 * frac.clamp(0.0, 1.0));
+                            },
+                        )?;
+                        check_cancelled(cancel)?;
+                        if let Some(cov_bytes) = pdf_cov_slice {
                             let (eff_asin, eff_cde) = match normalized_asin.as_deref() {
                                 Some(a) => (a.to_owned(), "EBOK"),
                                 None => (
@@ -1022,14 +1648,24 @@ where
                                     "PDOC",
                                 ),
                             };
-                            let sidecars = generate_sidecar_bundle(
-                                "book",
-                                &eff_asin,
-                                eff_cde,
-                                Some(cov_bytes),
-                                &[],
-                            );
-                            write_sidecar_bundle(folder, &sidecars);
+                            if custom_cov_bytes.is_some() {
+                                let (sidecars, ui_thumb) =
+                                    build_cover_thumbnails_once(cov_bytes, &eff_asin, eff_cde);
+                                if let Some(thumb_jpg) = ui_thumb {
+                                    pending_ui_cover_jpeg = Some(thumb_jpg);
+                                    pending_cover_bytes = None;
+                                }
+                                pending_sidecars = Some(sidecars);
+                            } else {
+                                let sidecars = generate_sidecar_bundle(
+                                    "book",
+                                    &eff_asin,
+                                    eff_cde,
+                                    Some(cov_bytes),
+                                    &[],
+                                );
+                                pending_sidecars = Some(sidecars);
+                            }
                         }
                         result_hash = summary.content_hash;
                         result_bytes = summary.bytes;
@@ -1039,6 +1675,7 @@ where
                 "kfx" => {
                     progress("converting", "Checking KFX structure…", 0.25);
                     let (kfx_meta, kfx_cover) = KfxContainer::inspect_file(&source)?;
+                    check_cancelled(cancel)?;
                     let cov_bytes = custom_cov_bytes
                         .as_deref()
                         .or_else(|| kfx_cover.as_ref().map(|(_, b)| b.as_slice()));
@@ -1057,8 +1694,9 @@ where
                             Some(cov_bytes),
                             &[],
                         );
-                        write_sidecar_bundle(folder, &sidecars);
+                        pending_sidecars = Some(sidecars);
                     }
+                    check_cancelled(cancel)?;
                     final_output = folder.join("book.kfx");
                     pending = folder.join("book.pending.kfx");
                     pending_guard = PendingFileGuard::new(pending.clone());
@@ -1070,6 +1708,7 @@ where
                 "mobi" | "azw3" | "azw" | "prc" => {
                     progress("converting", "Checking DRM-free Kindle book…", 0.10);
                     verify_drm_free_mobi_file(&source)?;
+                    check_cancelled(cancel)?;
                     let job_uuid = Uuid::parse_str(&job.id).context("Invalid book identity")?;
                     let identity = Uuid::new_v5(&job_uuid, fingerprint.as_bytes()).to_string();
                     let pending_kfx = folder.join("book.pending.kfx");
@@ -1085,15 +1724,17 @@ where
                             progress("converting", msg, 0.12 + 0.85 * frac.clamp(0.0, 1.0));
                         },
                     ) {
-                        write_sidecar_bundle(folder, &sidecars);
                         final_output = folder.join("book.kfx");
                         pending = pending_kfx;
                         pending_guard = PendingFileGuard::new(pending.clone());
+                        check_cancelled(cancel)?;
+                        pending_sidecars = Some(sidecars);
                         result_hash = summary.content_hash;
                         result_bytes = summary.bytes;
                         result_pages = 0;
                     } else {
                         let _ = fs::remove_file(&pending_kfx);
+                        check_cancelled(cancel)?;
                         final_output = folder.join(format!("book.{ext}"));
                         pending = folder.join(format!("book.pending.{ext}"));
                         pending_guard = PendingFileGuard::new(pending.clone());
@@ -1111,17 +1752,38 @@ where
 
     // Fast metadata-only check that source files didn't change mid-conversion (<1 ms)
     let current_paths = if source.is_dir() {
-        image_paths(&source)?
+        comic_dir_fingerprint_paths(&source)?
     } else {
-        vec![source.clone()]
+        file_fingerprint_paths(&source)
     };
     let (after, _) = source_fingerprint(&current_paths, root, &settings_json)?;
     if after != fingerprint {
         bail!("The source changed while converting. Try again once the files stop changing.");
     }
 
-    pending_guard.disarm();
+    check_cancelled(cancel)?;
     crate::platform::replace_file(&pending, &final_output)?;
+    pending_guard.disarm();
+
+    // Commit cover thumbnail & sidecars ONLY after the new book output is atomically in place.
+    if let Some(ui_jpeg) = pending_ui_cover_jpeg {
+        let cov_path = folder.join("cover.jpg");
+        let tmp = cov_path.with_extension("thumb.tmp");
+        if fs::write(&tmp, &ui_jpeg).is_ok() {
+            let _ = crate::platform::replace_file(&tmp, &cov_path);
+        }
+    } else if let Some(cov_bytes) = pending_cover_bytes {
+        let cov_path = folder.join("cover.jpg");
+        if save_cover_thumbnail_from_bytes(&cov_bytes, &cov_path).is_err() {
+            let _ = fs::write(&cov_path, &cov_bytes);
+        }
+    }
+    write_sidecar_bundle(
+        folder,
+        pending_sidecars
+            .as_ref()
+            .unwrap_or(&KindleSidecarBundle::default()),
+    );
     let elapsed_seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
     let result = ConversionResult {
         output: crate::platform::clean_path(final_output)
@@ -1227,6 +1889,13 @@ struct ParsedBookMetadata {
     series_index: String,
     isbn: String,
     asin: String,
+    description: String,
+    publisher: String,
+    pub_date: String,
+    language: String,
+    tags: Vec<String>,
+    sort_title: String,
+    author_sort: String,
     direction: String,
     cover: Option<CoverData>,
 }
@@ -1277,6 +1946,8 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata>
     let mut title = String::new();
     let mut authors = Vec::new();
     let mut language = String::new();
+    let mut tags: Vec<String> = Vec::new();
+    let mut calibre_title_sort: Option<String> = None;
     let mut isbn = String::new();
     let mut asin = String::new();
     let mut asin_explicit = false;
@@ -1300,7 +1971,14 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata>
                 }
                 "language" if language.is_empty() => {
                     if let Some(l) = child.text().map(str::trim).filter(|s| !s.is_empty()) {
-                        language = l.to_ascii_lowercase();
+                        language = l.to_owned();
+                    }
+                }
+                "subject" => {
+                    if let Some(s) = child.text().map(str::trim).filter(|s| !s.is_empty())
+                        && !tags.iter().any(|existing| existing.eq_ignore_ascii_case(s))
+                    {
+                        tags.push(s.to_owned());
                     }
                 }
                 "identifier" => {
@@ -1338,10 +2016,19 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata>
                     }
                 }
                 "meta" => {
-                    if child.attribute("name") == Some("cover")
+                    let name_attr = child.attribute("name").unwrap_or("").trim();
+                    if name_attr == "cover"
                         && let Some(c) = child.attribute("content")
                     {
                         meta_cover_id = Some(c.to_owned());
+                    } else if name_attr.eq_ignore_ascii_case("calibre:title_sort")
+                        && calibre_title_sort.is_none()
+                        && let Some(c) = child
+                            .attribute("content")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        calibre_title_sort = Some(c.to_owned());
                     }
                 }
                 _ => {}
@@ -1358,7 +2045,7 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata>
     let direction = match spine_dir.as_deref() {
         Some("rtl") => "rtl".into(),
         Some("ltr") => "ltr".into(),
-        _ if is_rtl_language(&language) => "rtl".into(),
+        _ if is_rtl_language(&language.to_ascii_lowercase()) => "rtl".into(),
         _ => "ltr".into(),
     };
 
@@ -1463,6 +2150,15 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata>
         series_index: rich_meta.series_position.unwrap_or_default(),
         isbn,
         asin,
+        description: rich_meta.description.unwrap_or_default(),
+        publisher: rich_meta.publisher.unwrap_or_default(),
+        pub_date: rich_meta.issue_date.unwrap_or_default(),
+        language,
+        tags,
+        sort_title: calibre_title_sort
+            .or(rich_meta.title_pronunciation)
+            .unwrap_or_default(),
+        author_sort: rich_meta.author_pronunciation.unwrap_or_default(),
         direction,
         cover,
     })
@@ -1475,14 +2171,115 @@ fn inspect_epub(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata>
 const MAX_COMIC_INFO_BYTES: u64 = 1024 * 1024;
 const MAX_INSPECT_SAMPLE_PIXELS: u64 = 40_000_000;
 
+/// Decode `cover_bytes` ONCE to build BOTH the Kindle lockscreen sidecar thumbnail (330×495, Q=85)
+/// and the desktop UI cover thumbnail (280×400, Q=82), avoiding decoding multi-megapixel covers twice.
+fn build_cover_thumbnails_once(
+    cover_bytes: &[u8],
+    asin: &str,
+    cde_content_type: &str,
+) -> (KindleSidecarBundle, Option<Vec<u8>>) {
+    let mut bundle = KindleSidecarBundle::default();
+    let Ok(rgb) = decode_cover_to_rgb(cover_bytes) else {
+        return (bundle, None);
+    };
+    if let Ok(sidecar_jpg) = encode_cover_thumbnail_from_rgb(&rgb, 330, 495, 85) {
+        bundle.thumbnail_filename = Some(kindle_thumbnail_filename(asin, cde_content_type));
+        bundle.thumbnail_jpeg = Some(sidecar_jpg);
+    }
+    let ui_jpg = encode_cover_thumbnail_from_rgb(&rgb, 280, 400, 82).ok();
+    (bundle, ui_jpg)
+}
+
+fn comic_dir_fingerprint_paths_from(dir: &Path, image_files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths = image_files.to_vec();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("ComicInfo.xml"))
+            {
+                paths.push(p);
+                break;
+            }
+        }
+    }
+    paths
+}
+
+fn comic_dir_fingerprint_paths(dir: &Path) -> Result<Vec<PathBuf>> {
+    let imgs = image_paths(dir)?;
+    Ok(comic_dir_fingerprint_paths_from(dir, &imgs))
+}
+
+fn find_sibling_comic_info_path(source: &Path) -> Option<PathBuf> {
+    let parent = source.parent()?;
+    let stem = source.file_stem()?.to_str()?;
+    if stem.is_empty() {
+        return None;
+    }
+    let exact = parent.join(format!("{stem}.ComicInfo.xml"));
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let target = format!("{stem}.comicinfo.xml");
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&target))
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn file_fingerprint_paths(source: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![source.to_path_buf()];
+    if let Some(ci_path) = find_sibling_comic_info_path(source) {
+        paths.push(ci_path);
+    }
+    paths
+}
+
+fn read_sibling_comic_info(source: &Path) -> Option<ComicInfo> {
+    let xml_path = find_sibling_comic_info_path(source)?;
+    if fs::metadata(&xml_path)
+        .map(|m| m.len() > MAX_COMIC_INFO_BYTES)
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let raw = fs::read_to_string(&xml_path).ok()?;
+    Some(parse_comic_info_xml(&raw))
+}
+
+fn with_sibling_comic_info_fallback(embedded: ComicInfo, source: &Path) -> ComicInfo {
+    if embedded.is_empty() {
+        read_sibling_comic_info(source).unwrap_or(embedded)
+    } else {
+        embedded
+    }
+}
+
 fn write_sidecar_bundle(folder: &Path, bundle: &KindleSidecarBundle) {
+    let dir = folder.join("sidecars");
+    // Always clear stale sidecars (e.g., after changing an ASIN or removing a cover)
+    // so old thumbnails / X-Ray / WordWise files cannot contaminate future exports or transfers.
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
     let has_any = bundle.thumbnail_jpeg.is_some()
         || bundle.xray_bytes.is_some()
         || bundle.wordwise_bytes.is_some();
     if !has_any {
         return;
     }
-    let dir = folder.join("sidecars");
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -1500,6 +2297,7 @@ fn write_sidecar_bundle(folder: &Path, bundle: &KindleSidecarBundle) {
 #[derive(Default)]
 struct ComicInfo {
     direction: Option<&'static str>,
+    title: Option<String>,
     writer: Option<String>,
     series: Option<String>,
     series_index: Option<String>,
@@ -1510,7 +2308,27 @@ struct ComicInfo {
     issue_date: Option<String>,
     illustrator: Option<String>,
     language: Option<String>,
+    tags: Vec<String>,
     page_spread_sides: std::collections::HashMap<usize, SpreadSide>,
+}
+
+impl ComicInfo {
+    fn is_empty(&self) -> bool {
+        self.direction.is_none()
+            && self.title.is_none()
+            && self.writer.is_none()
+            && self.series.is_none()
+            && self.series_index.is_none()
+            && self.isbn.is_none()
+            && self.asin.is_none()
+            && self.publisher.is_none()
+            && self.summary.is_none()
+            && self.issue_date.is_none()
+            && self.illustrator.is_none()
+            && self.language.is_none()
+            && self.tags.is_empty()
+            && self.page_spread_sides.is_empty()
+    }
 }
 
 fn is_rtl_language(lang: &str) -> bool {
@@ -1574,6 +2392,9 @@ fn parse_comic_info_xml(raw: &str) -> ComicInfo {
                     lang_dir = Some("ltr");
                 }
             }
+            "Title" if info.title.is_none() => {
+                info.title = Some(text.to_owned());
+            }
             "Writer" if info.writer.is_none() => {
                 info.writer = Some(text.to_owned());
             }
@@ -1588,6 +2409,19 @@ fn parse_comic_info_xml(raw: &str) -> ComicInfo {
             }
             "Summary" if info.summary.is_none() => {
                 info.summary = Some(text.to_owned());
+            }
+            "Genre" | "Tags" => {
+                for part in text.split([',', ';']) {
+                    let tag = part.trim();
+                    if !tag.is_empty()
+                        && !info
+                            .tags
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(tag))
+                    {
+                        info.tags.push(tag.to_owned());
+                    }
+                }
             }
             "Penciller" | "Inker" | "CoverArtist" if info.illustrator.is_none() => {
                 info.illustrator = Some(text.to_owned());
@@ -1646,42 +2480,34 @@ fn read_comic_info_folder(folder: &Path) -> ComicInfo {
         .unwrap_or_default()
 }
 
-fn read_comic_info_cbz(cbz_path: &Path) -> ComicInfo {
-    let Ok(file) = File::open(cbz_path) else {
+fn read_zip_entry_bytes(archive: &mut zip::ZipArchive<File>, entry_name: &str) -> Option<Vec<u8>> {
+    let mut entry = archive.by_name(entry_name).ok()?;
+    let mut buf = Vec::with_capacity(entry.size().min(32 * 1024 * 1024) as usize);
+    entry.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn read_comic_info_from_zip(
+    archive: &mut zip::ZipArchive<File>,
+    comic_info_name: Option<&str>,
+) -> ComicInfo {
+    let Some(name) = comic_info_name else {
         return ComicInfo::default();
     };
-    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+    let Ok(entry) = archive.by_name(name) else {
         return ComicInfo::default();
     };
-    let mut xml_name = None;
-    for i in 0..archive.len() {
-        let Ok(entry) = archive.by_index(i) else {
-            continue;
-        };
-        if entry.is_dir() || entry.size() > MAX_COMIC_INFO_BYTES {
-            continue;
-        }
-        let Ok(raw_name) = entry.name() else {
-            continue;
-        };
-        let norm = raw_name.replace('\\', "/");
-        if norm
-            .rsplit('/')
-            .next()
-            .is_some_and(|f| f.eq_ignore_ascii_case("ComicInfo.xml"))
-        {
-            xml_name = Some(raw_name.into_owned());
-            break;
-        }
+    if entry.size() > MAX_COMIC_INFO_BYTES {
+        return ComicInfo::default();
     }
-    let Some(name) = xml_name else {
-        return ComicInfo::default();
-    };
-    let Ok(mut entry) = archive.by_name(&name) else {
-        return ComicInfo::default();
-    };
-    let mut raw = String::new();
-    if entry.read_to_string(&mut raw).is_ok() {
+    let mut raw_bytes = Vec::with_capacity(entry.size().min(64 * 1024) as usize);
+    if entry
+        .take(MAX_COMIC_INFO_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .is_ok()
+        && raw_bytes.len() as u64 <= MAX_COMIC_INFO_BYTES
+    {
+        let raw = String::from_utf8_lossy(&raw_bytes);
         parse_comic_info_xml(&raw)
     } else {
         ComicInfo::default()
@@ -1743,26 +2569,34 @@ fn detect_comic_direction_folder(
     })
 }
 
-fn detect_comic_direction_cbz(
-    cbz_path: &Path,
-    entries: &[String],
-    comic_info: &ComicInfo,
-) -> String {
-    let filenames: Vec<String> = entries
-        .iter()
-        .take(16)
-        .map(|e| e.replace('\\', "/"))
-        .collect();
-    let mut archive = File::open(cbz_path)
-        .ok()
-        .and_then(|f| zip::ZipArchive::new(f).ok());
-    detect_comic_direction_common(cbz_path, entries.len(), &filenames, comic_info, |idx| {
-        let arch = archive.as_mut()?;
-        let mut entry = arch.by_name(&entries[idx]).ok()?;
-        let mut buf = Vec::with_capacity(entry.size().min(32 * 1024 * 1024) as usize);
-        entry.read_to_end(&mut buf).ok()?;
-        Some(buf)
-    })
+fn visual_sample_indices(page_count: usize) -> Vec<usize> {
+    if page_count == 0 {
+        return Vec::new();
+    }
+    let start = if page_count >= 10 {
+        3
+    } else if page_count >= 4 {
+        1
+    } else {
+        0
+    };
+    let end = if page_count >= 8 {
+        page_count - 1
+    } else {
+        page_count
+    };
+    let interior_len = end.max(start + 1).min(page_count).saturating_sub(start);
+    let sample_count = interior_len.min(7);
+    (0..sample_count)
+        .map(|i| {
+            let rel_idx = if sample_count <= 1 {
+                0
+            } else {
+                i * (interior_len - 1) / (sample_count - 1)
+            };
+            start + rel_idx
+        })
+        .collect()
 }
 
 fn detect_comic_direction_common<F>(
@@ -1893,32 +2727,14 @@ where
         .is_some_and(|s| has_western_issue_pattern(&s.to_ascii_lowercase()));
 
     // Tier 3: Visual sampling of up to 7 evenly spaced interior pages
-    let start = if page_count >= 10 {
-        3
-    } else if page_count >= 4 {
-        1
-    } else {
-        0
-    };
-    let end = if page_count >= 8 {
-        page_count - 1
-    } else {
-        page_count
-    };
-    let interior_len = end.max(start + 1).min(page_count).saturating_sub(start);
-    let sample_count = interior_len.min(7);
+    let sample_indices = visual_sample_indices(page_count);
     let mut sampled_webtoon = 0usize;
     let mut sampled_dims = 0usize;
     let mut bw_pages = 0usize;
     let mut color_pages = 0usize;
 
-    for i in 0..sample_count {
-        let rel_idx = if sample_count <= 1 {
-            0
-        } else {
-            i * (interior_len - 1) / (sample_count - 1)
-        };
-        let Some(bytes) = load_page_bytes(start + rel_idx) else {
+    for sample_idx in sample_indices {
+        let Some(bytes) = load_page_bytes(sample_idx) else {
             continue;
         };
         let Ok(reader) = ImageReader::new(Cursor::new(&bytes)).with_guessed_format() else {
@@ -2125,6 +2941,11 @@ fn inspect_mobi(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata>
     let mobi_hdr_len = u32::from_be_bytes(rec0[20..24].try_into().unwrap()) as usize;
     let mut title = String::new();
     let mut authors = Vec::new();
+    let mut publisher = String::new();
+    let mut description = String::new();
+    let mut pub_date = String::new();
+    let mut language = String::new();
+    let mut tags: Vec<String> = Vec::new();
     let mut isbn = String::new();
     let mut asin = String::new();
     let mut cover_offset: Option<u32> = None;
@@ -2176,10 +2997,41 @@ fn inspect_mobi(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata>
                         authors.push(a);
                     }
                 }
+                101 if publisher.is_empty() => {
+                    let p = String::from_utf8_lossy(payload).trim().to_owned();
+                    if !p.is_empty() {
+                        publisher = p;
+                    }
+                }
+                103 if description.is_empty() => {
+                    let d = String::from_utf8_lossy(payload).trim().to_owned();
+                    if !d.is_empty() {
+                        description = d;
+                    }
+                }
                 104 if isbn.is_empty() => {
                     let raw = String::from_utf8_lossy(payload);
                     if let Some(found) = normalize_isbn(&raw) {
                         isbn = found;
+                    }
+                }
+                105 => {
+                    let raw = String::from_utf8_lossy(payload);
+                    for part in raw.split([';', ',']) {
+                        let tag = part.trim();
+                        if !tag.is_empty()
+                            && !tags
+                                .iter()
+                                .any(|existing| existing.eq_ignore_ascii_case(tag))
+                        {
+                            tags.push(tag.to_owned());
+                        }
+                    }
+                }
+                106 if pub_date.is_empty() => {
+                    let dt = String::from_utf8_lossy(payload).trim().to_owned();
+                    if !dt.is_empty() {
+                        pub_date = dt;
                     }
                 }
                 113 | 504 if asin.is_empty() => {
@@ -2195,6 +3047,12 @@ fn inspect_mobi(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata>
                     let t = String::from_utf8_lossy(payload).trim().to_owned();
                     if !t.is_empty() {
                         title = t;
+                    }
+                }
+                524 if language.is_empty() => {
+                    let lang = String::from_utf8_lossy(payload).trim().to_owned();
+                    if !lang.is_empty() {
+                        language = lang;
                     }
                 }
                 _ => {}
@@ -2229,6 +3087,13 @@ fn inspect_mobi(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata>
         series_index: String::new(),
         isbn,
         asin,
+        description,
+        publisher,
+        pub_date,
+        language,
+        tags,
+        sort_title: String::new(),
+        author_sort: String::new(),
         direction: "ltr".into(),
         cover,
     })
@@ -2250,6 +3115,13 @@ fn inspect_kfx(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata> 
         series_index: String::new(),
         isbn: String::new(),
         asin,
+        description: String::new(),
+        publisher: String::new(),
+        pub_date: String::new(),
+        language: String::new(),
+        tags: Vec::new(),
+        sort_title: String::new(),
+        author_sort: String::new(),
         direction: "ltr".into(),
         cover,
     })

@@ -98,6 +98,63 @@ fn skip_latex_opt_bracket(src: &str, mut i: usize) -> usize {
     i
 }
 
+fn read_latex_opt_bracket(src: &str, mut i: usize) -> Option<(String, usize)> {
+    let bytes = src.as_bytes();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    let content_start = i + 1;
+    i += 1;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if bytes[i] == b'[' {
+            depth += 1;
+        } else if bytes[i] == b']' {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    let end = if depth == 0 { i - 1 } else { i };
+    Some((src[content_start..end].to_owned(), i))
+}
+
+fn extract_lstlisting_language(opts: &str) -> Option<String> {
+    for part in opts.split(',') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("language") {
+            let clean = v
+                .trim()
+                .trim_matches(|c| matches!(c, '{' | '}' | '"' | '\''))
+                .trim();
+            if !clean.is_empty() {
+                return Some(clean.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn format_code_pre_html(code: &str, lang: Option<&str>) -> String {
+    if let Some(l) = lang.map(str::trim).filter(|l| {
+        !l.is_empty()
+            && l.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '#' | '-' | '_'))
+    }) {
+        format!(
+            "<pre><code class=\"language-{}\">{}</code></pre>\n",
+            xml_escape(&l.to_ascii_lowercase()),
+            xml_escape(code)
+        )
+    } else {
+        format!("<pre><code>{}</code></pre>\n", xml_escape(code))
+    }
+}
+
 pub(crate) fn parse_latex_str(
     input: &str,
     base_dir: &Path,
@@ -242,9 +299,28 @@ pub(crate) fn parse_latex_str(
                         }
                     }
                     "verbatim" | "lstlisting" | "minted" => {
-                        cur_html.push_str(&format!(
-                            "<pre><code>{}</code></pre>\n",
-                            xml_escape(env_body.trim_matches('\n'))
+                        let mut code_slice = env_body;
+                        let mut lang: Option<String> = None;
+                        if base_env == "lstlisting" {
+                            if let Some((opts, next)) = read_latex_opt_bracket(code_slice, 0) {
+                                lang = extract_lstlisting_language(&opts);
+                                code_slice = &code_slice[next..];
+                            }
+                        } else if base_env == "minted" {
+                            let after_opt = skip_latex_opt_bracket(code_slice, 0);
+                            if let Some((minted_lang, next)) =
+                                read_latex_brace(code_slice, after_opt)
+                            {
+                                let trimmed_lang = minted_lang.trim();
+                                if !trimmed_lang.is_empty() {
+                                    lang = Some(trimmed_lang.to_ascii_lowercase());
+                                }
+                                code_slice = &code_slice[next..];
+                            }
+                        }
+                        cur_html.push_str(&format_code_pre_html(
+                            code_slice.trim_matches('\n'),
+                            lang.as_deref(),
                         ));
                     }
                     "quote" | "quotation" | "abstract" => {
@@ -534,6 +610,30 @@ fn render_latex_inline(
                 i += 2;
                 continue;
             }
+            // Non-alphabetic spacing commands (`\,`, `\:`, `\;`, `\ `, `\!`, `\-`)
+            if let Some(&sp) = bytes.get(i + 1)
+                && matches!(sp, b',' | b':' | b';' | b' ' | b'!' | b'-')
+            {
+                match sp {
+                    b',' => out.push('\u{2009}'),
+                    b':' | b';' | b' ' => out.push(' '),
+                    _ => {}
+                }
+                i += 2;
+                continue;
+            }
+            // Non-alphabetic LaTeX accent commands (`\'`, `` \` ``, `\"`, `\^`, `\~`, `\=`, `\.`)
+            if let Some(&acc) = bytes.get(i + 1)
+                && matches!(acc, b'\'' | b'`' | b'"' | b'^' | b'~' | b'=' | b'.')
+            {
+                if let Some((base_ch, next)) = read_latex_accent_target(s, i + 2) {
+                    push_latex_accented_char(&mut out, acc, base_ch);
+                    i = next;
+                } else {
+                    i += 2;
+                }
+                continue;
+            }
             let cmd_start = i + 1;
             let mut j = cmd_start;
             while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
@@ -541,6 +641,50 @@ fn render_latex_inline(
             }
             let cmd = &s[cmd_start..j];
             match cmd {
+                "c" | "v" | "u" | "H" | "r" | "d" => {
+                    let acc = cmd.as_bytes()[0];
+                    if let Some((base_ch, next)) = read_latex_accent_target(s, j) {
+                        push_latex_accented_char(&mut out, acc, base_ch);
+                        i = next;
+                        continue;
+                    }
+                    i = j;
+                    continue;
+                }
+                "o" | "O" | "ae" | "AE" | "oe" | "OE" | "aa" | "AA" | "l" | "L" | "ss" | "SS"
+                | "i" | "j" | "dag" | "ddag" | "S" | "P" | "copyright" | "pounds"
+                | "textdegree" | "ldots" | "dots" | "textemdash" | "textendash" => {
+                    let sym = match cmd {
+                        "o" => "\u{00F8}",
+                        "O" => "\u{00D8}",
+                        "ae" => "\u{00E6}",
+                        "AE" => "\u{00C6}",
+                        "oe" => "\u{0153}",
+                        "OE" => "\u{0152}",
+                        "aa" => "\u{00E5}",
+                        "AA" => "\u{00C5}",
+                        "l" => "\u{0142}",
+                        "L" => "\u{0141}",
+                        "ss" => "\u{00DF}",
+                        "SS" => "\u{1E9E}",
+                        "i" => "\u{0131}",
+                        "j" => "\u{0237}",
+                        "dag" => "\u{2020}",
+                        "ddag" => "\u{2021}",
+                        "S" => "\u{00A7}",
+                        "P" => "\u{00B6}",
+                        "copyright" => "\u{00A9}",
+                        "pounds" => "\u{00A3}",
+                        "textdegree" => "\u{00B0}",
+                        "ldots" | "dots" => "\u{2026}",
+                        "textemdash" => "\u{2014}",
+                        "textendash" => "\u{2013}",
+                        _ => unreachable!(),
+                    };
+                    out.push_str(sym);
+                    i = if s[j..].starts_with("{}") { j + 2 } else { j };
+                    continue;
+                }
                 "textbf" | "bf" => {
                     if let Some((arg, next)) = read_latex_brace(s, j) {
                         out.push_str(&format!(
@@ -690,6 +834,197 @@ fn render_latex_inline(
     out
 }
 
+fn read_latex_accent_target(s: &str, start: usize) -> Option<(char, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b'{' {
+        let (inner, next) = read_latex_brace(s, i)?;
+        let t = inner.trim();
+        let ch = if t == "\\i" {
+            'i'
+        } else if t == "\\j" {
+            'j'
+        } else {
+            t.chars().next()?
+        };
+        return Some((ch, next));
+    }
+    if s[i..].starts_with("\\i") && !bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
+        return Some(('i', i + 2));
+    }
+    if s[i..].starts_with("\\j") && !bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
+        return Some(('j', i + 2));
+    }
+    let ch = s[i..].chars().next()?;
+    Some((ch, i + ch.len_utf8()))
+}
+
+fn push_latex_accented_char(out: &mut String, accent: u8, base: char) {
+    let precomposed: Option<char> = match (accent, base) {
+        // Acute (\')
+        (b'\'', 'a') => Some('\u{00E1}'),
+        (b'\'', 'e') => Some('\u{00E9}'),
+        (b'\'', 'i') => Some('\u{00ED}'),
+        (b'\'', 'o') => Some('\u{00F3}'),
+        (b'\'', 'u') => Some('\u{00FA}'),
+        (b'\'', 'y') => Some('\u{00FD}'),
+        (b'\'', 'c') => Some('\u{0107}'),
+        (b'\'', 'n') => Some('\u{0144}'),
+        (b'\'', 's') => Some('\u{015B}'),
+        (b'\'', 'z') => Some('\u{017A}'),
+        (b'\'', 'A') => Some('\u{00C1}'),
+        (b'\'', 'E') => Some('\u{00C9}'),
+        (b'\'', 'I') => Some('\u{00CD}'),
+        (b'\'', 'O') => Some('\u{00D3}'),
+        (b'\'', 'U') => Some('\u{00DA}'),
+        (b'\'', 'Y') => Some('\u{00DD}'),
+        (b'\'', 'C') => Some('\u{0106}'),
+        (b'\'', 'N') => Some('\u{0143}'),
+        (b'\'', 'S') => Some('\u{015A}'),
+        (b'\'', 'Z') => Some('\u{0179}'),
+        // Grave (\`)
+        (b'`', 'a') => Some('\u{00E0}'),
+        (b'`', 'e') => Some('\u{00E8}'),
+        (b'`', 'i') => Some('\u{00EC}'),
+        (b'`', 'o') => Some('\u{00F2}'),
+        (b'`', 'u') => Some('\u{00F9}'),
+        (b'`', 'A') => Some('\u{00C0}'),
+        (b'`', 'E') => Some('\u{00C8}'),
+        (b'`', 'I') => Some('\u{00CC}'),
+        (b'`', 'O') => Some('\u{00D2}'),
+        (b'`', 'U') => Some('\u{00D9}'),
+        // Diaeresis / Umlaut (\")
+        (b'"', 'a') => Some('\u{00E4}'),
+        (b'"', 'e') => Some('\u{00EB}'),
+        (b'"', 'i') => Some('\u{00EF}'),
+        (b'"', 'o') => Some('\u{00F6}'),
+        (b'"', 'u') => Some('\u{00FC}'),
+        (b'"', 'y') => Some('\u{00FF}'),
+        (b'"', 'A') => Some('\u{00C4}'),
+        (b'"', 'E') => Some('\u{00CB}'),
+        (b'"', 'I') => Some('\u{00CF}'),
+        (b'"', 'O') => Some('\u{00D6}'),
+        (b'"', 'U') => Some('\u{00DC}'),
+        (b'"', 'Y') => Some('\u{0178}'),
+        // Circumflex (\^)
+        (b'^', 'a') => Some('\u{00E2}'),
+        (b'^', 'e') => Some('\u{00EA}'),
+        (b'^', 'i') => Some('\u{00EE}'),
+        (b'^', 'o') => Some('\u{00F4}'),
+        (b'^', 'u') => Some('\u{00FB}'),
+        (b'^', 'c') => Some('\u{0109}'),
+        (b'^', 'g') => Some('\u{011D}'),
+        (b'^', 'h') => Some('\u{0125}'),
+        (b'^', 'j') => Some('\u{0135}'),
+        (b'^', 's') => Some('\u{015D}'),
+        (b'^', 'w') => Some('\u{0175}'),
+        (b'^', 'y') => Some('\u{0177}'),
+        (b'^', 'A') => Some('\u{00C2}'),
+        (b'^', 'E') => Some('\u{00CA}'),
+        (b'^', 'I') => Some('\u{00CE}'),
+        (b'^', 'O') => Some('\u{00D4}'),
+        (b'^', 'U') => Some('\u{00DB}'),
+        // Tilde (\~)
+        (b'~', 'a') => Some('\u{00E3}'),
+        (b'~', 'n') => Some('\u{00F1}'),
+        (b'~', 'o') => Some('\u{00F5}'),
+        (b'~', 'A') => Some('\u{00C3}'),
+        (b'~', 'N') => Some('\u{00D1}'),
+        (b'~', 'O') => Some('\u{00D5}'),
+        // Macron (\=)
+        (b'=', 'a') => Some('\u{0101}'),
+        (b'=', 'e') => Some('\u{0113}'),
+        (b'=', 'i') => Some('\u{012B}'),
+        (b'=', 'o') => Some('\u{014D}'),
+        (b'=', 'u') => Some('\u{016B}'),
+        (b'=', 'A') => Some('\u{0100}'),
+        (b'=', 'E') => Some('\u{0112}'),
+        (b'=', 'I') => Some('\u{012A}'),
+        (b'=', 'O') => Some('\u{014C}'),
+        (b'=', 'U') => Some('\u{016A}'),
+        // Dot above (\.)
+        (b'.', 'c') => Some('\u{010B}'),
+        (b'.', 'e') => Some('\u{0117}'),
+        (b'.', 'g') => Some('\u{0121}'),
+        (b'.', 'z') => Some('\u{017C}'),
+        (b'.', 'I') => Some('\u{0130}'),
+        (b'.', 'C') => Some('\u{010A}'),
+        (b'.', 'E') => Some('\u{0116}'),
+        (b'.', 'G') => Some('\u{0120}'),
+        (b'.', 'Z') => Some('\u{017B}'),
+        // Cedilla (\c)
+        (b'c', 'c') => Some('\u{00E7}'),
+        (b'c', 'C') => Some('\u{00C7}'),
+        (b'c', 's') => Some('\u{015F}'),
+        (b'c', 'S') => Some('\u{015E}'),
+        (b'c', 't') => Some('\u{0163}'),
+        (b'c', 'T') => Some('\u{0162}'),
+        // Caron (\v)
+        (b'v', 'c') => Some('\u{010D}'),
+        (b'v', 'C') => Some('\u{010C}'),
+        (b'v', 's') => Some('\u{0161}'),
+        (b'v', 'S') => Some('\u{0160}'),
+        (b'v', 'z') => Some('\u{017E}'),
+        (b'v', 'Z') => Some('\u{017D}'),
+        (b'v', 'r') => Some('\u{0159}'),
+        (b'v', 'R') => Some('\u{0158}'),
+        (b'v', 'e') => Some('\u{011B}'),
+        (b'v', 'E') => Some('\u{011A}'),
+        (b'v', 'n') => Some('\u{0148}'),
+        (b'v', 'N') => Some('\u{0147}'),
+        (b'v', 'd') => Some('\u{010F}'),
+        (b'v', 'D') => Some('\u{010E}'),
+        (b'v', 't') => Some('\u{0165}'),
+        (b'v', 'T') => Some('\u{0164}'),
+        // Breve (\u)
+        (b'u', 'a') => Some('\u{0103}'),
+        (b'u', 'A') => Some('\u{0102}'),
+        (b'u', 'g') => Some('\u{011F}'),
+        (b'u', 'G') => Some('\u{011E}'),
+        // Double acute (\H)
+        (b'H', 'o') => Some('\u{0151}'),
+        (b'H', 'O') => Some('\u{0150}'),
+        (b'H', 'u') => Some('\u{0171}'),
+        (b'H', 'U') => Some('\u{0170}'),
+        // Ring above (\r)
+        (b'r', 'a') => Some('\u{00E5}'),
+        (b'r', 'A') => Some('\u{00C5}'),
+        (b'r', 'u') => Some('\u{016F}'),
+        (b'r', 'U') => Some('\u{016E}'),
+        _ => None,
+    };
+    if let Some(ch) = precomposed {
+        out.push(ch);
+        return;
+    }
+    out.push_str(&xml_escape(&base.to_string()));
+    let combining = match accent {
+        b'\'' => Some('\u{0301}'),
+        b'`' => Some('\u{0300}'),
+        b'"' => Some('\u{0308}'),
+        b'^' => Some('\u{0302}'),
+        b'~' => Some('\u{0303}'),
+        b'=' => Some('\u{0304}'),
+        b'.' => Some('\u{0307}'),
+        b'c' => Some('\u{0327}'),
+        b'v' => Some('\u{030C}'),
+        b'u' => Some('\u{0306}'),
+        b'H' => Some('\u{030B}'),
+        b'r' => Some('\u{030A}'),
+        b'd' => Some('\u{0323}'),
+        _ => None,
+    };
+    if let Some(comb) = combining {
+        out.push(comb);
+    }
+}
+
 // ============================================================================
 // Pure-Rust Org-Mode (.org) Parser
 // ============================================================================
@@ -807,7 +1142,13 @@ pub(crate) fn parse_org_str(
         // Blocks (#+BEGIN_SRC / QUOTE / VERSE / EXAMPLE)
         let up = trimmed.to_ascii_uppercase();
         if let Some(kind_rest) = up.strip_prefix("#+BEGIN_") {
-            let block_kind = kind_rest.split_whitespace().next().unwrap_or("");
+            let mut kind_parts = kind_rest.split_whitespace();
+            let block_kind = kind_parts.next().unwrap_or("");
+            let src_lang = if block_kind == "SRC" {
+                kind_parts.next()
+            } else {
+                None
+            };
             let end_marker = format!("#+END_{block_kind}");
             i += 1;
             let mut body_lines = Vec::new();
@@ -825,10 +1166,7 @@ pub(crate) fn parse_org_str(
             }
             match block_kind {
                 "SRC" | "EXAMPLE" => {
-                    cur_html.push_str(&format!(
-                        "<pre><code>{}</code></pre>\n",
-                        xml_escape(&body_lines.join("\n"))
-                    ));
+                    cur_html.push_str(&format_code_pre_html(&body_lines.join("\n"), src_lang));
                 }
                 "QUOTE" => {
                     let inner = render_org_inline(
@@ -1243,10 +1581,16 @@ pub(crate) fn parse_asciidoc_str(
             if i < lines.len() {
                 i += 1;
             }
-            cur_html.push_str(&format!(
-                "<pre><code>{}</code></pre>\n",
-                xml_escape(&code.join("\n"))
-            ));
+            let adoc_lang = block_attr.as_deref().and_then(|a| {
+                let mut parts = a.split(',');
+                let first = parts.next()?.trim();
+                if first == "source" || first == "listing" {
+                    parts.next().map(str::trim).filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            });
+            cur_html.push_str(&format_code_pre_html(&code.join("\n"), adoc_lang));
             continue;
         }
         // Delimited math block ++++
@@ -1639,7 +1983,62 @@ fn main() {}
                 .contains("<strong>bold</strong>")
         );
         assert!(book.chapters[0].body_xhtml.contains("<table>"));
-        assert!(book.chapters[0].body_xhtml.contains("<pre><code>"));
+        assert!(
+            book.chapters[0]
+                .body_xhtml
+                .contains("<pre><code class=\"language-rust\">")
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parses_latex_accents_and_lstlisting_language_without_leaking_options() {
+        let dir = std::env::temp_dir().join(format!("kindle-tex-acc-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let tex = r#"
+\documentclass{book}
+\title{Spectral Methods}
+\begin{document}
+\chapter{Optics}
+Suppresses chromatic moir\'e, na\"{\i}ve fa\c{c}ade, Schr\"odinger, \v{s}um, \o, \ae, \ss.
+
+\begin{lstlisting}[language=Rust]
+pub fn radial_freq(fx: f32, fy: f32) -> f32 {
+    (fx * fx + fy * fy).sqrt()
+}
+\end{lstlisting}
+
+\begin{minted}[linenos]{python}
+def f(x): return x + 1
+\end{minted}
+\end{document}
+"#;
+        let book = parse_latex_str(tex, &dir, "Fallback").unwrap();
+        let html = &book.chapters[0].body_xhtml;
+        assert!(html.contains("moir\u{00E9}"), "expected moiré in {html}");
+        assert!(!html.contains("moir'e"), "unexpected literal moir'e");
+        assert!(html.contains("na\u{00EF}ve"), "expected naïve in {html}");
+        assert!(html.contains("fa\u{00E7}ade"), "expected façade in {html}");
+        assert!(
+            html.contains("Schr\u{00F6}dinger"),
+            "expected Schrödinger in {html}"
+        );
+        assert!(html.contains("\u{0161}um"), "expected šum in {html}");
+        assert!(html.contains("\u{00F8}"), "expected ø in {html}");
+        assert!(html.contains("\u{00E6}"), "expected æ in {html}");
+        assert!(html.contains("\u{00DF}"), "expected ß in {html}");
+        assert!(
+            html.contains("<pre><code class=\"language-rust\">pub fn radial_freq"),
+            "expected language-rust class and stripped [language=Rust]: {html}"
+        );
+        assert!(
+            !html.contains("[language=Rust]"),
+            "[language=Rust] option must be stripped from code body"
+        );
+        assert!(
+            html.contains("<pre><code class=\"language-python\">def f(x):"),
+            "expected language-python class for minted: {html}"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

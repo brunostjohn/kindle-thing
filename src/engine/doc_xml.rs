@@ -1,7 +1,11 @@
-use crate::engine::doc_formats::{
-    MAX_DOC_FILE_BYTES, MAX_EMBEDDED_IMAGE_BYTES, MAX_EMBEDDED_IMAGES, NormalizedBook,
-    NormalizedChapter, NormalizedFootnote, NormalizedImage, decode_base64, decode_text_bytes,
-    sniff_image_mime_and_ext, xml_escape,
+use crate::engine::{
+    doc_formats::{
+        InspectedDocBook, MAX_DOC_FILE_BYTES, MAX_EMBEDDED_IMAGE_BYTES, MAX_EMBEDDED_IMAGES,
+        NormalizedBook, NormalizedChapter, NormalizedFootnote, NormalizedImage, decode_base64,
+        decode_base64_bytes, decode_text_bytes, sniff_image_mime_and_ext, xml_escape,
+        xml_escape_into,
+    },
+    metadata::{extract_isbn_from_text, normalize_isbn},
 };
 use anyhow::{Context, Result, bail};
 use roxmltree::{Document, Node};
@@ -50,32 +54,123 @@ fn decode_windows_1251(bytes: &[u8]) -> String {
     out
 }
 
+fn find_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 {
+        return Some(0);
+    }
+    if haystack.len() < n {
+        return None;
+    }
+    let first = needle[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = haystack.len() - n;
+    let mut i = 0;
+    if first == first_upper {
+        while i <= last_start {
+            let rel = haystack[i..=last_start].iter().position(|&b| b == first)?;
+            let pos = i + rel;
+            if haystack[pos..pos + n].eq_ignore_ascii_case(needle) {
+                return Some(pos);
+            }
+            i = pos + 1;
+        }
+        return None;
+    }
+    while i <= last_start {
+        if (haystack[i] == first || haystack[i] == first_upper)
+            && haystack[i..i + n].eq_ignore_ascii_case(needle)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    find_ascii_ignore_case(haystack, needle).is_some()
+}
+
+fn xml_decl_needs_rewrite(decl: &str) -> bool {
+    let bytes = decl.as_bytes();
+    let Some(pos) = find_ascii_ignore_case(bytes, b"encoding") else {
+        return false;
+    };
+    let mut i = pos + "encoding".len();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'=' {
+        return true;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || !matches!(bytes[i], b'"' | b'\'') {
+        return true;
+    }
+    let quote = bytes[i];
+    i += 1;
+    let start = i;
+    while i < bytes.len() && bytes[i] != quote {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return true;
+    }
+    !decl[start..i].trim().eq_ignore_ascii_case("utf-8")
+}
+
 fn decode_xml_bytes(bytes: &[u8]) -> String {
-    let head_len = bytes.len().min(256);
-    let head = String::from_utf8_lossy(&bytes[..head_len]).to_ascii_lowercase();
-    let decoded = if head.contains("windows-1251") || head.contains("cp1251") {
+    let head = &bytes[..bytes.len().min(256)];
+    let mut decoded = if contains_ascii_ignore_case(head, b"windows-1251")
+        || contains_ascii_ignore_case(head, b"cp1251")
+    {
         decode_windows_1251(bytes)
     } else {
         decode_text_bytes(bytes)
     };
-    // Strip XML declaration encoding attribute so roxmltree doesn't reject non-UTF-8 encoding names
-    if let Some(rest) = decoded.trim_start().strip_prefix("<?xml")
-        && let Some(end_decl) = rest.find("?>")
+    // Strip non-UTF-8 XML declaration encoding attributes (or leading whitespace before `<?xml`)
+    // without cloning the entire document body.
+    let trimmed_start = decoded.len() - decoded.trim_start().len();
+    if decoded[trimmed_start..].starts_with("<?xml")
+        && let Some(end_rel) = decoded[trimmed_start..].find("?>")
     {
-        return format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>{}",
-            &rest[end_decl + 2..]
-        );
+        let decl_end = trimmed_start + end_rel + 2;
+        if trimmed_start > 0 || xml_decl_needs_rewrite(&decoded[trimmed_start..decl_end]) {
+            const UTF8_DECL_PREFIX: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"";
+            const MIN_DECL_PREFIX: &str = "<?xml version=\"1.0\"";
+            const DECL_SUFFIX: &str = "?>";
+            if decl_end >= UTF8_DECL_PREFIX.len() + DECL_SUFFIX.len() {
+                // Same-length in-place patch avoids shifting or reallocating large XML bodies.
+                let pad = decl_end - UTF8_DECL_PREFIX.len() - DECL_SUFFIX.len();
+                let mut patch = String::with_capacity(decl_end);
+                patch.push_str(UTF8_DECL_PREFIX);
+                for _ in 0..pad {
+                    patch.push(' ');
+                }
+                patch.push_str(DECL_SUFFIX);
+                decoded.replace_range(..decl_end, &patch);
+            } else if decl_end >= MIN_DECL_PREFIX.len() + DECL_SUFFIX.len() {
+                let pad = decl_end - MIN_DECL_PREFIX.len() - DECL_SUFFIX.len();
+                let mut patch = String::with_capacity(decl_end);
+                patch.push_str(MIN_DECL_PREFIX);
+                for _ in 0..pad {
+                    patch.push(' ');
+                }
+                patch.push_str(DECL_SUFFIX);
+                decoded.replace_range(..decl_end, &patch);
+            } else {
+                decoded.replace_range(..decl_end, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+            }
+        }
     }
     decoded
 }
 
-pub fn parse_fb2_file(path: &Path, fallback_title: &str) -> Result<NormalizedBook> {
-    let bytes = fs::read(path).with_context(|| format!("Couldn't read {}", path.display()))?;
-    parse_fb2_bytes(&bytes, fallback_title)
-}
-
-pub fn parse_fb2_zip_file(path: &Path, fallback_title: &str) -> Result<NormalizedBook> {
+fn read_fb2_zip_bytes(path: &Path) -> Result<Vec<u8>> {
     let file = File::open(path).with_context(|| format!("Couldn't open {}", path.display()))?;
     let mut zip = zip::ZipArchive::new(file)
         .with_context(|| format!("Couldn't open FB2.ZIP archive {}", path.display()))?;
@@ -85,8 +180,8 @@ pub fn parse_fb2_zip_file(path: &Path, fallback_title: &str) -> Result<Normalize
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name()?.to_ascii_lowercase();
-        if name.ends_with(".fb2") {
+        let name = entry.name()?;
+        if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".fb2") {
             fb2_index = Some(i);
             break;
         }
@@ -102,7 +197,344 @@ pub fn parse_fb2_zip_file(path: &Path, fallback_title: &str) -> Result<Normalize
     if bytes.len() as u64 > MAX_DOC_FILE_BYTES {
         bail!("The FB2 document inside this archive exceeds the 256 MB safety limit.");
     }
+    Ok(bytes)
+}
+
+pub fn parse_fb2_file(path: &Path, fallback_title: &str) -> Result<NormalizedBook> {
+    let bytes = fs::read(path).with_context(|| format!("Couldn't read {}", path.display()))?;
     parse_fb2_bytes(&bytes, fallback_title)
+}
+
+pub fn parse_fb2_zip_file(path: &Path, fallback_title: &str) -> Result<NormalizedBook> {
+    let bytes = read_fb2_zip_bytes(path)?;
+    parse_fb2_bytes(&bytes, fallback_title)
+}
+
+/// Fast header/metadata + cover-only inspection for `.fb2` files.
+pub(crate) fn inspect_fb2_file(path: &Path, fallback_title: &str) -> Result<InspectedDocBook> {
+    let bytes = fs::read(path).with_context(|| format!("Couldn't read {}", path.display()))?;
+    inspect_fb2_bytes(&bytes, fallback_title)
+}
+
+/// Fast header/metadata + cover-only inspection for `.fb2.zip` files.
+pub(crate) fn inspect_fb2_zip_file(path: &Path, fallback_title: &str) -> Result<InspectedDocBook> {
+    let bytes = read_fb2_zip_bytes(path)?;
+    inspect_fb2_bytes(&bytes, fallback_title)
+}
+
+fn extract_open_tag_attr(open_tag: &str, attr_local_name: &str) -> Option<String> {
+    let bytes = open_tag.as_bytes();
+    let mut i = 0usize;
+    // Skip leading `<tagname`
+    while i < bytes.len() && bytes[i] != b'<' {
+        i += 1;
+    }
+    if i < bytes.len() {
+        i += 1;
+    }
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'>' | b'/') {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || matches!(bytes[i], b'>' | b'/') {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let full_name = &open_tag[name_start..i];
+        let local = full_name.rsplit(':').next().unwrap_or(full_name);
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || !matches!(bytes[i], b'"' | b'\'') {
+            continue;
+        }
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        let val = &open_tag[val_start..i];
+        if i < bytes.len() {
+            i += 1;
+        }
+        if local.eq_ignore_ascii_case(attr_local_name) {
+            return Some(val.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn decode_fb2_slice(slice: &[u8], is_win1251: bool) -> String {
+    if is_win1251 {
+        decode_windows_1251(slice)
+    } else {
+        decode_text_bytes(slice)
+    }
+}
+
+fn inspect_fb2_bytes(bytes: &[u8], fallback_title: &str) -> Result<InspectedDocBook> {
+    // UTF-16 FB2 files are rare; fall back to full parser so BOM/wide chars are decoded cleanly.
+    let is_utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+    if !is_utf16 && let Some(inspected) = try_fast_inspect_fb2_bytes(bytes, fallback_title) {
+        return Ok(inspected);
+    }
+
+    let mut book = parse_fb2_bytes(bytes, fallback_title)?;
+    if book.title.trim().is_empty() {
+        book.title = fallback_title.to_owned();
+    }
+    let cover_idx = book
+        .cover_href
+        .as_deref()
+        .and_then(|href| book.images.iter().position(|img| img.href == href))
+        .or_else(|| (!book.images.is_empty()).then_some(0));
+    let cover = cover_idx.and_then(|idx| {
+        let img = book.images.swap_remove(idx);
+        let (_, ext) = sniff_image_mime_and_ext(&img.bytes)?;
+        Some((ext, img.bytes))
+    });
+    let isbn = book
+        .isbn
+        .as_deref()
+        .and_then(normalize_isbn)
+        .unwrap_or_default();
+    Ok(InspectedDocBook {
+        title: book.title,
+        author: book.authors.join("; "),
+        series: book.series.unwrap_or_default(),
+        series_index: book.series_index.unwrap_or_default(),
+        isbn,
+        asin: String::new(),
+        direction: if book.rtl { "rtl".into() } else { "ltr".into() },
+        cover,
+    })
+}
+
+fn try_fast_inspect_fb2_bytes(bytes: &[u8], fallback_title: &str) -> Option<InspectedDocBook> {
+    let head = &bytes[..bytes.len().min(256)];
+    let is_win1251 = contains_ascii_ignore_case(head, b"windows-1251")
+        || contains_ascii_ignore_case(head, b"cp1251");
+
+    // Locate root `<FictionBook ...>` opening tag to preserve all XML namespace declarations.
+    let fb_start = find_ascii_ignore_case(bytes, b"<fictionbook")?;
+    let fb_gt_rel = bytes[fb_start..].iter().position(|&b| b == b'>')?;
+    let fb_open_end = fb_start + fb_gt_rel + 1;
+    let fb_open = &bytes[fb_start..fb_open_end];
+
+    // Locate `<description>...</description>` only (skipping the entire <body>).
+    let mut search = fb_open_end;
+    let desc_start = loop {
+        let rel = find_ascii_ignore_case(&bytes[search..], b"<description")?;
+        let pos = search + rel;
+        let after = pos + "<description".len();
+        if after < bytes.len() && (bytes[after].is_ascii_whitespace() || bytes[after] == b'>') {
+            break pos;
+        }
+        search = after;
+    };
+    let desc_close_rel = find_ascii_ignore_case(&bytes[desc_start..], b"</description>")?;
+    let desc_end = desc_start + desc_close_rel + "</description>".len();
+
+    let mut mini_xml = String::with_capacity(fb_open.len() + (desc_end - desc_start) + 64);
+    mini_xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    mini_xml.push_str(&decode_fb2_slice(fb_open, is_win1251));
+    mini_xml.push_str(&decode_fb2_slice(&bytes[desc_start..desc_end], is_win1251));
+    mini_xml.push_str("</FictionBook>");
+
+    let doc = Document::parse(&mini_xml).ok()?;
+    let root = doc.root_element();
+    let desc = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "description")?;
+
+    let mut title = fallback_title.to_owned();
+    let mut authors: Vec<String> = Vec::new();
+    let mut rtl = false;
+    let mut series: Option<String> = None;
+    let mut series_index: Option<String> = None;
+    let mut isbn: Option<String> = None;
+    let mut cover_id: Option<String> = None;
+
+    if let Some(ti) = desc
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "title-info")
+    {
+        for child in ti.children().filter(|n| n.is_element()) {
+            match child.tag_name().name() {
+                "book-title" => {
+                    let t = node_text(child);
+                    if !t.is_empty() {
+                        title = t;
+                    }
+                }
+                "author" => {
+                    let first = child
+                        .children()
+                        .find(|c| c.tag_name().name() == "first-name")
+                        .map(node_text)
+                        .unwrap_or_default();
+                    let middle = child
+                        .children()
+                        .find(|c| c.tag_name().name() == "middle-name")
+                        .map(node_text)
+                        .unwrap_or_default();
+                    let last = child
+                        .children()
+                        .find(|c| c.tag_name().name() == "last-name")
+                        .map(node_text)
+                        .unwrap_or_default();
+                    let nick = child
+                        .children()
+                        .find(|c| c.tag_name().name() == "nickname")
+                        .map(node_text)
+                        .unwrap_or_default();
+                    let full = [first, middle, last]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let name = if !full.is_empty() { full } else { nick };
+                    if !name.is_empty() && !authors.contains(&name) {
+                        authors.push(name);
+                    }
+                }
+                "lang" => {
+                    let l = node_text(child);
+                    if !l.is_empty() {
+                        let lower = l.to_ascii_lowercase();
+                        rtl = lower.starts_with("ar")
+                            || lower.starts_with("he")
+                            || lower.starts_with("fa")
+                            || lower.starts_with("ur");
+                    }
+                }
+                "sequence" => {
+                    if series.is_none()
+                        && let Some(seq_name) = attr_local(child, "name")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        series = Some(seq_name.to_owned());
+                        if let Some(num) = attr_local(child, "number")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            series_index = Some(num.to_owned());
+                        }
+                    }
+                }
+                "coverpage" => {
+                    if let Some(img_el) = child
+                        .descendants()
+                        .find(|n| n.is_element() && n.tag_name().name() == "image")
+                        && let Some(href) = attr_local(img_el, "href")
+                    {
+                        let key = href.trim().trim_start_matches('#');
+                        if !key.is_empty() {
+                            cover_id = Some(key.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(pi) = desc
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "publish-info")
+    {
+        for child in pi.children().filter(|n| n.is_element()) {
+            if child.tag_name().name() == "isbn" {
+                let i = node_text(child);
+                if !i.is_empty() {
+                    isbn = Some(i);
+                }
+            }
+        }
+    }
+
+    // Scan `<binary ...>...</binary>` blocks and base64-decode ONLY the cover image!
+    let mut cover: Option<(&'static str, Vec<u8>)> = None;
+    let mut first_binary_span: Option<(usize, usize)> = None;
+    let mut scan = desc_end;
+    while let Some(rel) = find_ascii_ignore_case(&bytes[scan..], b"<binary") {
+        let bin_start = scan + rel;
+        let after = bin_start + "<binary".len();
+        if after >= bytes.len() || (!bytes[after].is_ascii_whitespace() && bytes[after] != b'>') {
+            scan = after;
+            continue;
+        }
+        let Some(gt_rel) = bytes[after..].iter().position(|&b| b == b'>') else {
+            break;
+        };
+        let body_start = after + gt_rel + 1;
+        let Some(close_rel) = find_ascii_ignore_case(&bytes[body_start..], b"</binary>") else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        scan = body_end + "</binary>".len();
+
+        let open_tag = decode_fb2_slice(&bytes[bin_start..body_start], is_win1251);
+        let bin_id = extract_open_tag_attr(&open_tag, "id");
+        if first_binary_span.is_none() && bin_id.as_deref().is_some_and(|s| !s.is_empty()) {
+            first_binary_span = Some((body_start, body_end));
+        }
+        let matches_cover = match (&cover_id, &bin_id) {
+            (Some(want), Some(have)) => want == have,
+            (None, Some(have)) => !have.is_empty(),
+            _ => false,
+        };
+        if matches_cover {
+            let decoded = decode_base64_bytes(&bytes[body_start..body_end]);
+            if !decoded.is_empty()
+                && decoded.len() as u64 <= MAX_EMBEDDED_IMAGE_BYTES
+                && let Some((_, ext)) = sniff_image_mime_and_ext(&decoded)
+            {
+                cover = Some((ext, decoded));
+                break;
+            }
+        }
+    }
+    if cover.is_none()
+        && cover_id.is_some()
+        && let Some((bs, be)) = first_binary_span
+    {
+        let decoded = decode_base64_bytes(&bytes[bs..be]);
+        if !decoded.is_empty()
+            && decoded.len() as u64 <= MAX_EMBEDDED_IMAGE_BYTES
+            && let Some((_, ext)) = sniff_image_mime_and_ext(&decoded)
+        {
+            cover = Some((ext, decoded));
+        }
+    }
+
+    Some(InspectedDocBook {
+        title,
+        author: authors.join("; "),
+        series: series.unwrap_or_default(),
+        series_index: series_index.unwrap_or_default(),
+        isbn: isbn.as_deref().and_then(normalize_isbn).unwrap_or_default(),
+        asin: String::new(),
+        direction: if rtl { "rtl".into() } else { "ltr".into() },
+        cover,
+    })
 }
 
 fn node_text(node: Node<'_, '_>) -> String {
@@ -611,7 +1043,7 @@ fn render_fb2_inlines(
     for child in node.children() {
         if child.is_text() {
             if let Some(text) = child.text() {
-                out.push_str(&xml_escape(text));
+                xml_escape_into(text, out);
             }
             continue;
         }
@@ -714,6 +1146,108 @@ fn read_zip_bytes(zip: &mut zip::ZipArchive<File>, name: &str, max_bytes: u64) -
         return None;
     }
     Some(bytes)
+}
+
+fn normalize_docx_media_target(target: &str) -> String {
+    if let Some(stripped) = target.strip_prefix('/') {
+        stripped.to_owned()
+    } else if target.starts_with("word/") {
+        target.to_owned()
+    } else {
+        format!("word/{}", target.trim_start_matches("./"))
+    }
+}
+
+/// Fast metadata + first-cover-only inspection for `.docx` files (skips parsing `word/document.xml`
+/// and avoids decoding up to 500 embedded media entries during library import).
+pub(crate) fn inspect_docx_file(path: &Path, fallback_title: &str) -> Result<InspectedDocBook> {
+    let file = File::open(path).with_context(|| format!("Couldn't open {}", path.display()))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .with_context(|| format!("Couldn't open DOCX archive {}", path.display()))?;
+
+    // Validate required OOXML body entry exists without decompressing/parsing it.
+    if zip.by_name("word/document.xml").is_err() {
+        bail!("This DOCX file is missing word/document.xml.");
+    }
+
+    let mut title = fallback_title.to_owned();
+    let mut authors: Vec<String> = Vec::new();
+    let mut description: Option<String> = None;
+
+    if let Some(core_xml) = read_zip_text(&mut zip, "docProps/core.xml", 2 * 1024 * 1024)
+        && let Ok(core_doc) = Document::parse(&core_xml)
+    {
+        for node in core_doc.descendants().filter(|n| n.is_element()) {
+            match node.tag_name().name() {
+                "title" => {
+                    let t = node_text(node);
+                    if !t.is_empty() {
+                        title = t;
+                    }
+                }
+                "creator" => {
+                    let a = node_text(node);
+                    if !a.is_empty() && !authors.contains(&a) {
+                        authors.push(a);
+                    }
+                }
+                "description" | "subject" if description.is_none() => {
+                    let d = node_text(node);
+                    if !d.is_empty() {
+                        description = Some(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut cover: Option<(&'static str, Vec<u8>)> = None;
+    if let Some(rels_xml) = read_zip_text(&mut zip, "word/_rels/document.xml.rels", 4 * 1024 * 1024)
+        && let Ok(rels_doc) = Document::parse(&rels_xml)
+    {
+        for rel in rels_doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+        {
+            if attr_local(rel, "TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External")) {
+                continue;
+            }
+            let Some(target) = attr_local(rel, "Target") else {
+                continue;
+            };
+            let zip_path = normalize_docx_media_target(target);
+            if zip_path.len() < "word/media/".len()
+                || !zip_path[.."word/media/".len()].eq_ignore_ascii_case("word/media/")
+            {
+                continue;
+            }
+            if let Some(bytes) = read_zip_bytes(&mut zip, &zip_path, MAX_EMBEDDED_IMAGE_BYTES)
+                && let Some((_, ext)) = sniff_image_mime_and_ext(&bytes)
+            {
+                cover = Some((ext, bytes));
+                break;
+            }
+        }
+    }
+
+    let isbn = description
+        .as_deref()
+        .and_then(extract_isbn_from_text)
+        .as_deref()
+        .and_then(normalize_isbn)
+        .unwrap_or_default();
+
+    Ok(InspectedDocBook {
+        title,
+        author: authors.join("; "),
+        series: String::new(),
+        series_index: String::new(),
+        isbn,
+        asin: String::new(),
+        direction: "ltr".into(),
+        cover,
+    })
 }
 
 pub fn parse_docx_file(path: &Path, fallback_title: &str) -> Result<NormalizedBook> {
@@ -1147,67 +1681,110 @@ fn render_docx_run(
     endnote_ids: &HashMap<String, String>,
     out: &mut String,
 ) {
-    let rpr = run
-        .children()
-        .find(|c| c.is_element() && c.tag_name().name() == "rPr");
-    let flag_on = |tag: &str| -> bool {
-        rpr.and_then(|r| r.children().find(|c| c.tag_name().name() == tag))
-            .is_some_and(|el| {
-                !matches!(
-                    attr_local(el, "val").unwrap_or("true"),
-                    "0" | "false" | "none"
-                )
-            })
-    };
-    let bold = flag_on("b");
-    let italic = flag_on("i");
-    let underline = flag_on("u");
-    let strike = flag_on("strike") || flag_on("dstrike");
-    let small_caps = flag_on("smallCaps");
-    let vert = rpr
-        .and_then(|r| r.children().find(|c| c.tag_name().name() == "vertAlign"))
-        .and_then(|el| attr_local(el, "val"));
-    let is_mono = rpr
-        .and_then(|r| r.children().find(|c| c.tag_name().name() == "rFonts"))
-        .and_then(|el| attr_local(el, "ascii").or_else(|| attr_local(el, "hAnsi")))
-        .is_some_and(|f| {
-            let l = f.to_ascii_lowercase();
-            l.contains("courier")
-                || l.contains("consolas")
-                || l.contains("mono")
-                || l.contains("menlo")
-        });
+    let mut bold = false;
+    let mut italic = false;
+    let mut underline = false;
+    let mut strike = false;
+    let mut small_caps = false;
+    let mut vert: Option<&str> = None;
+    let mut is_mono = false;
 
-    let mut content = String::new();
+    if let Some(rpr) = run
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "rPr")
+    {
+        let flag_on = |el: Node<'_, '_>| {
+            !matches!(
+                attr_local(el, "val").unwrap_or("true"),
+                "0" | "false" | "none"
+            )
+        };
+        let mut seen_b = false;
+        let mut seen_i = false;
+        let mut seen_u = false;
+        let mut seen_strike = false;
+        let mut seen_dstrike = false;
+        let mut seen_small_caps = false;
+        let mut seen_vert = false;
+        let mut seen_fonts = false;
+        for c in rpr.children().filter(|c| c.is_element()) {
+            match c.tag_name().name() {
+                "b" if !seen_b => {
+                    seen_b = true;
+                    bold = flag_on(c);
+                }
+                "i" if !seen_i => {
+                    seen_i = true;
+                    italic = flag_on(c);
+                }
+                "u" if !seen_u => {
+                    seen_u = true;
+                    underline = flag_on(c);
+                }
+                "strike" if !seen_strike => {
+                    seen_strike = true;
+                    if flag_on(c) {
+                        strike = true;
+                    }
+                }
+                "dstrike" if !seen_dstrike => {
+                    seen_dstrike = true;
+                    if flag_on(c) {
+                        strike = true;
+                    }
+                }
+                "smallCaps" if !seen_small_caps => {
+                    seen_small_caps = true;
+                    small_caps = flag_on(c);
+                }
+                "vertAlign" if !seen_vert => {
+                    seen_vert = true;
+                    vert = attr_local(c, "val");
+                }
+                "rFonts" if !seen_fonts => {
+                    seen_fonts = true;
+                    if let Some(f) = attr_local(c, "ascii").or_else(|| attr_local(c, "hAnsi")) {
+                        let fb = f.as_bytes();
+                        is_mono = contains_ascii_ignore_case(fb, b"courier")
+                            || contains_ascii_ignore_case(fb, b"consolas")
+                            || contains_ascii_ignore_case(fb, b"mono")
+                            || contains_ascii_ignore_case(fb, b"menlo");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut has_text_children = false;
     for child in run.children().filter(|n| n.is_element()) {
         match child.tag_name().name() {
             "t" | "delText" => {
-                if let Some(t) = child.text() {
-                    content.push_str(&xml_escape(t));
+                if child.text().is_some_and(|t| !t.is_empty()) {
+                    has_text_children = true;
                 }
             }
-            "tab" => content.push(' '),
-            "br" | "cr" => content.push_str("<br/>"),
+            "tab" | "br" | "cr" => has_text_children = true,
             "footnoteReference" => {
                 if let Some(fid) = attr_local(child, "id")
                     && let Some(clean_id) = footnote_ids.get(fid)
                 {
-                    out.push_str(&format!(
-                        "<a epub:type=\"noteref\" href=\"notes.xhtml#{}\"><sup>{}</sup></a>",
-                        xml_escape(clean_id),
-                        xml_escape(fid)
-                    ));
+                    out.push_str("<a epub:type=\"noteref\" href=\"notes.xhtml#");
+                    xml_escape_into(clean_id, out);
+                    out.push_str("\"><sup>");
+                    xml_escape_into(fid, out);
+                    out.push_str("</sup></a>");
                 }
             }
             "endnoteReference" => {
                 if let Some(eid) = attr_local(child, "id")
                     && let Some(clean_id) = endnote_ids.get(eid)
                 {
-                    out.push_str(&format!(
-                        "<a epub:type=\"noteref\" href=\"notes.xhtml#{}\"><sup>{}</sup></a>",
-                        xml_escape(clean_id),
-                        xml_escape(eid)
-                    ));
+                    out.push_str("<a epub:type=\"noteref\" href=\"notes.xhtml#");
+                    xml_escape_into(clean_id, out);
+                    out.push_str("\"><sup>");
+                    xml_escape_into(eid, out);
+                    out.push_str("</sup></a>");
                 }
             }
             "drawing" | "pict" => {
@@ -1220,7 +1797,9 @@ fn render_docx_run(
                     if let Some(rid) = rid
                         && let Some(href) = rid_to_img.get(rid)
                     {
-                        out.push_str(&format!("<img src=\"{}\" alt=\"\"/>", xml_escape(href)));
+                        out.push_str("<img src=\"");
+                        xml_escape_into(href, out);
+                        out.push_str("\" alt=\"\"/>");
                         break;
                     }
                 }
@@ -1229,34 +1808,76 @@ fn render_docx_run(
         }
     }
 
-    if content.is_empty() {
+    if !has_text_children {
         return;
     }
-    let mut wrapped = content;
-    if is_mono {
-        wrapped = format!("<code>{wrapped}</code>");
-    }
-    if small_caps {
-        wrapped = format!("<span class=\"scaps\">{wrapped}</span>");
-    }
-    if underline {
-        wrapped = format!("<u>{wrapped}</u>");
-    }
-    if strike {
-        wrapped = format!("<s>{wrapped}</s>");
-    }
-    if italic {
-        wrapped = format!("<em>{wrapped}</em>");
-    }
-    if bold {
-        wrapped = format!("<strong>{wrapped}</strong>");
-    }
+
+    let start_len = out.len();
     match vert {
-        Some("superscript") => wrapped = format!("<sup>{wrapped}</sup>"),
-        Some("subscript") => wrapped = format!("<sub>{wrapped}</sub>"),
+        Some("superscript") => out.push_str("<sup>"),
+        Some("subscript") => out.push_str("<sub>"),
         _ => {}
     }
-    out.push_str(&wrapped);
+    if bold {
+        out.push_str("<strong>");
+    }
+    if italic {
+        out.push_str("<em>");
+    }
+    if strike {
+        out.push_str("<s>");
+    }
+    if underline {
+        out.push_str("<u>");
+    }
+    if small_caps {
+        out.push_str("<span class=\"scaps\">");
+    }
+    if is_mono {
+        out.push_str("<code>");
+    }
+
+    let body_start = out.len();
+    for child in run.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "t" | "delText" => {
+                if let Some(t) = child.text() {
+                    xml_escape_into(t, out);
+                }
+            }
+            "tab" => out.push(' '),
+            "br" | "cr" => out.push_str("<br/>"),
+            _ => {}
+        }
+    }
+    if out.len() == body_start {
+        out.truncate(start_len);
+        return;
+    }
+
+    if is_mono {
+        out.push_str("</code>");
+    }
+    if small_caps {
+        out.push_str("</span>");
+    }
+    if underline {
+        out.push_str("</u>");
+    }
+    if strike {
+        out.push_str("</s>");
+    }
+    if italic {
+        out.push_str("</em>");
+    }
+    if bold {
+        out.push_str("</strong>");
+    }
+    match vert {
+        Some("superscript") => out.push_str("</sup>"),
+        Some("subscript") => out.push_str("</sub>"),
+        _ => {}
+    }
 }
 
 fn render_docx_table(
@@ -1328,6 +1949,95 @@ struct OdtStyle {
     sub: bool,
     mono: bool,
     align: Option<&'static str>,
+}
+
+/// Fast metadata + first-cover-only inspection for `.odt` files (skips parsing `content.xml`
+/// and avoids reading up to 500 embedded picture entries during library import).
+pub(crate) fn inspect_odt_file(path: &Path, fallback_title: &str) -> Result<InspectedDocBook> {
+    let file = File::open(path).with_context(|| format!("Couldn't open {}", path.display()))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .with_context(|| format!("Couldn't open ODT archive {}", path.display()))?;
+
+    if zip.by_name("content.xml").is_err() {
+        bail!("This ODT file is missing content.xml.");
+    }
+
+    let mut title = fallback_title.to_owned();
+    let mut authors: Vec<String> = Vec::new();
+    let mut description: Option<String> = None;
+
+    if let Some(meta_xml) = read_zip_text(&mut zip, "meta.xml", 2 * 1024 * 1024)
+        && let Ok(mdoc) = Document::parse(&meta_xml)
+    {
+        for node in mdoc.descendants().filter(|n| n.is_element()) {
+            match node.tag_name().name() {
+                "title" => {
+                    let t = node_text(node);
+                    if !t.is_empty() {
+                        title = t;
+                    }
+                }
+                "creator" | "initial-creator" => {
+                    let a = node_text(node);
+                    if !a.is_empty() && !authors.contains(&a) {
+                        authors.push(a);
+                    }
+                }
+                "description" | "subject" if description.is_none() => {
+                    let d = node_text(node);
+                    if !d.is_empty() {
+                        description = Some(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut cover: Option<(&'static str, Vec<u8>)> = None;
+    for i in 0..zip.len() {
+        let Ok(entry) = zip.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() || entry.size() > MAX_EMBEDDED_IMAGE_BYTES {
+            continue;
+        }
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        if !name.starts_with("Pictures/") && !name.starts_with("media/") {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity((entry.size() as usize).min(4 * 1024 * 1024));
+        if entry
+            .take(MAX_EMBEDDED_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+            && bytes.len() as u64 <= MAX_EMBEDDED_IMAGE_BYTES
+            && let Some((_, ext)) = sniff_image_mime_and_ext(&bytes)
+        {
+            cover = Some((ext, bytes));
+            break;
+        }
+    }
+
+    let isbn = description
+        .as_deref()
+        .and_then(extract_isbn_from_text)
+        .as_deref()
+        .and_then(normalize_isbn)
+        .unwrap_or_default();
+
+    Ok(InspectedDocBook {
+        title,
+        author: authors.join("; "),
+        series: String::new(),
+        series_index: String::new(),
+        isbn,
+        asin: String::new(),
+        direction: "ltr".into(),
+        cover,
+    })
 }
 
 pub fn parse_odt_file(path: &Path, fallback_title: &str) -> Result<NormalizedBook> {
@@ -1604,7 +2314,7 @@ fn render_odt_inlines(
     for child in node.children() {
         if child.is_text() {
             if let Some(t) = child.text() {
-                out.push_str(&xml_escape(t));
+                xml_escape_into(t, &mut out);
             }
             continue;
         }
@@ -1943,6 +2653,91 @@ mod tests {
                 .contains("<strong>Bold</strong>")
         );
         assert!(book.chapters[0].body_xhtml.contains("colspan=\"2\""));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fast_inspect_fb2_docx_odt_extracts_metadata_and_cover_only() {
+        let dir = std::env::temp_dir().join(format!("kindle-fast-inspect-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (jpg, b64) = sample_jpeg_b64();
+
+        // 1. FB2 with intentionally invalid <body> XML (proves body wasn't parsed!) and 2 binaries
+        let fb2 = format!(
+            r##"<?xml version="1.0" encoding="windows-1251"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+  <description>
+    <title-info>
+      <author><first-name>Fyodor</first-name><last-name>Dostoevsky</last-name></author>
+      <book-title>Crime and Punishment</book-title>
+      <lang>en</lang>
+      <sequence name="Classics" number="2"/>
+      <coverpage><image l:href="#cov.jpg"/></coverpage>
+    </title-info>
+    <publish-info><isbn>978-0-14-044913-6</isbn></publish-info>
+  </description>
+  <body><section><p>Body text</p></section></body>
+  <binary id="other.jpg" content-type="image/jpeg">NOT_EVEN_AN_IMAGE</binary>
+  <binary id="cov.jpg" content-type="image/jpeg">{b64}</binary>
+</FictionBook>"##
+        );
+        let fb2_path = dir.join("crime.fb2");
+        fs::write(&fb2_path, fb2.as_bytes()).unwrap();
+        let fb2_meta = inspect_fb2_file(&fb2_path, "Fallback").unwrap();
+        assert_eq!(fb2_meta.title, "Crime and Punishment");
+        assert_eq!(fb2_meta.author, "Fyodor Dostoevsky");
+        assert_eq!(fb2_meta.series, "Classics");
+        assert_eq!(fb2_meta.series_index, "2");
+        assert_eq!(fb2_meta.isbn, "9780140449136");
+        assert_eq!(fb2_meta.cover.as_ref().map(|(ext, _)| *ext), Some("jpg"));
+        assert_eq!(fb2_meta.cover.unwrap().1, jpg);
+
+        // 2. DOCX with core.xml + cover image and huge/unparsed document.xml
+        let docx_path = dir.join("fast.docx");
+        {
+            let f = File::create(&docx_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default();
+            z.start_file("docProps/core.xml", opt).unwrap();
+            z.write_all(br#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Fast DOCX</dc:title><dc:creator>Alan Turing</dc:creator></cp:coreProperties>"#).unwrap();
+            z.start_file("word/_rels/document.xml.rels", opt).unwrap();
+            z.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rImg1" Target="media/cover.jpg"/></Relationships>"#).unwrap();
+            z.start_file("word/media/cover.jpg", opt).unwrap();
+            z.write_all(&jpg).unwrap();
+            z.start_file("word/document.xml", opt).unwrap();
+            z.write_all(b"<w:document/>").unwrap();
+            z.finish().unwrap();
+        }
+        let docx_meta = inspect_docx_file(&docx_path, "Fallback").unwrap();
+        assert_eq!(docx_meta.title, "Fast DOCX");
+        assert_eq!(docx_meta.author, "Alan Turing");
+        assert_eq!(docx_meta.cover.as_ref().map(|(ext, _)| *ext), Some("jpg"));
+
+        // 3. ODT with meta.xml + Pictures/cover.jpg
+        let odt_path = dir.join("fast.odt");
+        {
+            let f = File::create(&odt_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default();
+            z.start_file("meta.xml", opt).unwrap();
+            z.write_all(br#"<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><office:meta><dc:title>Fast ODT</dc:title><dc:creator>Ada</dc:creator></office:meta></office:document-meta>"#).unwrap();
+            z.start_file("Pictures/cover.jpg", opt).unwrap();
+            z.write_all(&jpg).unwrap();
+            z.start_file("content.xml", opt).unwrap();
+            z.write_all(b"<office:document-content/>").unwrap();
+            z.finish().unwrap();
+        }
+        let odt_meta = inspect_odt_file(&odt_path, "Fallback").unwrap();
+        assert_eq!(odt_meta.title, "Fast ODT");
+        assert_eq!(odt_meta.author, "Ada");
+        assert_eq!(odt_meta.cover.as_ref().map(|(ext, _)| *ext), Some("jpg"));
+
+        // 4. decode_xml_bytes keeps UTF-8 decl untouched and patches non-UTF-8 decl cleanly
+        let utf8_xml = r#"<?xml version="1.0" encoding="UTF-8"?><root/>"#;
+        assert_eq!(decode_xml_bytes(utf8_xml.as_bytes()), utf8_xml);
+        let patched = decode_xml_bytes(br#"<?xml version="1.0" encoding="windows-1251"?><root/>"#);
+        assert!(Document::parse(&patched).is_ok());
+
         let _ = fs::remove_dir_all(dir);
     }
 }

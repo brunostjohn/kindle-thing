@@ -1,3 +1,4 @@
+use crate::engine::images::{check_cancelled, is_cancelled};
 use anyhow::{Context, Result, bail};
 use rars::{
     ArchiveReadOptions, ArchiveReader as RarArchiveReader, ErrorKind as RarErrorKind,
@@ -7,11 +8,14 @@ use sevenz_rust2::{
     ArchiveReader as SevenZArchiveReader, EntryDecision, Error as SevenZError, Password,
 };
 use std::{
+    cell::RefCell,
     cmp::Ordering,
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
 };
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
@@ -20,6 +24,7 @@ const MAX_ARCHIVE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 20_000;
 const MAX_COMIC_INFO_BYTES: u64 = 1024 * 1024;
 const MAX_7Z_MEM_LIMIT_KB: usize = 512 * 1024; // 512 MiB dictionary cap
+const ARCHIVE_IO_BUF_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComicArchiveKind {
@@ -122,7 +127,7 @@ fn is_supported_image_name(name: &str) -> bool {
 /// Sanitize an untrusted archive member name into a safe relative `PathBuf`.
 /// Rejects absolute paths, Windows drive prefixes, `..` traversal, NUL bytes,
 /// hidden dotfiles, and macOS `__MACOSX` resource forks.
-fn safe_relative_archive_path(raw_name: &str) -> Option<PathBuf> {
+pub(crate) fn safe_relative_archive_path(raw_name: &str) -> Option<PathBuf> {
     if raw_name.is_empty() || raw_name.contains('\0') {
         return None;
     }
@@ -291,6 +296,14 @@ impl CbtArchiveIndex {
         Ok(Self { spans })
     }
 
+    pub(crate) fn entry_span(&self, entry_name: &str) -> Option<(u64, u64)> {
+        self.spans.get(entry_name).copied()
+    }
+
+    pub(crate) fn entry_size(&self, entry_name: &str) -> Option<u64> {
+        self.spans.get(entry_name).map(|&(_, size)| size)
+    }
+
     pub(crate) fn read_entry_with_file(
         &self,
         file: &mut File,
@@ -391,7 +404,9 @@ fn scan_tar_entries(path: &Path) -> Result<Vec<TarEntrySpan>> {
         let typeflag = header[156];
         let size = parse_tar_octal(&header[124..136]);
         let data_offset = offset + 512;
-        let padded = (size + 511) & !511;
+        let Some(padded) = size.checked_add(511).map(|v| v & !511) else {
+            break;
+        };
         let next_offset = data_offset.saturating_add(padded);
         if next_offset > file_len {
             break;
@@ -432,6 +447,7 @@ fn scan_tar_entries(path: &Path) -> Result<Vec<TarEntrySpan>> {
     Ok(entries)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn list_cbt_image_entries(path: &Path) -> Result<Vec<String>> {
     let mut names: Vec<String> = scan_tar_entries(path)?
         .into_iter()
@@ -445,6 +461,7 @@ pub fn list_cbt_image_entries(path: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn read_cbt_entry(path: &Path, entry_name: &str) -> Result<Vec<u8>> {
     let entries = scan_tar_entries(path)?;
     let Some(span) = entries.into_iter().find(|e| e.name == entry_name) else {
@@ -460,6 +477,7 @@ pub fn read_cbt_entry(path: &Path, entry_name: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn read_cbt_comic_info(path: &Path) -> Option<String> {
     let entries = scan_tar_entries(path).ok()?;
     let span = entries
@@ -548,6 +566,169 @@ fn is_sevenz_non_regular_entry(entry: &sevenz_rust2::ArchiveEntry) -> bool {
     false
 }
 
+struct CollectSlotWriter<T> {
+    buf: Vec<u8>,
+    max_bytes: u64,
+    slot: Rc<RefCell<Option<T>>>,
+    wrap: fn(Vec<u8>) -> T,
+    emitted: bool,
+}
+
+impl<T> Write for CollectSlotWriter<T> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next_len = (self.buf.len() as u64).saturating_add(data.len() as u64);
+        if next_len > self.max_bytes {
+            return Err(io::Error::other("Archive entry exceeds safe size limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.emitted {
+            self.emitted = true;
+            let data = std::mem::take(&mut self.buf);
+            *self.slot.borrow_mut() = Some((self.wrap)(data));
+        }
+        Ok(())
+    }
+}
+
+type PendingStreamPageSlot = Rc<RefCell<Option<(usize, String, Vec<u8>)>>>;
+
+struct StreamSlotWriter {
+    buf: Vec<u8>,
+    max_bytes: u64,
+    page_idx: usize,
+    key: String,
+    slot: PendingStreamPageSlot,
+    emitted: bool,
+}
+
+impl Write for StreamSlotWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next_len = (self.buf.len() as u64).saturating_add(data.len() as u64);
+        if next_len > self.max_bytes {
+            return Err(io::Error::other("Archive entry exceeds safe size limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.emitted {
+            self.emitted = true;
+            let data = std::mem::take(&mut self.buf);
+            let key = std::mem::take(&mut self.key);
+            *self.slot.borrow_mut() = Some((self.page_idx, key, data));
+        }
+        Ok(())
+    }
+}
+
+struct MapSlotWriter {
+    buf: Vec<u8>,
+    max_bytes: u64,
+    key: String,
+    map: Rc<RefCell<HashMap<String, Vec<u8>>>>,
+    emitted: bool,
+}
+
+impl Write for MapSlotWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next_len = (self.buf.len() as u64).saturating_add(data.len() as u64);
+        if next_len > self.max_bytes {
+            return Err(io::Error::other("Archive entry exceeds safe size limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.emitted {
+            self.emitted = true;
+            let data = std::mem::take(&mut self.buf);
+            let key = std::mem::take(&mut self.key);
+            self.map.borrow_mut().insert(key, data);
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn rar_skip_decision(is_solid: bool, member: &rars::ArchiveMember) -> ExtractionDecision {
+    if is_solid && !member.meta.is_directory && !member.meta.is_redirection {
+        ExtractionDecision::Extract(Box::new(io::sink()))
+    } else {
+        ExtractionDecision::Skip
+    }
+}
+
+fn copy_bounded_with_buf<R: Read + ?Sized, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    max_bytes: u64,
+    buf: &mut [u8],
+    cancel: Option<&AtomicBool>,
+) -> io::Result<u64> {
+    let limit = max_bytes.saturating_add(1);
+    let mut total = 0u64;
+    while total < limit {
+        if is_cancelled(cancel) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                crate::engine::images::CANCELLED_ERROR_MARKER,
+            ));
+        }
+        let remaining = (limit - total) as usize;
+        let to_read = remaining.min(buf.len());
+        let n = reader.read(&mut buf[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        total = total.saturating_add(n as u64);
+    }
+    Ok(total)
+}
+
+fn read_bounded_vec_cancellable<R: Read + ?Sized>(
+    reader: &mut R,
+    size_hint: u64,
+    max_bytes: u64,
+    scratch: &mut [u8],
+    cancel: Option<&AtomicBool>,
+    stop_flag: Option<&AtomicBool>,
+) -> io::Result<Option<Vec<u8>>> {
+    let cap = (size_hint as usize)
+        .min(max_bytes as usize)
+        .min(8 * 1024 * 1024);
+    let mut out = Vec::with_capacity(cap);
+    let limit = max_bytes.saturating_add(1);
+    let mut total = 0u64;
+    while total < limit {
+        if is_cancelled(cancel) || stop_flag.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                crate::engine::images::CANCELLED_ERROR_MARKER,
+            ));
+        }
+        let remaining = (limit - total) as usize;
+        let to_read = remaining.min(scratch.len());
+        let n = reader.read(&mut scratch[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Ok(None);
+        }
+        out.extend_from_slice(&scratch[..n]);
+    }
+    Ok(Some(out))
+}
+
 /// Fast inspection for `.cbr` and `.cb7` archives: reads headers, lists naturally sorted
 /// image names, and extracts ONLY `ComicInfo.xml` (if present) and page 1 for the cover
 /// thumbnail without unpacking the rest of the archive to disk.
@@ -568,12 +749,12 @@ fn inspect_cbr(path: &Path) -> Result<InspectedComicArchive> {
         .map_err(|e| map_rar_error(e, "open"))?;
     let legacy_enc = archive.detect_legacy_name_encoding();
 
-    let mut image_candidates: Vec<(String, usize)> = Vec::new();
+    let mut image_names: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    let mut comic_info_idx: Option<usize> = None;
-    let mut is_solid = false;
+    let mut comic_info_key: Option<String> = None;
+    let mut is_solid = archive.is_solid();
 
-    for (idx, member) in archive.members().enumerate() {
+    for member in archive.members() {
         if member.is_solid() {
             is_solid = true;
         }
@@ -595,38 +776,82 @@ fn inspect_cbr(path: &Path) -> Result<InspectedComicArchive> {
         let key = canonical_archive_key(&rel);
         if is_img {
             if seen.insert(key.clone()) {
-                image_candidates.push((key, idx));
+                image_names.push(key);
             }
-        } else if comic_info_idx.is_none() && member.meta.unpacked_size <= MAX_COMIC_INFO_BYTES {
-            comic_info_idx = Some(idx);
+        } else if comic_info_key.is_none() && member.meta.unpacked_size <= MAX_COMIC_INFO_BYTES {
+            comic_info_key = Some(key);
         }
     }
 
-    if image_candidates.is_empty() {
+    if image_names.is_empty() {
         bail!("No supported images found in that CBR comic archive.");
     }
-    if image_candidates.len() > MAX_ARCHIVE_ENTRIES {
+    if image_names.len() > MAX_ARCHIVE_ENTRIES {
         bail!("That CBR comic archive has more than {MAX_ARCHIVE_ENTRIES} pages.");
     }
-    image_candidates.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+    image_names.sort_by(|a, b| natural_cmp(a, b));
 
-    let first_idx = image_candidates[0].1;
-    let first_image_bytes = archive
-        .read_member_at_with_options(first_idx, opts)
+    // Extract cover page and optional ComicInfo.xml in ONE streaming pass so solid RARs
+    // never decompress twice from the start of the solid block.
+    let first_target = image_names[0].clone();
+    let mut remaining = 1usize + usize::from(comic_info_key.is_some());
+    let first_slot: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
+    let ci_slot: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
+    let mut got_first = false;
+    let mut got_ci = comic_info_key.is_none();
+
+    archive
+        .extract_with_control(opts, |member| {
+            if remaining == 0 {
+                return Ok(ExtractionDecision::Stop);
+            }
+            if is_rar_non_regular_member(member) {
+                return Ok(rar_skip_decision(is_solid, member));
+            }
+            let decoded = decode_rar_member_name(member, legacy_enc);
+            if let Some((rel, is_img)) = is_wanted_comic_entry(&decoded) {
+                let key = canonical_archive_key(&rel);
+                if is_img && !got_first && key == first_target {
+                    got_first = true;
+                    remaining = remaining.saturating_sub(1);
+                    let cap = (member.meta.unpacked_size as usize).min(4 * 1024 * 1024);
+                    return Ok(ExtractionDecision::Extract(Box::new(CollectSlotWriter {
+                        buf: Vec::with_capacity(cap),
+                        max_bytes: MAX_ARCHIVE_ENTRY_BYTES,
+                        slot: Rc::clone(&first_slot),
+                        wrap: std::convert::identity,
+                        emitted: false,
+                    })));
+                }
+                if !is_img
+                    && !got_ci
+                    && comic_info_key.as_deref() == Some(key.as_str())
+                    && member.meta.unpacked_size <= MAX_COMIC_INFO_BYTES
+                {
+                    got_ci = true;
+                    remaining = remaining.saturating_sub(1);
+                    let cap = (member.meta.unpacked_size as usize).min(64 * 1024);
+                    return Ok(ExtractionDecision::Extract(Box::new(CollectSlotWriter {
+                        buf: Vec::with_capacity(cap),
+                        max_bytes: MAX_COMIC_INFO_BYTES,
+                        slot: Rc::clone(&ci_slot),
+                        wrap: std::convert::identity,
+                        emitted: false,
+                    })));
+                }
+            }
+            Ok(rar_skip_decision(is_solid, member))
+        })
         .map_err(|e| map_rar_error(e, "read cover from"))?;
 
-    let comic_info_xml = if let Some(ci_idx) = comic_info_idx {
-        archive
-            .read_member_at_with_options(ci_idx, opts)
-            .ok()
-            .flatten()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-    } else {
-        None
-    };
+    let first_image_bytes = first_slot.borrow_mut().take();
+    let comic_info_xml = ci_slot
+        .borrow_mut()
+        .take()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
 
     Ok(InspectedComicArchive {
-        entries: image_candidates.into_iter().map(|(k, _)| k).collect(),
+        entries: image_names,
         comic_info_xml,
         first_image_bytes,
         is_solid,
@@ -636,9 +861,13 @@ fn inspect_cbr(path: &Path) -> Result<InspectedComicArchive> {
 fn inspect_cb7(path: &Path) -> Result<InspectedComicArchive> {
     let file = File::open(path)
         .with_context(|| format!("Couldn't open CB7 archive {}", path.display()))?;
-    let mut reader =
-        SevenZArchiveReader::new_with_memory_limit(file, Password::empty(), MAX_7Z_MEM_LIMIT_KB)
-            .map_err(|e| map_sevenz_error(e, "open"))?;
+    let buffered = BufReader::with_capacity(ARCHIVE_IO_BUF_BYTES, file);
+    let mut reader = SevenZArchiveReader::new_with_memory_limit(
+        buffered,
+        Password::empty(),
+        MAX_7Z_MEM_LIMIT_KB,
+    )
+    .map_err(|e| map_sevenz_error(e, "open"))?;
 
     let is_solid = reader.archive().is_solid;
     let mut image_names: Vec<String> = Vec::new();
@@ -722,60 +951,508 @@ fn inspect_cb7(path: &Path) -> Result<InspectedComicArchive> {
     })
 }
 
-/// Read one named image entry from a non-solid `.cbr` or `.cb7` archive for visual
-/// reading-direction sampling during library inspection.
-pub fn read_cbr_or_cb7_sample_page(path: &Path, entry_key: &str) -> Option<Vec<u8>> {
-    match detect_comic_archive_kind(path)? {
+/// Batch-read multiple named image entries from a `.cbr` or `.cb7` archive in a SINGLE
+/// archive open/pass (used by visual reading-direction sampling during library inspection).
+pub(crate) fn read_cbr_or_cb7_sample_pages(path: &Path, keys: &[&str]) -> HashMap<String, Vec<u8>> {
+    if keys.is_empty() {
+        return HashMap::new();
+    }
+    let Some(kind) = detect_comic_archive_kind(path) else {
+        return HashMap::new();
+    };
+    let wanted: HashSet<&str> = keys.iter().copied().collect();
+    match kind {
         ComicArchiveKind::Cbr => {
             let opts = rar_base_options();
-            let archive = RarArchiveReader::read_path_with_options(path, opts).ok()?;
+            let Ok(archive) = RarArchiveReader::read_path_with_options(path, opts) else {
+                return HashMap::new();
+            };
             let legacy_enc = archive.detect_legacy_name_encoding();
-            let idx = archive.members().enumerate().find_map(|(i, m)| {
-                if is_rar_non_regular_member(&m) || m.meta.is_encrypted {
-                    return None;
+            let is_solid = archive.is_solid();
+            let collected: Rc<RefCell<HashMap<String, Vec<u8>>>> =
+                Rc::new(RefCell::new(HashMap::with_capacity(wanted.len())));
+            let mut scheduled: HashSet<String> = HashSet::with_capacity(wanted.len());
+            let mut remaining = wanted.len();
+
+            let _ = archive.extract_with_control(opts, |member| {
+                if remaining == 0 {
+                    return Ok(ExtractionDecision::Stop);
                 }
-                let decoded = decode_rar_member_name(&m, legacy_enc);
-                let (rel, is_img) = is_wanted_comic_entry(&decoded)?;
-                if is_img && canonical_archive_key(&rel) == entry_key {
-                    Some(i)
-                } else {
-                    None
+                if is_rar_non_regular_member(member) || member.meta.is_encrypted {
+                    return Ok(rar_skip_decision(is_solid, member));
                 }
-            })?;
-            archive
-                .read_member_at_with_options(idx, opts)
-                .ok()
-                .flatten()
+                let decoded = decode_rar_member_name(member, legacy_enc);
+                if let Some((rel, true)) = is_wanted_comic_entry(&decoded) {
+                    let key = canonical_archive_key(&rel);
+                    if wanted.contains(key.as_str()) && scheduled.insert(key.clone()) {
+                        remaining = remaining.saturating_sub(1);
+                        let cap = (member.meta.unpacked_size as usize).min(4 * 1024 * 1024);
+                        return Ok(ExtractionDecision::Extract(Box::new(MapSlotWriter {
+                            buf: Vec::with_capacity(cap),
+                            max_bytes: MAX_ARCHIVE_ENTRY_BYTES,
+                            key,
+                            map: Rc::clone(&collected),
+                            emitted: false,
+                        })));
+                    }
+                }
+                Ok(rar_skip_decision(is_solid, member))
+            });
+            Rc::try_unwrap(collected)
+                .map(RefCell::into_inner)
+                .unwrap_or_default()
         }
         ComicArchiveKind::Cb7 => {
-            let file = File::open(path).ok()?;
-            let mut reader = SevenZArchiveReader::new_with_memory_limit(
-                file,
+            let Ok(file) = File::open(path) else {
+                return HashMap::new();
+            };
+            let buffered = BufReader::with_capacity(ARCHIVE_IO_BUF_BYTES, file);
+            let Ok(mut reader) = SevenZArchiveReader::new_with_memory_limit(
+                buffered,
                 Password::empty(),
                 MAX_7Z_MEM_LIMIT_KB,
-            )
-            .ok()?;
-            let mut found = None;
+            ) else {
+                return HashMap::new();
+            };
+            let mut results: HashMap<String, Vec<u8>> = HashMap::with_capacity(wanted.len());
             let _ = reader.for_each_entries_with_decision(|entry, data_reader| {
-                if entry.is_directory || entry.is_anti_item || !entry.has_stream {
+                if results.len() >= wanted.len() {
+                    return Ok(EntryDecision::Stop);
+                }
+                if is_sevenz_non_regular_entry(entry) {
                     return Ok(EntryDecision::Continue);
                 }
-                if let Some((rel, true)) = is_wanted_comic_entry(&entry.name)
-                    && canonical_archive_key(&rel) == entry_key
-                {
-                    let mut buf = Vec::with_capacity((entry.size as usize).min(4 * 1024 * 1024));
-                    data_reader
-                        .take(MAX_ARCHIVE_ENTRY_BYTES)
-                        .read_to_end(&mut buf)?;
-                    found = Some(buf);
-                    return Ok(EntryDecision::Stop);
+                if let Some((rel, true)) = is_wanted_comic_entry(&entry.name) {
+                    let key = canonical_archive_key(&rel);
+                    if wanted.contains(key.as_str()) && !results.contains_key(&key) {
+                        let mut buf =
+                            Vec::with_capacity((entry.size as usize).min(4 * 1024 * 1024));
+                        data_reader
+                            .take(MAX_ARCHIVE_ENTRY_BYTES)
+                            .read_to_end(&mut buf)?;
+                        results.insert(key, buf);
+                        if results.len() >= wanted.len() {
+                            return Ok(EntryDecision::Stop);
+                        }
+                    }
                 }
                 Ok(EntryDecision::Continue)
             });
-            found
+            results
         }
-        _ => None,
+        _ => HashMap::new(),
     }
+}
+
+/// Read one named image entry from a non-solid `.cbr` or `.cb7` archive for visual
+/// reading-direction sampling during library inspection.
+pub fn read_cbr_or_cb7_sample_page(path: &Path, entry_key: &str) -> Option<Vec<u8>> {
+    read_cbr_or_cb7_sample_pages(path, &[entry_key]).remove(entry_key)
+}
+
+enum PreparedArchiveInner {
+    Cbr {
+        archive: Box<rars::Archive>,
+        legacy_enc: Option<rars::filename::LegacyNameEncoding>,
+        is_solid: bool,
+    },
+    Cb7 {
+        reader: Box<SevenZArchiveReader<BufReader<File>>>,
+    },
+}
+
+/// Pre-validated `.cbr` / `.cb7` archive handle ready for zero-temp-dir pipelined streaming
+/// directly into the multi-core image preparation worker pool.
+pub(crate) struct PreparedArchiveStream {
+    sorted_entries: Vec<String>,
+    kept_entries: Vec<String>,
+    wanted_pages: HashMap<String, usize>,
+    comic_info_key: Option<String>,
+    inner: PreparedArchiveInner,
+}
+
+impl PreparedArchiveStream {
+    pub(crate) fn open(
+        archive_path: &Path,
+        trim_leading: usize,
+        trim_trailing: usize,
+    ) -> Result<Self> {
+        let kind = detect_comic_archive_kind(archive_path)
+            .filter(|k| matches!(k, ComicArchiveKind::Cbr | ComicArchiveKind::Cb7))
+            .ok_or_else(|| anyhow::anyhow!("Expected a .cbr or .cb7 comic archive."))?;
+
+        let (mut sorted_entries, comic_info_key, inner) = match kind {
+            ComicArchiveKind::Cbr => {
+                let opts = rar_base_options();
+                let archive = RarArchiveReader::read_path_with_options(archive_path, opts)
+                    .map_err(|e| map_rar_error(e, "open"))?;
+                let legacy_enc = archive.detect_legacy_name_encoding();
+                let mut is_solid = archive.is_solid();
+                let mut image_names: Vec<String> = Vec::new();
+                let mut seen = HashSet::new();
+                let mut ci_key: Option<String> = None;
+
+                for member in archive.members() {
+                    if member.is_solid() {
+                        is_solid = true;
+                    }
+                    if is_rar_non_regular_member(&member) {
+                        continue;
+                    }
+                    let decoded = decode_rar_member_name(&member, legacy_enc);
+                    let Some((rel, is_img)) = is_wanted_comic_entry(&decoded) else {
+                        continue;
+                    };
+                    if member.meta.is_split_before || member.meta.is_split_after {
+                        bail!(
+                            "Multi-volume split .cbr archives are not supported. Combine or repack it as a single archive."
+                        );
+                    }
+                    if member.meta.is_encrypted {
+                        bail!("Password-protected .cbr archives are not supported.");
+                    }
+                    let key = canonical_archive_key(&rel);
+                    if is_img {
+                        if seen.insert(key.clone()) {
+                            image_names.push(key);
+                        }
+                    } else if ci_key.is_none() && member.meta.unpacked_size <= MAX_COMIC_INFO_BYTES
+                    {
+                        ci_key = Some(key);
+                    }
+                }
+                if image_names.is_empty() {
+                    bail!("No supported images found in that CBR comic archive.");
+                }
+                if image_names.len() > MAX_ARCHIVE_ENTRIES {
+                    bail!("That CBR comic archive has more than {MAX_ARCHIVE_ENTRIES} pages.");
+                }
+                (
+                    image_names,
+                    ci_key,
+                    PreparedArchiveInner::Cbr {
+                        archive: Box::new(archive),
+                        legacy_enc,
+                        is_solid,
+                    },
+                )
+            }
+            ComicArchiveKind::Cb7 => {
+                let file = File::open(archive_path).with_context(|| {
+                    format!("Couldn't open CB7 archive {}", archive_path.display())
+                })?;
+                let buffered = BufReader::with_capacity(ARCHIVE_IO_BUF_BYTES, file);
+                let reader = SevenZArchiveReader::new_with_memory_limit(
+                    buffered,
+                    Password::empty(),
+                    MAX_7Z_MEM_LIMIT_KB,
+                )
+                .map_err(|e| map_sevenz_error(e, "open"))?;
+
+                let mut image_names: Vec<String> = Vec::new();
+                let mut seen = HashSet::new();
+                let mut ci_key: Option<String> = None;
+                for (idx, entry) in reader.archive().files.iter().enumerate() {
+                    if is_sevenz_non_regular_entry(entry) {
+                        continue;
+                    }
+                    let Some((rel, is_img)) = is_wanted_comic_entry(&entry.name) else {
+                        continue;
+                    };
+                    if reader.archive().is_file_encrypted(idx) {
+                        bail!("Password-protected .cb7 archives are not supported.");
+                    }
+                    let key = canonical_archive_key(&rel);
+                    if is_img {
+                        if seen.insert(key.clone()) {
+                            image_names.push(key);
+                        }
+                    } else if ci_key.is_none() && entry.size <= MAX_COMIC_INFO_BYTES {
+                        ci_key = Some(key);
+                    }
+                }
+                if image_names.is_empty() {
+                    bail!("No supported images found in that CB7 comic archive.");
+                }
+                if image_names.len() > MAX_ARCHIVE_ENTRIES {
+                    bail!("That CB7 comic archive has more than {MAX_ARCHIVE_ENTRIES} pages.");
+                }
+                (
+                    image_names,
+                    ci_key,
+                    PreparedArchiveInner::Cb7 {
+                        reader: Box::new(reader),
+                    },
+                )
+            }
+            _ => bail!("Expected a .cbr or .cb7 comic archive."),
+        };
+
+        sorted_entries.sort_by(|a, b| natural_cmp(a, b));
+        let raw_total = sorted_entries.len();
+        if trim_leading.saturating_add(trim_trailing) >= raw_total {
+            bail!("Trim settings exclude all pages in this comic.");
+        }
+        let trim_end = raw_total - trim_trailing;
+        let kept_entries = sorted_entries[trim_leading..trim_end].to_vec();
+        let mut wanted_pages = HashMap::with_capacity(kept_entries.len());
+        for (page_idx, key) in kept_entries.iter().enumerate() {
+            wanted_pages.insert(key.clone(), page_idx);
+        }
+
+        Ok(Self {
+            sorted_entries,
+            kept_entries,
+            wanted_pages,
+            comic_info_key,
+            inner,
+        })
+    }
+
+    pub(crate) fn kept_entries(&self) -> &[String] {
+        &self.kept_entries
+    }
+
+    pub(crate) fn raw_total_pages(&self) -> usize {
+        self.sorted_entries.len()
+    }
+
+    /// Stream each kept `(page_idx, rel_path, raw_bytes)` into `on_entry` in a single pass
+    /// without touching temp files on disk, returning `(sorted_entries, comic_info_xml)`.
+    pub(crate) fn stream_pages_cancellable<F>(
+        self,
+        cancel: Option<&AtomicBool>,
+        stop_flag: Option<&AtomicBool>,
+        mut on_entry: F,
+    ) -> Result<(Vec<String>, Option<String>)>
+    where
+        F: FnMut(usize, String, Vec<u8>) -> Result<()>,
+    {
+        check_cancelled(cancel)?;
+        let Self {
+            sorted_entries,
+            wanted_pages,
+            comic_info_key,
+            inner,
+            ..
+        } = self;
+
+        let should_stop = || {
+            is_cancelled(cancel) || stop_flag.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+        };
+
+        match inner {
+            PreparedArchiveInner::Cbr {
+                archive,
+                legacy_enc,
+                is_solid,
+            } => {
+                let opts = rar_base_options();
+                let mut remaining = wanted_pages.len() + usize::from(comic_info_key.is_some());
+                let mut emitted_pages = HashSet::with_capacity(wanted_pages.len());
+                let mut got_ci = comic_info_key.is_none();
+                let pending_page: PendingStreamPageSlot = Rc::new(RefCell::new(None));
+                let ci_slot: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
+                let mut callback_err: Option<anyhow::Error> = None;
+
+                let extract_res = archive.extract_with_control(opts, |member| {
+                    if let Some((pidx, pkey, pbytes)) = pending_page.borrow_mut().take()
+                        && let Err(err) = on_entry(pidx, pkey, pbytes)
+                    {
+                        callback_err = Some(err);
+                        return Ok(ExtractionDecision::Stop);
+                    }
+                    if should_stop() || remaining == 0 {
+                        return Ok(ExtractionDecision::Stop);
+                    }
+                    if is_rar_non_regular_member(member) {
+                        return Ok(rar_skip_decision(is_solid, member));
+                    }
+                    let decoded = decode_rar_member_name(member, legacy_enc);
+                    if let Some((rel, is_img)) = is_wanted_comic_entry(&decoded) {
+                        let key = canonical_archive_key(&rel);
+                        if is_img {
+                            if let Some(&page_idx) = wanted_pages.get(&key)
+                                && emitted_pages.insert(page_idx)
+                            {
+                                remaining = remaining.saturating_sub(1);
+                                let cap = (member.meta.unpacked_size as usize).min(4 * 1024 * 1024);
+                                return Ok(ExtractionDecision::Extract(Box::new(
+                                    StreamSlotWriter {
+                                        buf: Vec::with_capacity(cap),
+                                        max_bytes: MAX_ARCHIVE_ENTRY_BYTES,
+                                        page_idx,
+                                        key,
+                                        slot: Rc::clone(&pending_page),
+                                        emitted: false,
+                                    },
+                                )));
+                            }
+                        } else if !got_ci
+                            && comic_info_key.as_deref() == Some(key.as_str())
+                            && member.meta.unpacked_size <= MAX_COMIC_INFO_BYTES
+                        {
+                            got_ci = true;
+                            remaining = remaining.saturating_sub(1);
+                            let cap = (member.meta.unpacked_size as usize).min(64 * 1024);
+                            return Ok(ExtractionDecision::Extract(Box::new(CollectSlotWriter {
+                                buf: Vec::with_capacity(cap),
+                                max_bytes: MAX_COMIC_INFO_BYTES,
+                                slot: Rc::clone(&ci_slot),
+                                wrap: std::convert::identity,
+                                emitted: false,
+                            })));
+                        }
+                    }
+                    Ok(rar_skip_decision(is_solid, member))
+                });
+
+                check_cancelled(cancel)?;
+                if let Some(err) = callback_err {
+                    return Err(err);
+                }
+                extract_res.map_err(|e| map_rar_error(e, "unpack"))?;
+
+                if let Some((pidx, pkey, pbytes)) = pending_page.borrow_mut().take()
+                    && !should_stop()
+                {
+                    on_entry(pidx, pkey, pbytes)?;
+                }
+                check_cancelled(cancel)?;
+                let comic_info_xml = ci_slot
+                    .borrow_mut()
+                    .take()
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                Ok((sorted_entries, comic_info_xml))
+            }
+            PreparedArchiveInner::Cb7 { mut reader } => {
+                let mut remaining = wanted_pages.len() + usize::from(comic_info_key.is_some());
+                let mut emitted_pages = HashSet::with_capacity(wanted_pages.len());
+                let mut comic_info_xml: Option<String> = None;
+                let mut total_read = 0u64;
+                let mut copy_buf = vec![0u8; ARCHIVE_IO_BUF_BYTES];
+                let mut callback_err: Option<anyhow::Error> = None;
+
+                let extract_res = reader.for_each_entries_with_decision(|entry, data_reader| {
+                    if should_stop() || remaining == 0 {
+                        return Ok(EntryDecision::Stop);
+                    }
+                    if is_sevenz_non_regular_entry(entry) {
+                        return Ok(EntryDecision::Continue);
+                    }
+                    let Some((rel, is_img)) = is_wanted_comic_entry(&entry.name) else {
+                        return Ok(EntryDecision::Continue);
+                    };
+                    let key = canonical_archive_key(&rel);
+                    if is_img {
+                        let Some(&page_idx) = wanted_pages.get(&key) else {
+                            return Ok(EntryDecision::Continue);
+                        };
+                        if !emitted_pages.insert(page_idx) {
+                            return Ok(EntryDecision::Continue);
+                        }
+                        if entry.size > MAX_ARCHIVE_ENTRY_BYTES {
+                            return Err(SevenZError::Other(
+                                format!("CB7 entry '{}' exceeds safe size limit", entry.name)
+                                    .into(),
+                            ));
+                        }
+                        let Some(buf) = read_bounded_vec_cancellable(
+                            data_reader,
+                            entry.size,
+                            MAX_ARCHIVE_ENTRY_BYTES,
+                            &mut copy_buf,
+                            cancel,
+                            stop_flag,
+                        )?
+                        else {
+                            return Err(SevenZError::Other(
+                                format!("CB7 entry '{}' exceeded declared size limit", entry.name)
+                                    .into(),
+                            ));
+                        };
+                        total_read = total_read.saturating_add(buf.len() as u64);
+                        if total_read > MAX_ARCHIVE_TOTAL_BYTES {
+                            return Err(SevenZError::TotalSizeLimitExceeded {
+                                max: MAX_ARCHIVE_TOTAL_BYTES,
+                                actual: total_read,
+                            });
+                        }
+                        remaining = remaining.saturating_sub(1);
+                        if let Err(err) = on_entry(page_idx, key, buf) {
+                            callback_err = Some(err);
+                            return Ok(EntryDecision::Stop);
+                        }
+                    } else if comic_info_xml.is_none()
+                        && comic_info_key.as_deref() == Some(key.as_str())
+                    {
+                        if entry.size > MAX_COMIC_INFO_BYTES {
+                            return Err(SevenZError::Other(
+                                format!("CB7 entry '{}' exceeds safe size limit", entry.name)
+                                    .into(),
+                            ));
+                        }
+                        let Some(buf) = read_bounded_vec_cancellable(
+                            data_reader,
+                            entry.size,
+                            MAX_COMIC_INFO_BYTES,
+                            &mut copy_buf,
+                            cancel,
+                            stop_flag,
+                        )?
+                        else {
+                            return Err(SevenZError::Other(
+                                format!("CB7 entry '{}' exceeded declared size limit", entry.name)
+                                    .into(),
+                            ));
+                        };
+                        total_read = total_read.saturating_add(buf.len() as u64);
+                        if total_read > MAX_ARCHIVE_TOTAL_BYTES {
+                            return Err(SevenZError::TotalSizeLimitExceeded {
+                                max: MAX_ARCHIVE_TOTAL_BYTES,
+                                actual: total_read,
+                            });
+                        }
+                        comic_info_xml = Some(String::from_utf8_lossy(&buf).into_owned());
+                        remaining = remaining.saturating_sub(1);
+                    }
+                    if remaining == 0 || should_stop() {
+                        Ok(EntryDecision::Stop)
+                    } else {
+                        Ok(EntryDecision::Continue)
+                    }
+                });
+
+                check_cancelled(cancel)?;
+                if let Some(err) = callback_err {
+                    return Err(err);
+                }
+                if !stop_flag.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+                    extract_res.map_err(|e| map_sevenz_error(e, "unpack"))?;
+                }
+                Ok((sorted_entries, comic_info_xml))
+            }
+        }
+    }
+}
+
+/// Pipelined streaming `.cbr`/`.cb7` page reader: validates headers, applies leading/trailing
+/// page trimming, invokes `on_entry(page_idx, rel_path, bytes)` as each kept page decompresses,
+/// and returns `(sorted_entries, comic_info_xml)` without writing a temporary extraction tree.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn stream_cbr_or_cb7_pages_cancellable<F>(
+    archive_path: &Path,
+    trim_leading: usize,
+    trim_trailing: usize,
+    cancel: Option<&AtomicBool>,
+    on_entry: F,
+) -> Result<(Vec<String>, Option<String>)>
+where
+    F: FnMut(usize, String, Vec<u8>) -> Result<()>,
+{
+    check_cancelled(cancel)?;
+    let stream = PreparedArchiveStream::open(archive_path, trim_leading, trim_trailing)?;
+    stream.stream_pages_cancellable(cancel, None, on_entry)
 }
 
 /// Streaming pure-Rust extractor for `.cbr` (RAR 1.3–5) and `.cb7` (7-Zip) archives with
@@ -789,25 +1466,46 @@ pub fn extract_cbr_or_cb7_to_dir_with_progress<F>(
 where
     F: FnMut(usize, usize),
 {
+    extract_cbr_or_cb7_to_dir_with_progress_cancellable(archive_path, dest_dir, None, on_progress)
+}
+
+/// Cancellable variant of [`extract_cbr_or_cb7_to_dir_with_progress`].
+pub fn extract_cbr_or_cb7_to_dir_with_progress_cancellable<F>(
+    archive_path: &Path,
+    dest_dir: &Path,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(usize, usize),
+{
+    check_cancelled(cancel)?;
     let kind = detect_comic_archive_kind(archive_path)
         .filter(|k| matches!(k, ComicArchiveKind::Cbr | ComicArchiveKind::Cb7))
         .ok_or_else(|| anyhow::anyhow!("Expected a .cbr or .cb7 comic archive."))?;
     fs::create_dir_all(dest_dir)?;
 
     match kind {
-        ComicArchiveKind::Cbr => extract_cbr_to_dir(archive_path, dest_dir, on_progress)?,
-        ComicArchiveKind::Cb7 => extract_cb7_to_dir(archive_path, dest_dir, on_progress)?,
+        ComicArchiveKind::Cbr => extract_cbr_to_dir(archive_path, dest_dir, cancel, on_progress)?,
+        ComicArchiveKind::Cb7 => extract_cb7_to_dir(archive_path, dest_dir, cancel, on_progress)?,
         _ => bail!("Expected a .cbr or .cb7 comic archive."),
     }
 
+    check_cancelled(cancel)?;
     verify_extracted_tree_safe(dest_dir)?;
     Ok(dest_dir.to_path_buf())
 }
 
-fn extract_cbr_to_dir<F>(archive_path: &Path, dest_dir: &Path, mut on_progress: F) -> Result<()>
+fn extract_cbr_to_dir<F>(
+    archive_path: &Path,
+    dest_dir: &Path,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<()>
 where
     F: FnMut(usize, usize),
 {
+    check_cancelled(cancel)?;
     let opts = rar_base_options();
     let archive = RarArchiveReader::read_path_with_options(archive_path, opts)
         .map_err(|e| map_rar_error(e, "open"))?;
@@ -816,7 +1514,11 @@ where
     // Header-only pre-scan to validate archive safety & count extractable files for progress
     let mut expected_keys = HashSet::new();
     let mut image_count = 0usize;
+    let mut is_solid = archive.is_solid();
     for member in archive.members() {
+        if member.is_solid() {
+            is_solid = true;
+        }
         if is_rar_non_regular_member(&member) {
             continue;
         }
@@ -849,50 +1551,65 @@ where
     let mut remaining_wanted = total_wanted;
     let mut extracted_count = 0usize;
     let mut written_keys = HashSet::with_capacity(total_wanted);
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
 
-    archive
-        .extract_with_control(opts, |member| {
-            if remaining_wanted == 0 {
-                return Ok(ExtractionDecision::Stop);
-            }
-            if is_rar_non_regular_member(member) {
-                return Ok(ExtractionDecision::Skip);
-            }
-            let decoded = decode_rar_member_name(member, legacy_enc);
-            let Some((rel, is_img)) = is_wanted_comic_entry(&decoded) else {
-                return Ok(ExtractionDecision::Skip);
-            };
-            if !is_img && member.meta.unpacked_size > MAX_COMIC_INFO_BYTES {
-                return Ok(ExtractionDecision::Skip);
-            }
-            let key = canonical_archive_key(&rel);
-            if !written_keys.insert(key) {
-                return Ok(ExtractionDecision::Skip);
-            }
-            let target = dest_dir.join(&rel);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let file = File::create(&target)?;
-            extracted_count += 1;
-            remaining_wanted = remaining_wanted.saturating_sub(1);
-            on_progress(extracted_count, total_wanted);
-            Ok(ExtractionDecision::Extract(Box::new(BufWriter::new(file))))
-        })
-        .map_err(|e| map_rar_error(e, "unpack"))?;
+    let extract_res = archive.extract_with_control(opts, |member| {
+        if is_cancelled(cancel) || remaining_wanted == 0 {
+            return Ok(ExtractionDecision::Stop);
+        }
+        if is_rar_non_regular_member(member) {
+            return Ok(rar_skip_decision(is_solid, member));
+        }
+        let decoded = decode_rar_member_name(member, legacy_enc);
+        let Some((rel, is_img)) = is_wanted_comic_entry(&decoded) else {
+            return Ok(rar_skip_decision(is_solid, member));
+        };
+        if !is_img && member.meta.unpacked_size > MAX_COMIC_INFO_BYTES {
+            return Ok(rar_skip_decision(is_solid, member));
+        }
+        let key = canonical_archive_key(&rel);
+        if !written_keys.insert(key) {
+            return Ok(rar_skip_decision(is_solid, member));
+        }
+        let target = dest_dir.join(&rel);
+        if let Some(parent) = target.parent()
+            && created_dirs.insert(parent.to_path_buf())
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let file = File::create(&target)?;
+        extracted_count += 1;
+        remaining_wanted = remaining_wanted.saturating_sub(1);
+        on_progress(extracted_count, total_wanted);
+        Ok(ExtractionDecision::Extract(Box::new(
+            BufWriter::with_capacity(ARCHIVE_IO_BUF_BYTES, file),
+        )))
+    });
 
+    check_cancelled(cancel)?;
+    extract_res.map_err(|e| map_rar_error(e, "unpack"))?;
     Ok(())
 }
 
-fn extract_cb7_to_dir<F>(archive_path: &Path, dest_dir: &Path, mut on_progress: F) -> Result<()>
+fn extract_cb7_to_dir<F>(
+    archive_path: &Path,
+    dest_dir: &Path,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<()>
 where
     F: FnMut(usize, usize),
 {
+    check_cancelled(cancel)?;
     let file = File::open(archive_path)
         .with_context(|| format!("Couldn't open CB7 archive {}", archive_path.display()))?;
-    let mut reader =
-        SevenZArchiveReader::new_with_memory_limit(file, Password::empty(), MAX_7Z_MEM_LIMIT_KB)
-            .map_err(|e| map_sevenz_error(e, "open"))?;
+    let buffered = BufReader::with_capacity(ARCHIVE_IO_BUF_BYTES, file);
+    let mut reader = SevenZArchiveReader::new_with_memory_limit(
+        buffered,
+        Password::empty(),
+        MAX_7Z_MEM_LIMIT_KB,
+    )
+    .map_err(|e| map_sevenz_error(e, "open"))?;
 
     let mut expected_keys = HashSet::new();
     let mut image_count = 0usize;
@@ -924,63 +1641,76 @@ where
     let mut extracted_count = 0usize;
     let mut total_written = 0u64;
     let mut written_keys = HashSet::with_capacity(total_wanted);
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut copy_buf = vec![0u8; ARCHIVE_IO_BUF_BYTES];
 
-    reader
-        .for_each_entries_with_decision(|entry, data_reader| {
-            if remaining_wanted == 0 {
-                return Ok(EntryDecision::Stop);
-            }
-            if is_sevenz_non_regular_entry(entry) {
-                return Ok(EntryDecision::Continue);
-            }
-            let Some((rel, is_img)) = is_wanted_comic_entry(&entry.name) else {
-                return Ok(EntryDecision::Continue);
+    let extract_res = reader.for_each_entries_with_decision(|entry, data_reader| {
+        if is_cancelled(cancel) || remaining_wanted == 0 {
+            return Ok(EntryDecision::Stop);
+        }
+        if is_sevenz_non_regular_entry(entry) {
+            return Ok(EntryDecision::Continue);
+        }
+        let Some((rel, is_img)) = is_wanted_comic_entry(&entry.name) else {
+            return Ok(EntryDecision::Continue);
+        };
+        let max_bytes = if is_img {
+            MAX_ARCHIVE_ENTRY_BYTES
+        } else {
+            MAX_COMIC_INFO_BYTES
+        };
+        if entry.size > max_bytes {
+            return Err(SevenZError::Other(
+                format!("CB7 entry '{}' exceeds safe size limit", entry.name).into(),
+            ));
+        }
+        let key = canonical_archive_key(&rel);
+        if !written_keys.insert(key) {
+            return Ok(EntryDecision::Continue);
+        }
+        let target = dest_dir.join(&rel);
+        if let Some(parent) = target.parent()
+            && created_dirs.insert(parent.to_path_buf())
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = BufWriter::with_capacity(ARCHIVE_IO_BUF_BYTES, File::create(&target)?);
+        let copied =
+            match copy_bounded_with_buf(data_reader, &mut out, max_bytes, &mut copy_buf, cancel) {
+                Ok(n) => n,
+                Err(err) => {
+                    drop(out);
+                    let _ = fs::remove_file(&target);
+                    return Err(err.into());
+                }
             };
-            let max_bytes = if is_img {
-                MAX_ARCHIVE_ENTRY_BYTES
-            } else {
-                MAX_COMIC_INFO_BYTES
-            };
-            if entry.size > max_bytes {
-                return Err(SevenZError::Other(
-                    format!("CB7 entry '{}' exceeds safe size limit", entry.name).into(),
-                ));
-            }
-            let key = canonical_archive_key(&rel);
-            if !written_keys.insert(key) {
-                return Ok(EntryDecision::Continue);
-            }
-            let target = dest_dir.join(&rel);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut out = BufWriter::new(File::create(&target)?);
-            let copied = io::copy(&mut data_reader.take(max_bytes + 1), &mut out)?;
-            out.flush()?;
-            if copied > max_bytes {
-                let _ = fs::remove_file(&target);
-                return Err(SevenZError::Other(
-                    format!("CB7 entry '{}' exceeded declared size limit", entry.name).into(),
-                ));
-            }
-            total_written = total_written.saturating_add(copied);
-            if total_written > MAX_ARCHIVE_TOTAL_BYTES {
-                return Err(SevenZError::TotalSizeLimitExceeded {
-                    max: MAX_ARCHIVE_TOTAL_BYTES,
-                    actual: total_written,
-                });
-            }
-            extracted_count += 1;
-            remaining_wanted = remaining_wanted.saturating_sub(1);
-            on_progress(extracted_count, total_wanted);
-            if remaining_wanted == 0 {
-                Ok(EntryDecision::Stop)
-            } else {
-                Ok(EntryDecision::Continue)
-            }
-        })
-        .map_err(|e| map_sevenz_error(e, "unpack"))?;
+        out.flush()?;
+        if copied > max_bytes {
+            drop(out);
+            let _ = fs::remove_file(&target);
+            return Err(SevenZError::Other(
+                format!("CB7 entry '{}' exceeded declared size limit", entry.name).into(),
+            ));
+        }
+        total_written = total_written.saturating_add(copied);
+        if total_written > MAX_ARCHIVE_TOTAL_BYTES {
+            return Err(SevenZError::TotalSizeLimitExceeded {
+                max: MAX_ARCHIVE_TOTAL_BYTES,
+                actual: total_written,
+            });
+        }
+        extracted_count += 1;
+        remaining_wanted = remaining_wanted.saturating_sub(1);
+        on_progress(extracted_count, total_wanted);
+        if remaining_wanted == 0 || is_cancelled(cancel) {
+            Ok(EntryDecision::Stop)
+        } else {
+            Ok(EntryDecision::Continue)
+        }
+    });
 
+    check_cancelled(cancel)?;
+    extract_res.map_err(|e| map_sevenz_error(e, "unpack"))?;
     Ok(())
 }
 
@@ -1416,6 +2146,137 @@ mod tests {
             index.read_comic_info_with_file(&mut file),
             read_cbt_comic_info(&cbt_path)
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn streaming_cbr_and_cb7_trim_cancel_and_batch_samples() {
+        let dir = std::env::temp_dir().join(format!("kindle-stream-arch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let p1 = sample_jpeg_bytes(220, 40, 40);
+        let p2 = sample_jpeg_bytes(40, 220, 40);
+        let p3 = sample_jpeg_bytes(40, 40, 220);
+        let p4 = sample_jpeg_bytes(220, 220, 40);
+        let xml = b"<ComicInfo><Series>StreamTest</Series></ComicInfo>";
+
+        // Build solid RAR5 .cbr (out-of-order members)
+        let cbr_path = dir.join("solid.cbr");
+        {
+            let mut b = rars::Builder::new(rars::ArchiveVersion::Rar50)
+                .compression_level(Some(3))
+                .solid(true);
+            b.add_bytes(b"ch1/page10.jpg".to_vec(), p4.clone(), None, None)
+                .unwrap();
+            b.add_bytes(b"ch1/page1.jpg".to_vec(), p1.clone(), None, None)
+                .unwrap();
+            b.add_bytes(b"ComicInfo.xml".to_vec(), xml.to_vec(), None, None)
+                .unwrap();
+            b.add_bytes(b"ch1/page3.jpg".to_vec(), p3.clone(), None, None)
+                .unwrap();
+            b.add_bytes(b"ch1/page2.jpg".to_vec(), p2.clone(), None, None)
+                .unwrap();
+            b.write_to_path(&cbr_path, None).unwrap();
+        }
+
+        // Build LZMA2 .cb7 (out-of-order entries)
+        let cb7_path = dir.join("lzma2.cb7");
+        {
+            let mut sz = sevenz_rust2::ArchiveWriter::create(&cb7_path).unwrap();
+            sz.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("ch1/page10.jpg"),
+                Some(Cursor::new(&p4)),
+            )
+            .unwrap();
+            sz.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("ch1/page2.jpg"),
+                Some(Cursor::new(&p2)),
+            )
+            .unwrap();
+            sz.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("ComicInfo.xml"),
+                Some(Cursor::new(&xml[..])),
+            )
+            .unwrap();
+            sz.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("ch1/page1.jpg"),
+                Some(Cursor::new(&p1)),
+            )
+            .unwrap();
+            sz.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("ch1/page3.jpg"),
+                Some(Cursor::new(&p3)),
+            )
+            .unwrap();
+            sz.finish().unwrap();
+        }
+
+        for archive_path in [&cbr_path, &cb7_path] {
+            // Batch sample page reader opens archive once and returns all requested keys
+            let samples = read_cbr_or_cb7_sample_pages(
+                archive_path,
+                &["ch1/page1.jpg", "ch1/page3.jpg", "ch1/page10.jpg"],
+            );
+            assert_eq!(samples.get("ch1/page1.jpg"), Some(&p1));
+            assert_eq!(samples.get("ch1/page3.jpg"), Some(&p3));
+            assert_eq!(samples.get("ch1/page10.jpg"), Some(&p4));
+
+            // Full streaming pass returns all 4 sorted pages + ComicInfo.xml
+            let mut got: Vec<(usize, String, Vec<u8>)> = Vec::new();
+            let (sorted, ci) =
+                stream_cbr_or_cb7_pages_cancellable(archive_path, 0, 0, None, |idx, rel, bytes| {
+                    got.push((idx, rel, bytes));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                sorted,
+                vec![
+                    "ch1/page1.jpg",
+                    "ch1/page2.jpg",
+                    "ch1/page3.jpg",
+                    "ch1/page10.jpg"
+                ]
+            );
+            assert!(ci.as_deref().unwrap().contains("StreamTest"));
+            got.sort_by_key(|(idx, _, _)| *idx);
+            assert_eq!(got.len(), 4);
+            assert_eq!(got[0].2, p1);
+            assert_eq!(got[1].2, p2);
+            assert_eq!(got[2].2, p3);
+            assert_eq!(got[3].2, p4);
+
+            // Trimmed streaming pass (trim_leading=1, trim_trailing=1) yields only page2 and page3
+            let mut trimmed: Vec<(usize, String, Vec<u8>)> = Vec::new();
+            let (_, ci_trim) =
+                stream_cbr_or_cb7_pages_cancellable(archive_path, 1, 1, None, |idx, rel, bytes| {
+                    trimmed.push((idx, rel, bytes));
+                    Ok(())
+                })
+                .unwrap();
+            assert!(ci_trim.as_deref().unwrap().contains("StreamTest"));
+            trimmed.sort_by_key(|(idx, _, _)| *idx);
+            assert_eq!(trimmed.len(), 2);
+            assert_eq!(trimmed[0], (0, "ch1/page2.jpg".to_owned(), p2.clone()));
+            assert_eq!(trimmed[1], (1, "ch1/page3.jpg".to_owned(), p3.clone()));
+
+            // Pre-cancelled stream aborts cleanly with CANCELLED_ERROR_MARKER
+            let cancelled = AtomicBool::new(true);
+            let err = stream_cbr_or_cb7_pages_cancellable(
+                archive_path,
+                0,
+                0,
+                Some(&cancelled),
+                |_, _, _| Ok(()),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(crate::engine::images::CANCELLED_ERROR_MARKER),
+                "{err}"
+            );
+        }
+
         let _ = fs::remove_dir_all(dir);
     }
 }

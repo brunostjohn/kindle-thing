@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::{Event, Stage};
+use crate::engine::{ErrorScope, Event, Stage};
 
 impl KindleThing {
     pub(super) fn handle_event(
@@ -15,7 +15,12 @@ impl KindleThing {
             Event::Hello => {
                 self.engine_state = EngineState::Ready;
                 self.pump_inspects();
+                self.refresh_sdr_backups(cx);
+                if let Some(lib_root) = self.pending_calibre_scan.take() {
+                    self.scan_calibre_library(lib_root, window, cx);
+                }
                 self.sync_book_window(false, cx);
+                dispatched = true;
             }
             Event::Device {
                 detected,
@@ -24,33 +29,50 @@ impl KindleThing {
                 released,
                 free_bytes,
                 total_bytes,
+                detected_model,
             } => {
-                let was_online = self.connected || (self.device_detected && !self.device_ejected);
+                let was_online = self.is_device_online();
+                let model_changed = self.detected_kindle_model != detected_model;
                 self.device_detected = detected;
                 self.connected = connected;
                 self.device_name = name;
+                self.detected_kindle_model = detected_model;
                 self.device_action = None;
                 self.device_free_bytes = free_bytes;
                 self.device_total_bytes = total_bytes;
                 if !connected {
+                    let had_device_books = !self.device_books.is_empty();
+                    self.clear_remote_covers(cx);
+                    self.selected_device_paths.clear();
                     self.device_books.clear();
                     self.device_loading = false;
                     self.invalidate_device_cache();
+                    if had_device_books {
+                        self.invalidate_book_caches();
+                    }
                 }
                 if released {
                     self.device_ejected = detected;
                 } else if connected || !detected {
                     self.device_ejected = false;
                 }
-                let is_online = self.connected || (self.device_detected && !self.device_ejected);
-                if is_online
-                    && !was_online
-                    && self.device_view
-                    && !self.device_loading
-                    && self.active.is_none()
-                {
-                    self.refresh_device_manager(cx);
-                    dispatched = true;
+                let is_online = self.is_device_online();
+                if is_online && !was_online && self.active.is_none() {
+                    if self.device_view && !self.device_loading {
+                        self.refresh_device_manager(cx);
+                        self.refresh_sdr_backups(cx);
+                        dispatched = self.engine_ready();
+                    } else if self.reader_notes_view
+                        && !self.reader_notes.loading
+                        && !self.reader_notes.loaded_once
+                    {
+                        self.refresh_reader_notes(cx);
+                        dispatched = self.engine_ready();
+                    }
+                }
+                self.sync_book_window(false, cx);
+                if model_changed {
+                    self.sync_preview_window(cx);
                 }
             }
             Event::Inspected {
@@ -59,7 +81,23 @@ impl KindleThing {
                 lookup_started,
             } => {
                 if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
-                    book.kind = info.kind;
+                    book.pdf_detected_comic = info.pdf_detected_comic;
+                    if resolved_source_extension(&book.source) == "pdf" || info.pdf_detected_comic {
+                        if book.effective_pdf_mode(&self.settings) == PdfMode::Comic {
+                            book.kind = "comic".into();
+                            book.direction = if info.direction.is_empty() {
+                                "ltr".into()
+                            } else {
+                                info.direction
+                            };
+                        } else {
+                            book.kind = "book".into();
+                            book.direction = "ltr".into();
+                        }
+                    } else {
+                        book.kind = info.kind;
+                        book.direction = info.direction;
+                    }
                     if !info.title.is_empty() {
                         book.title = info.title;
                     }
@@ -68,6 +106,13 @@ impl KindleThing {
                     book.series_index = info.series_index;
                     book.isbn = info.isbn;
                     book.asin = info.asin;
+                    book.description = info.description;
+                    book.publisher = info.publisher;
+                    book.pub_date = info.pub_date;
+                    book.language = info.language;
+                    book.tags = info.tags;
+                    book.sort_title = info.sort_title;
+                    book.author_sort = info.author_sort;
                     book.lookup_pending = lookup_started;
                     book.author_edited = false;
                     book.series_edited = false;
@@ -75,7 +120,6 @@ impl KindleThing {
                     book.asin_edited = false;
                     book.isbn_pending_lookup = false;
                     book.manual_lookup = false;
-                    book.direction = info.direction;
                     book.pages = info.pages;
                     book.source_bytes = info.source_bytes;
                     let old_cover = book.cover.clone();
@@ -91,10 +135,14 @@ impl KindleThing {
                     book.status = Status::Queued;
                     book.message = "Ready when you are".into();
                     should_persist = true;
+                } else if uuid::Uuid::parse_str(&id).is_ok() {
+                    // The book was removed while inspection was in flight; clean up any artifacts it wrote.
+                    let _ = std::fs::remove_dir_all(self.root.join("books").join(&id));
                 }
                 self.finish_inspect(&id);
                 self.invalidate_book_caches();
-                self.sync_book_window(true, cx);
+                self.sync_book_window_for(Some(&id), true, cx);
+                self.sync_preview_window(cx);
             }
             Event::MetadataLookedUp {
                 id,
@@ -202,6 +250,12 @@ impl KindleThing {
                 self.sync_book_window(false, cx);
             }
             Event::Finished { id, copied } => {
+                if self.cancelling_id.as_deref() == Some(id.as_str()) {
+                    self.cancelling_id = None;
+                }
+                if copied {
+                    self.selected_queue_ids.remove(&id);
+                }
                 if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
                     book.status = if copied {
                         Status::Complete
@@ -225,7 +279,8 @@ impl KindleThing {
                     dispatched = true;
                 }
                 self.sync_book_window(false, cx);
-                let is_online = self.connected || (self.device_detected && !self.device_ejected);
+                self.sync_preview_window(cx);
+                let is_online = self.is_device_online();
                 if copied
                     && self.active.is_none()
                     && self.device_view
@@ -235,20 +290,203 @@ impl KindleThing {
                     self.refresh_device_manager(cx);
                 }
             }
+            Event::Cancelled { id } => {
+                if self.splitting_id.as_deref() == Some(id.as_str()) {
+                    self.splitting_id = None;
+                    if self.cancelling_id.as_deref() == Some(id.as_str()) {
+                        self.cancelling_id = None;
+                    }
+                    self.notice = Some("Cancelled volume split.".into());
+                    self.sync_book_window(false, cx);
+                } else if self.active.as_deref() == Some(id.as_str()) {
+                    self.cancelling_id = None;
+                    if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
+                        book.status = if book.output.is_some() {
+                            Status::Ready
+                        } else {
+                            Status::Queued
+                        };
+                        book.progress = 0.0;
+                        book.message = "Cancelled.".into();
+                        should_persist = true;
+                    }
+                    self.active = None;
+                    self.running = false;
+                    self.pending.clear();
+                    self.batch_total = 0;
+                    self.batch_completed = 0;
+                    self.notice = Some("Cancelled active operation.".into());
+                    self.invalidate_book_caches();
+                    self.sync_book_window(false, cx);
+                    self.sync_preview_window(cx);
+                }
+            }
             Event::CoverFetched { id, cover_path } => {
-                if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
+                let mut applied = false;
+                if let Some(book) = self.books.iter_mut().find(|book| {
+                    book.id == id
+                        && book.editable()
+                        && self.active.as_deref() != Some(book.id.as_str())
+                }) {
                     if let Some(prev) = book.cover.clone() {
                         self.cover_cache.invalidate(&prev, cx);
                     }
                     self.cover_cache.invalidate(&cover_path, cx);
                     book.custom_cover = Some(cover_path.clone());
-                    book.cover = Some(cover_path);
+                    book.cover = Some(cover_path.clone());
                     book.invalidate_output_on_edit();
                     should_persist = true;
+                    applied = true;
+                }
+                if !applied {
+                    let _ = std::fs::remove_file(&cover_path);
+                    return;
+                }
+                if let Some(modal) = self.metadata_modal.as_mut()
+                    && modal.book_id == id
+                {
+                    modal.current_book.custom_cover = Some(cover_path.clone());
+                    modal.current_book.cover = Some(cover_path);
+                }
+                if let Some((win_handle, ref view)) = self.preview_window {
+                    let view = view.clone();
+                    let target_id = id.clone();
+                    if win_handle
+                        .update(cx, |_, _, cx| {
+                            view.update(cx, |win, cx| win.notify_cover_updated(&target_id, cx));
+                        })
+                        .is_err()
+                    {
+                        self.preview_window = None;
+                    }
                 }
                 self.invalidate_book_caches();
+                self.sync_book_window_for(Some(&id), false, cx);
+                self.notice = Some("Book cover updated.".into());
+            }
+            Event::MetadataSearchResults {
+                id,
+                search_id,
+                candidates,
+            } => {
+                if search_id == self.meta_search_gen
+                    && let Some(modal) = self.metadata_modal.as_mut()
+                    && modal.book_id == id
+                {
+                    modal.loading_meta = false;
+                    modal.candidates = candidates;
+                    modal.selected_candidate = 0;
+                    window_vlist::scroll_handle_to_top(&modal.candidates_scroll);
+                }
+            }
+            Event::CoverCandidatesReady {
+                id,
+                search_id,
+                candidates,
+            } => {
+                if search_id == self.cover_search_gen
+                    && let Some(modal) = self.metadata_modal.as_mut()
+                    && modal.book_id == id
+                {
+                    modal.loading_covers = false;
+                    modal.cover_candidates = candidates;
+                }
+            }
+            Event::SidecarWritten { id, path } => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("sidecar");
+                let title = self
+                    .books
+                    .iter()
+                    .find(|b| b.id == id)
+                    .map(|b| b.title.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| format!(" for \"{t}\""))
+                    .unwrap_or_default();
+                self.notice = Some(format!("Saved metadata sidecar ({name}){title}."));
+            }
+            Event::SplitFinished {
+                id,
+                output_paths,
+                part_page_counts,
+            } => {
+                if self.splitting_id.as_deref() == Some(id.as_str()) {
+                    self.splitting_id = None;
+                }
+                if self.cancelling_id.as_deref() == Some(id.as_str()) {
+                    self.cancelling_id = None;
+                }
+                let part_count = output_paths.len();
+                let total_pages: usize = part_page_counts.iter().sum();
+                let title = self
+                    .books
+                    .iter()
+                    .find(|b| b.id == id)
+                    .map(|b| b.title.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| format!(" \"{t}\""))
+                    .unwrap_or_default();
+                self.notice = Some(format!(
+                    "Split{title} into {part_count} CBZ volume{} ({total_pages} pages total) and added to queue.",
+                    if part_count == 1 { "" } else { "s" }
+                ));
                 self.sync_book_window(false, cx);
-                self.notice = Some("Cover downloaded from Open Library.".into());
+                if !output_paths.is_empty() {
+                    self.import_paths(output_paths, window, cx);
+                    dispatched = true;
+                }
+            }
+            Event::BookTocReady { id, toc, excerpt } => {
+                self.book_toc_loading.remove(&id);
+                self.book_toc_cache
+                    .insert(id.clone(), (toc, excerpt.clone()));
+                self.sync_book_window_for(Some(&id), false, cx);
+                if self.pending_live_preview_book_id.as_deref() == Some(id.as_str()) {
+                    self.pending_live_preview_book_id = None;
+                    if let Some((win_handle, view)) = self.preset_window.clone() {
+                        let updated = win_handle.update(cx, |_, _, cx| {
+                            view.update(cx, |win, cx| {
+                                win.set_book_excerpt(excerpt, cx);
+                            });
+                        });
+                        if updated.is_err() {
+                            self.preset_window = None;
+                        }
+                    }
+                }
+            }
+            Event::ReaderNotesLoaded { clippings, vocab } => {
+                self.reader_notes.loading = false;
+                self.reader_notes.loaded_once = true;
+                self.reader_notes.clippings = clippings;
+                self.reader_notes.vocab = vocab;
+            }
+            Event::VocabExported { count, dest_dir } => {
+                self.notice = Some(format!(
+                    "Exported {count} vocabulary {} (Anki TSV, CSV, Markdown, JSON) to {}",
+                    if count == 1 { "word" } else { "words" },
+                    dest_dir.display()
+                ));
+                crate::platform::open_folder(&dest_dir);
+            }
+            Event::SdrBackupFinished {
+                summary,
+                all_backups,
+            } => {
+                self.sdr_busy = false;
+                self.sdr_backups = all_backups;
+                self.notice = Some(format!(
+                    "Backed up reading state for {} book{} ({} files, {}).",
+                    summary.book_count,
+                    if summary.book_count == 1 { "" } else { "s" },
+                    summary.file_count,
+                    crate::model::human_bytes(summary.total_bytes)
+                ));
+            }
+            Event::SdrBackupsListed { backups } => {
+                self.sdr_backups = backups;
             }
             Event::ExportFinished { exported_path } => {
                 self.notice = Some(format!("Exported to {}", exported_path.display()));
@@ -263,19 +501,28 @@ impl KindleThing {
             }
             Event::ComicPreviewReady {
                 book_id,
+                request_id,
                 page_index,
                 total_pages,
-                preview_path,
+                preview_jpeg,
             } => {
+                if total_pages > 0
+                    && let Some(book) = self.books.iter_mut().find(|b| b.id == book_id)
+                    && book.pages == 0
+                {
+                    book.pages = total_pages;
+                    should_persist = true;
+                }
                 if let Some((win_handle, ref view)) = self.preview_window {
                     let view = view.clone();
                     let updated = win_handle.update(cx, |_, _, cx| {
                         view.update(cx, |win, cx| {
                             win.apply_preview_ready(
                                 &book_id,
+                                request_id,
                                 page_index,
                                 total_pages,
-                                preview_path,
+                                preview_jpeg,
                                 cx,
                             );
                         });
@@ -285,25 +532,57 @@ impl KindleThing {
                     }
                 }
             }
+            Event::ComicPreviewError {
+                book_id,
+                request_id,
+                message,
+            } => {
+                if let Some((win_handle, ref view)) = self.preview_window {
+                    let view = view.clone();
+                    if win_handle
+                        .update(cx, |_, _, cx| {
+                            view.update(cx, |win, cx| {
+                                win.apply_preview_error(&book_id, request_id, message, cx);
+                            });
+                        })
+                        .is_err()
+                    {
+                        self.preview_window = None;
+                    }
+                }
+            }
             Event::DeviceBooksBatch {
-                books,
+                mut books,
                 free_bytes,
                 total_bytes,
                 reset,
                 done,
             } => {
                 if reset {
+                    self.clear_remote_covers(cx);
+                    self.selected_device_paths.clear();
                     self.device_books.clear();
                     self.device_scroll.scroll_to_top();
+                }
+                let raw_covers: Vec<(u64, Vec<u8>)> = books
+                    .iter_mut()
+                    .filter_map(|entry| entry.cover_jpeg.take().map(|bytes| (entry.handle, bytes)))
+                    .collect();
+                if !raw_covers.is_empty() {
+                    self.decode_remote_covers_for_batch(&raw_covers, cx);
                 }
                 self.device_books.extend(books);
                 self.device_free_bytes = free_bytes;
                 self.device_total_bytes = total_bytes;
                 self.device_loading = !done;
                 self.invalidate_device_cache();
+                if done {
+                    self.invalidate_book_caches();
+                }
             }
             Event::DeviceActionDone { message } => {
                 self.device_loading = false;
+                self.sdr_busy = false;
                 self.notice = Some(message);
             }
             Event::ClippingsExported {
@@ -319,13 +598,14 @@ impl KindleThing {
                 crate::platform::open_folder(&dest_dir);
             }
             Event::CalibreLibraryBatch {
+                scan_id,
                 root,
                 books,
                 total_candidates,
                 reset,
                 done,
             } => {
-                if self.calibre_root.as_ref() != Some(&root) {
+                if scan_id != self.calibre_scan_gen || self.calibre_root.as_ref() != Some(&root) {
                     // Stale batch from an earlier library scan.
                     return;
                 }
@@ -351,12 +631,136 @@ impl KindleThing {
                 }
                 self.invalidate_calibre_cache();
             }
-            Event::Error { id, message } => {
-                self.url_importing = false;
+            Event::Error { id, scope, message } => {
+                match scope {
+                    ErrorScope::UrlImport => {
+                        self.url_importing = false;
+                    }
+                    ErrorScope::Device => {
+                        self.device_loading = false;
+                        self.device_action = None;
+                    }
+                    ErrorScope::Calibre => {
+                        self.calibre_loading = false;
+                    }
+                    ErrorScope::Sdr => {
+                        self.sdr_busy = false;
+                    }
+                    ErrorScope::ReaderNotes => {
+                        self.reader_notes.loading = false;
+                    }
+                    ErrorScope::Split => {
+                        if id.is_none() || self.splitting_id == id {
+                            self.splitting_id = None;
+                        }
+                        if self.cancelling_id.is_some() && self.cancelling_id == id {
+                            self.cancelling_id = None;
+                        }
+                    }
+                    ErrorScope::Metadata => {
+                        if let Some(modal) = self.metadata_modal.as_mut()
+                            && (id.is_none() || id.as_deref() == Some(modal.book_id.as_str()))
+                        {
+                            modal.loading_meta = false;
+                        }
+                    }
+                    ErrorScope::Cover => {
+                        if let Some(modal) = self.metadata_modal.as_mut()
+                            && (id.is_none() || id.as_deref() == Some(modal.book_id.as_str()))
+                        {
+                            modal.loading_covers = false;
+                        }
+                        if let Some((win_handle, ref view)) = self.preview_window {
+                            let view = view.clone();
+                            let msg_clone = message.clone();
+                            if win_handle
+                                .update(cx, |_, _, cx| {
+                                    view.update(cx, |win, cx| {
+                                        win.notify_cover_error(msg_clone, cx)
+                                    });
+                                })
+                                .is_err()
+                            {
+                                self.preview_window = None;
+                            }
+                        }
+                    }
+                    ErrorScope::Toc => {
+                        if let Some(book_id) = id.as_deref() {
+                            self.book_toc_loading.remove(book_id);
+                            if self.pending_live_preview_book_id.as_deref() == Some(book_id) {
+                                self.pending_live_preview_book_id = None;
+                            }
+                        } else {
+                            self.book_toc_loading.clear();
+                            self.pending_live_preview_book_id = None;
+                        }
+                    }
+                    ErrorScope::Book => {
+                        if self.cancelling_id.is_some() && self.cancelling_id == id {
+                            self.cancelling_id = None;
+                        }
+                        if let Some(book_id) = id.as_deref() {
+                            self.finish_inspect(book_id);
+                            if !self.books.iter().any(|b| b.id == book_id)
+                                && uuid::Uuid::parse_str(book_id).is_ok()
+                            {
+                                let _ =
+                                    std::fs::remove_dir_all(self.root.join("books").join(book_id));
+                            }
+                        }
+                    }
+                    ErrorScope::Merge | ErrorScope::Sidecar | ErrorScope::General => {}
+                }
+                let is_active_book = scope == ErrorScope::Book && id.is_some() && self.active == id;
+                let matched_book = if scope == ErrorScope::Book {
+                    id.as_deref().and_then(|book_id| {
+                        self.books.iter_mut().find(|book| {
+                            book.id == book_id && (book.status.active() || is_active_book)
+                        })
+                    })
+                } else {
+                    None
+                };
+                if let Some(book) = matched_book {
+                    book.status = Status::Failed;
+                    book.progress = 0.0;
+                    book.message = message;
+                    should_persist = true;
+                    self.invalidate_book_caches();
+                } else {
+                    self.notice = Some(message);
+                }
+                if is_active_book {
+                    self.batch_completed = self.batch_completed.saturating_add(1);
+                    self.active = None;
+                    self.dispatch_next(cx);
+                    dispatched = true;
+                }
+                self.sync_book_window(false, cx);
+                self.sync_preview_window(cx);
+            }
+            Event::Closed => {
+                self.engine_state = EngineState::Stopped;
+                self.device_detected = false;
+                self.connected = false;
+                self.device_ejected = false;
+                self.device_action = None;
+                self.detected_kindle_model = None;
                 self.device_loading = false;
                 self.calibre_loading = false;
-                if let Some(ref book_id) = id {
-                    self.finish_inspect(book_id);
+                self.url_importing = false;
+                self.sdr_busy = false;
+                self.reader_notes.loading = false;
+                self.cancelling_id = None;
+                self.splitting_id = None;
+                self.pending_calibre_scan = None;
+                self.book_toc_loading.clear();
+                self.pending_live_preview_book_id = None;
+                self.clear_remote_covers(cx);
+                if let Some(modal) = self.metadata_modal.as_mut() {
+                    modal.loading_meta = false;
+                    modal.loading_covers = false;
                 }
                 if let Some((win_handle, ref view)) = self.preview_window {
                     let view = view.clone();
@@ -369,33 +773,6 @@ impl KindleThing {
                         self.preview_window = None;
                     }
                 }
-                let matched_book = id
-                    .as_deref()
-                    .and_then(|book_id| self.books.iter_mut().find(|book| book.id == book_id));
-                if let Some(book) = matched_book {
-                    book.status = Status::Failed;
-                    book.progress = 0.0;
-                    book.message = message;
-                    should_persist = true;
-                    self.invalidate_book_caches();
-                } else {
-                    self.notice = Some(message);
-                    self.device_action = None;
-                }
-                if id.is_some() && self.active == id {
-                    self.batch_completed = self.batch_completed.saturating_add(1);
-                    self.active = None;
-                    self.dispatch_next(cx);
-                    dispatched = true;
-                }
-                self.sync_book_window(false, cx);
-            }
-            Event::Closed => {
-                self.engine_state = EngineState::Stopped;
-                self.device_detected = false;
-                self.connected = false;
-                self.device_ejected = false;
-                self.device_action = None;
                 self.running = false;
                 self.pending.clear();
                 self.pending_inspects.clear();
@@ -414,6 +791,7 @@ impl KindleThing {
                 }
                 self.invalidate_book_caches();
                 self.sync_book_window(false, cx);
+                self.sync_preview_window(cx);
             }
         }
 

@@ -5,9 +5,9 @@ use crate::engine::{
     sidecars::KindleSidecarBundle,
 };
 use anyhow::{Context, Result, bail};
+use rustc_hash::FxHashMap;
 use std::{
     borrow::Cow,
-    collections::HashMap,
     fs::{self, File},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -322,12 +322,12 @@ impl HuffCdicDecoder {
     }
 }
 
+const CP1252_EXTRA: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ',
+];
+
 fn decode_cp1252(bytes: &[u8]) -> String {
-    const CP1252_EXTRA: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž',
-        '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}',
-        'ž', 'Ÿ',
-    ];
     let mut s = String::with_capacity(bytes.len());
     for &b in bytes {
         match b {
@@ -364,7 +364,7 @@ fn rewrite_recindex_images<'a>(
     if image_ext_by_recindex.is_empty() || !html.contains("recindex=") {
         return Cow::Borrowed(html);
     }
-    let map: HashMap<usize, &str> = image_ext_by_recindex
+    let map: FxHashMap<usize, &str> = image_ext_by_recindex
         .iter()
         .map(|(idx, fname)| (*idx, fname.as_str()))
         .collect();
@@ -431,40 +431,528 @@ fn rewrite_recindex_images<'a>(
     Cow::Owned(out)
 }
 
+fn find_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 {
+        return Some(0);
+    }
+    if haystack.len() < n {
+        return None;
+    }
+    let first = needle[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = haystack.len() - n;
+    let mut i = 0;
+    if first == first_upper {
+        while i <= last_start {
+            let rel = haystack[i..=last_start].iter().position(|&b| b == first)?;
+            let pos = i + rel;
+            if haystack[pos..pos + n].eq_ignore_ascii_case(needle) {
+                return Some(pos);
+            }
+            i = pos + 1;
+        }
+        return None;
+    }
+    while i <= last_start {
+        if (haystack[i] == first || haystack[i] == first_upper)
+            && haystack[i..i + n].eq_ignore_ascii_case(needle)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 {
+        return Some(haystack.len());
+    }
+    if haystack.len() < n {
+        return None;
+    }
+    let first = needle[0];
+    let first_upper = first.to_ascii_uppercase();
+    let mut end = haystack.len() - n + 1;
+    if first == first_upper {
+        while end > 0 {
+            let pos = haystack[..end].iter().rposition(|&b| b == first)?;
+            if haystack[pos..pos + n].eq_ignore_ascii_case(needle) {
+                return Some(pos);
+            }
+            end = pos;
+        }
+        return None;
+    }
+    for pos in (0..=haystack.len() - n).rev() {
+        if (haystack[pos] == first || haystack[pos] == first_upper)
+            && haystack[pos..pos + n].eq_ignore_ascii_case(needle)
+        {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+const MAX_HEADING_CHARS: usize = 120;
+
+fn is_tag_name_boundary(b: u8) -> bool {
+    matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | 0x0C)
+}
+
+fn is_close_tag_boundary(b: u8) -> bool {
+    matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n' | 0x0C)
+}
+
+fn find_comment_end(bytes: &[u8], mut i: usize) -> usize {
+    while i + 2 < bytes.len() {
+        if &bytes[i..i + 3] == b"-->" {
+            return i + 3;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    // Fallback for malformed HTML with an unclosed quote inside a tag
+    bytes[start..]
+        .iter()
+        .position(|&b| b == b'>')
+        .map(|rel| start + rel)
+}
+
+fn is_self_closing_tag(bytes: &[u8], after_name: usize, gt: usize) -> bool {
+    let mut j = gt;
+    while j > after_name && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    j > after_name && bytes[j - 1] == b'/'
+}
+
+fn find_closing_tag(
+    bytes: &[u8],
+    mut i: usize,
+    tag_name: &[u8],
+    skip_nested_tags: bool,
+) -> Option<(usize, usize)> {
+    let n = tag_name.len();
+    while i < bytes.len() {
+        let rel = bytes[i..].iter().position(|&b| b == b'<')?;
+        let lt = i + rel;
+        if skip_nested_tags && bytes[lt..].starts_with(b"<!--") {
+            i = find_comment_end(bytes, lt + 4);
+            continue;
+        }
+        if lt + 2 + n < bytes.len()
+            && bytes[lt + 1] == b'/'
+            && bytes[lt + 2..lt + 2 + n].eq_ignore_ascii_case(tag_name)
+            && is_close_tag_boundary(bytes[lt + 2 + n])
+            && let Some(gt) = find_tag_end(bytes, lt + 2 + n)
+        {
+            return Some((lt, gt + 1));
+        }
+        if skip_nested_tags
+            && lt + 1 < bytes.len()
+            && (bytes[lt + 1].is_ascii_alphabetic() || matches!(bytes[lt + 1], b'/' | b'!' | b'?'))
+        {
+            i = find_tag_end(bytes, lt + 1).map_or(bytes.len(), |gt| gt + 1);
+        } else {
+            i = lt + 1;
+        }
+    }
+    None
+}
+
+fn skip_non_content_element(bytes: &[u8], lt: usize) -> Option<usize> {
+    for tag in [b"script".as_slice(), b"style".as_slice()] {
+        let name_end = lt + 1 + tag.len();
+        if name_end < bytes.len()
+            && bytes[lt + 1..name_end].eq_ignore_ascii_case(tag)
+            && is_tag_name_boundary(bytes[name_end])
+        {
+            let Some(gt) = find_tag_end(bytes, name_end) else {
+                return Some(bytes.len());
+            };
+            if is_self_closing_tag(bytes, name_end, gt) {
+                return Some(gt + 1);
+            }
+            return Some(
+                find_closing_tag(bytes, gt + 1, tag, false)
+                    .map_or(bytes.len(), |(_, close_end)| close_end),
+            );
+        }
+    }
+    None
+}
+
+fn decode_html_entity(s: &str) -> Option<(char, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.first().copied() != Some(b'&') {
+        return None;
+    }
+    let max_scan = bytes.len().min(16);
+    let mut semi = None;
+    for (idx, &b) in bytes.iter().enumerate().take(max_scan).skip(1) {
+        if b == b';' {
+            semi = Some(idx);
+            break;
+        }
+        if b == b'&' || b.is_ascii_whitespace() || b == b'<' {
+            return None;
+        }
+    }
+    let semi = semi?;
+    if semi <= 1 {
+        return None;
+    }
+    let body = &s[1..semi];
+    let consumed = semi + 1;
+
+    if let Some(num) = body.strip_prefix('#') {
+        let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            num.parse::<u32>().ok()?
+        };
+        let ch = if (0x80..=0x9F).contains(&code) {
+            CP1252_EXTRA[(code - 0x80) as usize]
+        } else {
+            char::from_u32(code)?
+        };
+        return Some((ch, consumed));
+    }
+
+    let mut lower = [0u8; 16];
+    let body_bytes = body.as_bytes();
+    if body_bytes.len() > lower.len() {
+        return None;
+    }
+    for (dst, &src) in lower.iter_mut().zip(body_bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let ch = match &lower[..body_bytes.len()] {
+        b"amp" => '&',
+        b"lt" => '<',
+        b"gt" => '>',
+        b"quot" => '"',
+        b"apos" => '\'',
+        b"nbsp" => '\u{00A0}',
+        b"mdash" => '\u{2014}',
+        b"ndash" => '\u{2013}',
+        b"hellip" => '\u{2026}',
+        b"lsquo" => '\u{2018}',
+        b"rsquo" => '\u{2019}',
+        b"ldquo" => '\u{201C}',
+        b"rdquo" => '\u{201D}',
+        b"ensp" => '\u{2002}',
+        b"emsp" => '\u{2003}',
+        b"thinsp" => '\u{2009}',
+        b"laquo" => '\u{00AB}',
+        b"raquo" => '\u{00BB}',
+        b"copy" => '\u{00A9}',
+        b"reg" => '\u{00AE}',
+        b"trade" => '\u{2122}',
+        b"sect" => '\u{00A7}',
+        b"middot" => '\u{00B7}',
+        b"bull" => '\u{2022}',
+        b"times" => '\u{00D7}',
+        _ => return None,
+    };
+    Some((ch, consumed))
+}
+
+fn push_heading_char(out: &mut String, prev_ws: &mut bool, ch: char) {
+    if ch.is_whitespace() {
+        if !*prev_ws {
+            out.push(' ');
+            *prev_ws = true;
+        }
+    } else if !ch.is_control() {
+        out.push(ch);
+        *prev_ws = false;
+    }
+}
+
+fn clean_heading_inner_html(inner: &str) -> Option<String> {
+    let bytes = inner.as_bytes();
+    let mut out = String::with_capacity(inner.len().min(128));
+    let mut prev_ws = true;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'<' {
+            if bytes[i..].starts_with(b"<!--") {
+                i = find_comment_end(bytes, i + 4);
+                continue;
+            }
+            if let Some(after_skip) = skip_non_content_element(bytes, i) {
+                i = after_skip;
+                continue;
+            }
+            if i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_alphabetic()
+                    || matches!(bytes[i + 1], b'/' | b'!' | b'?'))
+            {
+                let name_start = if bytes[i + 1] == b'/' { i + 2 } else { i + 1 };
+                let mut name_end = name_start;
+                while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
+                    name_end += 1;
+                }
+                let tag_name = &bytes[name_start..name_end];
+                let inserts_space = name_end < bytes.len()
+                    && is_tag_name_boundary(bytes[name_end])
+                    && (tag_name.eq_ignore_ascii_case(b"br")
+                        || tag_name.eq_ignore_ascii_case(b"hr")
+                        || tag_name.eq_ignore_ascii_case(b"p")
+                        || tag_name.eq_ignore_ascii_case(b"div")
+                        || tag_name.eq_ignore_ascii_case(b"li")
+                        || tag_name.eq_ignore_ascii_case(b"tr"));
+                let Some(gt) = find_tag_end(bytes, i + 1) else {
+                    break;
+                };
+                if inserts_space {
+                    push_heading_char(&mut out, &mut prev_ws, ' ');
+                }
+                i = gt + 1;
+                continue;
+            }
+            push_heading_char(&mut out, &mut prev_ws, '<');
+            i += 1;
+            continue;
+        }
+        if b == b'&' {
+            if let Some((ch, consumed)) = decode_html_entity(&inner[i..]) {
+                push_heading_char(&mut out, &mut prev_ws, ch);
+                i += consumed;
+                continue;
+            }
+            push_heading_char(&mut out, &mut prev_ws, '&');
+            i += 1;
+            continue;
+        }
+        if b.is_ascii() {
+            push_heading_char(&mut out, &mut prev_ws, b as char);
+            i += 1;
+        } else {
+            let ch = inner[i..].chars().next().unwrap();
+            push_heading_char(&mut out, &mut prev_ws, ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if let Some((byte_idx, _)) = out.char_indices().nth(MAX_HEADING_CHARS) {
+        out.truncate(byte_idx);
+        let trimmed_len = out.trim_end().len();
+        out.truncate(trimmed_len);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn extract_chunk_heading_title(chunk: &str) -> Option<String> {
+    let bytes = chunk.as_bytes();
+    let mut i = 0usize;
+    let mut first_title_fallback: Option<String> = None;
+
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let lt = i + rel;
+
+        if bytes[lt..].starts_with(b"<!--") {
+            i = find_comment_end(bytes, lt + 4);
+            continue;
+        }
+
+        if let Some(after_skip) = skip_non_content_element(bytes, lt) {
+            i = after_skip;
+            continue;
+        }
+
+        if lt + 3 < bytes.len()
+            && bytes[lt + 1].eq_ignore_ascii_case(&b'h')
+            && matches!(bytes[lt + 2], b'1'..=b'6')
+            && is_tag_name_boundary(bytes[lt + 3])
+        {
+            let Some(gt) = find_tag_end(bytes, lt + 3) else {
+                break;
+            };
+            if is_self_closing_tag(bytes, lt + 3, gt) {
+                i = gt + 1;
+                continue;
+            }
+            let tag_name = [b'h', bytes[lt + 2]];
+            if let Some((close_start, close_end)) = find_closing_tag(bytes, gt + 1, &tag_name, true)
+            {
+                if let Some(title) = clean_heading_inner_html(&chunk[gt + 1..close_start]) {
+                    return Some(title);
+                }
+                i = close_end;
+                continue;
+            }
+            i = gt + 1;
+            continue;
+        }
+
+        if first_title_fallback.is_none()
+            && lt + 6 < bytes.len()
+            && bytes[lt + 1..lt + 6].eq_ignore_ascii_case(b"title")
+            && is_tag_name_boundary(bytes[lt + 6])
+        {
+            let Some(gt) = find_tag_end(bytes, lt + 6) else {
+                break;
+            };
+            if !is_self_closing_tag(bytes, lt + 6, gt)
+                && let Some((close_start, close_end)) =
+                    find_closing_tag(bytes, gt + 1, b"title", true)
+            {
+                first_title_fallback = clean_heading_inner_html(&chunk[gt + 1..close_start]);
+                i = close_end;
+                continue;
+            }
+            i = gt + 1;
+            continue;
+        }
+
+        if lt + 1 < bytes.len()
+            && (bytes[lt + 1].is_ascii_alphabetic() || matches!(bytes[lt + 1], b'/' | b'!' | b'?'))
+        {
+            i = find_tag_end(bytes, lt + 1).map_or(bytes.len(), |gt| gt + 1);
+        } else {
+            i = lt + 1;
+        }
+    }
+
+    first_title_fallback
+}
+
+fn chunk_has_visible_content(chunk: &str) -> bool {
+    let bytes = chunk.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'<' {
+            if bytes[i..].starts_with(b"<!--") {
+                i = find_comment_end(bytes, i + 4);
+                continue;
+            }
+            if let Some(after_skip) = skip_non_content_element(bytes, i) {
+                i = after_skip;
+                continue;
+            }
+            if i + 4 < bytes.len()
+                && (bytes[i + 1..i + 4].eq_ignore_ascii_case(b"img")
+                    || bytes[i + 1..i + 4].eq_ignore_ascii_case(b"svg"))
+                && is_tag_name_boundary(bytes[i + 4])
+            {
+                return true;
+            }
+            if i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_alphabetic()
+                    || matches!(bytes[i + 1], b'/' | b'!' | b'?'))
+            {
+                let Some(gt) = find_tag_end(bytes, i + 1) else {
+                    return false;
+                };
+                i = gt + 1;
+                continue;
+            }
+            return true;
+        }
+        if b == b'&' {
+            if let Some((ch, consumed)) = decode_html_entity(&chunk[i..]) {
+                if !ch.is_whitespace() && !ch.is_control() {
+                    return true;
+                }
+                i += consumed;
+                continue;
+            }
+            return true;
+        }
+        if b.is_ascii() {
+            if !b.is_ascii_whitespace() && !b.is_ascii_control() {
+                return true;
+            }
+            i += 1;
+        } else {
+            let ch = chunk[i..].chars().next().unwrap();
+            if !ch.is_whitespace() && !ch.is_control() {
+                return true;
+            }
+            i += ch.len_utf8();
+        }
+    }
+    false
+}
+
 fn split_mobi_html_into_chapters(html: &str) -> Vec<(String, String)> {
-    // Lowercase once and reuse the slice for both <body> extraction and <mbp:pagebreak> splitting.
-    let lower = html.to_ascii_lowercase();
-    let (body, bl) = if let Some(b_start) = lower.find("<body")
-        && let Some(gt) = lower[b_start..].find('>')
+    // Scan ASCII tag delimiters case-insensitively on raw UTF-8 bytes without allocating
+    // a full-book lowercased String copy.
+    let bytes = html.as_bytes();
+    let body = if let Some(b_start) = find_ascii_ignore_case(bytes, b"<body")
+        && let Some(gt) = bytes[b_start..].iter().position(|&b| b == b'>')
     {
         let start = b_start + gt + 1;
-        let end = lower[start..]
-            .rfind("</body>")
+        let end = rfind_ascii_ignore_case(&bytes[start..], b"</body>")
             .map(|e| start + e)
-            .unwrap_or(html.len());
-        (&html[start..end], &lower[start..end])
+            .unwrap_or(bytes.len());
+        &html[start..end]
     } else {
-        (html, lower.as_str())
+        html
     };
 
     // Split on <mbp:pagebreak/> variants (case-insensitive)
+    let body_bytes = body.as_bytes();
     let mut chunks = Vec::new();
     let mut start = 0usize;
     let mut pos = 0usize;
-    while let Some(rel) = bl[pos..].find("<mbp:pagebreak") {
+    while let Some(rel) = find_ascii_ignore_case(&body_bytes[pos..], b"<mbp:pagebreak") {
         let tag_start = pos + rel;
-        let Some(gt_rel) = bl[tag_start..].find('>') else {
+        let Some(gt_rel) = body_bytes[tag_start..].iter().position(|&b| b == b'>') else {
             break;
         };
         let chunk = body[start..tag_start].trim();
-        if !chunk.is_empty() {
+        if !chunk.is_empty() && chunk_has_visible_content(chunk) {
             chunks.push(chunk.to_owned());
         }
         start = tag_start + gt_rel + 1;
         pos = start;
     }
     let tail = body[start..].trim();
-    if !tail.is_empty() {
+    if !tail.is_empty() && chunk_has_visible_content(tail) {
         chunks.push(tail.to_owned());
     }
     if chunks.is_empty() {
@@ -475,7 +963,8 @@ fn split_mobi_html_into_chapters(html: &str) -> Vec<(String, String)> {
         .into_iter()
         .enumerate()
         .map(|(i, chunk)| {
-            let label = format!("Section {}", i + 1);
+            let label =
+                extract_chunk_heading_title(&chunk).unwrap_or_else(|| format!("Section {}", i + 1));
             (label, chunk)
         })
         .collect()
@@ -701,10 +1190,18 @@ pub fn extract_mobi_content(path: &Path) -> Result<ExtractedMobi> {
         }
     }
 
-    let rewritten = rewrite_recindex_images(&html_str, &recindex_map);
-    let chapters = split_mobi_html_into_chapters(&rewritten);
-    drop(rewritten);
-    drop(html_str);
+    let rewritten_owned: Option<String> = match rewrite_recindex_images(&html_str, &recindex_map) {
+        Cow::Owned(owned) => Some(owned),
+        Cow::Borrowed(_) => None,
+    };
+    let chapters = if let Some(owned) = rewritten_owned {
+        drop(html_str);
+        split_mobi_html_into_chapters(&owned)
+    } else {
+        let ch = split_mobi_html_into_chapters(&html_str);
+        drop(html_str);
+        ch
+    };
 
     Ok(ExtractedMobi {
         title,
@@ -1021,6 +1518,8 @@ mod tests {
         assert_eq!(extracted.authors, vec!["Jules Verne"]);
         assert_eq!(extracted.publisher.as_deref(), Some("Hetzel Press"));
         assert_eq!(extracted.chapters.len(), 2);
+        assert_eq!(extracted.chapters[0].0, "Chapter 1");
+        assert_eq!(extracted.chapters[1].0, "Chapter 2");
         assert!(
             extracted.chapters[0]
                 .1
@@ -1031,6 +1530,132 @@ mod tests {
         write_extracted_mobi_as_epub(&extracted, &epub_path, "", "").unwrap();
         assert!(epub_path.exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extracts_real_chapter_headings_and_writes_them_to_nav_xhtml() {
+        let html = concat!(
+            "<html><body>",
+            "<h1 class=\"ch\">Chapter 3: Verification &amp; Summary</h1><p>Body A.</p>",
+            "<mbp:pagebreak/>",
+            "<h2><span>Part II</span> &mdash; <em>The Nautilus</em></h2><p>Body B.</p>",
+            "<mbp:pagebreak/>",
+            "<h1>Ch&#32;&#x49;&#x49;</h1><p>Body C.</p>",
+            "<mbp:pagebreak/>",
+            "<p>An untitled epilogue with no heading tag.</p>",
+            "</body></html>",
+        );
+
+        let chapters = split_mobi_html_into_chapters(html);
+        assert_eq!(chapters.len(), 4);
+        assert_eq!(chapters[0].0, "Chapter 3: Verification & Summary");
+        assert_eq!(chapters[1].0, "Part II — The Nautilus");
+        assert_eq!(chapters[2].0, "Ch II");
+        assert_eq!(chapters[3].0, "Section 4");
+
+        let dir = std::env::temp_dir().join(format!("kindle-mobi-toc-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let epub_path = dir.join("toc.epub");
+        let extracted = ExtractedMobi {
+            title: "Verification Book".to_owned(),
+            authors: vec!["Test Author".to_owned()],
+            publisher: None,
+            description: None,
+            issue_date: None,
+            language: "en".to_owned(),
+            chapters,
+            images: Vec::new(),
+            cover_image_name: None,
+        };
+        write_extracted_mobi_as_epub(&extracted, &epub_path, "", "").unwrap();
+
+        let mut archive = zip::ZipArchive::new(File::open(&epub_path).unwrap()).unwrap();
+        let mut nav_xhtml = String::new();
+        archive
+            .by_name("OEBPS/nav.xhtml")
+            .unwrap()
+            .read_to_string(&mut nav_xhtml)
+            .unwrap();
+
+        let doc = roxmltree::Document::parse(&nav_xhtml).unwrap();
+        let toc_labels: Vec<String> = doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "a")
+            .map(|n| n.text().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(
+            toc_labels,
+            vec![
+                "Chapter 3: Verification & Summary",
+                "Part II — The Nautilus",
+                "Ch II",
+                "Section 4",
+            ]
+        );
+        assert!(nav_xhtml.contains("Chapter 3: Verification &amp; Summary"));
+        assert!(nav_xhtml.contains("Part II — The Nautilus"));
+        assert!(nav_xhtml.contains("Ch II"));
+        assert!(nav_xhtml.contains("Section 4"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn heading_extraction_handles_edge_cases_and_empty_chunks() {
+        // Attributes with '>' inside quotes, custom tag guard, empty heading skipped, <br/> -> space
+        assert_eq!(
+            extract_chunk_heading_title(
+                "<h10>Ignore</h10><header>Ignore</header><h1>  &nbsp; </h1><h1/>"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_chunk_heading_title(
+                "<!-- <h1>Commented</h1> --><h1 class=\"x\" data-cmp=\"a > b\">Part I<br/>The &ldquo;Deep&rdquo; &ndash; &lsquo;Sea&rsquo;&hellip; &lt;1&gt; &#39;ok&#39; &quot;q&quot; &apos;a&apos;</h1>"
+            ).as_deref(),
+            Some("Part I The “Deep” – ‘Sea’… <1> 'ok' \"q\" 'a'")
+        );
+
+        // <title> fallback when no h1..h6 exists
+        assert_eq!(
+            extract_chunk_heading_title("<title>Prologue &amp; Notes</title><p>Hello</p>")
+                .as_deref(),
+            Some("Prologue & Notes")
+        );
+
+        // Graceful truncation at 120 chars on a multi-byte UTF-8 boundary
+        let long_unicode = format!("<h3>{}</h3>", "é".repeat(140));
+        let truncated = extract_chunk_heading_title(&long_unicode).unwrap();
+        assert_eq!(truncated.chars().count(), 120);
+        assert_eq!(truncated, "é".repeat(120));
+
+        // Skip empty / tag-only / &nbsp;-only chunks while preserving image-only and SVG-only chunks
+        let html = concat!(
+            "<html><body>",
+            "<div class=\"spacer\"></div><a id=\"top\"></a>",
+            "<mbp:pagebreak/>",
+            "<p>&nbsp;   &#160;</p>",
+            "<mbp:pagebreak/>",
+            "<p><img src=\"images/img_00001.jpg\"/></p>",
+            "<mbp:pagebreak/>",
+            "<h1>Chapter 1</h1><p>Text.</p>",
+            "<mbp:pagebreak/>",
+            "<div><svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg></div>",
+            "<mbp:pagebreak/>",
+            "<br/><!-- trailing empty -->",
+            "</body></html>",
+        );
+        let chapters = split_mobi_html_into_chapters(html);
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[0].0, "Section 1");
+        assert!(
+            chapters[0]
+                .1
+                .contains("<img src=\"images/img_00001.jpg\"/>")
+        );
+        assert_eq!(chapters[1].0, "Chapter 1");
+        assert_eq!(chapters[2].0, "Section 3");
+        assert!(chapters[2].1.contains("<svg"));
     }
 
     #[test]
@@ -1063,5 +1688,16 @@ mod tests {
 
         let untouched = rewrite_recindex_images("<p>No images here</p>", &map);
         assert!(matches!(untouched, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn splits_mobi_html_case_insensitively_with_unicode() {
+        let html = "<html><HEAD><title>T</title></HEAD><BODY class='x'><p>Café — 第一章</p><MBP:PageBreak /><p>Second — 第二章</p></BoDy></html>";
+        let chapters = split_mobi_html_into_chapters(html);
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].0, "Section 1");
+        assert_eq!(chapters[0].1, "<p>Café — 第一章</p>");
+        assert_eq!(chapters[1].0, "Section 2");
+        assert_eq!(chapters[1].1, "<p>Second — 第二章</p>");
     }
 }

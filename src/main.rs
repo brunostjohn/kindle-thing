@@ -14,7 +14,28 @@ mod updater;
 use gpui_kit::{component::TitleBar, *};
 use std::path::PathBuf;
 
-gpui_kit::actions!(kindle_thing, [Quit, OpenBooks, OpenSettings]);
+gpui_kit::actions!(
+    kindle_thing,
+    [
+        Quit,
+        OpenBooks,
+        OpenSettings,
+        OpenCommandPalette,
+        FocusSearch,
+        PasteFiles,
+        ConvertAll,
+        SelectAll,
+        PreviewSelected,
+        DeleteSelected,
+        MoveSelectionUp,
+        MoveSelectionDown,
+        ScrollPageUp,
+        ScrollPageDown,
+        ScrollHome,
+        ScrollEnd,
+        EscapeAction,
+    ]
+);
 
 fn main() {
     let imports: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -73,6 +94,33 @@ fn main() {
             KeyBinding::new(platform::quit_keybinding(), Quit, None),
             KeyBinding::new(platform::open_keybinding(), OpenBooks, None),
             KeyBinding::new(platform::settings_keybinding(), OpenSettings, None),
+            KeyBinding::new(
+                platform::command_palette_keybinding(),
+                OpenCommandPalette,
+                None,
+            ),
+            KeyBinding::new(platform::search_keybinding(), FocusSearch, None),
+            KeyBinding::new(platform::convert_keybinding(), ConvertAll, None),
+            KeyBinding::new(platform::paste_keybinding(), PasteFiles, Some("!Input")),
+            KeyBinding::new(
+                platform::select_all_keybinding(),
+                SelectAll,
+                Some("KindleThing && !Input"),
+            ),
+            KeyBinding::new("space", PreviewSelected, Some("KindleThing && !Input")),
+            KeyBinding::new("backspace", DeleteSelected, Some("KindleThing && !Input")),
+            KeyBinding::new("delete", DeleteSelected, Some("KindleThing && !Input")),
+            KeyBinding::new("up", MoveSelectionUp, Some("KindleThing && !Input")),
+            KeyBinding::new("down", MoveSelectionDown, Some("KindleThing && !Input")),
+            KeyBinding::new("up", MoveSelectionUp, Some("CommandPalette")),
+            KeyBinding::new("down", MoveSelectionDown, Some("CommandPalette")),
+            KeyBinding::new("up", MoveSelectionUp, Some("MetadataModal")),
+            KeyBinding::new("down", MoveSelectionDown, Some("MetadataModal")),
+            KeyBinding::new("pageup", ScrollPageUp, Some("KindleThing && !Input")),
+            KeyBinding::new("pagedown", ScrollPageDown, Some("KindleThing && !Input")),
+            KeyBinding::new("home", ScrollHome, Some("KindleThing && !Input")),
+            KeyBinding::new("end", ScrollEnd, Some("KindleThing && !Input")),
+            KeyBinding::new("escape", EscapeAction, Some("KindleThing")),
         ]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

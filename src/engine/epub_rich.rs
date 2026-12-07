@@ -1,13 +1,107 @@
 use crate::engine::books::{percent_decode, resolve_zip_relative};
 use html5ever::{ParseOpts, parse_document, tendril::TendrilSink as _};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
-    collections::HashMap,
     fs::File,
     io::{Cursor, Read},
 };
 
 const MAX_EMBEDDED_FONT_BYTES: usize = 16 * 1024 * 1024;
+
+// ============================================================================
+// Zero-Alloc ASCII Case-Insensitive Helpers
+// ============================================================================
+
+#[inline]
+pub(crate) fn find_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 {
+        return Some(0);
+    }
+    if haystack.len() < n {
+        return None;
+    }
+    let first = needle[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = haystack.len() - n;
+    let mut i = 0;
+    if first == first_upper {
+        while i <= last_start {
+            let rel = haystack[i..=last_start].iter().position(|&b| b == first)?;
+            let pos = i + rel;
+            if haystack[pos..pos + n].eq_ignore_ascii_case(needle) {
+                return Some(pos);
+            }
+            i = pos + 1;
+        }
+        return None;
+    }
+    while i <= last_start {
+        if (haystack[i] == first || haystack[i] == first_upper)
+            && haystack[i..i + n].eq_ignore_ascii_case(needle)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    find_ascii_ignore_case(haystack.as_bytes(), needle.as_bytes()).is_some()
+}
+
+#[inline]
+pub(crate) fn starts_with_ascii_ignore_case(haystack: &str, prefix: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let pb = prefix.as_bytes();
+    hb.len() >= pb.len() && hb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
+#[inline]
+pub(crate) fn ends_with_ascii_ignore_case(haystack: &str, suffix: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let sb = suffix.as_bytes();
+    hb.len() >= sb.len() && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+}
+
+#[inline]
+pub(crate) fn strip_suffix_ascii_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if ends_with_ascii_ignore_case(s, suffix) {
+        Some(&s[..s.len() - suffix.len()])
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn strip_important(val: &str) -> &str {
+    if let Some(pos) = find_ascii_ignore_case(val.as_bytes(), b"!important") {
+        val[..pos].trim()
+    } else {
+        val.trim()
+    }
+}
+
+#[inline]
+pub(crate) fn with_ascii_lower<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(s);
+    }
+    if s.len() <= 64 {
+        let mut buf = [0u8; 64];
+        for (dst, &src) in buf[..s.len()].iter_mut().zip(s.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..s.len()]) {
+            return f(lower);
+        }
+    }
+    let owned = s.to_ascii_lowercase();
+    f(&owned)
+}
 
 // ============================================================================
 // 1. Rich OPF Metadata & Pronunciation
@@ -73,8 +167,8 @@ pub fn parse_opf_rich_metadata(opf_doc: &roxmltree::Document<'_>) -> RichEpubMet
     };
 
     // Collect EPUB 3 refines maps (id -> role / file-as)
-    let mut refined_role: HashMap<String, String> = HashMap::new();
-    let mut refined_file_as: HashMap<String, String> = HashMap::new();
+    let mut refined_role: FxHashMap<String, String> = FxHashMap::default();
+    let mut refined_file_as: FxHashMap<String, String> = FxHashMap::default();
     for child in meta_node.children().filter(|n| n.is_element()) {
         if child.tag_name().name() != "meta" {
             continue;
@@ -237,21 +331,24 @@ pub enum LandmarkKind {
 }
 
 impl LandmarkKind {
-    pub const fn kfx_symbol(self) -> u32 {
+    pub const fn kfx_symbol(self) -> Option<u32> {
         match self {
-            Self::Cover => 233,
-            Self::Toc => 212,
-            Self::StartOfContent => 396,
-            Self::TitlePage => 397,
-            Self::Acknowledgements => 398,
-            Self::Preface => 399,
-            Self::ListOfIllustrations => 400,
-            Self::ListOfTables => 401,
-            Self::Glossary => 404,
-            Self::FrontMatter => 405,
-            Self::BodyMatter => 406,
-            Self::BackMatter => 407,
-            Self::EndOfContent => 408,
+            Self::Cover => Some(233),
+            Self::Toc => Some(212),
+            Self::StartOfContent => Some(396),
+            Self::Acknowledgements => Some(398),
+            Self::ListOfIllustrations => Some(400),
+            Self::ListOfTables => Some(401),
+            // Per Amazon KP3 3.107.0, other EPUB landmarks (titlepage, preface, backmatter, etc.)
+            // appear in `$236 landmarks` as labeled nav units without `$238`; `$408` is not a valid
+            // KFX landmark symbol (`kfxlib` rejects it and Kindle mis-highlights End in the TOC).
+            Self::TitlePage
+            | Self::Preface
+            | Self::Glossary
+            | Self::FrontMatter
+            | Self::BodyMatter
+            | Self::BackMatter
+            | Self::EndOfContent => None,
         }
     }
 
@@ -273,7 +370,6 @@ impl LandmarkKind {
                 "backmatter" | "appendix" | "afterword" | "bibliography" | "index" => {
                     Some(Self::BackMatter)
                 }
-                "erl" => Some(Self::EndOfContent),
                 _ => None,
             };
             if kind.is_some() {
@@ -292,18 +388,22 @@ pub struct LandmarkEntry {
 }
 
 fn read_zip_bytes(archive: &mut zip::ZipArchive<File>, path: &str) -> Option<Vec<u8>> {
-    let decoded = percent_decode(path);
-    let mut buf = Vec::new();
-    if let Ok(mut f) = archive.by_name(path)
-        && f.read_to_end(&mut buf).is_ok()
-    {
-        return Some(buf);
+    if let Ok(mut f) = archive.by_name(path) {
+        let mut buf = Vec::with_capacity(f.size().min(64 * 1024 * 1024) as usize);
+        if f.read_to_end(&mut buf).is_ok() {
+            return Some(buf);
+        }
     }
-    buf.clear();
-    if let Ok(mut f) = archive.by_name(&decoded)
-        && f.read_to_end(&mut buf).is_ok()
-    {
-        return Some(buf);
+    if path.contains('%') {
+        let decoded = percent_decode(path);
+        if decoded != path
+            && let Ok(mut f) = archive.by_name(&decoded)
+        {
+            let mut buf = Vec::with_capacity(f.size().min(64 * 1024 * 1024) as usize);
+            if f.read_to_end(&mut buf).is_ok() {
+                return Some(buf);
+            }
+        }
     }
     None
 }
@@ -325,6 +425,7 @@ fn resolve_nav_href(base_doc: &str, href: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn dom_tag(node: &Handle) -> Option<String> {
     if let NodeData::Element { name, .. } = &node.data {
         Some(name.local.as_ref().to_ascii_lowercase())
@@ -333,181 +434,174 @@ fn dom_tag(node: &Handle) -> Option<String> {
     }
 }
 
-fn dom_attr(node: &Handle, attr_name: &str) -> Option<String> {
-    if let NodeData::Element { attrs, .. } = &node.data {
-        for a in attrs.borrow().iter() {
-            if a.name.local.as_ref().eq_ignore_ascii_case(attr_name) {
-                return Some(a.value.to_string());
+fn dom_text(root: &Handle, out: &mut String) {
+    let mut stack = vec![root.clone()];
+    while let Some(node) = stack.pop() {
+        match &node.data {
+            NodeData::Text { contents } => out.push_str(&contents.borrow()),
+            NodeData::Element { .. } | NodeData::Document => {
+                for ch in node.children.borrow().iter().rev() {
+                    stack.push(ch.clone());
+                }
             }
+            _ => {}
         }
-    }
-    None
-}
-
-fn dom_text(node: &Handle, out: &mut String) {
-    match &node.data {
-        NodeData::Text { contents } => out.push_str(&contents.borrow()),
-        NodeData::Element { .. } | NodeData::Document => {
-            for ch in node.children.borrow().iter() {
-                dom_text(ch, out);
-            }
-        }
-        _ => {}
     }
 }
 
-fn find_nav_by_type(node: &Handle, target_type: &str) -> Option<Handle> {
-    if dom_tag(node).as_deref() == Some("nav") {
-        let ty = dom_attr(node, "epub:type")
-            .or_else(|| dom_attr(node, "type"))
-            .or_else(|| dom_attr(node, "role"))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if ty
-            .split_whitespace()
-            .any(|t| t == target_type || t == format!("doc-{target_type}"))
+fn find_nav_by_type(root: &Handle, target_type: &str) -> Option<Handle> {
+    let mut stack = vec![root.clone()];
+    while let Some(node) = stack.pop() {
+        if let NodeData::Element { name, attrs, .. } = &node.data
+            && name.local.as_ref().eq_ignore_ascii_case("nav")
         {
-            return Some(node.clone());
+            let attrs_ref = attrs.borrow();
+            let mut epub_ty: Option<&str> = None;
+            let mut ty: Option<&str> = None;
+            let mut role: Option<&str> = None;
+            for a in attrs_ref.iter() {
+                let local = a.name.local.as_ref();
+                if epub_ty.is_none() && local.eq_ignore_ascii_case("epub:type") {
+                    epub_ty = Some(&a.value);
+                } else if ty.is_none() && local.eq_ignore_ascii_case("type") {
+                    ty = Some(&a.value);
+                } else if role.is_none() && local.eq_ignore_ascii_case("role") {
+                    role = Some(&a.value);
+                }
+            }
+            if let Some(raw_ty) = epub_ty.or(ty).or(role)
+                && raw_ty.split_whitespace().any(|t| {
+                    t.eq_ignore_ascii_case(target_type)
+                        || (t.len() == target_type.len() + 4
+                            && t.as_bytes()[..4].eq_ignore_ascii_case(b"doc-")
+                            && t[4..].eq_ignore_ascii_case(target_type))
+                })
+            {
+                drop(attrs_ref);
+                return Some(node);
+            }
         }
-    }
-    for ch in node.children.borrow().iter() {
-        if let Some(found) = find_nav_by_type(ch, target_type) {
-            return Some(found);
+        for ch in node.children.borrow().iter().rev() {
+            stack.push(ch.clone());
         }
     }
     None
 }
 
 fn collect_nav_anchors(
-    node: &Handle,
+    root: &Handle,
     base_doc: &str,
     out: &mut Vec<(String, String, Option<String>)>,
 ) {
-    if dom_tag(node).as_deref() == Some("a")
-        && let Some(href) = dom_attr(node, "href")
-        && !href.trim().is_empty()
-    {
-        let mut label = String::new();
-        dom_text(node, &mut label);
-        let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
-        let epub_type = dom_attr(node, "epub:type").or_else(|| dom_attr(node, "type"));
-        if !label.is_empty() {
-            out.push((label, resolve_nav_href(base_doc, &href), epub_type));
-        }
-        return;
-    }
-    for ch in node.children.borrow().iter() {
-        collect_nav_anchors(ch, base_doc, out);
-    }
-}
-
-/// Parse EPUB 3 `<nav epub:type="page-list">` or EPUB 2 NCX `<pageList>`.
-pub fn parse_page_list(
-    archive: &mut zip::ZipArchive<File>,
-    nav_path: Option<&str>,
-    ncx_path: Option<&str>,
-) -> Vec<NavLinkEntry> {
-    if let Some(path) = nav_path {
-        let entries = parse_nav_list_entries(archive, Some(path), "page-list");
-        if !entries.is_empty() {
-            return entries;
-        }
-    }
-    if let Some(path) = ncx_path
-        && let Some(bytes) = read_zip_bytes(archive, path)
-    {
-        let xml = String::from_utf8_lossy(&bytes);
-        if let Ok(doc) = roxmltree::Document::parse(&xml)
-            && let Some(pl) = doc
-                .descendants()
-                .find(|n| n.tag_name().name() == "pageList")
+    let mut stack = vec![root.clone()];
+    while let Some(node) = stack.pop() {
+        if let NodeData::Element { name, attrs, .. } = &node.data
+            && name.local.as_ref().eq_ignore_ascii_case("a")
         {
-            let mut out = Vec::new();
-            for pt in pl
-                .children()
-                .filter(|n| n.is_element() && n.tag_name().name() == "pageTarget")
-            {
-                let label = pt
-                    .descendants()
-                    .find(|n| n.tag_name().name() == "text")
-                    .and_then(|t| t.text())
-                    .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-                    .unwrap_or_default();
-                let src = pt
-                    .children()
-                    .find(|n| n.tag_name().name() == "content")
-                    .and_then(|c| c.attribute("src"))
-                    .map(|s| resolve_nav_href(path, s))
-                    .unwrap_or_default();
-                if !label.is_empty() && !src.is_empty() {
-                    out.push(NavLinkEntry { label, href: src });
+            let (href_opt, epub_type_opt) = {
+                let attrs_ref = attrs.borrow();
+                let mut href: Option<&str> = None;
+                let mut epub_ty: Option<&str> = None;
+                let mut ty: Option<&str> = None;
+                for a in attrs_ref.iter() {
+                    let local = a.name.local.as_ref();
+                    if href.is_none() && local.eq_ignore_ascii_case("href") {
+                        href = Some(&a.value);
+                    } else if epub_ty.is_none() && local.eq_ignore_ascii_case("epub:type") {
+                        epub_ty = Some(&a.value);
+                    } else if ty.is_none() && local.eq_ignore_ascii_case("type") {
+                        ty = Some(&a.value);
+                    }
                 }
-            }
-            if !out.is_empty() {
-                return out;
+                (
+                    href.filter(|h| !h.trim().is_empty()).map(str::to_owned),
+                    epub_ty.or(ty).map(str::to_owned),
+                )
+            };
+            if let Some(href) = href_opt {
+                let mut label = String::new();
+                dom_text(&node, &mut label);
+                let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !label.is_empty() {
+                    out.push((label, resolve_nav_href(base_doc, &href), epub_type_opt));
+                }
+                continue;
             }
         }
+        for ch in node.children.borrow().iter().rev() {
+            stack.push(ch.clone());
+        }
     }
-    Vec::new()
 }
 
-/// Parse EPUB 3 `<nav epub:type="loi">`, `<nav epub:type="lot">`, `<nav epub:type="page-list">`, etc.
-pub fn parse_nav_list_entries(
-    archive: &mut zip::ZipArchive<File>,
-    nav_path: Option<&str>,
+pub(crate) fn parse_nav_list_entries_from_dom(
+    doc: &Handle,
+    nav_path: &str,
     nav_epub_type: &str,
 ) -> Vec<NavLinkEntry> {
-    let Some(path) = nav_path else {
-        return Vec::new();
-    };
-    let Some(bytes) = read_zip_bytes(archive, path) else {
-        return Vec::new();
-    };
-    let html = String::from_utf8_lossy(&bytes);
-    let Ok(dom) = parse_document(RcDom::default(), ParseOpts::default())
-        .from_utf8()
-        .read_from(&mut Cursor::new(html.as_bytes()))
-    else {
-        return Vec::new();
-    };
-    let Some(nav) = find_nav_by_type(&dom.document, nav_epub_type) else {
+    let Some(nav) = find_nav_by_type(doc, nav_epub_type) else {
         return Vec::new();
     };
     let mut raw = Vec::new();
-    collect_nav_anchors(&nav, path, &mut raw);
+    collect_nav_anchors(&nav, nav_path, &mut raw);
     raw.into_iter()
         .map(|(label, href, _)| NavLinkEntry { label, href })
         .collect()
 }
 
-/// Parse EPUB 3 `<nav epub:type="landmarks">` and merge with EPUB 2 OPF `<guide>`.
-pub fn parse_landmarks(
-    archive: &mut zip::ZipArchive<File>,
-    nav_path: Option<&str>,
+pub(crate) fn parse_page_list_from_ncx_doc(
+    ncx_doc: &roxmltree::Document<'_>,
+    ncx_path: &str,
+) -> Vec<NavLinkEntry> {
+    let Some(pl) = ncx_doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "pageList")
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pt in pl
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "pageTarget")
+    {
+        let label = pt
+            .descendants()
+            .find(|n| n.tag_name().name() == "text")
+            .and_then(|t| t.text())
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        let src = pt
+            .children()
+            .find(|n| n.tag_name().name() == "content")
+            .and_then(|c| c.attribute("src"))
+            .map(|s| resolve_nav_href(ncx_path, s))
+            .unwrap_or_default();
+        if !label.is_empty() && !src.is_empty() {
+            out.push(NavLinkEntry { label, href: src });
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_landmarks_from_dom(
+    nav_dom: Option<(&Handle, &str)>,
     opf_doc: &roxmltree::Document<'_>,
     opf_path: &str,
 ) -> Vec<LandmarkEntry> {
     let mut entries: Vec<LandmarkEntry> = Vec::new();
-    let mut seen_kinds = std::collections::HashSet::new();
+    let mut seen_kinds = FxHashSet::default();
 
-    if let Some(path) = nav_path
-        && let Some(bytes) = read_zip_bytes(archive, path)
+    if let Some((doc, path)) = nav_dom
+        && let Some(nav) = find_nav_by_type(doc, "landmarks")
     {
-        let html = String::from_utf8_lossy(&bytes);
-        if let Ok(dom) = parse_document(RcDom::default(), ParseOpts::default())
-            .from_utf8()
-            .read_from(&mut Cursor::new(html.as_bytes()))
-            && let Some(nav) = find_nav_by_type(&dom.document, "landmarks")
-        {
-            let mut raw = Vec::new();
-            collect_nav_anchors(&nav, path, &mut raw);
-            for (label, href, epub_type) in raw {
-                if let Some(ty) = epub_type
-                    && let Some(kind) = LandmarkKind::from_epub_type(&ty)
-                    && seen_kinds.insert(kind)
-                {
-                    entries.push(LandmarkEntry { kind, label, href });
-                }
+        let mut raw = Vec::new();
+        collect_nav_anchors(&nav, path, &mut raw);
+        for (label, href, epub_type) in raw {
+            if let Some(ty) = epub_type
+                && let Some(kind) = LandmarkKind::from_epub_type(&ty)
+                && seen_kinds.insert(kind)
+            {
+                entries.push(LandmarkEntry { kind, label, href });
             }
         }
     }
@@ -546,6 +640,75 @@ pub fn parse_landmarks(
     }
 
     entries
+}
+
+/// Parse EPUB 3 `<nav epub:type="page-list">` or EPUB 2 NCX `<pageList>`.
+#[allow(dead_code)]
+pub fn parse_page_list(
+    archive: &mut zip::ZipArchive<File>,
+    nav_path: Option<&str>,
+    ncx_path: Option<&str>,
+) -> Vec<NavLinkEntry> {
+    if let Some(path) = nav_path {
+        let entries = parse_nav_list_entries(archive, Some(path), "page-list");
+        if !entries.is_empty() {
+            return entries;
+        }
+    }
+    if let Some(path) = ncx_path
+        && let Some(bytes) = read_zip_bytes(archive, path)
+    {
+        let xml = String::from_utf8_lossy(&bytes);
+        if let Ok(doc) = roxmltree::Document::parse(&xml) {
+            let out = parse_page_list_from_ncx_doc(&doc, path);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Parse EPUB 3 `<nav epub:type="loi">`, `<nav epub:type="lot">`, `<nav epub:type="page-list">`, etc.
+#[allow(dead_code)]
+pub fn parse_nav_list_entries(
+    archive: &mut zip::ZipArchive<File>,
+    nav_path: Option<&str>,
+    nav_epub_type: &str,
+) -> Vec<NavLinkEntry> {
+    let Some(path) = nav_path else {
+        return Vec::new();
+    };
+    let Some(bytes) = read_zip_bytes(archive, path) else {
+        return Vec::new();
+    };
+    let Ok(dom) = parse_document(RcDom::default(), ParseOpts::default())
+        .from_utf8()
+        .read_from(&mut Cursor::new(bytes.as_slice()))
+    else {
+        return Vec::new();
+    };
+    parse_nav_list_entries_from_dom(&dom.document, path, nav_epub_type)
+}
+
+/// Parse EPUB 3 `<nav epub:type="landmarks">` and merge with EPUB 2 OPF `<guide>`.
+#[allow(dead_code)]
+pub fn parse_landmarks(
+    archive: &mut zip::ZipArchive<File>,
+    nav_path: Option<&str>,
+    opf_doc: &roxmltree::Document<'_>,
+    opf_path: &str,
+) -> Vec<LandmarkEntry> {
+    let nav_dom = nav_path.and_then(|path| {
+        let bytes = read_zip_bytes(archive, path)?;
+        let dom = parse_document(RcDom::default(), ParseOpts::default())
+            .from_utf8()
+            .read_from(&mut Cursor::new(bytes.as_slice()))
+            .ok()?;
+        Some((dom, path))
+    });
+    let nav_ref = nav_dom.as_ref().map(|(d, p)| (&d.document, *p));
+    parse_landmarks_from_dom(nav_ref, opf_doc, opf_path)
 }
 
 /// Automatically infer the Start Reading Location (`srl` / Chapter 1) when an EPUB has no
@@ -595,16 +758,15 @@ pub struct EmbeddedFont {
     pub family: String,
     pub italic: bool,
     pub bold: bool,
-    pub format_sid: u32,
     pub kfx_location: String,
     pub bytes: Vec<u8>,
 }
 
 pub fn extract_font_face_declarations(css: &str, css_path: &str) -> Vec<FontFaceSpec> {
     let mut specs = Vec::new();
-    let lower = css.to_ascii_lowercase();
+    let css_bytes = css.as_bytes();
     let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find("@font-face") {
+    while let Some(rel) = find_ascii_ignore_case(&css_bytes[search_from..], b"@font-face") {
         let at_pos = search_from + rel;
         let Some(open_rel) = css[at_pos..].find('{') else {
             break;
@@ -624,48 +786,43 @@ pub fn extract_font_face_declarations(css: &str, css_path: &str) -> Vec<FontFace
             let Some((k, v)) = decl.split_once(':') else {
                 continue;
             };
-            let key = k.trim().to_ascii_lowercase();
+            let key = k.trim();
             let val = v.trim();
-            match key.as_str() {
-                "font-family" => {
-                    family = val
-                        .trim_matches(|c| c == '"' || c == '\'' || c == ' ')
-                        .to_owned();
-                }
-                "font-style" => {
-                    let lv = val.to_ascii_lowercase();
-                    italic = lv.contains("italic") || lv.contains("oblique");
-                }
-                "font-weight" => {
-                    let lv = val.to_ascii_lowercase();
-                    bold = lv.contains("bold") || lv.parse::<u32>().is_ok_and(|n| n >= 600);
-                }
-                "src" => {
-                    // Pick the first url(...) pointing to .ttf or .otf
-                    let mut rest = val;
-                    while let Some(u) = rest.to_ascii_lowercase().find("url(") {
-                        let after = &rest[u + 4..];
-                        let Some(end) = after.find(')') else {
-                            break;
-                        };
-                        let candidate = after[..end]
-                            .trim()
-                            .trim_matches(|c| c == '"' || c == '\'')
-                            .split(['?', '#'])
-                            .next()
-                            .unwrap_or("");
-                        let lc = candidate.to_ascii_lowercase();
-                        if lc.ends_with(".ttf") || lc.ends_with(".otf") {
-                            url_href = candidate.to_owned();
-                            break;
-                        }
-                        if url_href.is_empty() && !candidate.is_empty() {
-                            url_href = candidate.to_owned();
-                        }
-                        rest = &after[end + 1..];
+            if key.eq_ignore_ascii_case("font-family") {
+                family = val
+                    .trim_matches(|c| c == '"' || c == '\'' || c == ' ')
+                    .to_owned();
+            } else if key.eq_ignore_ascii_case("font-style") {
+                italic = contains_ascii_ignore_case(val, "italic")
+                    || contains_ascii_ignore_case(val, "oblique");
+            } else if key.eq_ignore_ascii_case("font-weight") {
+                bold = contains_ascii_ignore_case(val, "bold")
+                    || val.parse::<u32>().is_ok_and(|n| n >= 600);
+            } else if key.eq_ignore_ascii_case("src") {
+                // Pick the first url(...) pointing to .ttf or .otf
+                let mut rest = val;
+                while let Some(u) = find_ascii_ignore_case(rest.as_bytes(), b"url(") {
+                    let after = &rest[u + 4..];
+                    let Some(end) = after.find(')') else {
+                        break;
+                    };
+                    let candidate = after[..end]
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or("");
+                    if ends_with_ascii_ignore_case(candidate, ".ttf")
+                        || ends_with_ascii_ignore_case(candidate, ".otf")
+                    {
+                        url_href = candidate.to_owned();
+                        break;
                     }
+                    if url_href.is_empty() && !candidate.is_empty() {
+                        url_href = candidate.to_owned();
+                    }
+                    rest = &after[end + 1..];
                 }
-                _ => {}
             }
         }
         if !family.is_empty() && !url_href.is_empty() {
@@ -703,19 +860,18 @@ pub fn load_embedded_fonts(
             continue;
         }
         // Validate genuine unencrypted TrueType (00 01 00 00 / "true") or OpenType ("OTTO") magic
-        let (ext, format_sid) = if &bytes[0..4] == b"OTTO" {
-            ("otf", 290u32)
+        let ext = if &bytes[0..4] == b"OTTO" {
+            "otf"
         } else if bytes.starts_with(&[0x00, 0x01, 0x00, 0x00]) || &bytes[0..4] == b"true" {
-            ("ttf", 289u32)
+            "ttf"
         } else {
             continue;
         };
-        let kfx_location = format!("fonts/f{}.{ext}", out.len());
+        let kfx_location = format!("resource/font{}.{ext}", out.len());
         out.push(EmbeddedFont {
             family: spec.family.clone(),
             italic: spec.italic,
             bold: spec.bold,
-            format_sid,
             kfx_location,
             bytes,
         });
@@ -763,23 +919,21 @@ pub fn is_footnote_ref_link(
         return true;
     }
     if classes.iter().any(|c| {
-        let l = c.to_ascii_lowercase();
-        l.contains("noteref")
-            || l.contains("footnote")
-            || l.contains("fnref")
-            || l.contains("endnote")
+        contains_ascii_ignore_case(c, "noteref")
+            || contains_ascii_ignore_case(c, "footnote")
+            || contains_ascii_ignore_case(c, "fnref")
+            || contains_ascii_ignore_case(c, "endnote")
     }) {
         return true;
     }
     // EPUB 2 heuristic: short numeric/symbolic link pointing to a #fn / #note / #ftn anchor
     if let Some((_, frag)) = href.split_once('#') {
-        let lf = frag.to_ascii_lowercase();
-        let looks_like_note_frag = lf.starts_with("fn")
-            || lf.starts_with("ftn")
-            || lf.starts_with("note")
-            || lf.starts_with("endnote")
-            || lf.starts_with("en_")
-            || lf.contains("footnote");
+        let looks_like_note_frag = starts_with_ascii_ignore_case(frag, "fn")
+            || starts_with_ascii_ignore_case(frag, "ftn")
+            || starts_with_ascii_ignore_case(frag, "note")
+            || starts_with_ascii_ignore_case(frag, "endnote")
+            || starts_with_ascii_ignore_case(frag, "en_")
+            || contains_ascii_ignore_case(frag, "footnote");
         let t = link_text
             .trim()
             .trim_matches(|c| matches!(c, '[' | ']' | '(' | ')'));
@@ -803,43 +957,55 @@ pub fn classify_footnote_target(
 ) -> Option<FootnoteRole> {
     if let Some(et) = epub_type {
         for tok in et.split_whitespace() {
-            match tok.to_ascii_lowercase().as_str() {
-                "footnote" | "note" => return Some(FootnoteRole::Footnote),
-                "rearnote" | "endnote" => return Some(FootnoteRole::Endnote),
-                "chapternote" => return Some(FootnoteRole::ChapterNote),
-                "sidenote" | "marginalia" => return Some(FootnoteRole::Sidenote),
-                _ => {}
+            if tok.eq_ignore_ascii_case("footnote") || tok.eq_ignore_ascii_case("note") {
+                return Some(FootnoteRole::Footnote);
+            }
+            if tok.eq_ignore_ascii_case("rearnote") || tok.eq_ignore_ascii_case("endnote") {
+                return Some(FootnoteRole::Endnote);
+            }
+            if tok.eq_ignore_ascii_case("chapternote") {
+                return Some(FootnoteRole::ChapterNote);
+            }
+            if tok.eq_ignore_ascii_case("sidenote") || tok.eq_ignore_ascii_case("marginalia") {
+                return Some(FootnoteRole::Sidenote);
             }
         }
     }
     if let Some(r) = role {
-        match r.to_ascii_lowercase().as_str() {
-            "doc-footnote" => return Some(FootnoteRole::Footnote),
-            "doc-endnote" | "doc-rearnote" => return Some(FootnoteRole::Endnote),
-            _ => {}
+        if r.eq_ignore_ascii_case("doc-footnote") {
+            return Some(FootnoteRole::Footnote);
+        }
+        if r.eq_ignore_ascii_case("doc-endnote") || r.eq_ignore_ascii_case("doc-rearnote") {
+            return Some(FootnoteRole::Endnote);
         }
     }
-    if tag == "aside" {
+    if tag.eq_ignore_ascii_case("aside") {
         return Some(FootnoteRole::Footnote);
     }
     for c in classes {
-        let l = c.to_ascii_lowercase();
-        if l.contains("endnote") || l.contains("rearnote") {
+        if contains_ascii_ignore_case(c, "endnote") || contains_ascii_ignore_case(c, "rearnote") {
             return Some(FootnoteRole::Endnote);
         }
-        if l.contains("sidenote") {
+        if contains_ascii_ignore_case(c, "sidenote") {
             return Some(FootnoteRole::Sidenote);
         }
-        if l.contains("footnote") || l == "fn" || l == "note" {
+        if contains_ascii_ignore_case(c, "footnote")
+            || c.eq_ignore_ascii_case("fn")
+            || c.eq_ignore_ascii_case("note")
+        {
             return Some(FootnoteRole::Footnote);
         }
     }
     if let Some(id_str) = id {
-        let l = id_str.to_ascii_lowercase();
-        if l.starts_with("endnote") || l.starts_with("rearnote") {
+        if starts_with_ascii_ignore_case(id_str, "endnote")
+            || starts_with_ascii_ignore_case(id_str, "rearnote")
+        {
             return Some(FootnoteRole::Endnote);
         }
-        if l.starts_with("fn") || l.starts_with("ftn") || l.starts_with("footnote") {
+        if starts_with_ascii_ignore_case(id_str, "fn")
+            || starts_with_ascii_ignore_case(id_str, "ftn")
+            || starts_with_ascii_ignore_case(id_str, "footnote")
+        {
             return Some(FootnoteRole::Footnote);
         }
     }
@@ -898,7 +1064,7 @@ pub struct RichCssProps {
     pub break_inside: Option<u32>,
     pub keep_lines_together: Option<bool>,
     pub float_sid: Option<u32>,        // $59 left, $61 right
-    pub clear_sid: Option<u32>,        // $59 left, $61 right, $379 both
+    pub clear_sid: Option<u32>,        // $59 left, $61 right, $421 both
     pub writing_mode_sid: Option<u32>, // $557 horizontal_tb, $558 vertical_lr, $559 vertical_rl
     pub direction_sid: Option<u32>,    // $375 rtl, $376 ltr
     pub bidi_unicode_sid: Option<u32>, // $675..$679
@@ -911,24 +1077,77 @@ pub struct RichCssProps {
     pub list_style_position_sid: Option<u32>, // $552 inside, $553 outside
     pub text_flow: crate::engine::kfx_extras::TextFlowExtras,
     pub bg_gradient: Option<crate::engine::kfx_extras::CssGradient>,
+    pub background_image_href: Option<String>,
+    pub bg_image_res: Option<String>,
+    pub column_count: Option<u8>,
+}
+
+impl RichCssProps {
+    pub fn is_default(&self) -> bool {
+        self.text_color.is_none()
+            && self.bg_color.is_none()
+            && self.bg_opacity_pct.is_none()
+            && self.border_all.is_none()
+            && self.border_top.is_none()
+            && self.border_left.is_none()
+            && self.border_bottom.is_none()
+            && self.border_right.is_none()
+            && self.border_radius_pt_x10.is_none()
+            && self.padding_pt_x10.is_none()
+            && self.box_shadow.is_none()
+            && self.text_shadow.is_none()
+            && self.font_family_custom.is_none()
+            && self.small_caps.is_none()
+            && self.text_transform_sid.is_none()
+            && self.letterspacing_milli_em.is_none()
+            && self.dropcap_lines.is_none()
+            && self.dropcap_chars.is_none()
+            && self.hang_punctuation.is_none()
+            && self.hyphens.is_none()
+            && self.ligatures.is_none()
+            && self.kerning.is_none()
+            && self.break_before.is_none()
+            && self.break_after.is_none()
+            && self.break_inside.is_none()
+            && self.keep_lines_together.is_none()
+            && self.float_sid.is_none()
+            && self.clear_sid.is_none()
+            && self.writing_mode_sid.is_none()
+            && self.direction_sid.is_none()
+            && self.bidi_unicode_sid.is_none()
+            && self.text_combine_upright.is_none()
+            && self.text_emphasis_style_sid.is_none()
+            && self.text_emphasis_color.is_none()
+            && self.border_collapse.is_none()
+            && self.vertical_align_sid.is_none()
+            && self.list_style_type.is_none()
+            && self.list_style_position_sid.is_none()
+            && self.text_flow.is_empty()
+            && self.bg_gradient.is_none()
+            && self.background_image_href.is_none()
+            && self.bg_image_res.is_none()
+            && self.column_count.is_none()
+    }
 }
 
 fn parse_pt_x10(val: &str) -> Option<u16> {
-    let s = val.trim().to_ascii_lowercase();
+    let s = val.trim();
     if s == "0" {
         return Some(0);
     }
-    let pt = if let Some(n) = s.strip_suffix("pt") {
+    let pt = if let Some(n) = strip_suffix_ascii_ignore_case(s, "pt") {
         n.trim().parse::<f64>().ok()?
-    } else if let Some(n) = s.strip_suffix("px") {
+    } else if let Some(n) = strip_suffix_ascii_ignore_case(s, "px") {
         n.trim().parse::<f64>().ok()? * 0.75
-    } else if let Some(n) = s.strip_suffix("em").or_else(|| s.strip_suffix("rem")) {
+    } else if let Some(n) =
+        strip_suffix_ascii_ignore_case(s, "rem").or_else(|| strip_suffix_ascii_ignore_case(s, "em"))
+    {
         n.trim().parse::<f64>().ok()? * 12.0
-    } else if s == "thin" {
+    } else if s.eq_ignore_ascii_case("thin") {
         0.5
-    } else if s == "medium" {
+    } else if s.eq_ignore_ascii_case("medium") {
         1.0
-    } else if s == "thick" {
+    } else if s.eq_ignore_ascii_case("thick") {
         2.0
     } else {
         return None;
@@ -937,11 +1156,78 @@ fn parse_pt_x10(val: &str) -> Option<u16> {
 }
 
 fn parse_signed_pt_x10(val: &str) -> Option<i16> {
-    let s = val.trim().to_ascii_lowercase();
+    let s = val.trim();
     let neg = s.starts_with('-');
     let mag = parse_pt_x10(s.trim_start_matches(['-', '+']))?;
     let v = mag.min(i16::MAX as u16) as i16;
     Some(if neg { -v } else { v })
+}
+
+fn split_css_tokens(val: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut tok_start: Option<usize> = None;
+    for (idx, ch) in val.char_indices() {
+        match ch {
+            '(' => {
+                if tok_start.is_none() {
+                    tok_start = Some(idx);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth = (depth - 1).max(0);
+            }
+            c if c.is_ascii_whitespace() && depth == 0 => {
+                if let Some(s) = tok_start.take() {
+                    out.push(&val[s..idx]);
+                }
+            }
+            _ => {
+                if tok_start.is_none() {
+                    tok_start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(s) = tok_start {
+        out.push(&val[s..]);
+    }
+    out
+}
+
+fn first_css_comma_segment(val: &str) -> &str {
+    let mut depth = 0i32;
+    for (idx, ch) in val.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => return val[..idx].trim(),
+            _ => {}
+        }
+    }
+    val.trim()
+}
+
+fn extract_css_url(val: &str) -> Option<String> {
+    let u = find_ascii_ignore_case(val.as_bytes(), b"url(")?;
+    let after = &val[u + 4..];
+    let end = after.find(')')?;
+    let candidate = after[..end]
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if candidate.is_empty()
+        || starts_with_ascii_ignore_case(candidate, "data:")
+        || starts_with_ascii_ignore_case(candidate, "http://")
+        || starts_with_ascii_ignore_case(candidate, "https://")
+    {
+        return None;
+    }
+    Some(candidate.to_owned())
 }
 
 fn parse_border_shorthand(val: &str) -> Option<BorderStyleSpec> {
@@ -950,24 +1236,22 @@ fn parse_border_shorthand(val: &str) -> Option<BorderStyleSpec> {
         style_sid: 0,
         width_pt_x10: 10, // 1.0pt default
     };
-    for tok in val.split_whitespace() {
-        let lt = tok.to_ascii_lowercase();
-        match lt.as_str() {
-            "solid" => spec.style_sid = 328,
-            "double" => spec.style_sid = 329,
-            "dashed" => spec.style_sid = 330,
-            "dotted" => spec.style_sid = 331,
-            "none" | "hidden" => {
-                spec.style_sid = 349;
-                spec.width_pt_x10 = 0;
-            }
-            _ => {
-                if let Some(w) = parse_pt_x10(&lt) {
-                    spec.width_pt_x10 = w;
-                } else if let Some(c) = parse_css_color_argb(tok) {
-                    spec.color = Some(c);
-                }
-            }
+    for tok in split_css_tokens(val) {
+        if tok.eq_ignore_ascii_case("solid") {
+            spec.style_sid = 328;
+        } else if tok.eq_ignore_ascii_case("double") {
+            spec.style_sid = 329;
+        } else if tok.eq_ignore_ascii_case("dashed") {
+            spec.style_sid = 330;
+        } else if tok.eq_ignore_ascii_case("dotted") {
+            spec.style_sid = 331;
+        } else if tok.eq_ignore_ascii_case("none") || tok.eq_ignore_ascii_case("hidden") {
+            spec.style_sid = 349;
+            spec.width_pt_x10 = 0;
+        } else if let Some(w) = parse_pt_x10(tok) {
+            spec.width_pt_x10 = w;
+        } else if let Some(c) = parse_css_color_argb(tok) {
+            spec.color = Some(c);
         }
     }
     if spec.style_sid != 0 {
@@ -978,25 +1262,33 @@ fn parse_border_shorthand(val: &str) -> Option<BorderStyleSpec> {
 }
 
 fn parse_shadow(val: &str) -> Option<ShadowSpec> {
-    if val.trim().eq_ignore_ascii_case("none") {
+    let first = first_css_comma_segment(val);
+    if first.eq_ignore_ascii_case("none") {
         return None;
     }
-    // Take first shadow if comma-separated outside parens
-    let mut nums = Vec::new();
+    let mut nums = [0i16; 3];
+    let mut num_count = 0usize;
     let mut color = 0x5500_0000u32;
-    for tok in val.split_whitespace() {
+    for tok in split_css_tokens(first) {
         if let Some(c) = parse_css_color_argb(tok) {
             color = c;
-        } else if let Some(n) = parse_signed_pt_x10(tok) {
-            nums.push(n);
+        } else if let Some(n) = parse_signed_pt_x10(tok)
+            && num_count < 3
+        {
+            nums[num_count] = n;
+            num_count += 1;
         }
     }
-    if nums.len() >= 2 {
+    if num_count >= 2 {
         Some(ShadowSpec {
             color,
             offset_x_pt_x10: nums[0],
             offset_y_pt_x10: nums[1],
-            blur_pt_x10: nums.get(2).copied().unwrap_or(20).unsigned_abs(),
+            blur_pt_x10: if num_count >= 3 {
+                nums[2].unsigned_abs()
+            } else {
+                20
+            },
         })
     } else {
         None
@@ -1004,288 +1296,504 @@ fn parse_shadow(val: &str) -> Option<ShadowSpec> {
 }
 
 fn parse_break_val(val: &str) -> Option<u32> {
-    match val.trim() {
-        "always" | "page" | "left" | "right" => Some(352),
-        "avoid" | "avoid-page" | "avoid-column" => Some(353),
-        "auto" => Some(383),
-        _ => None,
+    let v = val.trim();
+    if v.eq_ignore_ascii_case("always")
+        || v.eq_ignore_ascii_case("page")
+        || v.eq_ignore_ascii_case("left")
+        || v.eq_ignore_ascii_case("right")
+    {
+        Some(352)
+    } else if v.eq_ignore_ascii_case("avoid")
+        || v.eq_ignore_ascii_case("avoid-page")
+        || v.eq_ignore_ascii_case("avoid-column")
+    {
+        Some(353)
+    } else if v.eq_ignore_ascii_case("auto") {
+        Some(383)
+    } else {
+        None
     }
 }
 
 fn parse_emphasis_style(val: &str) -> Option<u32> {
-    let l = val.trim().to_ascii_lowercase();
-    let open = l.contains("open");
-    if l.contains("sesame") {
+    let s = val.trim();
+    let open = contains_ascii_ignore_case(s, "open");
+    if contains_ascii_ignore_case(s, "sesame") {
         Some(if open { 735 } else { 734 })
-    } else if l.contains("double-circle") {
+    } else if contains_ascii_ignore_case(s, "double-circle") {
         Some(if open { 731 } else { 730 })
-    } else if l.contains("circle") {
+    } else if contains_ascii_ignore_case(s, "circle") {
         Some(if open { 729 } else { 728 })
-    } else if l.contains("triangle") {
+    } else if contains_ascii_ignore_case(s, "triangle") {
         Some(if open { 733 } else { 732 })
-    } else if l.contains("dot") || l == "filled" || l == "open" {
+    } else if contains_ascii_ignore_case(s, "dot")
+        || s.eq_ignore_ascii_case("filled")
+        || s.eq_ignore_ascii_case("open")
+    {
         Some(if open { 727 } else { 726 })
     } else {
         None
     }
 }
 
+/// Apply a single already-lowercased CSS declaration (`key_lower`, trimmed `!important`-stripped `raw_val`)
+/// into a lazily-boxed `Option<Box<RichCssProps>>`, avoiding any heap allocation unless a rich property matches.
+pub(crate) fn apply_rich_css_declaration(
+    key_lower: &str,
+    raw_val: &str,
+    rich: &mut Option<Box<RichCssProps>>,
+) {
+    match key_lower {
+        "text-decoration"
+        | "text-decoration-line"
+        | "text-decoration-color"
+        | "white-space"
+        | "word-break"
+        | "text-overflow"
+        | "line-break"
+        | "-epub-line-break"
+        | "-webkit-line-break" => {
+            let mut tf = crate::engine::kfx_extras::TextFlowExtras::default();
+            with_ascii_lower(raw_val, |val_lower| {
+                crate::engine::kfx_extras::parse_text_flow_css(key_lower, val_lower, &mut tf);
+            });
+            if !tf.is_empty() {
+                crate::engine::kfx_extras::merge_text_flow(
+                    &mut rich.get_or_insert_with(Default::default).text_flow,
+                    &tf,
+                );
+            }
+        }
+        "color" => {
+            if let Some(c) = parse_css_color_argb(raw_val) {
+                rich.get_or_insert_with(Default::default).text_color = Some(c);
+            }
+        }
+        "background-color" => {
+            if let Some(c) = parse_css_color_argb(raw_val) {
+                rich.get_or_insert_with(Default::default).bg_color = Some(c);
+            }
+        }
+        "background-image" => {
+            if let Some(grad) = crate::engine::kfx_extras::parse_css_gradient(raw_val) {
+                rich.get_or_insert_with(Default::default).bg_gradient = Some(grad);
+            } else if let Some(href) = extract_css_url(raw_val) {
+                rich.get_or_insert_with(Default::default)
+                    .background_image_href = Some(href);
+            }
+        }
+        "background" => {
+            if let Some(grad) = crate::engine::kfx_extras::parse_css_gradient(raw_val) {
+                rich.get_or_insert_with(Default::default).bg_gradient = Some(grad);
+            }
+            if let Some(href) = extract_css_url(raw_val) {
+                rich.get_or_insert_with(Default::default)
+                    .background_image_href = Some(href);
+            }
+            if let Some(c) = parse_css_color_argb(raw_val) {
+                rich.get_or_insert_with(Default::default).bg_color = Some(c);
+            } else {
+                for tok in split_css_tokens(raw_val) {
+                    if let Some(c) = parse_css_color_argb(tok) {
+                        rich.get_or_insert_with(Default::default).bg_color = Some(c);
+                        break;
+                    }
+                }
+            }
+        }
+        "column-count" => {
+            if let Ok(n) = raw_val.parse::<u8>()
+                && n >= 2
+            {
+                rich.get_or_insert_with(Default::default).column_count = Some(n.min(6));
+            }
+        }
+        "border" => {
+            if let Some(b) = parse_border_shorthand(raw_val) {
+                rich.get_or_insert_with(Default::default).border_all = Some(b);
+            }
+        }
+        "border-top" => {
+            if let Some(b) = parse_border_shorthand(raw_val) {
+                rich.get_or_insert_with(Default::default).border_top = Some(b);
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.border_top = None;
+            }
+        }
+        "border-left" => {
+            if let Some(b) = parse_border_shorthand(raw_val) {
+                rich.get_or_insert_with(Default::default).border_left = Some(b);
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.border_left = None;
+            }
+        }
+        "border-bottom" => {
+            if let Some(b) = parse_border_shorthand(raw_val) {
+                rich.get_or_insert_with(Default::default).border_bottom = Some(b);
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.border_bottom = None;
+            }
+        }
+        "border-right" => {
+            if let Some(b) = parse_border_shorthand(raw_val) {
+                rich.get_or_insert_with(Default::default).border_right = Some(b);
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.border_right = None;
+            }
+        }
+        "border-radius" => {
+            if let Some(first) = raw_val.split_whitespace().next()
+                && let Some(r) = parse_pt_x10(first)
+            {
+                rich.get_or_insert_with(Default::default)
+                    .border_radius_pt_x10 = Some(r);
+            }
+        }
+        "padding" => {
+            let mut parts = [0u16; 4];
+            let mut count = 0usize;
+            for tok in raw_val.split_whitespace() {
+                if let Some(p) = parse_pt_x10(tok) {
+                    if count < 4 {
+                        parts[count] = p;
+                    }
+                    count += 1;
+                }
+            }
+            let pad = match count {
+                1 => Some([parts[0], parts[0], parts[0], parts[0]]),
+                2 => Some([parts[0], parts[1], parts[0], parts[1]]),
+                3 => Some([parts[0], parts[1], parts[2], parts[1]]),
+                4.. => Some([parts[0], parts[1], parts[2], parts[3]]),
+                _ => None,
+            };
+            if let Some(p) = pad {
+                rich.get_or_insert_with(Default::default).padding_pt_x10 = Some(p);
+            }
+        }
+        "padding-top" => {
+            if let Some(p) = parse_pt_x10(raw_val) {
+                let r = rich.get_or_insert_with(Default::default);
+                let mut pad = r.padding_pt_x10.unwrap_or([0; 4]);
+                pad[0] = p;
+                r.padding_pt_x10 = Some(pad);
+            }
+        }
+        "padding-right" => {
+            if let Some(p) = parse_pt_x10(raw_val) {
+                let r = rich.get_or_insert_with(Default::default);
+                let mut pad = r.padding_pt_x10.unwrap_or([0; 4]);
+                pad[1] = p;
+                r.padding_pt_x10 = Some(pad);
+            }
+        }
+        "padding-bottom" => {
+            if let Some(p) = parse_pt_x10(raw_val) {
+                let r = rich.get_or_insert_with(Default::default);
+                let mut pad = r.padding_pt_x10.unwrap_or([0; 4]);
+                pad[2] = p;
+                r.padding_pt_x10 = Some(pad);
+            }
+        }
+        "padding-left" => {
+            if let Some(p) = parse_pt_x10(raw_val) {
+                let r = rich.get_or_insert_with(Default::default);
+                let mut pad = r.padding_pt_x10.unwrap_or([0; 4]);
+                pad[3] = p;
+                r.padding_pt_x10 = Some(pad);
+            }
+        }
+        "box-shadow" => {
+            if let Some(sh) = parse_shadow(raw_val) {
+                rich.get_or_insert_with(Default::default).box_shadow = Some(sh);
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.box_shadow = None;
+            }
+        }
+        "text-shadow" => {
+            if let Some(sh) = parse_shadow(raw_val) {
+                rich.get_or_insert_with(Default::default).text_shadow = Some(sh);
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.text_shadow = None;
+            }
+        }
+        "font-family" => {
+            let first = raw_val
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'');
+            if !first.is_empty()
+                && !first.eq_ignore_ascii_case("serif")
+                && !first.eq_ignore_ascii_case("sans-serif")
+                && !first.eq_ignore_ascii_case("monospace")
+                && !first.eq_ignore_ascii_case("cursive")
+                && !first.eq_ignore_ascii_case("fantasy")
+                && !first.eq_ignore_ascii_case("inherit")
+            {
+                rich.get_or_insert_with(Default::default).font_family_custom =
+                    Some(first.to_owned());
+            }
+        }
+        "font-variant" | "font-variant-caps" => {
+            if contains_ascii_ignore_case(raw_val, "all-small-caps") {
+                rich.get_or_insert_with(Default::default).small_caps = Some(2);
+            } else if contains_ascii_ignore_case(raw_val, "small-caps") {
+                rich.get_or_insert_with(Default::default).small_caps = Some(1);
+            } else if raw_val.eq_ignore_ascii_case("normal") {
+                rich.get_or_insert_with(Default::default).small_caps = Some(0);
+            }
+        }
+        "text-transform" => {
+            let sid = if raw_val.eq_ignore_ascii_case("none") {
+                Some(349)
+            } else if raw_val.eq_ignore_ascii_case("uppercase") {
+                Some(372)
+            } else if raw_val.eq_ignore_ascii_case("lowercase") {
+                Some(373)
+            } else if raw_val.eq_ignore_ascii_case("capitalize") {
+                Some(374)
+            } else {
+                None
+            };
+            if sid.is_some() {
+                rich.get_or_insert_with(Default::default).text_transform_sid = sid;
+            }
+        }
+        "letter-spacing" => {
+            if raw_val.eq_ignore_ascii_case("normal") || raw_val == "0" {
+                rich.get_or_insert_with(Default::default)
+                    .letterspacing_milli_em = Some(0);
+            } else if let Some(n) = strip_suffix_ascii_ignore_case(raw_val, "rem")
+                .or_else(|| strip_suffix_ascii_ignore_case(raw_val, "em"))
+            {
+                if let Ok(v) = n.trim().parse::<f64>() {
+                    rich.get_or_insert_with(Default::default)
+                        .letterspacing_milli_em =
+                        Some((v.clamp(-0.25, 1.5) * 1000.0).round() as i32);
+                }
+            } else if let Some(n) = strip_suffix_ascii_ignore_case(raw_val, "px")
+                && let Ok(v) = n.trim().parse::<f64>()
+            {
+                rich.get_or_insert_with(Default::default)
+                    .letterspacing_milli_em =
+                    Some(((v / 16.0).clamp(-0.25, 1.5) * 1000.0).round() as i32);
+            }
+        }
+        "hanging-punctuation" => {
+            rich.get_or_insert_with(Default::default).hang_punctuation =
+                Some(!raw_val.eq_ignore_ascii_case("none"));
+        }
+        "hyphens" | "-webkit-hyphens" | "adobe-hyphenate" => {
+            if raw_val.eq_ignore_ascii_case("auto") {
+                rich.get_or_insert_with(Default::default).hyphens = Some(true);
+            } else if raw_val.eq_ignore_ascii_case("none") || raw_val.eq_ignore_ascii_case("manual")
+            {
+                rich.get_or_insert_with(Default::default).hyphens = Some(false);
+            }
+        }
+        "font-variant-ligatures" => {
+            rich.get_or_insert_with(Default::default).ligatures =
+                Some(!contains_ascii_ignore_case(raw_val, "none"));
+        }
+        "font-kerning" => {
+            rich.get_or_insert_with(Default::default).kerning =
+                Some(!raw_val.eq_ignore_ascii_case("none"));
+        }
+        "page-break-before" | "break-before" => {
+            if let Some(b) = parse_break_val(raw_val) {
+                rich.get_or_insert_with(Default::default).break_before = Some(b);
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.break_before = None;
+            }
+        }
+        "page-break-after" | "break-after" => {
+            if let Some(b) = parse_break_val(raw_val) {
+                rich.get_or_insert_with(Default::default).break_after = Some(b);
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.break_after = None;
+            }
+        }
+        "page-break-inside" | "break-inside" => {
+            if let Some(b) = parse_break_val(raw_val) {
+                let r = rich.get_or_insert_with(Default::default);
+                r.break_inside = Some(b);
+                if b == 353 {
+                    r.keep_lines_together = Some(true);
+                }
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.break_inside = None;
+            }
+        }
+        "float" => {
+            let sid = if raw_val.eq_ignore_ascii_case("left") {
+                Some(59)
+            } else if raw_val.eq_ignore_ascii_case("right") {
+                Some(61)
+            } else {
+                None
+            };
+            if sid.is_some() {
+                rich.get_or_insert_with(Default::default).float_sid = sid;
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.float_sid = None;
+            }
+        }
+        "clear" => {
+            let sid = if raw_val.eq_ignore_ascii_case("left") {
+                Some(59)
+            } else if raw_val.eq_ignore_ascii_case("right") {
+                Some(61)
+            } else if raw_val.eq_ignore_ascii_case("both") {
+                Some(421)
+            } else {
+                None
+            };
+            if sid.is_some() {
+                rich.get_or_insert_with(Default::default).clear_sid = sid;
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.clear_sid = None;
+            }
+        }
+        "writing-mode" | "-epub-writing-mode" | "-webkit-writing-mode" => {
+            let sid = if raw_val.eq_ignore_ascii_case("vertical-rl") {
+                Some(559)
+            } else if raw_val.eq_ignore_ascii_case("vertical-lr") {
+                Some(558)
+            } else if raw_val.eq_ignore_ascii_case("horizontal-tb") {
+                Some(557)
+            } else {
+                None
+            };
+            if sid.is_some() {
+                rich.get_or_insert_with(Default::default).writing_mode_sid = sid;
+            }
+        }
+        "direction" => {
+            let sid = if raw_val.eq_ignore_ascii_case("rtl") {
+                Some(375)
+            } else if raw_val.eq_ignore_ascii_case("ltr") {
+                Some(376)
+            } else {
+                None
+            };
+            if sid.is_some() {
+                rich.get_or_insert_with(Default::default).direction_sid = sid;
+            }
+        }
+        "unicode-bidi" => {
+            let sid = if raw_val.eq_ignore_ascii_case("embed") {
+                Some(675)
+            } else if raw_val.eq_ignore_ascii_case("isolate") {
+                Some(676)
+            } else if raw_val.eq_ignore_ascii_case("bidi-override")
+                || raw_val.eq_ignore_ascii_case("override")
+            {
+                Some(677)
+            } else if raw_val.eq_ignore_ascii_case("isolate-override") {
+                Some(678)
+            } else if raw_val.eq_ignore_ascii_case("plaintext") {
+                Some(679)
+            } else {
+                None
+            };
+            if sid.is_some() {
+                rich.get_or_insert_with(Default::default).bidi_unicode_sid = sid;
+            }
+        }
+        "text-combine-upright" | "-epub-text-combine" | "-webkit-text-combine" => {
+            rich.get_or_insert_with(Default::default)
+                .text_combine_upright = Some(!raw_val.eq_ignore_ascii_case("none"));
+        }
+        "text-emphasis"
+        | "text-emphasis-style"
+        | "-epub-text-emphasis"
+        | "-epub-text-emphasis-style"
+        | "-webkit-text-emphasis"
+        | "-webkit-text-emphasis-style" => {
+            if let Some(s) = parse_emphasis_style(raw_val) {
+                rich.get_or_insert_with(Default::default)
+                    .text_emphasis_style_sid = Some(s);
+            }
+        }
+        "text-emphasis-color" | "-epub-text-emphasis-color" | "-webkit-text-emphasis-color" => {
+            if let Some(c) = parse_css_color_argb(raw_val) {
+                rich.get_or_insert_with(Default::default)
+                    .text_emphasis_color = Some(c);
+            }
+        }
+        "border-collapse" => {
+            rich.get_or_insert_with(Default::default).border_collapse =
+                Some(raw_val.eq_ignore_ascii_case("collapse"));
+        }
+        "vertical-align" => {
+            let sid = if raw_val.eq_ignore_ascii_case("top")
+                || raw_val.eq_ignore_ascii_case("text-top")
+            {
+                Some(58)
+            } else if raw_val.eq_ignore_ascii_case("middle") {
+                Some(320)
+            } else if raw_val.eq_ignore_ascii_case("bottom")
+                || raw_val.eq_ignore_ascii_case("text-bottom")
+            {
+                Some(60)
+            } else {
+                None
+            };
+            if sid.is_some() {
+                rich.get_or_insert_with(Default::default).vertical_align_sid = sid;
+            }
+        }
+        "list-style-type" | "list-style" => {
+            for tok in raw_val.split_whitespace() {
+                if let Some(kind) = crate::engine::kfx_extras::parse_css_list_style_type(tok) {
+                    rich.get_or_insert_with(Default::default).list_style_type = Some(kind);
+                }
+                if let Some(pos) = crate::engine::kfx_extras::parse_css_list_style_position(tok) {
+                    rich.get_or_insert_with(Default::default)
+                        .list_style_position_sid = Some(pos);
+                }
+            }
+        }
+        "list-style-position" => {
+            if let Some(pos) = crate::engine::kfx_extras::parse_css_list_style_position(raw_val) {
+                rich.get_or_insert_with(Default::default)
+                    .list_style_position_sid = Some(pos);
+            } else if let Some(r) = rich.as_deref_mut() {
+                r.list_style_position_sid = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(dead_code)]
 pub fn parse_rich_css_declarations(decls: &str) -> RichCssProps {
-    let mut out = RichCssProps::default();
+    let mut rich: Option<Box<RichCssProps>> = None;
     for item in decls.split(';') {
         let Some((k, v)) = item.split_once(':') else {
             continue;
         };
-        let key = k.trim().to_ascii_lowercase();
-        let raw_val = v.split("!important").next().unwrap_or(v).trim();
-        let val = raw_val.to_ascii_lowercase();
-
-        crate::engine::kfx_extras::parse_text_flow_css(&key, &val, &mut out.text_flow);
-
-        match key.as_str() {
-            "color" => {
-                if let Some(c) = parse_css_color_argb(raw_val) {
-                    out.text_color = Some(c);
-                }
-            }
-            "background-color" => {
-                if let Some(c) = parse_css_color_argb(raw_val) {
-                    out.bg_color = Some(c);
-                    let alpha = ((c >> 24) & 0xFF) as u16;
-                    if alpha < 255 {
-                        out.bg_opacity_pct = Some(((alpha * 100) / 255) as u8);
-                    }
-                }
-            }
-            "background" | "background-image" => {
-                if let Some(grad) = crate::engine::kfx_extras::parse_css_gradient(raw_val) {
-                    out.bg_gradient = Some(grad);
-                } else if let Some(c) = parse_css_color_argb(raw_val) {
-                    out.bg_color = Some(c);
-                }
-            }
-            "border" => {
-                if let Some(b) = parse_border_shorthand(raw_val) {
-                    out.border_all = Some(b);
-                }
-            }
-            "border-top" => out.border_top = parse_border_shorthand(raw_val),
-            "border-left" => out.border_left = parse_border_shorthand(raw_val),
-            "border-bottom" => out.border_bottom = parse_border_shorthand(raw_val),
-            "border-right" => out.border_right = parse_border_shorthand(raw_val),
-            "border-radius" => {
-                if let Some(first) = val.split_whitespace().next()
-                    && let Some(r) = parse_pt_x10(first)
-                {
-                    out.border_radius_pt_x10 = Some(r);
-                }
-            }
-            "padding" => {
-                let parts: Vec<u16> = val.split_whitespace().filter_map(parse_pt_x10).collect();
-                out.padding_pt_x10 = match parts.len() {
-                    1 => Some([parts[0], parts[0], parts[0], parts[0]]),
-                    2 => Some([parts[0], parts[1], parts[0], parts[1]]),
-                    3 => Some([parts[0], parts[1], parts[2], parts[1]]),
-                    4.. => Some([parts[0], parts[1], parts[2], parts[3]]),
-                    _ => out.padding_pt_x10,
-                };
-            }
-            "padding-top" => {
-                if let Some(p) = parse_pt_x10(&val) {
-                    let mut pad = out.padding_pt_x10.unwrap_or([0; 4]);
-                    pad[0] = p;
-                    out.padding_pt_x10 = Some(pad);
-                }
-            }
-            "padding-right" => {
-                if let Some(p) = parse_pt_x10(&val) {
-                    let mut pad = out.padding_pt_x10.unwrap_or([0; 4]);
-                    pad[1] = p;
-                    out.padding_pt_x10 = Some(pad);
-                }
-            }
-            "padding-bottom" => {
-                if let Some(p) = parse_pt_x10(&val) {
-                    let mut pad = out.padding_pt_x10.unwrap_or([0; 4]);
-                    pad[2] = p;
-                    out.padding_pt_x10 = Some(pad);
-                }
-            }
-            "padding-left" => {
-                if let Some(p) = parse_pt_x10(&val) {
-                    let mut pad = out.padding_pt_x10.unwrap_or([0; 4]);
-                    pad[3] = p;
-                    out.padding_pt_x10 = Some(pad);
-                }
-            }
-            "box-shadow" => out.box_shadow = parse_shadow(raw_val),
-            "text-shadow" => out.text_shadow = parse_shadow(raw_val),
-            "font-family" => {
-                let first = raw_val
-                    .split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches(|c| c == '"' || c == '\'');
-                let lower_f = first.to_ascii_lowercase();
-                if !first.is_empty()
-                    && !matches!(
-                        lower_f.as_str(),
-                        "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "inherit"
-                    )
-                {
-                    out.font_family_custom = Some(first.to_owned());
-                }
-            }
-            "font-variant" | "font-variant-caps" => {
-                if val.contains("all-small-caps") {
-                    out.small_caps = Some(2);
-                } else if val.contains("small-caps") {
-                    out.small_caps = Some(1);
-                } else if val == "normal" {
-                    out.small_caps = Some(0);
-                }
-            }
-            "text-transform" => {
-                out.text_transform_sid = match val.as_str() {
-                    "none" => Some(349),
-                    "uppercase" => Some(366),
-                    "lowercase" => Some(367),
-                    "capitalize" => Some(368),
-                    _ => out.text_transform_sid,
-                };
-            }
-            "letter-spacing" => {
-                if val == "normal" || val == "0" {
-                    out.letterspacing_milli_em = Some(0);
-                } else if let Some(n) = val.strip_suffix("em").or_else(|| val.strip_suffix("rem")) {
-                    if let Ok(v) = n.trim().parse::<f64>() {
-                        out.letterspacing_milli_em =
-                            Some((v.clamp(-0.25, 1.5) * 1000.0).round() as i32);
-                    }
-                } else if let Some(n) = val.strip_suffix("px")
-                    && let Ok(v) = n.trim().parse::<f64>()
-                {
-                    out.letterspacing_milli_em =
-                        Some(((v / 16.0).clamp(-0.25, 1.5) * 1000.0).round() as i32);
-                }
-            }
-            "hanging-punctuation" => {
-                out.hang_punctuation = Some(val != "none");
-            }
-            "hyphens" | "-webkit-hyphens" | "adobe-hyphenate" => {
-                if val == "auto" {
-                    out.hyphens = Some(true);
-                } else if val == "none" || val == "manual" {
-                    out.hyphens = Some(false);
-                }
-            }
-            "font-variant-ligatures" => {
-                out.ligatures = Some(!val.contains("none"));
-            }
-            "font-kerning" => {
-                out.kerning = Some(val != "none");
-            }
-            "page-break-before" | "break-before" => {
-                out.break_before = parse_break_val(&val);
-            }
-            "page-break-after" | "break-after" => {
-                out.break_after = parse_break_val(&val);
-            }
-            "page-break-inside" | "break-inside" => {
-                out.break_inside = parse_break_val(&val);
-                if out.break_inside == Some(353) {
-                    out.keep_lines_together = Some(true);
-                }
-            }
-            "float" => {
-                out.float_sid = match val.as_str() {
-                    "left" => Some(59),
-                    "right" => Some(61),
-                    _ => None,
-                };
-            }
-            "clear" => {
-                out.clear_sid = match val.as_str() {
-                    "left" => Some(59),
-                    "right" => Some(61),
-                    "both" => Some(379),
-                    _ => None,
-                };
-            }
-            "writing-mode" | "-epub-writing-mode" | "-webkit-writing-mode" => {
-                out.writing_mode_sid = match val.as_str() {
-                    "vertical-rl" => Some(559),
-                    "vertical-lr" => Some(558),
-                    "horizontal-tb" => Some(557),
-                    _ => out.writing_mode_sid,
-                };
-            }
-            "direction" => {
-                out.direction_sid = match val.as_str() {
-                    "rtl" => Some(375),
-                    "ltr" => Some(376),
-                    _ => out.direction_sid,
-                };
-            }
-            "unicode-bidi" => {
-                out.bidi_unicode_sid = match val.as_str() {
-                    "embed" => Some(675),
-                    "isolate" => Some(676),
-                    "bidi-override" | "override" => Some(677),
-                    "isolate-override" => Some(678),
-                    "plaintext" => Some(679),
-                    _ => out.bidi_unicode_sid,
-                };
-            }
-            "text-combine-upright" | "-epub-text-combine" | "-webkit-text-combine" => {
-                out.text_combine_upright = Some(val != "none");
-            }
-            "text-emphasis"
-            | "text-emphasis-style"
-            | "-epub-text-emphasis"
-            | "-epub-text-emphasis-style"
-            | "-webkit-text-emphasis"
-            | "-webkit-text-emphasis-style" => {
-                if let Some(s) = parse_emphasis_style(&val) {
-                    out.text_emphasis_style_sid = Some(s);
-                }
-            }
-            "text-emphasis-color" | "-epub-text-emphasis-color" | "-webkit-text-emphasis-color" => {
-                if let Some(c) = parse_css_color_argb(raw_val) {
-                    out.text_emphasis_color = Some(c);
-                }
-            }
-            "border-collapse" => {
-                out.border_collapse = Some(val == "collapse");
-            }
-            "vertical-align" => {
-                out.vertical_align_sid = match val.as_str() {
-                    "top" | "text-top" => Some(58),
-                    "middle" => Some(320),
-                    "bottom" | "text-bottom" => Some(60),
-                    _ => out.vertical_align_sid,
-                };
-            }
-            "list-style-type" | "list-style" => {
-                for tok in val.split_whitespace() {
-                    if let Some(kind) = crate::engine::kfx_extras::parse_css_list_style_type(tok) {
-                        out.list_style_type = Some(kind);
-                    }
-                    if let Some(pos) = crate::engine::kfx_extras::parse_css_list_style_position(tok)
-                    {
-                        out.list_style_position_sid = Some(pos);
-                    }
-                }
-            }
-            "list-style-position" => {
-                out.list_style_position_sid =
-                    crate::engine::kfx_extras::parse_css_list_style_position(&val);
-            }
-            _ => {}
-        }
+        let raw_val = strip_important(v);
+        with_ascii_lower(k.trim(), |key| {
+            apply_rich_css_declaration(key, raw_val, &mut rich);
+        });
     }
-    out
+    rich.map(|b| *b).unwrap_or_default()
+}
+
+/// O(1) no-op when `src` is `None`; otherwise merges `src` into boxed `dst`.
+#[inline]
+pub(crate) fn merge_rich_css_opt(dst: &mut Option<Box<RichCssProps>>, src: Option<&RichCssProps>) {
+    let Some(src) = src else {
+        return;
+    };
+    if let Some(dst_box) = dst.as_deref_mut() {
+        merge_rich_css(dst_box, src);
+    } else {
+        *dst = Some(Box::new(src.clone()));
+    }
 }
 
 pub fn merge_rich_css(dst: &mut RichCssProps, src: &RichCssProps) {
@@ -1335,6 +1843,9 @@ pub fn merge_rich_css(dst: &mut RichCssProps, src: &RichCssProps) {
     opt!(list_style_type);
     opt!(list_style_position_sid);
     opt!(bg_gradient);
+    opt!(background_image_href);
+    opt!(bg_image_res);
+    opt!(column_count);
     crate::engine::kfx_extras::merge_text_flow(&mut dst.text_flow, &src.text_flow);
 }
 
@@ -1358,27 +1869,25 @@ pub fn parse_ruby_dom(node: &Handle) -> Vec<RubySegment> {
                 pending_base.push_str(&contents.borrow());
             }
             NodeData::Element { name, .. } => {
-                match name.local.as_ref().to_ascii_lowercase().as_str() {
-                    "rp" => {} // Ignore fallback parentheses
-                    "rb" => {
-                        dom_text(child, &mut pending_base);
+                let tag = name.local.as_ref();
+                if tag.eq_ignore_ascii_case("rp") {
+                    // Ignore fallback parentheses
+                } else if tag.eq_ignore_ascii_case("rb") {
+                    dom_text(child, &mut pending_base);
+                } else if tag.eq_ignore_ascii_case("rt") || tag.eq_ignore_ascii_case("rtc") {
+                    let mut rt = String::new();
+                    dom_text(child, &mut rt);
+                    let base_clean = pending_base.trim().to_owned();
+                    let rt_clean = rt.trim().to_owned();
+                    pending_base.clear();
+                    if !base_clean.is_empty() {
+                        segments.push(RubySegment {
+                            base_text: base_clean,
+                            ruby_text: rt_clean,
+                        });
                     }
-                    "rt" | "rtc" => {
-                        let mut rt = String::new();
-                        dom_text(child, &mut rt);
-                        let base_clean = pending_base.trim().to_owned();
-                        let rt_clean = rt.trim().to_owned();
-                        pending_base.clear();
-                        if !base_clean.is_empty() {
-                            segments.push(RubySegment {
-                                base_text: base_clean,
-                                ruby_text: rt_clean,
-                            });
-                        }
-                    }
-                    _ => {
-                        dom_text(child, &mut pending_base);
-                    }
+                } else {
+                    dom_text(child, &mut pending_base);
                 }
             }
             _ => {}
@@ -1576,5 +2085,139 @@ mod tests {
             language_reflow_features("ar", false, false),
             vec![("ar-reflow-language", 1)]
         );
+    }
+
+    #[test]
+    fn maps_verified_yj_symbols_for_text_transform_clear_and_font_locations() {
+        assert_eq!(
+            parse_rich_css_declarations("text-transform: uppercase;").text_transform_sid,
+            Some(372)
+        );
+        assert_eq!(
+            parse_rich_css_declarations("text-transform: lowercase;").text_transform_sid,
+            Some(373)
+        );
+        assert_eq!(
+            parse_rich_css_declarations("text-transform: capitalize;").text_transform_sid,
+            Some(374)
+        );
+        assert_eq!(
+            parse_rich_css_declarations("text-transform: none;").text_transform_sid,
+            Some(349)
+        );
+        assert_eq!(
+            parse_rich_css_declarations("clear: left;").clear_sid,
+            Some(59)
+        );
+        assert_eq!(
+            parse_rich_css_declarations("clear: right;").clear_sid,
+            Some(61)
+        );
+        assert_eq!(
+            parse_rich_css_declarations("clear: both;").clear_sid,
+            Some(421)
+        );
+
+        let tmp =
+            std::env::temp_dir().join(format!("kindle-rich-fonts-{}.zip", uuid::Uuid::new_v4()));
+        {
+            use std::io::Write as _;
+            let f = File::create(&tmp).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default();
+            z.start_file("OEBPS/fonts/a.ttf", opt).unwrap();
+            z.write_all(&[0x00, 0x01, 0x00, 0x00, 0, 1, 2, 3, 4, 5, 6, 7])
+                .unwrap();
+            z.start_file("OEBPS/fonts/b.otf", opt).unwrap();
+            z.write_all(b"OTTO\x00\x01\x02\x03\x04\x05\x06\x07")
+                .unwrap();
+            z.start_file("OEBPS/fonts/bad.woff", opt).unwrap();
+            z.write_all(b"wOFF\x00\x01\x02\x03\x04\x05\x06\x07")
+                .unwrap();
+            z.finish().unwrap();
+        }
+        let mut archive = zip::ZipArchive::new(File::open(&tmp).unwrap()).unwrap();
+        let fonts = load_embedded_fonts(
+            &mut archive,
+            &[
+                FontFaceSpec {
+                    family: "SerifA".into(),
+                    italic: false,
+                    bold: false,
+                    zip_path: "OEBPS/fonts/a.ttf".into(),
+                },
+                FontFaceSpec {
+                    family: "SerifB".into(),
+                    italic: true,
+                    bold: true,
+                    zip_path: "OEBPS/fonts/b.otf".into(),
+                },
+                FontFaceSpec {
+                    family: "BadFont".into(),
+                    italic: false,
+                    bold: false,
+                    zip_path: "OEBPS/fonts/bad.woff".into(),
+                },
+            ],
+        );
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(fonts.len(), 2);
+        assert_eq!(fonts[0].kfx_location, "resource/font0.ttf");
+        assert_eq!(fonts[1].kfx_location, "resource/font1.otf");
+    }
+
+    #[test]
+    fn parses_radial_gradient_bg_image_url_rgba_shadows_and_column_count() {
+        let radial_css = r#"
+            background: radial-gradient(circle, #fde047 0%, #ea580c 100%);
+            background-color: #fed7aa;
+            box-shadow: 3pt 3pt 6pt rgba(15, 23, 42, 0.35);
+            text-shadow: 1pt 1pt 2pt rgba(0, 0, 0, 0.45);
+            column-count: 2;
+        "#;
+        let p = parse_rich_css_declarations(radial_css);
+        assert_eq!(
+            p.bg_gradient.as_ref().map(|g| g.kind),
+            Some(crate::engine::kfx_extras::GradientKind::Radial)
+        );
+        assert_eq!(p.bg_color, Some(0xFFFE_D7AA));
+        let bsh = p.box_shadow.expect("parsed box-shadow");
+        assert_eq!(bsh.offset_x_pt_x10, 30);
+        assert_eq!(bsh.offset_y_pt_x10, 30);
+        assert_eq!(bsh.blur_pt_x10, 60);
+        assert_eq!(bsh.color & 0x00FF_FFFF, 0x000F_172A);
+        assert_ne!(bsh.color >> 24, 0xFF);
+        let tsh = p.text_shadow.expect("parsed text-shadow");
+        assert_eq!(tsh.color & 0x00FF_FFFF, 0x0000_0000);
+        assert!(tsh.color >> 24 > 100 && tsh.color >> 24 < 130);
+        assert_eq!(p.column_count, Some(2));
+
+        let url_css = r#"
+            background-image: url("images/backdrop1.jpg");
+            background-color: rgba(37, 99, 235, 0.12);
+        "#;
+        let u = parse_rich_css_declarations(url_css);
+        assert_eq!(
+            u.background_image_href.as_deref(),
+            Some("images/backdrop1.jpg")
+        );
+        assert_eq!(u.bg_color.unwrap() & 0x00FF_FFFF, 0x0025_63EB);
+        assert!(u.bg_color.unwrap() >> 24 < 40);
+
+        let shorthand = parse_rich_css_declarations(
+            "background: url('../images/hero.png') no-repeat center #f1f5f9;",
+        );
+        assert_eq!(
+            shorthand.background_image_href.as_deref(),
+            Some("../images/hero.png")
+        );
+        assert_eq!(shorthand.bg_color, Some(0xFFF1_F5F9));
+
+        // Invalid KFX landmark $408 (EndOfContent / erl) must not emit a KFX symbol
+        assert_eq!(LandmarkKind::EndOfContent.kfx_symbol(), None);
+        assert_eq!(LandmarkKind::from_epub_type("erl"), None);
+        assert_eq!(LandmarkKind::Cover.kfx_symbol(), Some(233));
+        assert_eq!(LandmarkKind::Toc.kfx_symbol(), Some(212));
+        assert_eq!(LandmarkKind::StartOfContent.kfx_symbol(), Some(396));
     }
 }

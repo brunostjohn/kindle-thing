@@ -1,12 +1,78 @@
-use gpui_kit::*;
+use gpui_kit::{component::scroll::Scrollbar, *};
 use std::{cell::Cell, ops::Range, rc::Rc};
 
-/// Scroll handle for [`StickyVirtualPage`] supporting seamless `scroll_to_list_top()`
-/// (keeps the sticky search bar pinned without jumping above `before` sections).
+/// Compute the next clamped vertical scroll offset (`y <= 0`, `y >= -max_y`).
+pub(crate) fn clamp_scroll_y(current_y: Pixels, delta_y: Pixels, max_y: Pixels) -> Pixels {
+    let max_y = max_y.max(px(0.));
+    (current_y + delta_y).clamp(-max_y, px(0.))
+}
+
+/// Compute a comfortable single-page scroll step for a viewport of height `viewport_h`.
+pub(crate) fn page_step_for_viewport(viewport_h: Pixels) -> Pixels {
+    if viewport_h > px(0.) {
+        (viewport_h * 0.85).max(px(120.))
+    } else {
+        px(420.)
+    }
+}
+
+/// Compute the target vertical scroll offset needed to keep an item spanning
+/// `[abs_top, abs_top + item_h]` visible inside `[sticky_h, viewport_h]`.
+pub(crate) fn reveal_item_scroll_y(
+    current_y: Pixels,
+    abs_top: Pixels,
+    item_h: Pixels,
+    sticky_h: Pixels,
+    viewport_h: Pixels,
+) -> Pixels {
+    let abs_bottom = abs_top + item_h;
+    let visible_top = -current_y + sticky_h;
+    let visible_bottom = -current_y + viewport_h;
+    if abs_top < visible_top {
+        -(abs_top - sticky_h).max(px(0.))
+    } else if abs_bottom > visible_bottom {
+        -(abs_bottom - viewport_h).max(px(0.))
+    } else {
+        current_y
+    }
+}
+
+/// Scroll a standard GPUI [`ScrollHandle`] vertically by `delta_y` (negative = scroll down,
+/// positive = scroll up), clamped to `[-max_offset.y, 0]`.
+pub fn scroll_handle_by(handle: &ScrollHandle, delta_y: Pixels) {
+    let max_y = handle.max_offset().y;
+    let current = handle.offset();
+    let next_y = clamp_scroll_y(current.y, delta_y, max_y);
+    handle.set_offset(point(current.x, next_y));
+}
+
+/// Scroll a [`ScrollHandle`] by one viewport page (`down = true` scrolls down, `false` up).
+pub fn scroll_handle_page(handle: &ScrollHandle, down: bool) {
+    let step = page_step_for_viewport(handle.bounds().size.height);
+    scroll_handle_by(handle, if down { -step } else { step });
+}
+
+/// Scroll a [`ScrollHandle`] to the very top (`y = 0`).
+pub fn scroll_handle_to_top(handle: &ScrollHandle) {
+    let current = handle.offset();
+    handle.set_offset(point(current.x, px(0.)));
+}
+
+/// Scroll a [`ScrollHandle`] to the very bottom (`y = -max_offset.y`).
+pub fn scroll_handle_to_bottom(handle: &ScrollHandle) {
+    let max_y = handle.max_offset().y.max(px(0.));
+    let current = handle.offset();
+    handle.set_offset(point(current.x, -max_y));
+    handle.scroll_to_bottom();
+}
+
+/// Scroll handle for [`StickyVirtualPage`] supporting seamless `scroll_to_list_top()`,
+/// keyboard paging, and automatic scroll-into-view when moving row selection.
 #[derive(Clone)]
 pub struct StickyScrollHandle {
     handle: ScrollHandle,
     snap_to_list_top: Rc<Cell<bool>>,
+    pending_reveal_item: Rc<Cell<Option<usize>>>,
 }
 
 impl StickyScrollHandle {
@@ -14,17 +80,45 @@ impl StickyScrollHandle {
         Self {
             handle: ScrollHandle::new(),
             snap_to_list_top: Rc::new(Cell::new(false)),
+            pending_reveal_item: Rc::new(Cell::new(None)),
         }
     }
 
     pub fn scroll_to_top(&self) {
         self.snap_to_list_top.set(false);
-        self.handle.set_offset(point(px(0.), px(0.)));
+        self.pending_reveal_item.set(None);
+        scroll_handle_to_top(&self.handle);
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        self.snap_to_list_top.set(false);
+        self.pending_reveal_item.set(None);
+        scroll_handle_to_bottom(&self.handle);
+    }
+
+    pub fn scroll_by(&self, delta_y: Pixels) {
+        self.snap_to_list_top.set(false);
+        self.pending_reveal_item.set(None);
+        scroll_handle_by(&self.handle, delta_y);
+    }
+
+    pub fn scroll_page(&self, down: bool) {
+        self.snap_to_list_top.set(false);
+        self.pending_reveal_item.set(None);
+        scroll_handle_page(&self.handle, down);
+    }
+
+    /// Ensure the virtualized list row at `item_index` is visible inside the viewport
+    /// (below the sticky header bar) on the next prepaint pass.
+    pub fn scroll_to_item(&self, item_index: usize) {
+        self.snap_to_list_top.set(false);
+        self.pending_reveal_item.set(Some(item_index));
     }
 
     /// If currently scrolled into the virtualized list, snap back to the first item right
     /// below the sticky search bar without jumping above `before` sections.
     pub fn scroll_to_list_top(&self) {
+        self.pending_reveal_item.set(None);
         self.snap_to_list_top.set(true);
     }
 }
@@ -196,11 +290,35 @@ impl StickyVirtualPage {
     }
 }
 
-impl IntoElement for StickyVirtualPage {
+struct StickyVirtualPageInner(StickyVirtualPage);
+
+impl IntoElement for StickyVirtualPageInner {
     type Element = Self;
 
     fn into_element(self) -> Self::Element {
         self
+    }
+}
+
+impl IntoElement for StickyVirtualPage {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let id = self.id.clone();
+        let scroll_handle = self.scroll_handle.handle.clone();
+        div()
+            .id((id.clone(), "viewport"))
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(StickyVirtualPageInner(self))
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&scroll_handle)
+                        .id((id, "scrollbar"))
+                        .viewport_from_layout(),
+                ),
+            )
     }
 }
 
@@ -337,12 +455,12 @@ pub(crate) fn mixed_visible_range(
     first..last.max(first)
 }
 
-impl Element for StickyVirtualPage {
+impl Element for StickyVirtualPageInner {
     type RequestLayoutState = StickyVirtualFrameState;
     type PrepaintState = Option<Hitbox>;
 
     fn id(&self) -> Option<ElementId> {
-        Some(self.id.clone())
+        Some(self.0.id.clone())
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -356,7 +474,7 @@ impl Element for StickyVirtualPage {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let layout_id = self.base.interactivity().request_layout(
+        let layout_id = self.0.base.interactivity().request_layout(
             global_id,
             inspector_id,
             window,
@@ -390,9 +508,10 @@ impl Element for StickyVirtualPage {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let col_w = (bounds.size.width - self.pad_x * 2.0)
+        let this = &mut self.0;
+        let col_w = (bounds.size.width - this.pad_x * 2.0)
             .max(px(0.))
-            .min(self.max_width);
+            .min(this.max_width);
         let col_x = bounds.origin.x + (bounds.size.width - col_w) * 0.5;
         let rem_size = window.rem_size();
         let available_col = size(AvailableSpace::Definite(col_w), AvailableSpace::MinContent);
@@ -416,8 +535,8 @@ impl Element for StickyVirtualPage {
         // Measure lazy `before_blocks` ONCE per `(col_w, rem_size, layout_key)` and retain any
         // freshly measured elements so visible blocks are never rendered twice on that frame.
         let mut premeasured_blocks: Vec<Option<AnyElement>> = Vec::new();
-        let mut before_single = self.before.take();
-        let before_h = if let Some(ref blocks) = self.before_blocks {
+        let mut before_single = this.before.take();
+        let before_h = if let Some(ref blocks) = this.before_blocks {
             let needs_measure = !cache.before_valid
                 || cache.before_heights.len() != blocks.count
                 || cache.before_layout_key != blocks.layout_key
@@ -459,27 +578,27 @@ impl Element for StickyVirtualPage {
             }
         };
 
-        let mut sticky = self.sticky.take();
+        let mut sticky = this.sticky.take();
         let sticky_h = match sticky.as_mut() {
             Some(el) => el.layout_as_root(available_col, window, cx).height,
             None => px(0.),
         };
 
-        let mut after = self.after.take();
+        let mut after = this.after.take();
         let after_h = match after.as_mut() {
             Some(el) => el.layout_as_root(available_col, window, cx).height,
             None => px(0.),
         };
 
-        let item_count = self.item_kinds.len();
-        let first_normal = self.item_kinds.iter().position(|&k| k == 0);
-        let first_tall = self.item_kinds.iter().position(|&k| k == 1);
+        let item_count = this.item_kinds.len();
+        let first_normal = this.item_kinds.iter().position(|&k| k == 0);
+        let first_tall = this.item_kinds.iter().position(|&k| k == 1);
 
         let mut premeasured_normal: Option<(usize, AnyElement)> = None;
         let normal_h = if let Some(ix) = first_normal {
             if let Some(h) = cache.normal_h {
                 h
-            } else if let Some(mut el) = (self.render_items)(ix..ix + 1, window, cx)
+            } else if let Some(mut el) = (this.render_items)(ix..ix + 1, window, cx)
                 .into_iter()
                 .next()
             {
@@ -499,7 +618,7 @@ impl Element for StickyVirtualPage {
         let tall_h = if let Some(ix) = first_tall {
             if let Some(h) = cache.tall_h {
                 h
-            } else if let Some(mut el) = (self.render_items)(ix..ix + 1, window, cx)
+            } else if let Some(mut el) = (this.render_items)(ix..ix + 1, window, cx)
                 .into_iter()
                 .next()
             {
@@ -525,7 +644,7 @@ impl Element for StickyVirtualPage {
 
         if uniform_h.is_none()
             && item_count > 0
-            && cache.mixed.ensure(&self.item_kinds, normal_h, tall_h)
+            && cache.mixed.ensure(&this.item_kinds, normal_h, tall_h)
         {
             cache_dirty = true;
         }
@@ -546,24 +665,41 @@ impl Element for StickyVirtualPage {
         };
 
         let total_content_h =
-            self.pad_top + before_h + sticky_h + list_total_h + after_h + self.pad_bottom;
+            this.pad_top + before_h + sticky_h + list_total_h + after_h + this.pad_bottom;
         let content_size = size(bounds.size.width, total_content_h);
 
         let min_scroll_y = (bounds.size.height - total_content_h).min(px(0.));
-        let raw_offset = self.scroll_handle.handle.offset();
+        let raw_offset = this.scroll_handle.handle.offset();
         let mut target_y = raw_offset.y;
-        if self.scroll_handle.snap_to_list_top.take() {
-            let list_top_y = -(self.pad_top + before_h);
+        if this.scroll_handle.snap_to_list_top.take() {
+            let list_top_y = -(this.pad_top + before_h);
             if target_y < list_top_y {
                 target_y = list_top_y;
             }
         }
+        if let Some(reveal_ix) = this.scroll_handle.pending_reveal_item.take()
+            && reveal_ix < item_count
+        {
+            let (item_top, item_h) = if let Some(h) = uniform_h {
+                (h * (reveal_ix as f32), h)
+            } else {
+                (cache.mixed.origins[reveal_ix], cache.mixed.sizes[reveal_ix])
+            };
+            let list_origin = this.pad_top + before_h + sticky_h;
+            target_y = reveal_item_scroll_y(
+                target_y,
+                list_origin + item_top,
+                item_h,
+                sticky_h,
+                bounds.size.height,
+            );
+        }
         let scroll_offset = point(px(0.), target_y.clamp(min_scroll_y, px(0.)));
         if scroll_offset != raw_offset {
-            self.scroll_handle.handle.set_offset(scroll_offset);
+            this.scroll_handle.handle.set_offset(scroll_offset);
         }
 
-        self.base.interactivity().prepaint(
+        this.base.interactivity().prepaint(
             global_id,
             inspector_id,
             bounds,
@@ -574,10 +710,10 @@ impl Element for StickyVirtualPage {
                 let vp_h = bounds.size.height;
                 let block_overscan = px(32.);
                 let scroll_y = gpui_scroll_offset.y;
-                let y_before = self.pad_top + scroll_y;
-                let y_sticky_natural = self.pad_top + before_h + scroll_y;
-                let y_list_start = self.pad_top + before_h + sticky_h + scroll_y;
-                let y_after = self.pad_top + before_h + sticky_h + list_total_h + scroll_y;
+                let y_before = this.pad_top + scroll_y;
+                let y_sticky_natural = this.pad_top + before_h + scroll_y;
+                let y_list_start = this.pad_top + before_h + sticky_h + scroll_y;
+                let y_after = this.pad_top + before_h + sticky_h + list_total_h + scroll_y;
                 let y_sticky = compute_sticky_y(y_sticky_natural, y_after, sticky_h);
 
                 let content_mask = ContentMask { bounds };
@@ -610,7 +746,7 @@ impl Element for StickyVirtualPage {
                 // scrolled behind the sticky bar never capture clicks/hovers or bleed visually,
                 // WITHOUT needing `.occlude()` (which blocks scroll wheel over the sticky bar).
                 window.with_content_mask(Some(before_mask), |window| {
-                    if let Some(ref blocks) = self.before_blocks {
+                    if let Some(ref blocks) = this.before_blocks {
                         for ix in 0..blocks.count {
                             let b_top = y_before + cache.before_origins[ix];
                             let b_h = cache.before_heights[ix];
@@ -653,7 +789,7 @@ impl Element for StickyVirtualPage {
                         };
 
                         if !visible_range.is_empty() {
-                            let rendered = (self.render_items)(visible_range.clone(), window, cx);
+                            let rendered = (this.render_items)(visible_range.clone(), window, cx);
                             for (mut item, ix) in rendered.into_iter().zip(visible_range) {
                                 let item_y = if let Some(h) = uniform_h {
                                     h * (ix as f32)
@@ -697,7 +833,7 @@ impl Element for StickyVirtualPage {
                     if let Some(mut el) = sticky {
                         el.prepaint_at(point(col_x, bounds.origin.y + y_sticky), window, cx);
                         layout.sticky = Some(el);
-                        if let Some(ref fade) = self.sticky_fade
+                        if let Some(ref fade) = this.sticky_fade
                             && item_count > 0
                         {
                             let scrolled_under = (y_sticky - y_sticky_natural).max(px(0.));
@@ -733,7 +869,7 @@ impl Element for StickyVirtualPage {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.base.interactivity().paint(
+        self.0.base.interactivity().paint(
             global_id,
             inspector_id,
             bounds,
@@ -779,8 +915,12 @@ impl Element for StickyVirtualPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{block_is_visible, compute_sticky_y, mixed_visible_range, uniform_visible_range};
-    use gpui_kit::px;
+    use super::{
+        StickyScrollHandle, block_is_visible, clamp_scroll_y, compute_sticky_y,
+        mixed_visible_range, page_step_for_viewport, reveal_item_scroll_y, scroll_handle_by,
+        scroll_handle_page, scroll_handle_to_bottom, scroll_handle_to_top, uniform_visible_range,
+    };
+    use gpui_kit::{ScrollHandle, px};
 
     #[test]
     fn sticky_bar_scrolls_sticks_and_unsticks_cleanly() {
@@ -826,5 +966,59 @@ mod tests {
         assert!(block_is_visible(px(100.), px(200.), vp_h, overscan));
         // Completely below viewport
         assert!(!block_is_visible(px(750.), px(200.), vp_h, overscan));
+    }
+
+    #[test]
+    fn scroll_clamping_paging_and_item_reveal_work_across_bounds() {
+        // Clamps within [-max_y, 0] and handles zero/negative max_y cleanly.
+        assert_eq!(clamp_scroll_y(px(0.), px(-250.), px(600.)), px(-250.));
+        assert_eq!(clamp_scroll_y(px(-500.), px(-250.), px(600.)), px(-600.));
+        assert_eq!(clamp_scroll_y(px(-100.), px(250.), px(600.)), px(0.));
+        assert_eq!(clamp_scroll_y(px(0.), px(-100.), px(0.)), px(0.));
+        assert_eq!(clamp_scroll_y(px(0.), px(-100.), px(-20.)), px(0.));
+
+        // Page step scales with viewport height with sensible floor & unmeasured fallback.
+        assert_eq!(page_step_for_viewport(px(0.)), px(420.));
+        assert_eq!(page_step_for_viewport(px(100.)), px(120.));
+        assert_eq!(page_step_for_viewport(px(600.)), px(510.));
+
+        // Sticky-aware item reveal keeps target row cleanly below sticky bar & above bottom.
+        let sticky_h = px(52.);
+        let vp_h = px(600.);
+        // Already visible: unchanged.
+        assert_eq!(
+            reveal_item_scroll_y(px(0.), px(272.), px(70.), sticky_h, vp_h),
+            px(0.)
+        );
+        // Below viewport bottom: scrolls down just enough to reveal bottom edge.
+        assert_eq!(
+            reveal_item_scroll_y(px(0.), px(622.), px(70.), sticky_h, vp_h),
+            px(-92.)
+        );
+        // Above sticky header: scrolls up so item sits right below sticky header.
+        assert_eq!(
+            reveal_item_scroll_y(px(-400.), px(412.), px(70.), sticky_h, vp_h),
+            px(-360.)
+        );
+
+        // Fresh unmounted handles clamp safely to 0 without panicking.
+        let handle = ScrollHandle::new();
+        scroll_handle_by(&handle, px(-120.));
+        assert_eq!(handle.offset().y, px(0.));
+        scroll_handle_page(&handle, true);
+        assert_eq!(handle.offset().y, px(0.));
+        scroll_handle_to_bottom(&handle);
+        scroll_handle_to_top(&handle);
+        assert_eq!(handle.offset().y, px(0.));
+
+        let sticky = StickyScrollHandle::new();
+        sticky.scroll_to_item(4);
+        assert_eq!(sticky.pending_reveal_item.get(), Some(4));
+        sticky.scroll_page(true);
+        assert_eq!(sticky.pending_reveal_item.get(), None);
+        sticky.scroll_to_list_top();
+        assert!(sticky.snap_to_list_top.get());
+        sticky.scroll_to_bottom();
+        assert!(!sticky.snap_to_list_top.get());
     }
 }

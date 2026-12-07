@@ -29,6 +29,8 @@ impl Render for KindleThing {
         let colors = cx.theme().colors;
         if self.settings_view {
             self.ensure_presets_cache(cx);
+        } else if self.reader_notes_view {
+            // Reader notes filters on demand without a virtual list cache.
         } else if self.device_view {
             self.ensure_device_cache(cx);
         } else if self.calibre_view {
@@ -44,7 +46,7 @@ impl Render for KindleThing {
             let main = div()
                 .flex_1()
                 .min_w_0()
-                .h_full()
+                .min_h_0()
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -54,39 +56,11 @@ impl Render for KindleThing {
             let main = main.child(self.fake_bar(cx));
 
             let main = main
-                .when_some(self.notice.clone(), |view, notice| {
-                    view.child(
-                        div().px_6().pt_4().flex_shrink_0().child(
-                            div()
-                                .w_full()
-                                .max_w(px(CONTENT_MAX_W))
-                                .mx_auto()
-                                .p_3()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(colors.border)
-                                .bg(colors.secondary)
-                                .flex()
-                                .gap_3()
-                                .items_start()
-                                .child(icon(I::Info).mt_0p5())
-                                .child(div().flex_1().text_sm().child(notice))
-                                .child(
-                                    Button::new("dismiss-notice")
-                                        .ghost()
-                                        .small()
-                                        .icon(I::X)
-                                        .tooltip("Dismiss")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.notice = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                    )
-                })
+                .when_some(self.notice_banner(cx), |view, banner| view.child(banner))
                 .child(div().flex_1().min_h_0().overflow_hidden().flex().child(
-                    if self.device_view {
+                    if self.reader_notes_view {
+                        self.reader_notes_screen(cx)
+                    } else if self.device_view {
                         self.device_manager_view(cx)
                     } else if self.calibre_view {
                         self.calibre_browser_view(cx)
@@ -94,15 +68,17 @@ impl Render for KindleThing {
                         self.queue(cx)
                     },
                 ))
-                .when(!self.device_view && !self.calibre_view, |view| {
-                    view.child(self.footer(cx))
-                });
+                .when(
+                    !self.device_view && !self.calibre_view && !self.reader_notes_view,
+                    |view| view.child(self.footer(cx)),
+                );
 
             main.into_any_element()
         };
 
         div()
             .id("kindle-thing")
+            .key_context("KindleThing")
             .track_focus(&self.focus)
             .relative()
             .size_full()
@@ -114,10 +90,62 @@ impl Render for KindleThing {
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.import_paths(paths.0.to_vec(), window, cx)
             }))
+            .on_action(cx.listener(|this, _: &crate::OpenBooks, window, cx| {
+                if !this.has_open_modal() {
+                    this.pick(false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenSettings, _, cx| {
+                if !this.has_open_modal() {
+                    this.toggle_settings(cx);
+                }
+            }))
             .on_action(
-                cx.listener(|this, _: &crate::OpenBooks, window, cx| this.pick(false, window, cx)),
+                cx.listener(|this, _: &crate::OpenCommandPalette, window, cx| {
+                    this.open_command_palette(window, cx);
+                }),
             )
-            .on_action(cx.listener(|this, _: &crate::OpenSettings, _, cx| this.toggle_settings(cx)))
+            .on_action(cx.listener(|this, _: &crate::FocusSearch, window, cx| {
+                this.focus_active_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::PasteFiles, window, cx| {
+                if !this.has_open_modal() {
+                    this.paste_from_clipboard(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::ConvertAll, _, cx| {
+                this.handle_convert_all_shortcut(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SelectAll, _, cx| {
+                this.handle_select_all(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::PreviewSelected, _, cx| {
+                this.handle_preview_selected(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::DeleteSelected, _, cx| {
+                this.handle_delete_selected(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::MoveSelectionUp, _, cx| {
+                this.handle_move_selection(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::MoveSelectionDown, _, cx| {
+                this.handle_move_selection(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ScrollPageUp, _, cx| {
+                this.handle_scroll_page(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ScrollPageDown, _, cx| {
+                this.handle_scroll_page(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ScrollHome, _, cx| {
+                this.handle_scroll_edge(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ScrollEnd, _, cx| {
+                this.handle_scroll_edge(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::EscapeAction, window, cx| {
+                this.handle_escape(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &crate::Quit, _, cx| {
                 if this.can_close(cx) {
                     cx.quit();
@@ -162,6 +190,27 @@ impl Render for KindleThing {
             .on_action(cx.listener(|this, action: &RemoveBookAction, _, cx| {
                 this.remove_book(&action.id, cx);
             }))
+            .on_action(
+                cx.listener(|this, action: &MatchMetadataAction, window, cx| {
+                    this.open_metadata_match_modal_in(
+                        &action.id,
+                        action.start_on_covers,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_action(cx.listener(|this, action: &WriteSidecarAction, _, cx| {
+                this.write_metadata_sidecar(&action.id, cx);
+            }))
+            .on_action(cx.listener(|this, action: &CancelBookAction, _, cx| {
+                if this.active.as_deref() == Some(action.id.as_str()) {
+                    this.cancel_active_job(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, action: &BulkAssignPresetAction, _, cx| {
+                this.bulk_assign_preset_to_selected(action.preset_id.clone(), cx);
+            }))
             .on_action(cx.listener(|this, _: &RevealLogsAction, _, _| {
                 this.reveal_logs();
             }))
@@ -182,6 +231,15 @@ impl Render for KindleThing {
                     .cached(CachedTitleBarView::cache_style()),
             )
             .child(body)
+            .when(self.command_palette.open, |root| {
+                root.child(self.command_palette_overlay(cx))
+            })
+            .when(self.metadata_modal.is_some(), |root| {
+                root.child(self.metadata_modal_overlay(cx))
+            })
+            .when(self.bulk_modal.is_some(), |root| {
+                root.child(self.bulk_modal_overlay(cx))
+            })
             .when_some(
                 {
                     #[cfg(feature = "fake-ui")]
@@ -204,7 +262,7 @@ impl KindleThing {
         let colors = cx.theme().colors;
         let queued = self.queued_count;
         let complete = self.completed_count;
-        let device_online = self.connected || (self.device_detected && !self.device_ejected);
+        let device_online = self.is_device_online();
 
         let device_label: SharedString = match self.device_action {
             Some(DeviceAction::Connecting) => "Connecting…".into(),
@@ -214,20 +272,38 @@ impl KindleThing {
             None if self.device_detected => self.device_name.clone().into(),
             None => "No Kindle".into(),
         };
+        let model_tag = self
+            .detected_kindle_model
+            .filter(|m| {
+                *m != KindleModel::Auto
+                    && !self
+                        .device_name
+                        .to_ascii_lowercase()
+                        .contains(&m.short_label().to_ascii_lowercase())
+            })
+            .map(KindleModel::short_label);
         let device_sub: Option<String> = match self.device_action {
             None if self.connected => {
-                if let Some(free) = self.device_free_bytes {
-                    Some(format!("{} free", human_bytes(free)))
+                let base = if let Some(free) = self.device_free_bytes {
+                    format!("{} free", human_bytes(free))
                 } else {
-                    Some("Connected".into())
-                }
+                    "Connected".into()
+                };
+                Some(match model_tag {
+                    Some(tag) => format!("{tag} · {base}"),
+                    None => base,
+                })
             }
             None if self.device_detected && !self.device_ejected => {
-                if let Some(free) = self.device_free_bytes {
-                    Some(format!("{} free", human_bytes(free)))
+                let base = if let Some(free) = self.device_free_bytes {
+                    format!("{} free", human_bytes(free))
                 } else {
-                    Some("Ready".into())
-                }
+                    "Ready".into()
+                };
+                Some(match model_tag {
+                    Some(tag) => format!("{tag} · {base}"),
+                    None => base,
+                })
             }
             _ => None,
         };
@@ -263,7 +339,10 @@ impl KindleThing {
                                 "tab-queue",
                                 "Queue",
                                 queued,
-                                !self.completed_view && !self.device_view && !self.calibre_view,
+                                !self.completed_view
+                                    && !self.device_view
+                                    && !self.calibre_view
+                                    && !self.reader_notes_view,
                                 false,
                                 cx,
                             ))
@@ -271,7 +350,10 @@ impl KindleThing {
                                 "tab-complete",
                                 "Completed",
                                 complete,
-                                self.completed_view && !self.device_view && !self.calibre_view,
+                                self.completed_view
+                                    && !self.device_view
+                                    && !self.calibre_view
+                                    && !self.reader_notes_view,
                                 true,
                                 cx,
                             )),
@@ -305,18 +387,14 @@ impl KindleThing {
                                     .cursor_pointer()
                                     .hover(move |style| style.bg(colors.secondary_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.device_view = !this.device_view;
                                         if this.device_view {
-                                            this.calibre_view = false;
-                                            if (this.connected
-                                                || (this.device_detected && !this.device_ejected))
-                                                && !this.device_loading
-                                            {
-                                                this.refresh_device_manager(cx);
-                                                return;
-                                            }
+                                            this.device_view = false;
+                                            this.selection_anchor = None;
+                                            this.focused_row_index = None;
+                                            cx.notify();
+                                        } else {
+                                            this.open_device_view(cx);
                                         }
-                                        cx.notify();
                                     }))
                                     .flex()
                                     .items_center()
@@ -374,6 +452,19 @@ impl KindleThing {
                                 },
                             )
                             .child(
+                                Button::new("open-command-palette")
+                                    .ghost()
+                                    .icon(I::Command)
+                                    .tooltip(if cfg!(target_os = "macos") {
+                                        "Command Palette (⌘K)"
+                                    } else {
+                                        "Command Palette (Ctrl+K)"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_command_palette(window, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("output-folder")
                                     .ghost()
                                     .icon(I::FolderOpen)
@@ -398,6 +489,40 @@ impl KindleThing {
             .into_any_element()
     }
 
+    fn notice_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let notice = self.notice.clone()?;
+        let colors = cx.theme().colors;
+        Some(
+            div().px_6().pt_4().flex_shrink_0().child(
+                div()
+                    .w_full()
+                    .max_w(px(CONTENT_MAX_W))
+                    .mx_auto()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.secondary)
+                    .flex()
+                    .gap_3()
+                    .items_start()
+                    .child(icon(I::Info).mt_0p5())
+                    .child(div().flex_1().text_sm().child(notice))
+                    .child(
+                        Button::new("dismiss-notice")
+                            .ghost()
+                            .small()
+                            .icon(I::X)
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notice = None;
+                                cx.notify();
+                            })),
+                    ),
+            ),
+        )
+    }
+
     fn settings_screen(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let total_presets = self.settings.typography_presets.len();
@@ -410,15 +535,22 @@ impl KindleThing {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         std::mem::discriminant(&self.update_state).hash(&mut hasher);
         match &self.update_state {
-            UpdateState::Downloading { total, .. } => total.is_some().hash(&mut hasher),
-            UpdateState::ManagedExternally { label, command } => {
-                label.len().hash(&mut hasher);
-                command.as_ref().map(String::len).hash(&mut hasher);
+            UpdateState::Downloading { total, .. } => {
+                matches!(total, Some(t) if *t > 0).hash(&mut hasher);
             }
-            UpdateState::Error(msg) => msg.len().hash(&mut hasher),
+            UpdateState::ManagedExternally { label, command } => {
+                label.hash(&mut hasher);
+                command.hash(&mut hasher);
+            }
+            UpdateState::Error(msg) => msg.hash(&mut hasher),
             _ => {}
         }
         (total_presets == 0).hash(&mut hasher);
+        self.detected_kindle_model
+            .map(KindleModel::as_str)
+            .hash(&mut hasher);
+        self.settings.kindle_model.as_str().hash(&mut hasher);
+        self.settings.device_folder_layout.label().hash(&mut hasher);
         let before_layout_key = hasher.finish();
 
         let page = sticky_virtual_page(
@@ -444,7 +576,7 @@ impl KindleThing {
         .before_blocks(
             cx.entity().clone(),
             before_layout_key,
-            5,
+            6,
             px(20.),
             if total_presets > 0 { px(4.) } else { px(0.) },
             |this, block_ix, _window, cx| this.settings_before_block(block_ix, cx),
@@ -508,7 +640,15 @@ impl KindleThing {
                     .clone()
                     .cached(CachedSettingsHeaderView::cache_style()),
             )
-            .child(div().flex_1().min_h_0().w_full().child(page))
+            .when_some(self.notice_banner(cx), |view, banner| view.child(banner))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(page),
+            )
             .into_any_element()
     }
 
@@ -539,6 +679,131 @@ impl KindleThing {
         match block_ix {
             0 => self.updates_card(cx),
             1 => {
+                let model_subtitle = if self.settings.kindle_model == KindleModel::Auto {
+                    if let Some(m) = self.detected_kindle_model.filter(|m| *m != KindleModel::Auto)
+                    {
+                        let (w, h) = m.dimensions();
+                        format!("Auto-detected: {} ({w}×{h})", m.label())
+                    } else {
+                        "Connect Kindle to auto-detect, or defaults to Paperwhite 12th Gen (1264×1680)"
+                            .to_owned()
+                    }
+                } else {
+                    let (w, h) = self.settings.kindle_model.dimensions();
+                    format!("{} ({w}×{h})", self.settings.kindle_model.label())
+                };
+                let model_pills: Vec<_> = KindleModel::all()
+                    .iter()
+                    .copied()
+                    .map(|model| {
+                        let active = self.settings.kindle_model == model;
+                        div()
+                            .id(SharedString::from(format!(
+                                "setting-kindle-model-{}",
+                                model.as_str()
+                            )))
+                            .h(px(26.))
+                            .px_2p5()
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(!busy, |el| el.cursor_pointer())
+                            .when(active, |el| {
+                                el.bg(colors.background).text_color(colors.foreground)
+                            })
+                            .when(!active, |el| {
+                                el.text_color(colors.muted_foreground).when(!busy, |el| {
+                                    el.hover(move |s| s.text_color(colors.foreground))
+                                })
+                            })
+                            .when(!busy, |el| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_kindle_model(model, cx);
+                                }))
+                            })
+                            .child(model.short_label())
+                    })
+                    .collect();
+
+                let layout_pills: Vec<_> = DeviceFolderLayout::all()
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(idx, layout)| {
+                        let active = self.settings.device_folder_layout == layout;
+                        div()
+                            .id(SharedString::from(format!("setting-folder-layout-{idx}")))
+                            .h(px(26.))
+                            .px_2p5()
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(!busy, |el| el.cursor_pointer())
+                            .when(active, |el| {
+                                el.bg(colors.background).text_color(colors.foreground)
+                            })
+                            .when(!active, |el| {
+                                el.text_color(colors.muted_foreground).when(!busy, |el| {
+                                    el.hover(move |s| s.text_color(colors.foreground))
+                                })
+                            })
+                            .when(!busy, |el| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_device_folder_layout(layout, cx);
+                                }))
+                            })
+                            .child(layout.label())
+                    })
+                    .collect();
+
+                SectionCard::new(
+                    "Kindle & device storage",
+                    div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.background)
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .p_4()
+                                .border_b_1()
+                                .border_color(colors.border)
+                                .flex()
+                                .flex_col()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child("Target Kindle model"),
+                                        )
+                                        .child(MutedText::new(model_subtitle)),
+                                )
+                                .child(SegmentedGroup::new(model_pills).wrap()),
+                        )
+                        .child(
+                            SettingRow::new(
+                                "On-device folder organization",
+                                self.settings.device_folder_layout.description(),
+                                SegmentedGroup::new(layout_pills).wrap(),
+                            )
+                            .last(),
+                        ),
+                )
+                .into_any_element()
+            }
+            2 => {
                 let spread_option = |id: &'static str, label: &'static str, mode: SpreadMode| {
                     let active = self.settings.spread_mode == mode;
                     div()
@@ -566,6 +831,90 @@ impl KindleThing {
                         })
                         .child(label)
                 };
+                let sharpen_pills: Vec<_> = ComicSharpen::all()
+                    .iter()
+                    .copied()
+                    .map(|sharpen| {
+                        let active = self.settings.comic_sharpen == sharpen;
+                        div()
+                            .id(SharedString::from(format!(
+                                "setting-sharpen-{}",
+                                sharpen.as_str()
+                            )))
+                            .h(px(26.))
+                            .px_3()
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(!busy, |el| el.cursor_pointer())
+                            .when(active, |el| {
+                                el.bg(colors.background).text_color(colors.foreground)
+                            })
+                            .when(!active, |el| {
+                                el.text_color(colors.muted_foreground).when(!busy, |el| {
+                                    el.hover(move |s| s.text_color(colors.foreground))
+                                })
+                            })
+                            .when(!busy, |el| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_comic_sharpen(sharpen, cx);
+                                }))
+                            })
+                            .child(sharpen.label())
+                    })
+                    .collect();
+                let gamma_pct = self.settings.comic_gamma_pct;
+                let gamma_stepper = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("setting-gamma-dec")
+                            .outline()
+                            .small()
+                            .icon(I::Minus)
+                            .tooltip("Darker blacks & midtones (-10%)")
+                            .disabled(busy || gamma_pct <= MIN_COMIC_GAMMA_PCT)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = this
+                                    .settings
+                                    .comic_gamma_pct
+                                    .saturating_sub(10)
+                                    .max(MIN_COMIC_GAMMA_PCT);
+                                this.set_comic_gamma_pct(next, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("setting-gamma-reset")
+                            .ghost()
+                            .small()
+                            .compact()
+                            .min_w(px(48.))
+                            .label(format!("{gamma_pct}%"))
+                            .tooltip("Reset gamma to 100%")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_comic_gamma_pct(100, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("setting-gamma-inc")
+                            .outline()
+                            .small()
+                            .icon(I::Plus)
+                            .tooltip("Brighter midtones (+10%)")
+                            .disabled(busy || gamma_pct >= MAX_COMIC_GAMMA_PCT)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = this
+                                    .settings
+                                    .comic_gamma_pct
+                                    .saturating_add(10)
+                                    .min(MAX_COMIC_GAMMA_PCT);
+                                this.set_comic_gamma_pct(next, cx);
+                            })),
+                    );
                 SectionCard::new(
                     "Comic & manga image processing",
                     div()
@@ -605,13 +954,34 @@ impl KindleThing {
                             "Colorsoft rainbow eraser",
                             "Reduce diagonal halftone moiré on color e-ink screens",
                             self.settings.rainbow_eraser,
-                            true,
+                            false,
                             KindleThing::toggle_rainbow_eraser,
-                        )),
+                        ))
+                        .child(toggle_row(
+                            "setting-clean-scans",
+                            "Clean scans",
+                            "Turn off-white or yellowed paper pure white and washed-out blacks true black",
+                            self.settings.clean_scans,
+                            false,
+                            KindleThing::toggle_clean_scans,
+                        ))
+                        .child(SettingRow::new(
+                            "Page sharpening",
+                            "Unsharp mask after resizing for crisp E-Ink line art",
+                            SegmentedGroup::new(sharpen_pills),
+                        ))
+                        .child(
+                            SettingRow::new(
+                                "Gamma & black level",
+                                "Darken or lighten midtones and line art (100% = neutral)",
+                                gamma_stepper,
+                            )
+                            .last(),
+                        ),
                 )
                 .into_any_element()
             }
-            2 => {
+            3 => {
                 let panel_option = |id: &'static str, mode: ComicPanelMode| {
                     let active = self.settings.panel_mode == mode;
                     div()
@@ -675,8 +1045,8 @@ impl KindleThing {
                         ))
                         .child(toggle_row(
                             "setting-hdv-tiles",
-                            "HDV tiled high-res images",
-                            "Tile oversized pages (>1920px) for crisp pan & zoom on Kindle",
+                            "HDV tiled high-res images (experimental)",
+                            "Split >1920px pages into HDV tiles; off by default for Kindle Scribe & Colorsoft compatibility",
                             self.settings.hdv_tiles,
                             false,
                             KindleThing::toggle_hdv_tiles,
@@ -700,7 +1070,7 @@ impl KindleThing {
                 )
                 .into_any_element()
             }
-            3 => SectionCard::new(
+            4 => SectionCard::new(
                 "Documents & PDF",
                 div()
                     .rounded_lg()
@@ -716,6 +1086,14 @@ impl KindleThing {
                         self.settings.pdf_reflow,
                         false,
                         KindleThing::toggle_pdf_reflow,
+                    ))
+                    .child(toggle_row(
+                        "setting-auto-detect-pdf-comics",
+                        "Auto-detect comic PDFs",
+                        "Treat image-based PDF comics (such as Humble Bundle) as comics automatically",
+                        self.settings.auto_detect_pdf_comics,
+                        false,
+                        KindleThing::toggle_auto_detect_pdf_comics,
                     ))
                     .child(toggle_row(
                         "setting-auto-covers",
@@ -906,6 +1284,45 @@ impl KindleThing {
             menu = menu.submenu("Reading preset", preset_menu);
         }
 
+        if editable {
+            let engine_disabled = !self.engine_ready();
+            menu = menu
+                .separator()
+                .menu_with_icon_disabled(
+                    "Match metadata…",
+                    Icon::new(I::Sparkles),
+                    engine_disabled,
+                    Box::new(MatchMetadataAction {
+                        id: id.clone(),
+                        start_on_covers: false,
+                    }),
+                )
+                .menu_with_icon_disabled(
+                    "Cover gallery…",
+                    Icon::new(I::Image),
+                    engine_disabled,
+                    Box::new(MatchMetadataAction {
+                        id: id.clone(),
+                        start_on_covers: true,
+                    }),
+                )
+                .menu_with_icon_disabled(
+                    "Save metadata sidecar",
+                    Icon::new(I::Save),
+                    engine_disabled,
+                    Box::new(WriteSidecarAction { id: id.clone() }),
+                );
+        }
+
+        if is_active {
+            menu = menu.separator().menu_with_icon_disabled(
+                "Cancel conversion",
+                Icon::new(I::X),
+                self.cancelling_id.as_deref() == Some(book.id.as_str()),
+                Box::new(CancelBookAction { id: id.clone() }),
+            );
+        }
+
         menu = menu.separator();
 
         if book.status == Status::Failed {
@@ -962,6 +1379,56 @@ impl KindleThing {
             );
         }
 
+        menu.show(position, window, cx);
+    }
+
+    fn show_bulk_preset_menu(
+        &self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        let selected_ids = self.selected_active_book_ids();
+        let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+        let editable_book_presets: Vec<Option<&str>> = self
+            .books
+            .iter()
+            .filter(|b| {
+                selected_set.contains(b.id.as_str())
+                    && self.active.as_deref() != Some(b.id.as_str())
+                    && b.editable()
+                    && b.kind != "comic"
+            })
+            .map(|b| b.typography_preset_id.as_deref())
+            .collect();
+        let shared_preset: Option<Option<&str>> = if let Some(&first) =
+            editable_book_presets.first()
+            && editable_book_presets.iter().all(|&p| p == first)
+        {
+            Some(first)
+        } else {
+            None
+        };
+
+        let mut menu = NativeMenu::new().menu_with_check(
+            "None (Publisher defaults)",
+            shared_preset == Some(None),
+            Box::new(BulkAssignPresetAction { preset_id: None }),
+        );
+        if !self.settings.typography_presets.is_empty() {
+            menu = menu.separator();
+            for preset in &self.settings.typography_presets {
+                let checked = shared_preset == Some(Some(preset.id.as_str()));
+                menu = menu.menu_with_check(
+                    preset.name.clone(),
+                    checked,
+                    Box::new(BulkAssignPresetAction {
+                        preset_id: Some(preset.id.clone()),
+                    }),
+                );
+            }
+        }
         menu.show(position, window, cx);
     }
 
@@ -1229,11 +1696,17 @@ impl KindleThing {
                     .hover(move |style| style.text_color(colors.foreground))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.completed_view != target_completed || this.device_view || this.calibre_view
+                if this.completed_view != target_completed
+                    || this.device_view
+                    || this.calibre_view
+                    || this.reader_notes_view
                 {
                     this.completed_view = target_completed;
                     this.device_view = false;
                     this.calibre_view = false;
+                    this.reader_notes_view = false;
+                    this.selection_anchor = None;
+                    this.focused_row_index = None;
                     cx.notify();
                 }
             }))
@@ -1249,7 +1722,7 @@ impl KindleThing {
 
     fn device_manager_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let can_talk = self.connected || (self.device_detected && !self.device_ejected);
+        let can_talk = self.is_device_online();
         let has_storage_bar = matches!(
             (self.device_free_bytes, self.device_total_bytes),
             (Some(_), Some(total)) if total > 0
@@ -1258,11 +1731,23 @@ impl KindleThing {
         let indices = self.device_cache.indices.clone();
         let item_kinds = self.device_cache.item_kinds.clone();
         let matched_count = indices.len();
+        let selected_count = self.selected_device_paths.len();
+        let busy = self.active.is_some() || self.device_loading || !self.engine_ready();
+        let query = self.device_search_input.read(cx).value();
+        let filtering = !query.trim().is_empty();
 
-        let before_layout_key = (has_storage_bar as u64)
-            | ((can_talk as u64) << 1)
-            | ((self.device_loading as u64) << 2)
-            | (((total_books == 0) as u64) << 3);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        has_storage_bar.hash(&mut hasher);
+        can_talk.hash(&mut hasher);
+        self.device_name.hash(&mut hasher);
+        self.device_loading.hash(&mut hasher);
+        (total_books == 0).hash(&mut hasher);
+        self.sdr_backups.len().min(6).hash(&mut hasher);
+        self.sdr_busy.hash(&mut hasher);
+        self.detected_kindle_model
+            .map(KindleModel::as_str)
+            .hash(&mut hasher);
+        let before_layout_key = hasher.finish();
 
         let page = sticky_virtual_page(
             cx.entity().clone(),
@@ -1279,8 +1764,8 @@ impl KindleThing {
                         Some(this.device_book_row(
                             entry,
                             entry_ix,
-                            row_ix == 0,
-                            row_ix + 1 == total_matched,
+                            row_ix,
+                            total_matched,
                             row_busy,
                             cx,
                         ))
@@ -1295,7 +1780,7 @@ impl KindleThing {
         .before_blocks(
             cx.entity().clone(),
             before_layout_key,
-            3,
+            4,
             px(20.),
             px(0.),
             |this, block_ix, _window, cx| this.device_before_block(block_ix, cx),
@@ -1309,15 +1794,81 @@ impl KindleThing {
                     .pt_2()
                     .pb_2p5()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.device_search_input)
-                                .prefix(icon(I::Search).text_color(colors.muted_foreground))
-                                .cleanable(true),
-                        ),
-                    ),
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.device_search_input)
+                                        .prefix(icon(I::Search).text_color(colors.muted_foreground))
+                                        .cleanable(true),
+                                ),
+                            )
+                            .when(filtering, |bar| {
+                                bar.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .flex_shrink_0()
+                                        .child(format!("{matched_count} of {total_books}")),
+                                )
+                            }),
+                    )
+                    .when(selected_count > 0, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(colors.ring)
+                                .bg(colors.secondary)
+                                .px_3()
+                                .py_2()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors.foreground)
+                                                .child(format!("{selected_count} selected")),
+                                        )
+                                        .child(
+                                            Button::new("device-bulk-clear")
+                                                .ghost()
+                                                .small()
+                                                .label("Clear")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.clear_current_selection(cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("device-bulk-delete")
+                                        .outline()
+                                        .small()
+                                        .icon(I::Trash)
+                                        .label("Delete selected")
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.bulk_delete_selected_device_books(cx);
+                                        })),
+                                ),
+                        )
+                    }),
             )
             .sticky_fade(colors.background, px(24.), px(-1.))
         } else {
@@ -1350,7 +1901,7 @@ impl KindleThing {
     fn device_before_block(&self, block_ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let busy = self.active.is_some() || self.device_loading || !self.engine_ready();
-        let can_talk = self.connected || (self.device_detected && !self.device_ejected);
+        let can_talk = self.is_device_online();
 
         match block_ix {
             0 => {
@@ -1392,14 +1943,43 @@ impl KindleThing {
                             .child(icon(I::Tablet))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(self.device_name.clone()),
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(self.device_name.clone()),
+                                            )
+                                            .when_some(
+                                                self.detected_kindle_model
+                                                    .filter(|m| *m != KindleModel::Auto),
+                                                |row, model| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .border_1()
+                                                            .border_color(colors.border)
+                                                            .bg(colors.secondary)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(colors.muted_foreground)
+                                                            .child(model.label()),
+                                                    )
+                                                },
+                                            ),
                                     )
                                     .child(muted(storage_sub, cx)),
                             ),
@@ -1431,9 +2011,21 @@ impl KindleThing {
                                 this.pick_install_fonts(window, cx)
                             })),
                     ))
+                    .child(SettingRow::new(
+                        "Highlights & Vocabulary Viewer",
+                        "Browse, search, and export My Clippings.txt highlights & Kindle Vocabulary Builder words (Anki, Readwise, Obsidian)",
+                        Button::new("open-reader-notes-viewer")
+                            .outline()
+                            .small()
+                            .icon(I::BookMarked)
+                            .label("Open viewer")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_reader_notes_view(cx);
+                            })),
+                    ))
                     .child(
                         SettingRow::new(
-                            "Highlights & notes (My Clippings.txt)",
+                            "Quick export highlights",
                             "Extract and deduplicate your Kindle highlights into Markdown and JSON",
                             Button::new("extract-kindle-clippings")
                                 .outline()
@@ -1449,6 +2041,141 @@ impl KindleThing {
                     ),
             )
             .into_any_element(),
+            2 => {
+                let backups_section: AnyElement = if self.sdr_backups.is_empty() {
+                    div()
+                        .px_4()
+                        .py_3()
+                        .child(MutedText::new("No backups saved yet."))
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .children(self.sdr_backups.iter().take(6).enumerate().map(
+                            |(idx, backup)| {
+                                let backup_path = backup.path.clone();
+                                let stats = format!(
+                                    "{} {} · {} {} · {}",
+                                    backup.book_count,
+                                    if backup.book_count == 1 {
+                                        "book"
+                                    } else {
+                                        "books"
+                                    },
+                                    backup.file_count,
+                                    if backup.file_count == 1 {
+                                        "file"
+                                    } else {
+                                        "files"
+                                    },
+                                    human_bytes(backup.total_bytes),
+                                );
+                                div()
+                                    .id(SharedString::from(format!("sdr-backup-row-{idx}")))
+                                    .px_4()
+                                    .py_3()
+                                    .when(idx > 0, |row| {
+                                        row.border_t_1().border_color(colors.border)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .truncate()
+                                                            .child(backup.created_at.clone()),
+                                                    )
+                                                    .when(
+                                                        !backup.device_name.trim().is_empty(),
+                                                        |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        colors.muted_foreground,
+                                                                    )
+                                                                    .truncate()
+                                                                    .child(
+                                                                        backup.device_name.clone(),
+                                                                    ),
+                                                            )
+                                                        },
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(colors.muted_foreground)
+                                                    .truncate()
+                                                    .child(stats),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "restore-sdr-{idx}"
+                                        )))
+                                        .outline()
+                                        .small()
+                                        .icon(I::RotateCcw)
+                                        .label("Restore")
+                                        .disabled(busy || !can_talk || self.sdr_busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.restore_device_sdrs(backup_path.clone(), cx);
+                                        })),
+                                    )
+                            },
+                        ))
+                        .into_any_element()
+                };
+
+                SectionCard::new(
+                    ".sdr Reading-state backups",
+                    div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.background)
+                        .flex()
+                        .flex_col()
+                        .child(SettingRow::new(
+                            "Reading progress & bookmarks (.sdr)",
+                            "Back up and restore reading positions, notes, and page turns across devices",
+                            Button::new("backup-device-sdrs")
+                                .outline()
+                                .small()
+                                .icon(I::HardDrive)
+                                .label(if self.sdr_busy {
+                                    "Working…"
+                                } else {
+                                    "Back up now"
+                                })
+                                .disabled(busy || !can_talk || self.sdr_busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.backup_device_sdrs(cx);
+                                })),
+                        ))
+                        .child(backups_section),
+                )
+                .into_any_element()
+            }
             _ => {
                 let total_books = self.device_books.len();
                 let matched_count = self.device_cache.indices.len();
@@ -1504,27 +2231,81 @@ impl KindleThing {
         &self,
         entry: &crate::engine::device::RemoteBookEntry,
         entry_ix: usize,
-        is_first: bool,
-        is_last: bool,
+        row_ix: usize,
+        total_matched: usize,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors;
-        let fname = entry.filename.clone();
-        let fname_ctx = entry.filename.clone();
+        let is_first = row_ix == 0;
+        let is_last = row_ix + 1 == total_matched;
+        let key = device_entry_key(entry);
+        let is_selected = self.selected_device_paths.contains(&key);
+        let is_focused = self.focused_row_index == Some(row_ix);
+        let key_check = key.clone();
+        let key_click = key.clone();
+        let key_ctx = key.clone();
+        let key_del = key;
+
+        let cover_img = self.remote_cover_images.get(&entry.handle).cloned();
+        let display_title = if !entry.title.trim().is_empty() {
+            entry.title.trim().to_owned()
+        } else {
+            entry.filename.clone()
+        };
+        let format_badge =
+            (!entry.format.trim().is_empty()).then(|| entry.format.trim().to_ascii_uppercase());
+        let nested_dir = entry
+            .relative_path
+            .rsplit_once(['/', '\\'])
+            .map(|(dir, _)| dir.trim_matches(['/', '\\']))
+            .filter(|dir| !dir.is_empty());
+        let mut sub_parts: Vec<String> = Vec::with_capacity(3);
+        if !entry.author.trim().is_empty() {
+            sub_parts.push(entry.author.trim().to_owned());
+        }
+        if let Some(dir) = nested_dir {
+            sub_parts.push(dir.to_owned());
+        }
+        sub_parts.push(human_bytes(entry.size));
+        let subtitle = sub_parts.join(" · ");
+
         div()
             .id(SharedString::from(format!("dev-book-row-{entry_ix}")))
+            .relative()
+            .overflow_hidden()
             .w_full()
             .px_4()
             .pb(px(12.))
             .border_x_1()
             .border_b_1()
             .border_color(colors.border)
-            .bg(colors.background)
+            .bg(if is_selected {
+                colors.accent.opacity(0.6)
+            } else if is_focused {
+                colors.secondary
+            } else {
+                colors.background
+            })
             .when(is_first, |r| r.pt(px(11.)).border_t_1().rounded_t_lg())
             .when(!is_first, |r| r.pt(px(12.)))
             .when(is_last, |r| r.rounded_b_lg())
-            .hover(move |s| s.bg(colors.secondary))
+            .hover(move |s| {
+                s.bg(if is_selected {
+                    colors.accent.opacity(0.75)
+                } else {
+                    colors.secondary
+                })
+            })
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                let mods = ev.modifiers();
+                if mods.shift || mods.platform || mods.control {
+                    this.toggle_device_selection(row_ix, key_click.clone(), mods, cx);
+                } else {
+                    this.focused_row_index = Some(row_ix);
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -1535,41 +2316,138 @@ impl KindleThing {
                             Icon::new(I::Trash),
                             busy,
                             Box::new(DeleteDeviceBookAction {
-                                filename: fname_ctx.clone(),
+                                filename: key_ctx.clone(),
                             }),
                         )
                         .show(ev.position, window, cx);
                 }),
             )
+            .when(is_selected || is_focused, |row| {
+                row.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(
+                    if is_selected {
+                        colors.ring
+                    } else {
+                        colors.muted_foreground.opacity(0.5)
+                    },
+                ))
+            })
             .flex()
             .items_center()
             .justify_between()
             .gap_3()
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(entry.filename.clone()),
+                            .id(SharedString::from(format!("dev-book-check-{entry_ix}")))
+                            .size_6()
+                            .flex_shrink_0()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(if is_selected {
+                                colors.foreground
+                            } else {
+                                colors.muted_foreground
+                            })
+                            .hover(move |s| s.text_color(colors.foreground))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_device_selection(
+                                        row_ix,
+                                        key_check.clone(),
+                                        ev.modifiers,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                Icon::new(if is_selected {
+                                    I::SquareCheck
+                                } else {
+                                    I::Square
+                                })
+                                .size_4(),
+                            ),
                     )
-                    .child(muted(human_bytes(entry.size), cx)),
+                    .child(BookCoverThumb::new(cover_img, px(34.), px(46.)).contain())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .h(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(display_title),
+                                    )
+                                    .when_some(format_badge, |row, fmt| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .bg(colors.secondary)
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.muted_foreground)
+                                                .child(fmt),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    ),
             )
             .child(
-                Button::new(SharedString::from(format!("del-dev-book-{entry_ix}")))
-                    .outline()
-                    .small()
-                    .label("Delete")
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.delete_device_book(fname.clone(), cx)
-                    })),
+                div()
+                    .id(SharedString::from(format!("del-dev-book-wrap-{entry_ix}")))
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new(SharedString::from(format!("del-dev-book-{entry_ix}")))
+                            .outline()
+                            .small()
+                            .label("Delete")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_device_book(key_del.clone(), cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -1673,6 +2551,8 @@ impl KindleThing {
                             .tooltip("Back to queue")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.calibre_view = false;
+                                this.selection_anchor = None;
+                                this.focused_row_index = None;
                                 cx.notify();
                             })),
                     ),
@@ -1687,6 +2567,7 @@ impl KindleThing {
         let match_count = indices.len();
         let total_count = self.calibre_books.len();
         let unqueued_count = self.calibre_unqueued_count;
+        let selected_count = self.selected_calibre_dirs.len();
 
         let sticky_search = div()
             .w_full()
@@ -1694,28 +2575,85 @@ impl KindleThing {
             .pt_2()
             .pb_2p5()
             .flex()
-            .items_center()
+            .flex_col()
             .gap_2()
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.calibre_search_input)
-                        .prefix(icon(I::Search).text_color(colors.muted_foreground))
-                        .cleanable(true),
-                ),
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.calibre_search_input)
+                                .prefix(icon(I::Search).text_color(colors.muted_foreground))
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(
+                        Button::new("calibre-import-all")
+                            .primary()
+                            .label(if unqueued_count > 0 {
+                                format!("Import {unqueued_count}")
+                            } else {
+                                "All queued".into()
+                            })
+                            .disabled(self.calibre_loading || unqueued_count == 0)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_filtered_calibre_entries(window, cx);
+                            })),
+                    ),
             )
-            .child(
-                Button::new("calibre-import-all")
-                    .primary()
-                    .label(if unqueued_count > 0 {
-                        format!("Import {unqueued_count}")
-                    } else {
-                        "All queued".into()
-                    })
-                    .disabled(self.calibre_loading || unqueued_count == 0)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.import_filtered_calibre_entries(window, cx);
-                    })),
-            );
+            .when(selected_count > 0, |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(colors.ring)
+                        .bg(colors.secondary)
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.foreground)
+                                        .child(format!("{selected_count} selected")),
+                                )
+                                .child(
+                                    Button::new("calibre-bulk-clear")
+                                        .ghost()
+                                        .small()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_current_selection(cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            Button::new("calibre-import-selected")
+                                .primary()
+                                .small()
+                                .icon(I::Plus)
+                                .label("Import selected")
+                                .disabled(self.calibre_loading)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_selected_calibre_entries(window, cx);
+                                })),
+                        ),
+                )
+            });
 
         let page = sticky_virtual_page(
             cx.entity().clone(),
@@ -1733,8 +2671,8 @@ impl KindleThing {
                         Some(this.calibre_book_row(
                             entry,
                             entry_ix,
-                            row_ix == 0,
-                            row_ix + 1 == total_matched,
+                            row_ix,
+                            total_matched,
                             cover_img,
                             cx,
                         ))
@@ -1805,14 +2743,21 @@ impl KindleThing {
         &self,
         entry: &CalibreBookEntry,
         entry_ix: usize,
-        is_first: bool,
-        is_last: bool,
+        row_ix: usize,
+        total_matched: usize,
         cover_img: Option<Arc<RenderImage>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors;
+        let is_first = row_ix == 0;
+        let is_last = row_ix + 1 == total_matched;
         let already = self.is_calibre_entry_in_queue(entry);
+        let on_kindle = self.is_calibre_entry_on_kindle(entry);
+        let is_selected = self.selected_calibre_dirs.contains(&entry.book_dir);
+        let is_focused = self.focused_row_index == Some(row_ix);
         let entry_clone = entry.clone();
+        let book_dir_check = entry.book_dir.clone();
+        let book_dir_click = entry.book_dir.clone();
         let author_text = entry.author_display();
         let mut sub_parts: Vec<String> = Vec::new();
         if !author_text.is_empty() {
@@ -1834,17 +2779,40 @@ impl KindleThing {
         let book_dir_ctx = entry.book_dir.to_string_lossy().into_owned();
         div()
             .id(SharedString::from(format!("calibre-row-{entry_ix}")))
+            .relative()
+            .overflow_hidden()
             .w_full()
             .px_4()
             .pb(px(12.))
             .border_x_1()
             .border_b_1()
             .border_color(colors.border)
-            .bg(colors.background)
+            .bg(if is_selected {
+                colors.accent.opacity(0.6)
+            } else if is_focused {
+                colors.secondary
+            } else {
+                colors.background
+            })
             .when(is_first, |row| row.pt(px(11.)).border_t_1().rounded_t_lg())
             .when(!is_first, |row| row.pt(px(12.)))
             .when(is_last, |row| row.rounded_b_lg())
-            .hover(move |s| s.bg(colors.secondary))
+            .hover(move |s| {
+                s.bg(if is_selected {
+                    colors.accent.opacity(0.75)
+                } else {
+                    colors.secondary
+                })
+            })
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                let mods = ev.modifiers();
+                if mods.shift || mods.platform || mods.control {
+                    this.toggle_calibre_selection(row_ix, book_dir_click.clone(), mods, cx);
+                } else {
+                    this.focused_row_index = Some(row_ix);
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -1872,6 +2840,15 @@ impl KindleThing {
                         .show(ev.position, window, cx);
                 }),
             )
+            .when(is_selected || is_focused, |row| {
+                row.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(
+                    if is_selected {
+                        colors.ring
+                    } else {
+                        colors.muted_foreground.opacity(0.5)
+                    },
+                ))
+            })
             .flex()
             .items_center()
             .justify_between()
@@ -1883,6 +2860,44 @@ impl KindleThing {
                     .gap_3()
                     .flex_1()
                     .min_w_0()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("calibre-check-{entry_ix}")))
+                            .size_6()
+                            .flex_shrink_0()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(if is_selected {
+                                colors.foreground
+                            } else {
+                                colors.muted_foreground
+                            })
+                            .hover(move |s| s.text_color(colors.foreground))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_calibre_selection(
+                                        row_ix,
+                                        book_dir_check.clone(),
+                                        ev.modifiers,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                Icon::new(if is_selected {
+                                    I::SquareCheck
+                                } else {
+                                    I::Square
+                                })
+                                .size_4(),
+                            ),
+                    )
                     .child(BookCoverThumb::new(cover_img, px(36.), px(48.)))
                     .child(
                         div()
@@ -1893,10 +2908,35 @@ impl KindleThing {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(entry.title.clone()),
+                                    .h(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(entry.title.clone()),
+                                    )
+                                    .when(on_kindle, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .bg(colors.success.opacity(0.14))
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.success)
+                                                .child("On Kindle"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -1908,14 +2948,27 @@ impl KindleThing {
                     ),
             )
             .child(
-                Button::new(SharedString::from(format!("calibre-add-{entry_ix}")))
-                    .outline()
-                    .small()
-                    .label(if already { "In queue" } else { "Add" })
-                    .disabled(already)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.import_calibre_entries(vec![entry_clone.clone()], true, window, cx);
-                    })),
+                div()
+                    .id(SharedString::from(format!("calibre-add-wrap-{entry_ix}")))
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new(SharedString::from(format!("calibre-add-{entry_ix}")))
+                            .outline()
+                            .small()
+                            .label(if already { "In queue" } else { "Add" })
+                            .disabled(already)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.import_calibre_entries(
+                                    vec![entry_clone.clone()],
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -2090,31 +3143,51 @@ impl KindleThing {
                                             this.start_batch(false, cx)
                                         })),
                                 )
+                                .child(
+                                    Button::new("convert-copy")
+                                        .primary()
+                                        .icon(I::ArrowRight)
+                                        .label("Convert & copy")
+                                        .disabled(!eligible || !self.engine_ready())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.start_batch(true, cx)
+                                            }),
+                                        ),
+                                )
                             })
-                            .child(if active {
-                                Button::new("stop-batch")
-                                    .outline()
-                                    .label(if self.running {
-                                        "Stop after this book"
-                                    } else {
-                                        "Finishing this book…"
-                                    })
-                                    .disabled(!self.running)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.running = false;
-                                        this.pending.clear();
-                                        this.batch_total = this.batch_completed + 1;
-                                        cx.notify();
-                                    }))
-                            } else {
-                                Button::new("convert-copy")
-                                    .primary()
-                                    .icon(I::ArrowRight)
-                                    .label("Convert & copy")
-                                    .disabled(!eligible || !self.engine_ready())
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.start_batch(true, cx)),
-                                    )
+                            .when(active, |view| {
+                                let cancelling = self.cancelling_id.is_some();
+                                view.child(
+                                    Button::new("stop-batch")
+                                        .outline()
+                                        .label(if self.running {
+                                            "Stop after this book"
+                                        } else {
+                                            "Finishing this book…"
+                                        })
+                                        .disabled(!self.running || cancelling)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.running = false;
+                                            this.pending.clear();
+                                            this.batch_total = this.batch_completed + 1;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cancel-now")
+                                        .outline()
+                                        .icon(I::X)
+                                        .label(if cancelling {
+                                            "Cancelling…"
+                                        } else {
+                                            "Cancel now"
+                                        })
+                                        .disabled(cancelling)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_active_job(cx);
+                                        })),
+                                )
                             }),
                     ),
             )
@@ -2186,6 +3259,198 @@ impl KindleThing {
         let matched = indices.len();
         let query = search_input.read(cx).value();
         let filtering = !query.trim().is_empty();
+        let selected_ids = self.selected_active_book_ids();
+        let selected_count = selected_ids.len();
+
+        let bulk_bar: Option<AnyElement> = if selected_count > 0 {
+            let right_controls: AnyElement = if !self.completed_view {
+                let busy = self.active.is_some() || !self.engine_ready();
+                let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+                let mut selected_eligible_copy = false;
+                let mut selected_needs_convert = false;
+                let mut selected_editable_count = 0usize;
+                let mut selected_editable_books = 0usize;
+                let mut selected_comics = 0usize;
+                let mut selected_docs = 0usize;
+                let mut selected_failed = 0usize;
+                let mut selected_removable = 0usize;
+                for book in &self.books {
+                    if book.status == Status::Complete || !selected_set.contains(book.id.as_str()) {
+                        continue;
+                    }
+                    let is_active = self.active.as_deref() == Some(book.id.as_str())
+                        || self.splitting_id.as_deref() == Some(book.id.as_str());
+                    if !is_active && !book.status.active() {
+                        selected_removable += 1;
+                    }
+                    if !book.kind.is_empty() {
+                        if matches!(book.status, Status::Queued | Status::Ready | Status::Failed) {
+                            selected_eligible_copy = true;
+                        }
+                        if matches!(book.status, Status::Queued | Status::Failed) {
+                            selected_needs_convert = true;
+                        }
+                        if book.editable() && !is_active {
+                            selected_editable_count += 1;
+                            if book.kind != "comic" {
+                                selected_editable_books += 1;
+                            }
+                        }
+                        if book.kind == "comic" {
+                            selected_comics += 1;
+                        } else if book.kind == "book"
+                            && crate::engine::doc_formats::detect_doc_format(&book.source).is_some()
+                        {
+                            selected_docs += 1;
+                        }
+                    }
+                    if book.status == Status::Failed {
+                        selected_failed += 1;
+                    }
+                }
+                let can_merge = selected_comics >= 2 || selected_docs >= 2;
+                let ids_copy = selected_ids.clone();
+                let ids_conv = selected_ids;
+
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Button::new("bulk-convert-copy")
+                            .primary()
+                            .small()
+                            .label("Convert & copy")
+                            .disabled(busy || !selected_eligible_copy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_batch_for_ids(ids_copy.clone(), true, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("bulk-convert-only")
+                            .outline()
+                            .small()
+                            .label("Convert")
+                            .disabled(busy || !selected_needs_convert)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_batch_for_ids(ids_conv.clone(), false, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("bulk-edit-metadata")
+                            .outline()
+                            .small()
+                            .icon(I::Pencil)
+                            .label("Edit metadata…")
+                            .disabled(selected_editable_count == 0)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_bulk_metadata_modal(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("bulk-assign-preset")
+                            .outline()
+                            .small()
+                            .icon(I::Type)
+                            .label("Preset")
+                            .disabled(selected_editable_books == 0)
+                            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                                this.show_bulk_preset_menu(ev.position(), window, cx);
+                            })),
+                    )
+                    .when(can_merge, |bar| {
+                        bar.child(
+                            Button::new("bulk-merge-selected")
+                                .outline()
+                                .small()
+                                .icon(I::Layers)
+                                .label("Merge")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bulk_merge_selected(cx);
+                                })),
+                        )
+                    })
+                    .when(selected_failed > 0, |bar| {
+                        bar.child(
+                            Button::new("bulk-retry-selected")
+                                .outline()
+                                .small()
+                                .icon(I::RotateCw)
+                                .label("Retry")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bulk_retry_selected(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("bulk-remove-selected")
+                            .outline()
+                            .small()
+                            .icon(I::Trash)
+                            .label("Remove")
+                            .disabled(selected_removable == 0)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bulk_remove_selected(cx);
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                Button::new("bulk-remove-completed")
+                    .outline()
+                    .small()
+                    .icon(I::Trash)
+                    .label("Remove")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bulk_remove_selected(cx);
+                    }))
+                    .into_any_element()
+            };
+
+            Some(
+                div()
+                    .w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(colors.ring)
+                    .bg(colors.secondary)
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.foreground)
+                                    .child(format!("{selected_count} selected")),
+                            )
+                            .child(
+                                Button::new("bulk-clear-selection")
+                                    .ghost()
+                                    .small()
+                                    .label("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_current_selection(cx);
+                                    })),
+                            ),
+                    )
+                    .child(right_controls)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         let sticky_search = div()
             .w_full()
@@ -2193,24 +3458,32 @@ impl KindleThing {
             .pt_2()
             .pb_2p5()
             .flex()
-            .items_center()
+            .flex_col()
             .gap_2()
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(search_input)
-                        .prefix(icon(I::Search).text_color(colors.muted_foreground))
-                        .cleanable(true),
-                ),
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(search_input)
+                                .prefix(icon(I::Search).text_color(colors.muted_foreground))
+                                .cleanable(true),
+                        ),
+                    )
+                    .when(filtering, |bar| {
+                        bar.child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .flex_shrink_0()
+                                .child(format!("{matched} of {total}")),
+                        )
+                    }),
             )
-            .when(filtering, |bar| {
-                bar.child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .flex_shrink_0()
-                        .child(format!("{matched} of {total}")),
-                )
-            });
+            .when_some(bulk_bar, |col, bar| col.child(bar));
 
         let mut page = sticky_virtual_page(
             cx.entity().clone(),
@@ -2225,13 +3498,7 @@ impl KindleThing {
                         let cover_path = this.books.get(book_ix)?.cover.clone();
                         let cover_img = this.cover_thumb_for(cover_path.as_deref(), cx);
                         let book = this.books.get(book_ix)?;
-                        Some(this.book_row(
-                            book,
-                            cover_img,
-                            row_ix == 0,
-                            row_ix + 1 == total_matched,
-                            cx,
-                        ))
+                        Some(this.book_row(book, row_ix, total_matched, cover_img, cx))
                     })
                     .collect()
             },
@@ -2536,13 +3803,28 @@ impl KindleThing {
     fn book_row(
         &self,
         book: &Book,
+        row_ix: usize,
+        total_matched: usize,
         cover_img: Option<Arc<RenderImage>>,
-        is_first: bool,
-        is_last: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors;
+        let is_first = row_ix == 0;
+        let is_last = row_ix + 1 == total_matched;
+        let completed = self.completed_view;
+        let is_selected = if completed {
+            self.selected_completed_ids.contains(&book.id)
+        } else {
+            self.selected_queue_ids.contains(&book.id)
+        };
+        let is_focused = self.focused_row_index == Some(row_ix);
+        let on_kindle = !completed && self.is_book_on_kindle(book);
+        let override_count = book.overrides.count();
+        let is_trimmed =
+            book.kind == "comic" && (book.trim_leading_pages > 0 || book.trim_trailing_pages > 0);
         let id = book.id.clone();
+        let id_check = id.clone();
+        let id_click = id.clone();
         let id_ctx = id.clone();
         let color = match book.status {
             Status::Complete => colors.success,
@@ -2582,20 +3864,41 @@ impl KindleThing {
         // row heights stay pixel-exact with zero hairline gaps or overlaps.
         div()
             .id(SharedString::from(id.clone()))
+            .relative()
+            .overflow_hidden()
             .w_full()
             .px_3()
             .pb(px(12.))
             .border_x_1()
             .border_b_1()
             .border_color(colors.border)
-            .bg(colors.background)
+            .bg(if is_selected {
+                colors.accent.opacity(0.6)
+            } else if is_focused {
+                colors.secondary
+            } else {
+                colors.background
+            })
             .when(is_first, |row| row.pt(px(11.)).border_t_1().rounded_t_lg())
             .when(!is_first, |row| row.pt(px(12.)))
             .when(is_last, |row| row.rounded_b_lg())
             .cursor_pointer()
-            .hover(move |style| style.bg(colors.secondary))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_book_details_window(id.clone(), cx);
+            .hover(move |style| {
+                style.bg(if is_selected {
+                    colors.accent.opacity(0.75)
+                } else {
+                    colors.secondary
+                })
+            })
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                let mods = ev.modifiers();
+                if mods.shift || mods.platform || mods.control {
+                    this.toggle_queue_selection(row_ix, id_click.clone(), mods, completed, cx);
+                } else {
+                    this.focused_row_index = Some(row_ix);
+                    this.open_book_details_window(id_click.clone(), cx);
+                    cx.notify();
+                }
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -2603,11 +3906,59 @@ impl KindleThing {
                     this.show_book_context_menu(&id_ctx, event.position, window, cx);
                 }),
             )
+            .when(is_selected || is_focused, |row| {
+                row.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(
+                    if is_selected {
+                        colors.ring
+                    } else {
+                        colors.muted_foreground.opacity(0.5)
+                    },
+                ))
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("book-check-{id}")))
+                            .size_6()
+                            .flex_shrink_0()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(if is_selected {
+                                colors.foreground
+                            } else {
+                                colors.muted_foreground
+                            })
+                            .hover(move |s| s.text_color(colors.foreground))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_queue_selection(
+                                        row_ix,
+                                        id_check.clone(),
+                                        ev.modifiers,
+                                        completed,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                Icon::new(if is_selected {
+                                    I::SquareCheck
+                                } else {
+                                    I::Square
+                                })
+                                .size_4(),
+                            ),
+                    )
                     .child(
                         BookCoverThumb::new(cover_img, px(42.), px(58.))
                             .contain()
@@ -2622,10 +3973,70 @@ impl KindleThing {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(book.title.clone()),
+                                    .h(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(book.title.clone()),
+                                    )
+                                    .when(on_kindle, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .bg(colors.success.opacity(0.14))
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.success)
+                                                .child("On Kindle"),
+                                        )
+                                    })
+                                    .when(override_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .bg(colors.muted)
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.muted_foreground)
+                                                .child(format!(
+                                                    "{override_count} override{}",
+                                                    if override_count == 1 { "" } else { "s" }
+                                                )),
+                                        )
+                                    })
+                                    .when(is_trimmed, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .bg(colors.muted)
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.muted_foreground)
+                                                .child("Trimmed"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -2654,13 +4065,47 @@ impl KindleThing {
                         book.status.active() && book.status != Status::Inspecting,
                         |view| {
                             let pct = (book.progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                            let cancelling =
+                                self.cancelling_id.as_deref() == Some(book.id.as_str());
                             view.child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors.foreground)
+                                    .id(SharedString::from(format!("cancel-book-wrap-{}", book.id)))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
                                     .flex_shrink_0()
-                                    .child(format!("{pct}%")),
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors.foreground)
+                                            .child(format!("{pct}%")),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "cancel-book-{}",
+                                            book.id
+                                        )))
+                                        .outline()
+                                        .small()
+                                        .icon(I::X)
+                                        .label(if cancelling {
+                                            "Cancelling…"
+                                        } else {
+                                            "Cancel"
+                                        })
+                                        .disabled(cancelling)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.cancel_active_job(cx);
+                                            }),
+                                        ),
+                                    ),
                             )
                         },
                     )
@@ -2682,5 +4127,283 @@ impl KindleThing {
                 },
             )
             .into_any_element()
+    }
+
+    fn reader_notes_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let w_close = weak.clone();
+        let w_refresh = weak.clone();
+        let w_tab = weak.clone();
+        let w_vocab_filter = weak.clone();
+        let w_export_clippings = weak.clone();
+        let w_export_vocab = weak;
+
+        let callbacks = reader_notes_view::ReaderNotesCallbacks {
+            on_close: Rc::new(move |window, cx| {
+                let _ = w_close.update(cx, |this, cx| {
+                    this.reader_notes_view = false;
+                    this.selection_anchor = None;
+                    this.focused_row_index = None;
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                });
+            }),
+            on_refresh: Rc::new(move |_window, cx| {
+                let _ = w_refresh.update(cx, |this, cx| {
+                    this.refresh_reader_notes(cx);
+                });
+            }),
+            on_switch_tab: Rc::new(move |tab, _window, cx| {
+                let _ = w_tab.update(cx, |this, cx| {
+                    if this.reader_notes.active_tab != tab {
+                        this.reader_notes.active_tab = tab;
+                        window_vlist::scroll_handle_to_top(&this.reader_notes.scroll_handle);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_set_vocab_filter: Rc::new(move |filter, _window, cx| {
+                let _ = w_vocab_filter.update(cx, |this, cx| {
+                    if this.reader_notes.vocab_filter != filter {
+                        this.reader_notes.vocab_filter = filter;
+                        window_vlist::scroll_handle_to_top(&this.reader_notes.scroll_handle);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_export_clippings: Rc::new(move |window, cx| {
+                let _ = w_export_clippings.update(cx, |this, cx| {
+                    this.pick_export_reader_clippings(window, cx);
+                });
+            }),
+            on_export_vocab: Rc::new(move |window, cx| {
+                let _ = w_export_vocab.update(cx, |this, cx| {
+                    this.pick_export_reader_vocab(window, cx);
+                });
+            }),
+        };
+
+        reader_notes_view::render_reader_notes_view(
+            &self.reader_notes,
+            self.is_device_online(),
+            self.active.is_some() || !self.engine_ready(),
+            callbacks,
+            cx,
+        )
+    }
+
+    fn command_palette_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let items = self.filtered_palette_items(cx);
+        let weak_close = cx.entity().downgrade();
+        let weak_exec = cx.entity().downgrade();
+        let on_close: command_palette::PaletteCloseCallback = Rc::new(move |window, cx| {
+            let _ = weak_close.update(cx, |this, cx| {
+                this.command_palette.close();
+                this.focus.focus(window, cx);
+                cx.notify();
+            });
+        });
+        let on_execute: command_palette::PaletteExecuteCallback =
+            Rc::new(move |action, window, cx| {
+                let _ = weak_exec.update(cx, |this, cx| {
+                    this.execute_palette_action(action, window, cx);
+                });
+            });
+        command_palette::render_command_palette(
+            &self.command_palette,
+            &items,
+            on_close,
+            on_execute,
+            cx,
+        )
+    }
+
+    fn metadata_modal_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(modal) = self.metadata_modal.as_ref() else {
+            return div().into_any_element();
+        };
+        let book_id = modal.book_id.clone();
+        let weak = cx.entity().downgrade();
+        let w_close = weak.clone();
+        let w_tab = weak.clone();
+        let w_search = weak.clone();
+        let w_select = weak.clone();
+        let w_field = weak.clone();
+        let w_crop = weak.clone();
+        let w_apply = weak.clone();
+        let w_cover = weak;
+
+        let callbacks = metadata_modal::MetadataModalCallbacks {
+            on_close: Rc::new(move |window, cx| {
+                let _ = w_close.update(cx, |this, cx| {
+                    this.close_metadata_modal();
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                });
+            }),
+            on_switch_tab: Rc::new(move |tab, _window, cx| {
+                let _ = w_tab.update(cx, |this, cx| {
+                    this.switch_metadata_modal_tab(tab, cx);
+                });
+            }),
+            on_search: Rc::new(move |_window, cx| {
+                let _ = w_search.update(cx, |this, cx| {
+                    this.trigger_metadata_modal_search(cx);
+                });
+            }),
+            on_select_candidate: Rc::new(move |idx, _window, cx| {
+                let _ = w_select.update(cx, |this, cx| {
+                    if let Some(m) = this.metadata_modal.as_mut()
+                        && m.selected_candidate != idx
+                    {
+                        m.selected_candidate = idx;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_toggle_field: Rc::new(move |field_key, _window, cx| {
+                let _ = w_field.update(cx, |this, cx| {
+                    if let Some(m) = this.metadata_modal.as_mut() {
+                        m.fields.toggle(field_key);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_toggle_crop: Rc::new(move |_window, cx| {
+                let _ = w_crop.update(cx, |this, cx| {
+                    if let Some(m) = this.metadata_modal.as_mut() {
+                        m.crop_cover_to_kindle = !m.crop_cover_to_kindle;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_apply_metadata: Rc::new(move |window, cx| {
+                let _ = w_apply.update(cx, |this, cx| {
+                    this.apply_metadata_modal_selection(cx);
+                    this.focus.focus(window, cx);
+                });
+            }),
+            on_apply_cover_url: Rc::new(move |url, crop_to_kindle, window, cx| {
+                let target_id = book_id.clone();
+                let _ = w_cover.update(cx, |this, cx| {
+                    this.apply_cover_url_for_book(&target_id, url, crop_to_kindle, cx);
+                    this.focus.focus(window, cx);
+                });
+            }),
+        };
+
+        metadata_modal::render_metadata_match_modal(modal, callbacks, cx)
+    }
+
+    fn bulk_modal_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(modal) = self.bulk_modal.as_ref() else {
+            return div().into_any_element();
+        };
+        let weak = cx.entity().downgrade();
+        let w_close = weak.clone();
+        let w_author = weak.clone();
+        let w_series = weak.clone();
+        let w_auto = weak.clone();
+        let w_vol = weak.clone();
+        let w_dir = weak.clone();
+        let w_panel = weak.clone();
+        let w_preset = weak.clone();
+        let w_apply = weak;
+
+        let callbacks = metadata_modal::BulkModalCallbacks {
+            on_close: Rc::new(move |window, cx| {
+                let _ = w_close.update(cx, |this, cx| {
+                    this.close_bulk_modal();
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                });
+            }),
+            on_toggle_author: Rc::new(move |window, cx| {
+                let _ = w_author.update(cx, |this, cx| {
+                    if let Some(m) = this.bulk_modal.as_mut() {
+                        m.apply_author = !m.apply_author;
+                        if m.apply_author {
+                            m.author_input
+                                .update(cx, |input, cx| input.focus(window, cx));
+                        }
+                        cx.notify();
+                    }
+                });
+            }),
+            on_toggle_series: Rc::new(move |window, cx| {
+                let _ = w_series.update(cx, |this, cx| {
+                    if let Some(m) = this.bulk_modal.as_mut() {
+                        m.apply_series = !m.apply_series;
+                        if m.apply_series {
+                            m.series_input
+                                .update(cx, |input, cx| input.focus(window, cx));
+                        }
+                        cx.notify();
+                    }
+                });
+            }),
+            on_toggle_auto_number: Rc::new(move |_window, cx| {
+                let _ = w_auto.update(cx, |this, cx| {
+                    if let Some(m) = this.bulk_modal.as_mut() {
+                        m.auto_number_volumes = !m.auto_number_volumes;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_set_start_volume: Rc::new(move |vol, _window, cx| {
+                let _ = w_vol.update(cx, |this, cx| {
+                    if let Some(m) = this.bulk_modal.as_mut()
+                        && m.start_volume != vol
+                    {
+                        m.start_volume = vol;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_set_direction: Rc::new(move |dir, _window, cx| {
+                let _ = w_dir.update(cx, |this, cx| {
+                    if let Some(m) = this.bulk_modal.as_mut()
+                        && m.direction != dir
+                    {
+                        m.direction = dir;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_set_panel_mode: Rc::new(move |mode, _window, cx| {
+                let _ = w_panel.update(cx, |this, cx| {
+                    if let Some(m) = this.bulk_modal.as_mut()
+                        && m.panel_mode != mode
+                    {
+                        m.panel_mode = mode;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_set_preset: Rc::new(move |apply_preset, preset_id, _window, cx| {
+                let _ = w_preset.update(cx, |this, cx| {
+                    if let Some(m) = this.bulk_modal.as_mut()
+                        && (m.apply_preset != apply_preset || m.preset_id != preset_id)
+                    {
+                        m.apply_preset = apply_preset;
+                        m.preset_id = preset_id;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_apply: Rc::new(move |window, cx| {
+                let _ = w_apply.update(cx, |this, cx| {
+                    this.apply_bulk_metadata_modal(cx);
+                    this.focus.focus(window, cx);
+                });
+            }),
+        };
+
+        metadata_modal::render_bulk_metadata_modal(
+            modal,
+            &self.settings.typography_presets,
+            callbacks,
+            cx,
+        )
     }
 }

@@ -1,6 +1,6 @@
 use gpui_kit::{
     App, Hsla, Menu, MenuItem, Window, WindowAppearance,
-    component::{Theme, ThemeColor, ThemeMode},
+    component::{Theme, ThemeColor, ThemeMode, scroll::ScrollbarMode},
     px, rgb,
 };
 
@@ -12,10 +12,16 @@ pub fn setup_menus(cx: &mut App) {
     cx.set_menus([
         Menu::new("Kindle Thing").items([
             MenuItem::action("Settings…", crate::OpenSettings),
+            MenuItem::action("Command Palette…", crate::OpenCommandPalette),
             MenuItem::separator(),
             MenuItem::action("Quit Kindle Thing", crate::Quit),
         ]),
-        Menu::new("File").items([MenuItem::action("Open Books…", crate::OpenBooks)]),
+        Menu::new("File").items([
+            MenuItem::action("Open Books…", crate::OpenBooks),
+            MenuItem::action("Paste Files or URL", crate::PasteFiles),
+            MenuItem::separator(),
+            MenuItem::action("Convert & Copy Queue", crate::ConvertAll),
+        ]),
     ]);
 }
 
@@ -25,6 +31,9 @@ pub fn apply_system(window: &mut Window, cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.colors = palette(mode);
         theme.radius = px(7.);
+        // Always show slim interactive scrollbars whenever a scroll container overflows
+        // (gpui_base automatically hides the scrollbar whenever content fits the viewport).
+        theme.scrollbar_mode = ScrollbarMode::Always;
         let mut hl = (*theme.highlight_theme).clone();
         hl.style.editor_background = Some(theme.colors.background);
         hl.style.editor_gutter_background = Some(theme.colors.background);

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
+<plist version="1.0">
+<dict>
   <key>CFBundleName</key><string>Kindle Thing</string>
   <key>CFBundleDisplayName</key><string>Kindle Thing</string>
   <key>CFBundleIdentifier</key><string>com.kindlething.KindleThing</string>
@@ -16,7 +17,7 @@
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>
-      <key>CFBundleTypeName</key><string>Comic Folder</string>
+      <key>CFBundleTypeName</key><string>Folder</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>LSHandlerRank</key><string>Alternate</string>
       <key>LSItemContentTypes</key>
@@ -25,41 +26,207 @@
       </array>
     </dict>
     <dict>
-      <key>CFBundleTypeName</key><string>E-book</string>
+      <key>CFBundleTypeName</key><string>E-book and Comic</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>LSHandlerRank</key><string>Alternate</string>
-      <key>CFBundleTypeExtensions</key>
-      <array>
-        <string>cbz</string>
-        <string>cbr</string>
-        <string>cb7</string>
-        <string>cbt</string>
-        <string>epub</string>
-        <string>fb2</string>
-        <string>docx</string>
-        <string>odt</string>
-        <string>md</string>
-        <string>markdown</string>
-        <string>html</string>
-        <string>htm</string>
-        <string>xhtml</string>
-        <string>rtf</string>
-        <string>txt</string>
-        <string>tex</string>
-        <string>org</string>
-        <string>adoc</string>
-        <string>asciidoc</string>
-        <string>pdf</string>
-        <string>mobi</string>
-        <string>azw3</string>
-        <string>azw</string>
-        <string>prc</string>
-        <string>kfx</string>
-      </array>
       <key>LSItemContentTypes</key>
       <array>
         <string>org.idpf.epub-container</string>
+        <string>com.adobe.pdf</string>
+        <string>public.html</string>
+        <string>public.xhtml</string>
+        <string>public.plain-text</string>
+        <string>public.rtf</string>
+        <string>public.xml</string>
+        <string>net.daringfireball.markdown</string>
+        <string>org.openxmlformats.wordprocessingml.document</string>
+        <string>org.oasis-open.opendocument.text</string>
+        <string>public.zip-archive</string>
+        <string>public.tar-archive</string>
+        <string>com.kindlething.cbz</string>
+        <string>com.kindlething.cbr</string>
+        <string>com.kindlething.cb7</string>
+        <string>com.kindlething.cbt</string>
+        <string>com.kindlething.mobi</string>
+        <string>com.kindlething.azw3</string>
+        <string>com.kindlething.kfx</string>
+        <string>com.kindlething.fb2</string>
+        <string>com.kindlething.latex</string>
+        <string>com.kindlething.org</string>
+        <string>com.kindlething.asciidoc</string>
       </array>
     </dict>
   </array>
-</dict></plist>
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.kindlething.cbz</string>
+      <key>UTTypeDescription</key><string>Comic Book ZIP Archive</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>cbz</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.kindlething.cbr</string>
+      <key>UTTypeDescription</key><string>Comic Book RAR Archive</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>cbr</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.kindlething.cb7</string>
+      <key>UTTypeDescription</key><string>Comic Book 7-Zip Archive</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>cb7</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.kindlething.cbt</string>
+      <key>UTTypeDescription</key><string>Comic Book TAR Archive</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>cbt</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.kindlething.mobi</string>
+      <key>UTTypeDescription</key><string>Mobipocket E-book</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>mobi</string>
+          <string>prc</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.kindlething.azw3</string>
+      <key>UTTypeDescription</key><string>Kindle AZW3 E-book</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>azw3</string>
+          <string>azw</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.kindlething.kfx</string>
+      <key>UTTypeDescription</key><string>Kindle KFX E-book</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>kfx</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.kindlething.fb2</string>
+      <key>UTTypeDescription</key><string>FictionBook E-book</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>fb2</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.kindlething.latex</string>
+      <key>UTTypeDescription</key><string>LaTeX Document</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>tex</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.kindlething.org</string>
+      <key>UTTypeDescription</key><string>Org-mode Document</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>org</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.kindlething.asciidoc</string>
+      <key>UTTypeDescription</key><string>AsciiDoc Document</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>adoc</string>
+          <string>asciidoc</string>
+        </array>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>
