@@ -767,16 +767,33 @@ fn volume_suffix_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(.+?)[\s,]+(?:vol(?:ume)?\.?\s*|v\.?\s*|#\s*|no\.?\s*|tome\.?\s+|book\.?\s+|bk\.?\s*|part\.?\s+|pt\.?\s*|ch(?:apter)?\.?\s*)(\d+(?:\.\d+)?)$",
+            r"(?i)^(.+?)[\s,:]+(?:vol(?:ume)?\.?\s*|v\.?\s*|#\s*|no\.?\s*|tome\.?\s+|book\.?\s+|bk\.?\s*|part\.?\s+|pt\.?\s*|ch(?:apter)?\.?\s*)(\d+(?:\.\d+)?)$",
         )
         .expect("valid volume suffix regex")
+    })
+}
+
+fn book_of_series_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:book|bk\.?|vol(?:ume)?\.?|part|pt\.?|tome|#)\s*(\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+of\s+(.+)$",
+        )
+        .expect("valid book-of-series regex")
     })
 }
 
 fn bare_number_suffix_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(.+?)\s+(\d{1,3}(?:\.\d+)?)$").expect("valid bare number suffix regex")
+        Regex::new(r"^(.+?)[\s,]+(\d{1,3}(?:\.\d+)?)$").expect("valid bare number suffix regex")
+    })
+}
+
+fn bare_standalone_number_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^#?(\d{1,3}(?:\.\d+)?)$").expect("valid bare standalone number regex")
     })
 }
 
@@ -795,25 +812,558 @@ fn dash_separator_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\s+[-–—]\s+").expect("valid dash separator regex"))
 }
 
-fn normalize_series_index(raw: &str) -> String {
-    let trimmed = raw.trim().trim_start_matches('#');
-    if let Some((int_part, frac_part)) = trimmed.split_once('.') {
+fn parse_word_or_numeric_index(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "one" => "1".to_owned(),
+        "two" => "2".to_owned(),
+        "three" => "3".to_owned(),
+        "four" => "4".to_owned(),
+        "five" => "5".to_owned(),
+        "six" => "6".to_owned(),
+        "seven" => "7".to_owned(),
+        "eight" => "8".to_owned(),
+        "nine" => "9".to_owned(),
+        "ten" => "10".to_owned(),
+        "eleven" => "11".to_owned(),
+        "twelve" => "12".to_owned(),
+        _ => normalize_series_index(raw),
+    }
+}
+
+/// Normalize a series index string (`"01"` -> `"1"`, `"1.0"` -> `"1"`, `"01.50"` -> `"1.5"`,
+/// `".5"` -> `"0.5"`, `"#03"` -> `"3"`), returning empty string for blank inputs and
+/// preserving non-numeric markers (e.g. `"1-3"`, `"Prologue"`).
+pub fn normalize_series_index(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((int_part, frac_part)) = trimmed.split_once('.')
+        && (!int_part.is_empty() || !frac_part.is_empty())
+        && int_part.bytes().all(|b| b.is_ascii_digit())
+        && frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
         let int_clean = int_part.trim_start_matches('0');
         let int_norm = if int_clean.is_empty() { "0" } else { int_clean };
         let frac_clean = frac_part.trim_end_matches('0');
-        if frac_clean.is_empty() {
+        return if frac_clean.is_empty() {
             int_norm.to_owned()
         } else {
             format!("{int_norm}.{frac_clean}")
-        }
-    } else {
+        };
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
         let clean = trimmed.trim_start_matches('0');
-        if clean.is_empty() {
+        return if clean.is_empty() {
             "0".to_owned()
         } else {
             clean.to_owned()
+        };
+    }
+    trimmed.to_owned()
+}
+
+/// Format a series index as a lexicographically sortable zero-padded token so Volume 2 always
+/// sorts before Volume 10 and decimals (`1.5`) sort strictly between integers (`1` and `2`).
+///
+/// Examples: `"1"` -> `"0001.00"`, `"2"` -> `"0002.00"`, `"1.5"` -> `"0001.50"`,
+/// `"10"` -> `"0010.00"`, `""` -> `"9999.00"`.
+pub fn format_series_sort_index(raw: &str) -> String {
+    let norm = normalize_series_index(raw);
+    if norm.is_empty() {
+        return "9999.00".to_owned();
+    }
+    let bytes = norm.as_bytes();
+    let mut int_end = 0usize;
+    while int_end < bytes.len() && bytes[int_end].is_ascii_digit() {
+        int_end += 1;
+    }
+    if int_end == 0 {
+        return format!("9999.00 {norm}");
+    }
+    let int_part = &norm[..int_end];
+    let (frac_part, rest) = if bytes.get(int_end) == Some(&b'.')
+        && bytes.get(int_end + 1).is_some_and(u8::is_ascii_digit)
+    {
+        let mut frac_end = int_end + 1;
+        while frac_end < bytes.len() && bytes[frac_end].is_ascii_digit() {
+            frac_end += 1;
+        }
+        (&norm[int_end + 1..frac_end], &norm[frac_end..])
+    } else {
+        ("", &norm[int_end..])
+    };
+    let int_padded = if int_part.len() < 4 {
+        format!("{int_part:0>4}")
+    } else {
+        int_part.to_owned()
+    };
+    let frac_padded = match frac_part.len() {
+        0 => "00".to_owned(),
+        1 => format!("{frac_part}0"),
+        _ => frac_part.to_owned(),
+    };
+    format!("{int_padded}.{frac_padded}{rest}")
+}
+
+/// Format a series index for display in titles (`pad_two = true` zero-pads single-digit
+/// integer parts: `"1"` -> `"01"`, `"1.5"` -> `"01.5"`, `"10"` -> `"10"`).
+pub fn format_series_display_index(raw: &str, pad_two: bool) -> String {
+    let norm = normalize_series_index(raw);
+    if norm.is_empty() || !pad_two {
+        return norm;
+    }
+    if norm.bytes().all(|b| b.is_ascii_digit()) {
+        if norm.len() == 1 {
+            return format!("0{norm}");
+        }
+        return norm;
+    }
+    if let Some((int_part, frac_part)) = norm.split_once('.')
+        && int_part.bytes().all(|b| b.is_ascii_digit())
+        && frac_part.bytes().all(|b| b.is_ascii_digit())
+        && int_part.len() == 1
+    {
+        return format!("0{int_part}.{frac_part}");
+    }
+    norm
+}
+
+/// Format a compact UI badge like `"The Stormlight Archive #1"` or `"Dune Chronicles"`.
+pub fn format_series_badge(series: &str, series_index: &str) -> Option<String> {
+    let s = series.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let idx = normalize_series_index(series_index);
+    if idx.is_empty() {
+        Some(s.to_owned())
+    } else {
+        Some(format!("{s} #{idx}"))
+    }
+}
+
+/// Returns `true` when `sort_title` is blank or matches the automatic non-series sort title
+/// derived from `title`, indicating the user has not entered a custom manual sort override.
+pub fn is_default_sort_title(title: &str, sort_title: &str) -> bool {
+    let st = sort_title.trim();
+    if st.is_empty() {
+        return true;
+    }
+    let t = title.trim();
+    st.eq_ignore_ascii_case(t) || st.eq_ignore_ascii_case(&compute_sort_title(t))
+}
+
+fn strip_leading_article(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    for prefix in ["The ", "An ", "A "] {
+        if let Some(head) = trimmed.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            let rest = trimmed[prefix.len()..].trim();
+            if rest.chars().count() >= 2 {
+                return Some(rest);
+            }
         }
     }
+    None
+}
+
+fn strip_ci_prefix_at_boundary<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut h_iter = haystack.char_indices();
+    for n_ch in needle.chars() {
+        let (_, h_ch) = h_iter.next()?;
+        if !h_ch.to_lowercase().eq(n_ch.to_lowercase()) {
+            return None;
+        }
+    }
+    let rest = match h_iter.next() {
+        None => "",
+        Some((byte_idx, next_ch)) => {
+            if next_ch.is_alphanumeric() {
+                return None;
+            }
+            &haystack[byte_idx..]
+        }
+    };
+    Some(rest)
+}
+
+fn strip_leading_series<'a>(title: &'a str, series: &str) -> Option<&'a str> {
+    strip_ci_prefix_at_boundary(title, series).or_else(|| {
+        strip_leading_article(series).and_then(|s| strip_ci_prefix_at_boundary(title, s))
+    })
+}
+
+fn title_contains_series(title: &str, series: &str) -> bool {
+    let check_candidate = |needle: &str| -> bool {
+        let needle = needle.trim();
+        if needle.chars().count() < 2 {
+            return false;
+        }
+        let mut prev_is_alnum = false;
+        for (byte_idx, ch) in title.char_indices() {
+            if !prev_is_alnum && strip_ci_prefix_at_boundary(&title[byte_idx..], needle).is_some() {
+                return true;
+            }
+            prev_is_alnum = ch.is_alphanumeric();
+        }
+        false
+    };
+    check_candidate(series) || strip_leading_article(series).is_some_and(check_candidate)
+}
+
+fn starts_with_volume_marker(rest: &str) -> bool {
+    let trimmed = rest.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | '–' | '—' | ':' | ',' | '.')
+    });
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(after_hash) = trimmed.strip_prefix('#') {
+        return after_hash
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit());
+    }
+    if let Some(first_ch) = trimmed.chars().next()
+        && first_ch.is_ascii_digit()
+    {
+        // Bare number at start (e.g. "01", "1 - Subtitle", "2.5")
+        let rest_after_num = trimmed.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        return rest_after_num.is_empty()
+            || rest_after_num
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_alphanumeric());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for kw in [
+        "volume", "vol.", "vol ", "tome ", "book ", "book.", "bk.", "bk ", "part ", "pt.", "pt ",
+        "chapter ", "ch.", "ch ", "no.", "no ", "v.",
+    ] {
+        if let Some(after) = lower.strip_prefix(kw) {
+            return after
+                .trim_start()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit());
+        }
+    }
+    if let Some(after_v) = lower.strip_prefix('v') {
+        return after_v.chars().next().is_some_and(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn strip_explicit_title_delimiter(rest: &str) -> Option<&str> {
+    let trimmed = rest.trim_start();
+    let first = trimmed.chars().next()?;
+    if matches!(first, ':' | '-' | '–' | '—' | ',') {
+        let sub = trimmed[first.len_utf8()..]
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—' | ':'))
+            .trim();
+        if !sub.is_empty() {
+            return Some(sub);
+        }
+    }
+    None
+}
+
+/// Resolve the effective KFX `title` and `title_pronunciation` (sort title) for a book given
+/// its series metadata and the configured [`crate::settings::SeriesTitleFormat`].
+///
+/// - Preserves any custom manual `sort_title` override.
+/// - Zero-pads integer and decimal series indices so Volume 2 always sorts before Volume 10.
+/// - Avoids duplicating the series name when `title` already begins with or contains `series`.
+pub fn resolve_series_kfx_metadata(
+    title: &str,
+    sort_title: &str,
+    series: &str,
+    series_index: &str,
+    format: crate::settings::SeriesTitleFormat,
+) -> (String, Option<String>) {
+    use crate::settings::SeriesTitleFormat;
+
+    let title_trimmed = title.trim();
+    let sort_trimmed = sort_title.trim();
+    let series_trimmed = series.trim();
+
+    if series_trimmed.is_empty() || format == SeriesTitleFormat::Off {
+        return (
+            title_trimmed.to_owned(),
+            (!sort_trimmed.is_empty()).then(|| sort_trimmed.to_owned()),
+        );
+    }
+
+    let idx_norm = normalize_series_index(series_index);
+    let idx_sort = format_series_sort_index(&idx_norm);
+    let series_sort = compute_sort_title(series_trimmed);
+    let base_title_sort = compute_sort_title(title_trimmed);
+
+    let effective_sort = if !is_default_sort_title(title_trimmed, sort_trimmed) {
+        Some(sort_trimmed.to_owned())
+    } else if base_title_sort.is_empty() {
+        Some(format!("{series_sort} {idx_sort}"))
+    } else {
+        Some(format!("{series_sort} {idx_sort} - {base_title_sort}"))
+    };
+
+    let effective_title = match format {
+        SeriesTitleFormat::SortOnly | SeriesTitleFormat::Off => title_trimmed.to_owned(),
+        SeriesTitleFormat::PrefixSeries => {
+            let idx_pad2 = format_series_display_index(&idx_norm, true);
+            if let Some(rest) = strip_leading_series(title_trimmed, series_trimmed) {
+                let rest_trimmed = rest.trim();
+                if rest_trimmed.is_empty() {
+                    if !idx_pad2.is_empty() {
+                        format!("{series_trimmed} {idx_pad2}")
+                    } else {
+                        title_trimmed.to_owned()
+                    }
+                } else if starts_with_volume_marker(rest_trimmed) {
+                    title_trimmed.to_owned()
+                } else if let Some(subtitle) = strip_explicit_title_delimiter(rest_trimmed) {
+                    if !idx_pad2.is_empty() {
+                        format!("{series_trimmed} {idx_pad2} - {subtitle}")
+                    } else {
+                        title_trimmed.to_owned()
+                    }
+                } else if !idx_norm.is_empty() {
+                    format!("{title_trimmed} (#{idx_norm})")
+                } else {
+                    title_trimmed.to_owned()
+                }
+            } else if title_contains_series(title_trimmed, series_trimmed) {
+                title_trimmed.to_owned()
+            } else if title_trimmed.is_empty() {
+                if !idx_pad2.is_empty() {
+                    format!("{series_trimmed} {idx_pad2}")
+                } else {
+                    series_trimmed.to_owned()
+                }
+            } else if !idx_pad2.is_empty() {
+                format!("{series_trimmed} {idx_pad2} - {title_trimmed}")
+            } else {
+                format!("{series_trimmed} - {title_trimmed}")
+            }
+        }
+        SeriesTitleFormat::SuffixSeries => {
+            if let Some(rest) = strip_leading_series(title_trimmed, series_trimmed) {
+                let rest_trimmed = rest.trim();
+                if rest_trimmed.is_empty() {
+                    if !idx_norm.is_empty() {
+                        format!("{title_trimmed} #{idx_norm}")
+                    } else {
+                        title_trimmed.to_owned()
+                    }
+                } else if starts_with_volume_marker(rest_trimmed) {
+                    title_trimmed.to_owned()
+                } else if !idx_norm.is_empty() {
+                    format!("{title_trimmed} (#{idx_norm})")
+                } else {
+                    title_trimmed.to_owned()
+                }
+            } else if title_contains_series(title_trimmed, series_trimmed) {
+                title_trimmed.to_owned()
+            } else if title_trimmed.is_empty() {
+                if !idx_norm.is_empty() {
+                    format!("{series_trimmed} #{idx_norm}")
+                } else {
+                    series_trimmed.to_owned()
+                }
+            } else if !idx_norm.is_empty() {
+                format!("{title_trimmed} ({series_trimmed} #{idx_norm})")
+            } else {
+                format!("{title_trimmed} ({series_trimmed})")
+            }
+        }
+    };
+
+    (effective_title, effective_sort)
+}
+
+fn is_noise_tag_series_base(base: &str) -> bool {
+    let trimmed = base.trim();
+    if trimmed.chars().filter(|c| c.is_alphabetic()).count() < 2 {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "c2c"
+            | "digital"
+            | "retail"
+            | "fixed"
+            | "scan"
+            | "scans"
+            | "web"
+            | "ocr"
+            | "hq"
+            | "hd"
+            | "ver"
+            | "version"
+            | "rev"
+            | "edition"
+            | "ed"
+            | "epub"
+            | "cbz"
+            | "cbr"
+            | "pdf"
+            | "mobi"
+            | "azw3"
+            | "kfx"
+            | "rip"
+            | "release"
+            | "complete"
+            | "omnibus"
+            | "deluxe"
+            | "unabridged"
+            | "abridged"
+            | "reprint"
+            | "printing"
+            | "print"
+            | "page"
+            | "pages"
+            | "dpi"
+            | "px"
+            | "us"
+            | "uk"
+            | "en"
+            | "jp"
+    )
+}
+
+fn extract_series_from_tag(tag: &str) -> Option<(String, String)> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(caps) = book_of_series_regex().captures(trimmed) {
+        let num = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let series = caps
+            .get(2)
+            .map(|m| {
+                m.as_str().trim_matches(|c: char| {
+                    matches!(c, ',' | '-' | '–' | '—' | ':' | ';') || c.is_whitespace()
+                })
+            })
+            .unwrap_or("");
+        let idx = parse_word_or_numeric_index(num);
+        if !series.is_empty() && !idx.is_empty() && !is_noise_tag_series_base(series) {
+            return Some((series.to_owned(), idx));
+        }
+    }
+    if let Some((base, idx)) = extract_series_and_index(trimmed, false)
+        && !is_noise_tag_series_base(&base)
+    {
+        return Some((base, idx));
+    }
+    if let Some((base, idx)) = extract_series_and_index(trimmed, true)
+        && !is_noise_tag_series_base(&base)
+    {
+        return Some((base, idx));
+    }
+    None
+}
+
+/// Extract `(series, series_index)` from a book title or subtitle (such as
+/// `"The Way of Kings (The Stormlight Archive, Book 1)"`, `"Book One of the Stormlight Archive"`,
+/// or `"Berserk, Vol. 3"`). Conservative by design so standalone numeric titles like
+/// `"Fahrenheit 451"` or `"1984"` are never misclassified as a series.
+pub fn extract_series_from_text(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 1. Check parenthetical / bracketed series clauses, e.g. "(The Stormlight Archive, Book 1)"
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut buf = String::new();
+    for ch in trimmed.chars() {
+        let in_tag = depth_paren > 0 || depth_bracket > 0;
+        match ch {
+            '(' => {
+                if !in_tag {
+                    buf.clear();
+                } else {
+                    buf.push(' ');
+                }
+                depth_paren += 1;
+            }
+            ')' => {
+                if depth_paren > 0 {
+                    depth_paren -= 1;
+                    if depth_paren == 0 && depth_bracket == 0 {
+                        if let Some(found) = extract_series_from_tag(&buf) {
+                            return Some(found);
+                        }
+                        buf.clear();
+                    }
+                }
+            }
+            '[' => {
+                if !in_tag {
+                    buf.clear();
+                } else {
+                    buf.push(' ');
+                }
+                depth_bracket += 1;
+            }
+            ']' => {
+                if depth_bracket > 0 {
+                    depth_bracket -= 1;
+                    if depth_paren == 0 && depth_bracket == 0 {
+                        if let Some(found) = extract_series_from_tag(&buf) {
+                            return Some(found);
+                        }
+                        buf.clear();
+                    }
+                }
+            }
+            _ if in_tag => buf.push(ch),
+            _ => {}
+        }
+    }
+    // 2. Check explicit "Book One of the Stormlight Archive" clauses (whole string or after `:`)
+    for candidate in [
+        trimmed,
+        trimmed
+            .split_once(':')
+            .map(|(_, rhs)| rhs.trim())
+            .unwrap_or(""),
+    ] {
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Some(caps) = book_of_series_regex().captures(candidate) {
+            let num = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let series = caps
+                .get(2)
+                .map(|m| {
+                    m.as_str().trim_matches(|c: char| {
+                        matches!(c, ',' | '-' | '–' | '—' | ':' | ';') || c.is_whitespace()
+                    })
+                })
+                .unwrap_or("");
+            let idx = parse_word_or_numeric_index(num);
+            if !series.is_empty() && !idx.is_empty() && !is_noise_tag_series_base(series) {
+                return Some((series.to_owned(), idx));
+            }
+        }
+    }
+    // 3. Explicit volume/book marker suffix (NEVER bare trailing numbers!)
+    if let Some((base, idx)) = extract_series_and_index(trimmed, false)
+        && !is_noise_tag_series_base(&base)
+    {
+        return Some((base, idx));
+    }
+    None
 }
 
 fn record_year_from_tag(
@@ -838,7 +1388,7 @@ fn record_year_from_tag(
     }
 }
 
-fn strip_tags_and_extract_year(raw: &str) -> (String, String) {
+fn strip_tags_and_extract_metadata(raw: &str) -> (String, String, Option<(String, String)>) {
     let normalized = raw.replace('_', " ");
     let mut out = String::with_capacity(normalized.len());
     let mut depth_paren = 0usize;
@@ -846,6 +1396,7 @@ fn strip_tags_and_extract_year(raw: &str) -> (String, String) {
     let mut tag_buf = String::new();
     let mut exact_year: Option<String> = None;
     let mut fallback_year: Option<String> = None;
+    let mut tag_series: Option<(String, String)> = None;
 
     for ch in normalized.chars() {
         let was_in_tag = depth_paren > 0 || depth_bracket > 0;
@@ -864,6 +1415,9 @@ fn strip_tags_and_extract_year(raw: &str) -> (String, String) {
                     depth_paren -= 1;
                     if depth_paren == 0 && depth_bracket == 0 {
                         record_year_from_tag(&tag_buf, &mut exact_year, &mut fallback_year);
+                        if tag_series.is_none() {
+                            tag_series = extract_series_from_tag(&tag_buf);
+                        }
                         tag_buf.clear();
                         out.push(' ');
                     }
@@ -883,6 +1437,9 @@ fn strip_tags_and_extract_year(raw: &str) -> (String, String) {
                     depth_bracket -= 1;
                     if depth_paren == 0 && depth_bracket == 0 {
                         record_year_from_tag(&tag_buf, &mut exact_year, &mut fallback_year);
+                        if tag_series.is_none() {
+                            tag_series = extract_series_from_tag(&tag_buf);
+                        }
                         tag_buf.clear();
                         out.push(' ');
                     }
@@ -899,6 +1456,9 @@ fn strip_tags_and_extract_year(raw: &str) -> (String, String) {
     }
     if !tag_buf.is_empty() {
         record_year_from_tag(&tag_buf, &mut exact_year, &mut fallback_year);
+        if tag_series.is_none() {
+            tag_series = extract_series_from_tag(&tag_buf);
+        }
     }
 
     let mut cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -922,7 +1482,7 @@ fn strip_tags_and_extract_year(raw: &str) -> (String, String) {
     }
 
     let year = exact_year.or(fallback_year).unwrap_or_default();
-    (cleaned, year)
+    (cleaned, year, tag_series)
 }
 
 fn extract_series_and_index(segment: &str, allow_bare_number: bool) -> Option<(String, String)> {
@@ -930,21 +1490,23 @@ fn extract_series_and_index(segment: &str, allow_bare_number: bool) -> Option<(S
     if let Some(caps) = volume_suffix_regex().captures(trimmed) {
         let base = caps
             .get(1)
-            .map(|m| m.as_str().trim_end_matches([',', '-', '–', '—', ' ']))
+            .map(|m| m.as_str().trim_end_matches([',', ':', '-', '–', '—', ' ']))
             .unwrap_or("");
         let num = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        if !base.is_empty() && !num.is_empty() {
-            return Some((base.to_owned(), normalize_series_index(num)));
+        let norm = normalize_series_index(num);
+        if !base.is_empty() && !norm.is_empty() {
+            return Some((base.to_owned(), norm));
         }
     }
     if allow_bare_number && let Some(caps) = bare_number_suffix_regex().captures(trimmed) {
         let base = caps
             .get(1)
-            .map(|m| m.as_str().trim_end_matches([',', '-', '–', '—', ' ']))
+            .map(|m| m.as_str().trim_end_matches([',', ':', '-', '–', '—', ' ']))
             .unwrap_or("");
         let num = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        if !base.is_empty() && !num.is_empty() {
-            return Some((base.to_owned(), normalize_series_index(num)));
+        let norm = normalize_series_index(num);
+        if !base.is_empty() && !norm.is_empty() {
+            return Some((base.to_owned(), norm));
         }
     }
     None
@@ -957,10 +1519,13 @@ pub fn parse_filename_metadata(raw_stem: &str) -> ParsedFilenameMetadata {
         return ParsedFilenameMetadata::default();
     }
 
-    let (cleaned, year) = strip_tags_and_extract_year(raw_stem);
+    let (cleaned, year, tag_series) = strip_tags_and_extract_metadata(raw_stem);
     if cleaned.is_empty() {
+        let (series, series_index) = tag_series.unwrap_or_default();
         return ParsedFilenameMetadata {
             year,
+            series,
+            series_index,
             ..Default::default()
         };
     }
@@ -994,7 +1559,7 @@ pub fn parse_filename_metadata(raw_stem: &str) -> ParsedFilenameMetadata {
                 series = (*first).to_owned();
                 series_index = normalize_series_index(num.as_str());
                 title = format!("{first} {second}");
-            } else if let Some((s, idx)) = extract_series_and_index(first, false) {
+            } else if let Some((s, idx)) = extract_series_and_index(first, true) {
                 series = s;
                 series_index = idx;
                 title = (*second).to_owned();
@@ -1007,6 +1572,22 @@ pub fn parse_filename_metadata(raw_stem: &str) -> ParsedFilenameMetadata {
                 }
             }
         }
+        [first, second, third, rest @ ..]
+            if !rest.is_empty()
+                && (standalone_volume_regex().is_match(third)
+                    || bare_standalone_number_regex().is_match(third)) =>
+        {
+            author = (*first).to_owned();
+            series = (*second).to_owned();
+            let raw_num = standalone_volume_regex()
+                .captures(third)
+                .or_else(|| bare_standalone_number_regex().captures(third))
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            series_index = normalize_series_index(raw_num);
+            title = rest.join(" - ");
+        }
         [first, second, rest @ ..] => {
             let tail = rest.join(" - ");
             if let Some((s, idx)) = extract_series_and_index(second, true) {
@@ -1014,7 +1595,9 @@ pub fn parse_filename_metadata(raw_stem: &str) -> ParsedFilenameMetadata {
                 series = s;
                 series_index = idx;
                 title = tail;
-            } else if let Some(caps) = standalone_volume_regex().captures(second)
+            } else if let Some(caps) = standalone_volume_regex()
+                .captures(second)
+                .or_else(|| bare_standalone_number_regex().captures(second))
                 && let Some(num) = caps.get(1)
             {
                 series = (*first).to_owned();
@@ -1028,6 +1611,15 @@ pub fn parse_filename_metadata(raw_stem: &str) -> ParsedFilenameMetadata {
                     series_index = idx;
                 }
             }
+        }
+    }
+
+    if series.is_empty()
+        && let Some((tag_s, tag_idx)) = tag_series
+    {
+        series = tag_s;
+        if series_index.is_empty() {
+            series_index = tag_idx;
         }
     }
 
@@ -1216,6 +1808,14 @@ struct GbVolumeInfo {
     image_links: Option<GbImageLinks>,
     #[serde(rename = "pageCount", default)]
     page_count: Option<u32>,
+    #[serde(rename = "seriesInfo", default)]
+    series_info: Option<GbSeriesInfo>,
+}
+
+#[derive(Deserialize, Default)]
+struct GbSeriesInfo {
+    #[serde(rename = "bookDisplayNumber", default)]
+    book_display_number: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1697,12 +2297,20 @@ fn query_open_library_candidates(
                 .map(|n| format!("{n} editions"))
                 .unwrap_or_default();
 
+            let (series, series_index) = doc
+                .subtitle
+                .as_deref()
+                .and_then(extract_series_from_text)
+                .or_else(|| extract_series_from_text(&doc.title))
+                .or_else(|| extract_series_from_text(&full_title))
+                .unwrap_or_default();
+
             Some(MetadataCandidate {
                 source: MetadataSource::OpenLibrary.label().to_owned(),
                 title: full_title,
                 author: author_str,
-                series: String::new(),
-                series_index: String::new(),
+                series,
+                series_index,
                 description: String::new(),
                 publisher,
                 pub_date,
@@ -1828,12 +2436,28 @@ fn query_google_books_candidates(
                 .map(|p| format!("{p} pp."))
                 .unwrap_or_default();
 
+            let (series, mut series_index) = info
+                .subtitle
+                .as_deref()
+                .and_then(extract_series_from_text)
+                .or_else(|| extract_series_from_text(&info.title))
+                .or_else(|| extract_series_from_text(&full_title))
+                .unwrap_or_default();
+            if series_index.is_empty()
+                && let Some(num) = info
+                    .series_info
+                    .as_ref()
+                    .and_then(|s| s.book_display_number.as_deref())
+            {
+                series_index = normalize_series_index(num);
+            }
+
             Some(MetadataCandidate {
                 source: MetadataSource::GoogleBooks.label().to_owned(),
                 title: full_title,
                 author: author_str,
-                series: String::new(),
-                series_index: String::new(),
+                series,
+                series_index,
                 description,
                 publisher,
                 pub_date,
@@ -2875,10 +3499,15 @@ fn build_metadata_opf_merging(meta: &SidecarMetadata, existing_xml: Option<&str>
                     }
                     "meta" => {
                         let name = child.attribute("name").unwrap_or("").trim();
-                        if !name.eq_ignore_ascii_case("calibre:title_sort")
-                            && !name.eq_ignore_ascii_case("calibre:series")
-                            && !name.eq_ignore_ascii_case("calibre:series_index")
-                        {
+                        let prop = child.attribute("property").unwrap_or("").trim();
+                        let is_managed_series_or_sort = name
+                            .eq_ignore_ascii_case("calibre:title_sort")
+                            || name.eq_ignore_ascii_case("calibre:series")
+                            || name.eq_ignore_ascii_case("calibre:series_index")
+                            || prop.eq_ignore_ascii_case("belongs-to-collection")
+                            || prop.eq_ignore_ascii_case("collection-type")
+                            || prop.eq_ignore_ascii_case("group-position");
+                        if !is_managed_series_or_sort {
                             let r = child.range();
                             preserved_metas.push(raw[r].trim().to_owned());
                         }
@@ -3859,5 +4488,325 @@ mod tests {
         assert!(is_forbidden_ip("64:ff9b::127.0.0.1".parse().unwrap()));
         assert!(is_forbidden_ip("64:ff9b::10.0.0.1".parse().unwrap()));
         assert!(!is_forbidden_ip("93.184.216.34".parse().unwrap()));
+    }
+
+    #[test]
+    fn normalizes_and_formats_series_indices_for_sorting_and_display() {
+        assert_eq!(normalize_series_index(""), "");
+        assert_eq!(normalize_series_index("   "), "");
+        assert_eq!(normalize_series_index("#"), "");
+        assert_eq!(normalize_series_index("0"), "0");
+        assert_eq!(normalize_series_index("00"), "0");
+        assert_eq!(normalize_series_index("01"), "1");
+        assert_eq!(normalize_series_index("#03"), "3");
+        assert_eq!(normalize_series_index("1.0"), "1");
+        assert_eq!(normalize_series_index("01.50"), "1.5");
+        assert_eq!(normalize_series_index(".5"), "0.5");
+        assert_eq!(normalize_series_index("10.25"), "10.25");
+        assert_eq!(normalize_series_index("1-3"), "1-3");
+        assert_eq!(normalize_series_index("Prologue"), "Prologue");
+
+        assert_eq!(format_series_sort_index(""), "9999.00");
+        assert_eq!(format_series_sort_index("0"), "0000.00");
+        assert_eq!(format_series_sort_index("0.5"), "0000.50");
+        assert_eq!(format_series_sort_index("1"), "0001.00");
+        assert_eq!(format_series_sort_index("01.0"), "0001.00");
+        assert_eq!(format_series_sort_index("1.5"), "0001.50");
+        assert_eq!(format_series_sort_index("2"), "0002.00");
+        assert_eq!(format_series_sort_index("10"), "0010.00");
+        assert_eq!(format_series_sort_index("100"), "0100.00");
+        assert_eq!(format_series_sort_index("1-3"), "0001.00-3");
+        assert_eq!(format_series_sort_index("Prologue"), "9999.00 Prologue");
+
+        // Strict lexicographic ordering across integers, decimals, and unnumbered entries
+        let ordered = [
+            "0", "0.5", "1", "1.05", "1.5", "2", "9", "10", "10.5", "100", "",
+        ];
+        let keys: Vec<String> = ordered
+            .iter()
+            .map(|idx| format_series_sort_index(idx))
+            .collect();
+        for pair in keys.windows(2) {
+            assert!(pair[0] < pair[1], "expected {} < {}", pair[0], pair[1]);
+        }
+
+        assert_eq!(format_series_display_index("1", true), "01");
+        assert_eq!(format_series_display_index("1.5", true), "01.5");
+        assert_eq!(format_series_display_index("10", true), "10");
+        assert_eq!(format_series_display_index("1", false), "1");
+        assert_eq!(format_series_display_index("", true), "");
+
+        assert_eq!(
+            format_series_badge("The Stormlight Archive", "01.0").as_deref(),
+            Some("The Stormlight Archive #1")
+        );
+        assert_eq!(format_series_badge("Dune", "").as_deref(), Some("Dune"));
+        assert_eq!(format_series_badge("   ", "1"), None);
+    }
+
+    #[test]
+    fn resolves_series_kfx_title_and_sort_plugboard_without_duplication() {
+        use crate::settings::SeriesTitleFormat;
+
+        // SortOnly: clean title + zero-padded series sort key
+        let (t, s) = resolve_series_kfx_metadata(
+            "The Way of Kings",
+            "Way of Kings, The",
+            "The Stormlight Archive",
+            "1",
+            SeriesTitleFormat::SortOnly,
+        );
+        assert_eq!(t, "The Way of Kings");
+        assert_eq!(
+            s.as_deref(),
+            Some("Stormlight Archive, The 0001.00 - Way of Kings, The")
+        );
+
+        // PrefixSeries: prefixes both display title and sort key
+        let (t_pre, s_pre) = resolve_series_kfx_metadata(
+            "The Way of Kings",
+            "Way of Kings, The",
+            "The Stormlight Archive",
+            "1",
+            SeriesTitleFormat::PrefixSeries,
+        );
+        assert_eq!(t_pre, "The Stormlight Archive 01 - The Way of Kings");
+        assert_eq!(
+            s_pre.as_deref(),
+            Some("Stormlight Archive, The 0001.00 - Way of Kings, The")
+        );
+
+        // SuffixSeries: appends (Series #N) + series sort key
+        let (t_suf, s_suf) = resolve_series_kfx_metadata(
+            "Edgedancer",
+            "Edgedancer",
+            "The Stormlight Archive",
+            "2.5",
+            SeriesTitleFormat::SuffixSeries,
+        );
+        assert_eq!(t_suf, "Edgedancer (The Stormlight Archive #2.5)");
+        assert_eq!(
+            s_suf.as_deref(),
+            Some("Stormlight Archive, The 0002.50 - Edgedancer")
+        );
+
+        // Off: leaves title and sort_title untouched
+        let (t_off, s_off) = resolve_series_kfx_metadata(
+            "The Way of Kings",
+            "Way of Kings, The",
+            "The Stormlight Archive",
+            "1",
+            SeriesTitleFormat::Off,
+        );
+        assert_eq!(t_off, "The Way of Kings");
+        assert_eq!(s_off.as_deref(), Some("Way of Kings, The"));
+
+        // Manual sort_title override must never be clobbered
+        let (t_man, s_man) = resolve_series_kfx_metadata(
+            "The Way of Kings",
+            "Cosmere 001",
+            "The Stormlight Archive",
+            "1",
+            SeriesTitleFormat::PrefixSeries,
+        );
+        assert_eq!(t_man, "The Stormlight Archive 01 - The Way of Kings");
+        assert_eq!(s_man.as_deref(), Some("Cosmere 001"));
+
+        // Duplicate-series avoidance: "Akira Vol. 1" must NOT become "Akira 01 - Akira Vol. 1"
+        for fmt in [
+            SeriesTitleFormat::SortOnly,
+            SeriesTitleFormat::PrefixSeries,
+            SeriesTitleFormat::SuffixSeries,
+        ] {
+            let (ak_t, ak_s) =
+                resolve_series_kfx_metadata("Akira Vol. 1", "Akira Vol. 1", "Akira", "1", fmt);
+            assert_eq!(ak_t, "Akira Vol. 1", "duplication for {fmt:?}");
+            assert_eq!(ak_s.as_deref(), Some("Akira 0001.00 - Akira Vol. 1"));
+        }
+        let (_, ak2_s) = resolve_series_kfx_metadata(
+            "Akira Vol. 2",
+            "Akira Vol. 2",
+            "Akira",
+            "2",
+            SeriesTitleFormat::SortOnly,
+        );
+        let (_, ak10_s) = resolve_series_kfx_metadata(
+            "Akira Vol. 10",
+            "Akira Vol. 10",
+            "Akira",
+            "10",
+            SeriesTitleFormat::SortOnly,
+        );
+        assert!(ak2_s < ak10_s);
+
+        // Title equal to series name (e.g. after AniList lookup)
+        let (eq_pre, _) =
+            resolve_series_kfx_metadata("Akira", "", "Akira", "3", SeriesTitleFormat::PrefixSeries);
+        assert_eq!(eq_pre, "Akira 03");
+        let (eq_suf, _) =
+            resolve_series_kfx_metadata("Akira", "", "Akira", "3", SeriesTitleFormat::SuffixSeries);
+        assert_eq!(eq_suf, "Akira #3");
+
+        // Title starting with "Series: Subtitle"
+        let (sub_pre, _) = resolve_series_kfx_metadata(
+            "Mistborn: The Final Empire",
+            "",
+            "Mistborn",
+            "1",
+            SeriesTitleFormat::PrefixSeries,
+        );
+        assert_eq!(sub_pre, "Mistborn 01 - The Final Empire");
+        let (sub_suf, _) = resolve_series_kfx_metadata(
+            "Mistborn: The Final Empire",
+            "",
+            "Mistborn",
+            "1",
+            SeriesTitleFormat::SuffixSeries,
+        );
+        assert_eq!(sub_suf, "Mistborn: The Final Empire (#1)");
+
+        // Phrase title starting with series name (no delimiter) avoids repeating series name
+        let (hp_pre, _) = resolve_series_kfx_metadata(
+            "Harry Potter and the Chamber of Secrets",
+            "",
+            "Harry Potter",
+            "2",
+            SeriesTitleFormat::PrefixSeries,
+        );
+        assert_eq!(hp_pre, "Harry Potter and the Chamber of Secrets (#2)");
+
+        // Already-suffixed title must not double-suffix
+        let (dup_suf, _) = resolve_series_kfx_metadata(
+            "The Way of Kings (The Stormlight Archive #1)",
+            "",
+            "The Stormlight Archive",
+            "1",
+            SeriesTitleFormat::SuffixSeries,
+        );
+        assert_eq!(dup_suf, "The Way of Kings (The Stormlight Archive #1)");
+
+        // Unnumbered series entry
+        let (un_pre, un_s) = resolve_series_kfx_metadata(
+            "Dawnshard",
+            "",
+            "The Stormlight Archive",
+            "",
+            SeriesTitleFormat::PrefixSeries,
+        );
+        assert_eq!(un_pre, "The Stormlight Archive - Dawnshard");
+        assert_eq!(
+            un_s.as_deref(),
+            Some("Stormlight Archive, The 9999.00 - Dawnshard")
+        );
+    }
+
+    #[test]
+    fn parses_parenthetical_bracket_and_multi_segment_series_filenames() {
+        let cases = [
+            (
+                "The Way of Kings (The Stormlight Archive, Book 1)",
+                "The Way of Kings",
+                "",
+                "The Stormlight Archive",
+                "1",
+            ),
+            (
+                "Words of Radiance (The Stormlight Archive #2)",
+                "Words of Radiance",
+                "",
+                "The Stormlight Archive",
+                "2",
+            ),
+            (
+                "Edgedancer (The Stormlight Archive #2.5)",
+                "Edgedancer",
+                "",
+                "The Stormlight Archive",
+                "2.5",
+            ),
+            (
+                "Brandon Sanderson - Oathbringer (The Stormlight Archive, Book 3) [Retail]",
+                "Oathbringer",
+                "Brandon Sanderson",
+                "The Stormlight Archive",
+                "3",
+            ),
+            (
+                "The Final Empire [Mistborn 01] (2006)",
+                "The Final Empire",
+                "",
+                "Mistborn",
+                "1",
+            ),
+            (
+                "Dune Chronicles - 02 - Dune Messiah",
+                "Dune Messiah",
+                "",
+                "Dune Chronicles",
+                "2",
+            ),
+            (
+                "Frank Herbert - Dune Chronicles - Book 3 - Children of Dune",
+                "Children of Dune",
+                "Frank Herbert",
+                "Dune Chronicles",
+                "3",
+            ),
+            (
+                "Mistborn 01 - The Final Empire",
+                "The Final Empire",
+                "",
+                "Mistborn",
+                "1",
+            ),
+            (
+                "The Way of Kings (Book One of The Stormlight Archive)",
+                "The Way of Kings",
+                "",
+                "The Stormlight Archive",
+                "1",
+            ),
+        ];
+        for (raw, exp_title, exp_author, exp_series, exp_idx) in cases {
+            let parsed = parse_filename_metadata(raw);
+            assert_eq!(parsed.title, exp_title, "title for {raw}");
+            assert_eq!(parsed.author, exp_author, "author for {raw}");
+            assert_eq!(parsed.series, exp_series, "series for {raw}");
+            assert_eq!(parsed.series_index, exp_idx, "index for {raw}");
+        }
+
+        assert_eq!(
+            extract_series_from_text("The Way of Kings: Book One of the Stormlight Archive"),
+            Some(("the Stormlight Archive".into(), "1".into()))
+        );
+        assert_eq!(
+            extract_series_from_text("The Stormlight Archive: Book 1"),
+            Some(("The Stormlight Archive".into(), "1".into()))
+        );
+        assert_eq!(extract_series_from_text("Fahrenheit 451"), None);
+        assert_eq!(extract_series_from_text("1984"), None);
+    }
+
+    #[test]
+    fn sidecar_merge_drops_stale_epub3_collection_tags() {
+        let existing = r##"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Book</dc:title>
+    <meta property="belongs-to-collection" id="c1">Old Series</meta>
+    <meta refines="#c1" property="collection-type">series</meta>
+    <meta refines="#c1" property="group-position">2</meta>
+    <meta name="calibre:rating" content="8"/>
+  </metadata>
+</package>"##;
+        let cleared = SidecarMetadata {
+            title: "Book".into(),
+            ..Default::default()
+        };
+        let merged = build_metadata_opf_merging(&cleared, Some(existing));
+        assert!(!merged.contains("belongs-to-collection"), "{merged}");
+        assert!(!merged.contains("group-position"), "{merged}");
+        assert!(!merged.contains("collection-type"), "{merged}");
+        assert!(merged.contains("calibre:rating"), "{merged}");
     }
 }

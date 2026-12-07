@@ -166,9 +166,15 @@ pub fn parse_opf_rich_metadata(opf_doc: &roxmltree::Document<'_>) -> RichEpubMet
         return meta;
     };
 
-    // Collect EPUB 3 refines maps (id -> role / file-as)
+    // Collect EPUB 3 refines maps (id -> role / file-as / collection metadata) and Calibre tags
     let mut refined_role: FxHashMap<String, String> = FxHashMap::default();
     let mut refined_file_as: FxHashMap<String, String> = FxHashMap::default();
+    let mut calibre_series: Option<String> = None;
+    let mut calibre_series_index: Option<String> = None;
+    let mut collections: Vec<(Option<String>, String)> = Vec::new();
+    let mut collection_types: FxHashMap<String, String> = FxHashMap::default();
+    let mut group_positions: FxHashMap<String, String> = FxHashMap::default();
+    let mut unrefined_group_position: Option<String> = None;
     for child in meta_node.children().filter(|n| n.is_element()) {
         if child.tag_name().name() != "meta" {
             continue;
@@ -176,7 +182,8 @@ pub fn parse_opf_rich_metadata(opf_doc: &roxmltree::Document<'_>) -> RichEpubMet
         let prop = child.attribute("property").unwrap_or("").trim();
         let refines = child
             .attribute("refines")
-            .map(|r| r.trim().trim_start_matches('#').to_owned());
+            .map(|r| r.trim().trim_start_matches('#').to_owned())
+            .filter(|r| !r.is_empty());
         let val = child.text().map(str::trim).unwrap_or("");
         match prop {
             "role" => {
@@ -200,11 +207,28 @@ pub fn parse_opf_rich_metadata(opf_doc: &roxmltree::Document<'_>) -> RichEpubMet
             "rendition:spread" if !val.is_empty() => {
                 meta.rendition_spread = Some(val.to_ascii_lowercase());
             }
-            "belongs-to-collection" if !val.is_empty() && meta.series_name.is_none() => {
-                meta.series_name = Some(val.to_owned());
+            "belongs-to-collection" if !val.is_empty() => {
+                let id = child
+                    .attribute("id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                collections.push((id, val.to_owned()));
             }
-            "group-position" if !val.is_empty() && meta.series_position.is_none() => {
-                meta.series_position = Some(val.to_owned());
+            "collection-type" if !val.is_empty() => {
+                if let Some(id) = refines {
+                    collection_types.insert(id, val.to_ascii_lowercase());
+                }
+            }
+            "group-position" if !val.is_empty() => {
+                let norm = crate::engine::metadata::normalize_series_index(val);
+                if !norm.is_empty() {
+                    if let Some(id) = refines {
+                        group_positions.entry(id).or_insert(norm);
+                    } else if unrefined_group_position.is_none() {
+                        unrefined_group_position = Some(norm);
+                    }
+                }
             }
             _ => {}
         }
@@ -213,15 +237,18 @@ pub fn parse_opf_rich_metadata(opf_doc: &roxmltree::Document<'_>) -> RichEpubMet
         let content_attr = child.attribute("content").unwrap_or("").trim();
         if name_attr.eq_ignore_ascii_case("calibre:series")
             && !content_attr.is_empty()
-            && meta.series_name.is_none()
+            && calibre_series.is_none()
         {
-            meta.series_name = Some(content_attr.to_owned());
+            calibre_series = Some(content_attr.to_owned());
         }
         if name_attr.eq_ignore_ascii_case("calibre:series_index")
             && !content_attr.is_empty()
-            && meta.series_position.is_none()
+            && calibre_series_index.is_none()
         {
-            meta.series_position = Some(content_attr.to_owned());
+            let norm = crate::engine::metadata::normalize_series_index(content_attr);
+            if !norm.is_empty() {
+                calibre_series_index = Some(norm);
+            }
         }
         if (name_attr.eq_ignore_ascii_case("fixed-layout")
             && content_attr.eq_ignore_ascii_case("true"))
@@ -236,6 +263,62 @@ pub fn parse_opf_rich_metadata(opf_doc: &roxmltree::Document<'_>) -> RichEpubMet
         if name_attr.eq_ignore_ascii_case("orientation-lock") && !content_attr.is_empty() {
             meta.rendition_orientation = Some(content_attr.to_ascii_lowercase());
         }
+    }
+
+    // Resolve series name & position: Calibre tags first, then EPUB 3 belongs-to-collection
+    // (preferring collection-type="series" over "set" and pairing refines="#id" group-position).
+    if let Some(ref c_series) = calibre_series {
+        meta.series_name = Some(c_series.clone());
+        meta.series_position = calibre_series_index.or_else(|| {
+            collections
+                .iter()
+                .find(|(_, name)| name.eq_ignore_ascii_case(c_series))
+                .and_then(|(id, _)| id.as_deref().and_then(|k| group_positions.get(k)).cloned())
+                .or(unrefined_group_position)
+                .or_else(|| {
+                    collections.iter().find_map(|(id, _)| {
+                        id.as_deref().and_then(|k| group_positions.get(k)).cloned()
+                    })
+                })
+        });
+    } else if !collections.is_empty() {
+        let chosen = collections
+            .iter()
+            .find(|(id, _)| {
+                id.as_deref()
+                    .and_then(|k| collection_types.get(k))
+                    .is_some_and(|t| t == "series")
+            })
+            .or_else(|| {
+                collections.iter().find(|(id, _)| {
+                    id.as_deref()
+                        .and_then(|k| collection_types.get(k))
+                        .is_none_or(|t| t != "set")
+                })
+            })
+            .or_else(|| collections.first());
+        if let Some((chosen_id, name)) = chosen {
+            meta.series_name = Some(name.clone());
+            meta.series_position = chosen_id
+                .as_deref()
+                .and_then(|k| group_positions.get(k))
+                .cloned()
+                .or(calibre_series_index)
+                .or(unrefined_group_position)
+                .or_else(|| {
+                    (collections.len() == 1)
+                        .then(|| {
+                            collections
+                                .first()
+                                .and_then(|(id, _)| id.as_deref())
+                                .and_then(|k| group_positions.get(k))
+                                .cloned()
+                        })
+                        .flatten()
+                });
+        }
+    } else {
+        meta.series_position = calibre_series_index.or(unrefined_group_position);
     }
 
     for child in meta_node.children().filter(|n| n.is_element()) {
@@ -2231,5 +2314,56 @@ mod tests {
         assert_eq!(LandmarkKind::Cover.kfx_symbol(), Some(233));
         assert_eq!(LandmarkKind::Toc.kfx_symbol(), Some(212));
         assert_eq!(LandmarkKind::StartOfContent.kfx_symbol(), Some(396));
+    }
+
+    #[test]
+    fn parses_epub3_collections_with_refines_and_prefers_series_over_set() {
+        let opf = r##"<?xml version="1.0"?>
+            <package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">
+                <metadata>
+                    <dc:title>Edgedancer</dc:title>
+                    <meta property="belongs-to-collection" id="c1">Tor Box Set</meta>
+                    <meta refines="#c1" property="collection-type">set</meta>
+                    <meta refines="#c1" property="group-position">99</meta>
+                    <meta property="belongs-to-collection" id="c2">The Stormlight Archive</meta>
+                    <meta refines="#c2" property="collection-type">series</meta>
+                    <meta refines="#c2" property="group-position">02.50</meta>
+                </metadata>
+            </package>"##;
+        let doc = roxmltree::Document::parse(opf).unwrap();
+        let meta = parse_opf_rich_metadata(&doc);
+        assert_eq!(meta.series_name.as_deref(), Some("The Stormlight Archive"));
+        assert_eq!(meta.series_position.as_deref(), Some("2.5"));
+
+        // Must not steal group-position from an unrelated `set` collection when `series` has none
+        let opf_no_pos = r##"<?xml version="1.0"?>
+            <package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">
+                <metadata>
+                    <dc:title>Dawnshard</dc:title>
+                    <meta property="belongs-to-collection" id="c1">Tor Box Set</meta>
+                    <meta refines="#c1" property="collection-type">set</meta>
+                    <meta refines="#c1" property="group-position">99</meta>
+                    <meta property="belongs-to-collection" id="c2">The Stormlight Archive</meta>
+                    <meta refines="#c2" property="collection-type">series</meta>
+                </metadata>
+            </package>"##;
+        let doc2 = roxmltree::Document::parse(opf_no_pos).unwrap();
+        let meta2 = parse_opf_rich_metadata(&doc2);
+        assert_eq!(meta2.series_name.as_deref(), Some("The Stormlight Archive"));
+        assert_eq!(meta2.series_position, None);
+
+        // EPUB 2 calibre:series + calibre:series_index normalization
+        let opf_v2 = r##"<?xml version="1.0"?>
+            <package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0">
+                <metadata>
+                    <dc:title>The Way of Kings</dc:title>
+                    <meta name="calibre:series" content="The Stormlight Archive"/>
+                    <meta name="calibre:series_index" content="01.0"/>
+                </metadata>
+            </package>"##;
+        let doc3 = roxmltree::Document::parse(opf_v2).unwrap();
+        let meta3 = parse_opf_rich_metadata(&doc3);
+        assert_eq!(meta3.series_name.as_deref(), Some("The Stormlight Archive"));
+        assert_eq!(meta3.series_position.as_deref(), Some("1"));
     }
 }

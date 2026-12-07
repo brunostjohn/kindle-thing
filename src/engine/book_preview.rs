@@ -1403,7 +1403,7 @@ where
     {
         return Ok((jpeg, w, h, "Book Cover".to_owned(), false));
     }
-    let series_badge = format_series_badge(&req.series, &req.series_index);
+    let series_badge = crate::engine::metadata::format_series_badge(&req.series, &req.series_index);
     let generated =
         generate_typographic_cover_jpeg(effective_title, &req.author, series_badge.as_deref())?;
     let (jpeg, w, h) = process_raster_bytes(&generated, COVER_PREVIEW_MAX_EDGE, monochrome)?;
@@ -1418,19 +1418,6 @@ fn resolve_display_title(override_title: &str, fallback_title: &str) -> String {
         fallback_title.trim().to_owned()
     } else {
         "Untitled Book".to_owned()
-    }
-}
-
-fn format_series_badge(series: &str, series_index: &str) -> Option<String> {
-    let s = series.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let idx = series_index.trim();
-    if idx.is_empty() {
-        Some(s.to_owned())
-    } else {
-        Some(format!("{s} #{idx}"))
     }
 }
 

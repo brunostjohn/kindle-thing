@@ -520,7 +520,12 @@ pub(crate) fn parse_markdown_str(
                 }
                 "dir" => book.rtl = val.eq_ignore_ascii_case("rtl"),
                 "series" => book.series = Some(val.to_owned()),
-                "series_index" | "volume" | "book" => book.series_index = Some(val.to_owned()),
+                "series_index" | "volume" | "book" => {
+                    let norm = crate::engine::metadata::normalize_series_index(val);
+                    if !norm.is_empty() {
+                        book.series_index = Some(norm);
+                    }
+                }
                 "publisher" => book.publisher = Some(val.to_owned()),
                 "description" | "summary" => book.description = Some(val.to_owned()),
                 "date" => book.issue_date = Some(val.to_owned()),
@@ -1249,7 +1254,12 @@ fn extract_html_head_meta(node: &Handle, base_dir: &Path, book: &mut NormalizedB
                         "dc.language" | "language" => book.language = val.to_owned(),
                         "isbn" => book.isbn = Some(val.to_owned()),
                         "series" => book.series = Some(val.to_owned()),
-                        "series_index" => book.series_index = Some(val.to_owned()),
+                        "series_index" => {
+                            let norm = crate::engine::metadata::normalize_series_index(val);
+                            if !norm.is_empty() {
+                                book.series_index = Some(norm);
+                            }
+                        }
                         _ => {}
                     }
                 }

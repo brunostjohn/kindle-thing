@@ -70,7 +70,7 @@ pub struct KfxContainer {
     pub entities: Vec<KfxEntity>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct KfxBookMetadata {
     pub title: String,
     pub authors: Vec<String>,
@@ -78,6 +78,8 @@ pub struct KfxBookMetadata {
     #[cfg_attr(not(test), allow(dead_code))]
     pub cde_content_type: String,
     pub cover_resource: Option<String>,
+    pub title_pronunciation: Option<String>,
+    pub author_pronunciation: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -588,13 +590,7 @@ impl KfxContainer {
             let md = decode_single(&body).context("Failed to decode KFX $490 metadata")?;
             parse_metadata_ion(&md)
         } else {
-            KfxBookMetadata {
-                title: String::new(),
-                authors: Vec::new(),
-                asin: String::new(),
-                cde_content_type: String::new(),
-                cover_resource: None,
-            }
+            KfxBookMetadata::default()
         };
 
         // Defer doc_symbols lookup until cover_resource is present, scanning the
@@ -872,13 +868,7 @@ impl KfxContainer {
         if let Some(md) = self.root_ion(490) {
             parse_metadata_ion(md)
         } else {
-            KfxBookMetadata {
-                title: String::new(),
-                authors: Vec::new(),
-                asin: String::new(),
-                cde_content_type: String::new(),
-                cover_resource: None,
-            }
+            KfxBookMetadata::default()
         }
     }
 
@@ -906,6 +896,8 @@ fn parse_metadata_ion(md: &IonValue) -> KfxBookMetadata {
     let mut asin = String::new();
     let mut cde_content_type = String::new();
     let mut cover_resource = None;
+    let mut title_pronunciation = None;
+    let mut author_pronunciation = None;
 
     if let Some(cats) = md.field(491).and_then(IonValue::as_list) {
         for cat in cats {
@@ -921,6 +913,12 @@ fn parse_metadata_ion(md: &IonValue) -> KfxBookMetadata {
                         "ASIN" if !val.is_empty() => asin = val.to_owned(),
                         "cde_content_type" => cde_content_type = val.to_owned(),
                         "cover_image" if !val.is_empty() => cover_resource = Some(val.to_owned()),
+                        "title_pronunciation" if !val.is_empty() => {
+                            title_pronunciation = Some(val.to_owned());
+                        }
+                        "author_pronunciation" if !val.is_empty() => {
+                            author_pronunciation = Some(val.to_owned());
+                        }
                         _ => {}
                     }
                 }
@@ -933,6 +931,8 @@ fn parse_metadata_ion(md: &IonValue) -> KfxBookMetadata {
         asin,
         cde_content_type,
         cover_resource,
+        title_pronunciation,
+        author_pronunciation,
     }
 }
 

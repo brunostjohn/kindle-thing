@@ -3125,14 +3125,14 @@ where
     }
     let effective_title_pron = options
         .extra_metadata
-        .title_pronunciation
+        .sort_title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
             options
                 .extra_metadata
-                .sort_title
+                .title_pronunciation
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -3142,14 +3142,14 @@ where
     }
     let effective_author_pron = options
         .extra_metadata
-        .author_pronunciation
+        .author_sort
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
             options
                 .extra_metadata
-                .author_sort
+                .author_pronunciation
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())

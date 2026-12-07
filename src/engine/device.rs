@@ -3161,16 +3161,53 @@ fn format_transfer_progress(verb: &str, done: u64, total: u64, started: Instant)
 }
 
 fn cmp_str_ci(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        for (ba, bb) in a.bytes().zip(b.bytes()) {
-            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    loop {
+        match (ai < ab.len(), bi < bb.len()) {
+            (false, false) => return a.cmp(b),
+            (false, true) => return std::cmp::Ordering::Less,
+            (true, false) => return std::cmp::Ordering::Greater,
+            (true, true) => {}
+        }
+        if ab[ai].is_ascii_digit() && bb[bi].is_ascii_digit() {
+            let a_start = ai;
+            while ai < ab.len() && ab[ai].is_ascii_digit() {
+                ai += 1;
+            }
+            let b_start = bi;
+            while bi < bb.len() && bb[bi].is_ascii_digit() {
+                bi += 1;
+            }
+            let a_num = ab[a_start..ai]
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&ab[ai..ai], |p| &ab[a_start + p..ai]);
+            let b_num = bb[b_start..bi]
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&bb[bi..bi], |p| &bb[b_start + p..bi]);
+            let ord = a_num.len().cmp(&b_num.len()).then_with(|| a_num.cmp(b_num));
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
+            let len_ord = (ai - a_start).cmp(&(bi - b_start));
+            if len_ord != std::cmp::Ordering::Equal {
+                return len_ord;
+            }
+            continue;
         }
-        return a.len().cmp(&b.len());
+        let ca = a[ai..].chars().next().unwrap();
+        let cb = b[bi..].chars().next().unwrap();
+        ai += ca.len_utf8();
+        bi += cb.len_utf8();
+        let ord = ca.to_lowercase().cmp(cb.to_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
     }
-    a.to_lowercase().cmp(&b.to_lowercase())
 }
 
 fn sanitize_slug(title: &str) -> String {

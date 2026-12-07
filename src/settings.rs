@@ -371,6 +371,74 @@ impl DeviceFolderLayout {
     }
 }
 
+/// How Kindle Thing formats KFX titles and sort keys (`title_pronunciation`) for books in a series.
+///
+/// Stock Kindles only stack Amazon store-bought series natively; sideloaded books group together
+/// in reading order via KFX sort keys and/or formatted display titles.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SeriesTitleFormat {
+    /// Keep the visible title clean, while emitting a zero-padded series sort key
+    /// (`title_pronunciation`) so Kindle's "Sort by Title" groups series in reading order.
+    #[default]
+    SortOnly,
+    /// Prefix both KFX title and sort key (e.g. `"Stormlight Archive 01 - The Way of Kings"`).
+    PrefixSeries,
+    /// Append series + index to KFX title (e.g. `"The Way of Kings (Stormlight Archive #1)"`)
+    /// alongside a zero-padded series sort key.
+    SuffixSeries,
+    /// Leave KFX title and sort key untouched.
+    Off,
+}
+
+const ALL_SERIES_TITLE_FORMATS: [SeriesTitleFormat; 4] = [
+    SeriesTitleFormat::SortOnly,
+    SeriesTitleFormat::PrefixSeries,
+    SeriesTitleFormat::SuffixSeries,
+    SeriesTitleFormat::Off,
+];
+
+impl SeriesTitleFormat {
+    pub const fn all() -> &'static [Self] {
+        &ALL_SERIES_TITLE_FORMATS
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SortOnly => "sort_only",
+            Self::PrefixSeries => "prefix_series",
+            Self::SuffixSeries => "suffix_series",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SortOnly => "Sort together",
+            Self::PrefixSeries => "Series 01 - Title",
+            Self::SuffixSeries => "Title (Series #1)",
+            Self::Off => "Off",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::SortOnly => {
+                "Stock Kindles only stack store-bought series natively. Keeps titles clean (\"The Way of Kings\") and sets KFX sort keys so Sort by Title groups sideloaded series in order."
+            }
+            Self::PrefixSeries => {
+                "Stock Kindles only stack store-bought series natively. Shows \"Stormlight Archive 01 - The Way of Kings\" and sorts the series contiguously in Kindle Library."
+            }
+            Self::SuffixSeries => {
+                "Stock Kindles only stack store-bought series natively. Shows \"The Way of Kings (Stormlight Archive #1)\" and sorts the series contiguously in Kindle Library."
+            }
+            Self::Off => {
+                "Leaves KFX titles and sort keys untouched. Folders under documents/Kindle Thing/ still follow your layout below."
+            }
+        }
+    }
+}
+
 /// Unsharp-mask sharpening preset applied to comic pages after resizing for crisp E-Ink line art.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -458,6 +526,8 @@ pub struct Settings {
     #[serde(default)]
     pub kindle_model: KindleModel,
     #[serde(default)]
+    pub series_title_format: SeriesTitleFormat,
+    #[serde(default)]
     pub device_folder_layout: DeviceFolderLayout,
     #[serde(default)]
     pub pdf_reflow: bool,
@@ -491,6 +561,7 @@ impl Default for Settings {
             comic_sharpen: ComicSharpen::Off,
             comic_gamma_pct: default_gamma_pct(),
             kindle_model: KindleModel::Auto,
+            series_title_format: SeriesTitleFormat::SortOnly,
             device_folder_layout: DeviceFolderLayout::Flat,
             pdf_reflow: false,
             auto_detect_pdf_comics: true,
@@ -573,6 +644,7 @@ mod tests {
 
         let defaults = Settings::load(&root).unwrap();
         assert_eq!(defaults.spread_mode, SpreadMode::Keep);
+        assert_eq!(defaults.series_title_format, SeriesTitleFormat::SortOnly);
         assert!(defaults.crop_margins);
         assert!(defaults.slice_webtoons);
         assert!(defaults.rainbow_eraser);
@@ -614,6 +686,7 @@ mod tests {
             comic_sharpen: ComicSharpen::Medium,
             comic_gamma_pct: 85,
             kindle_model: KindleModel::Colorsoft,
+            series_title_format: SeriesTitleFormat::PrefixSeries,
             device_folder_layout: DeviceFolderLayout::ByAuthorSeries,
             pdf_reflow: true,
             auto_detect_pdf_comics: false,
@@ -647,6 +720,7 @@ mod tests {
         .unwrap();
         let legacy = Settings::load(&root).unwrap();
         assert_eq!(legacy.spread_mode, SpreadMode::Rotate);
+        assert_eq!(legacy.series_title_format, SeriesTitleFormat::SortOnly);
         assert!(!legacy.crop_margins);
         assert_eq!(legacy.panel_mode, ComicPanelMode::VirtualPanels);
         assert!(legacy.facing_pages);

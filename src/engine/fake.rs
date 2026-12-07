@@ -2519,6 +2519,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             publisher: Some("Fake Press".into()),
                             description: None,
                             language: Some("en".into()),
+                            sort_title: None,
                             cover_path: cov,
                         }
                     };
@@ -2542,6 +2543,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             publisher: Some("Ace".into()),
                             description: None,
                             language: Some("en".into()),
+                            sort_title: None,
                             cover_path: seeded_dune_cov
                                 .exists()
                                 .then_some(seeded_dune_cov)
@@ -2857,8 +2859,15 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     continue;
                 }
 
-                let slug = sanitize_fake_filename_stem(&job.title);
-                let hash_prefix = fake_hash_prefix(&id, &job.title);
+                let (effective_title, _) = super::metadata::resolve_series_kfx_metadata(
+                    &job.title,
+                    &job.sort_title,
+                    &job.series,
+                    &job.series_index,
+                    job.series_title_format,
+                );
+                let slug = sanitize_fake_filename_stem(&effective_title);
+                let hash_prefix = fake_hash_prefix(&id, &effective_title);
                 let filename = format!("{slug}-{hash_prefix}.kfx");
                 let subfolders = folder_layout.subfolders(&job.author, &job.series);
                 let relative_path = if subfolders.is_empty() {
@@ -2873,7 +2882,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     filename,
                     size: fake_bytes,
                     relative_path: relative_path.clone(),
-                    title: job.title.clone(),
+                    title: effective_title,
                     author: job.author.clone(),
                     format: "KFX".into(),
                     asin: normalize_asin(&job.asin),

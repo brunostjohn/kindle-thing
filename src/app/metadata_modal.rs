@@ -289,9 +289,9 @@ pub fn apply_candidate_to_book(
             book.series_edited = true;
             changed = true;
         }
-        let next_index = candidate.series_index.trim();
+        let next_index = crate::engine::metadata::normalize_series_index(&candidate.series_index);
         if !next_index.is_empty() && book.series_index != next_index {
-            book.series_index = next_index.to_owned();
+            book.series_index = next_index;
             book.series_edited = true;
             changed = true;
         }
@@ -411,7 +411,7 @@ fn preview_text(raw: &str, max_chars: usize) -> String {
 
 fn format_series_display(series: &str, index: &str) -> String {
     let s = series.trim();
-    let i = index.trim();
+    let i = crate::engine::metadata::normalize_series_index(index);
     match (s.is_empty(), i.is_empty()) {
         (false, false) => format!("{s} #{i}"),
         (false, true) => s.to_owned(),
@@ -1539,6 +1539,11 @@ pub fn apply_bulk_metadata_to_books(
                 book.series_edited = true;
                 book_changed = true;
             }
+            if trimmed.is_empty() && auto_number_start.is_none() && !book.series_index.is_empty() {
+                book.series_index.clear();
+                book.series_edited = true;
+                book_changed = true;
+            }
         }
 
         if auto_number_start.is_some() {
@@ -2261,5 +2266,20 @@ mod tests {
         // Non-targeted book untouched
         assert_eq!(queue[4].author, "Keep Me");
         assert_eq!(queue[4].status, Status::Ready);
+
+        // Clearing series in bulk edit also clears stale series_index when auto-number is off
+        let cleared = apply_bulk_metadata_to_books(
+            &mut queue,
+            &["c1".to_owned()],
+            None,
+            Some(""),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(cleared, 1);
+        assert_eq!(queue[0].series, "");
+        assert_eq!(queue[0].series_index, "");
     }
 }

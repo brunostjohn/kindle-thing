@@ -18,7 +18,8 @@ use crate::{
     model::{Book, BookOverrides, Status},
     settings::{
         ComicPanelMode, ComicSharpen, DeviceFolderLayout, KindleModel, MAX_COMIC_GAMMA_PCT,
-        MIN_COMIC_GAMMA_PCT, PdfMode, SavedTypographyPreset, Settings, SpreadMode,
+        MIN_COMIC_GAMMA_PCT, PdfMode, SavedTypographyPreset, SeriesTitleFormat, Settings,
+        SpreadMode,
     },
     updater::{self, UpdateEvent, UpdateState},
 };
@@ -865,8 +866,13 @@ impl KindleThing {
     }
 
     pub(super) fn is_book_on_kindle(&self, book: &Book) -> bool {
-        self.device_index
-            .matches(&book.title, &book.author, &book.asin)
+        self.device_index.matches_with_series(
+            &book.title,
+            &book.author,
+            &book.asin,
+            &book.series,
+            &book.series_index,
+        )
     }
 
     pub(super) fn is_calibre_entry_on_kindle(&self, entry: &CalibreBookEntry) -> bool {
@@ -875,7 +881,10 @@ impl KindleThing {
         }
         let author = entry.author_display();
         let asin = entry.asin.as_deref().unwrap_or("");
-        self.device_index.matches(&entry.title, &author, asin)
+        let series = entry.series.as_deref().unwrap_or("");
+        let series_index = entry.series_index.as_deref().unwrap_or("");
+        self.device_index
+            .matches_with_series(&entry.title, &author, asin, series, series_index)
     }
 
     pub(super) fn invalidate_book_caches(&mut self) {
@@ -1399,20 +1408,46 @@ impl KindleThing {
         }) else {
             return false;
         };
-        let title_changed = book.title != edit.title;
-        let author_changed = book.author != edit.author;
+        let old_title = book.title.clone();
+        let old_author = book.author.clone();
+        let old_sort_title = book.sort_title.clone();
+        let old_author_sort = book.author_sort.clone();
+        let title_changed = old_title != edit.title;
+        let author_changed = old_author != edit.author;
         let series_changed = book.series != edit.series || book.series_index != edit.series_index;
         let isbn_changed = book.isbn != edit.isbn;
         let asin_changed = book.asin != edit.asin;
         let effective_asin_changed = crate::engine::metadata::normalize_asin(&book.asin)
             != crate::engine::metadata::normalize_asin(&edit.asin);
+        let next_sort_title = if title_changed
+            && edit.sort_title == old_sort_title
+            && crate::engine::metadata::is_default_sort_title(&old_title, &old_sort_title)
+        {
+            crate::engine::metadata::compute_sort_title(&edit.title)
+        } else {
+            edit.sort_title
+        };
+        let next_author_sort = if author_changed
+            && edit.author_sort == old_author_sort
+            && (old_author_sort.trim().is_empty()
+                || old_author_sort.trim().eq_ignore_ascii_case(
+                    &crate::engine::metadata::compute_author_sort(&old_author),
+                )
+                || old_author_sort
+                    .trim()
+                    .eq_ignore_ascii_case(old_author.trim()))
+        {
+            crate::engine::metadata::compute_author_sort(&edit.author)
+        } else {
+            edit.author_sort
+        };
         let extra_meta_changed = book.description != edit.description
             || book.publisher != edit.publisher
             || book.pub_date != edit.pub_date
             || book.language != edit.language
             || book.tags != edit.tags
-            || book.sort_title != edit.sort_title
-            || book.author_sort != edit.author_sort;
+            || book.sort_title != next_sort_title
+            || book.author_sort != next_author_sort;
         let output_meta_changed =
             title_changed || author_changed || series_changed || extra_meta_changed;
         if !(output_meta_changed || isbn_changed || asin_changed) {
@@ -1442,8 +1477,8 @@ impl KindleThing {
         book.pub_date = edit.pub_date;
         book.language = edit.language;
         book.tags = edit.tags;
-        book.sort_title = edit.sort_title;
-        book.author_sort = edit.author_sort;
+        book.sort_title = next_sort_title;
+        book.author_sort = next_author_sort;
         if output_meta_changed || effective_asin_changed {
             book.invalidate_output_on_edit();
         }
@@ -3151,6 +3186,11 @@ impl KindleThing {
                     };
                 book.title = entry.title;
                 book.author = author_disp;
+                book.sort_title = entry
+                    .sort_title
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| crate::engine::metadata::compute_sort_title(&book.title));
+                book.author_sort = crate::engine::metadata::compute_author_sort(&book.author);
                 book.series = entry.series.unwrap_or_default();
                 book.series_index = entry.series_index.unwrap_or_default();
                 book.isbn = entry.isbn.unwrap_or_default();
@@ -5650,6 +5690,33 @@ impl KindleThing {
         }
     }
 
+    pub(super) fn set_series_title_format(
+        &mut self,
+        format: SeriesTitleFormat,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.series_title_format != format {
+            self.settings.series_title_format = format;
+            self.persist_settings();
+            let mut changed = false;
+            for book in &mut self.books {
+                if book.status == Status::Ready
+                    && self.active.as_deref() != Some(book.id.as_str())
+                    && !book.series.trim().is_empty()
+                {
+                    book.invalidate_output_on_edit();
+                    changed = true;
+                }
+            }
+            if changed {
+                self.invalidate_book_caches();
+                self.persist();
+            }
+            self.sync_book_window(false, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn set_device_folder_layout(
         &mut self,
         layout: DeviceFolderLayout,
@@ -6220,6 +6287,38 @@ impl RemoteDeviceIndex {
                 || authors_loosely_match(author, remote_author)
         })
     }
+
+    fn matches_with_series(
+        &self,
+        title: &str,
+        author: &str,
+        asin: &str,
+        series: &str,
+        series_index: &str,
+    ) -> bool {
+        if self.matches(title, author, asin) {
+            return true;
+        }
+        if series.trim().is_empty() {
+            return false;
+        }
+        for fmt in [
+            SeriesTitleFormat::PrefixSeries,
+            SeriesTitleFormat::SuffixSeries,
+        ] {
+            let (formatted_title, _) = crate::engine::metadata::resolve_series_kfx_metadata(
+                title,
+                "",
+                series,
+                series_index,
+                fmt,
+            );
+            if formatted_title != title.trim() && self.matches(&formatted_title, author, asin) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -6247,6 +6346,8 @@ fn book_matches_tokens(book: &Book, preset_name: Option<&str>, tokens: &[String]
     let title = book.title.to_lowercase();
     let author = book.author.to_lowercase();
     let series = book.series.to_lowercase();
+    let series_index =
+        crate::engine::metadata::normalize_series_index(&book.series_index).to_lowercase();
     let isbn = book.isbn.to_lowercase();
     let asin = book.asin.to_lowercase();
     let publisher = book.publisher.to_lowercase();
@@ -6276,6 +6377,10 @@ fn book_matches_tokens(book: &Book, preset_name: Option<&str>, tokens: &[String]
         title.contains(t)
             || author.contains(t)
             || series.contains(t)
+            || (!series_index.is_empty() && {
+                let idx_tok = t.trim_start_matches('#');
+                !idx_tok.is_empty() && series_index.contains(idx_tok)
+            })
             || isbn.contains(t)
             || asin.contains(t)
             || publisher.contains(t)
@@ -6459,6 +6564,82 @@ mod list_search_tests {
             "Frank Herbert",
             "B00B7NPRY8",
             &[]
+        ));
+
+        // Matches formatted PrefixSeries and SuffixSeries KFX titles on Kindle
+        let series_remote = vec![
+            RemoteBookEntry {
+                handle: 10,
+                filename: "The Stormlight Archive 01 - The Way of Kings-aaaaaaaaaaaaaaaa.kfx"
+                    .into(),
+                size: 2048,
+                relative_path: "The Stormlight Archive 01 - The Way of Kings-aaaaaaaaaaaaaaaa.kfx"
+                    .into(),
+                title: "The Stormlight Archive 01 - The Way of Kings".into(),
+                author: "Brandon Sanderson".into(),
+                format: "KFX".into(),
+                asin: None,
+                hash_prefix: None,
+                cover_jpeg: None,
+            },
+            RemoteBookEntry {
+                handle: 11,
+                filename: "Words of Radiance (The Stormlight Archive #2)-bbbbbbbbbbbbbbbb.kfx"
+                    .into(),
+                size: 2048,
+                relative_path: "Words of Radiance (The Stormlight Archive #2)-bbbbbbbbbbbbbbbb.kfx"
+                    .into(),
+                title: "Words of Radiance (The Stormlight Archive #2)".into(),
+                author: "Brandon Sanderson".into(),
+                format: "KFX".into(),
+                asin: None,
+                hash_prefix: None,
+                cover_jpeg: None,
+            },
+        ];
+        let idx = super::RemoteDeviceIndex::from_books(&series_remote);
+        assert!(idx.matches_with_series(
+            "The Way of Kings",
+            "Brandon Sanderson",
+            "",
+            "The Stormlight Archive",
+            "1",
+        ));
+        assert!(idx.matches_with_series(
+            "Words of Radiance",
+            "Brandon Sanderson",
+            "",
+            "The Stormlight Archive",
+            "2",
+        ));
+        assert!(!idx.matches_with_series(
+            "Oathbringer",
+            "Brandon Sanderson",
+            "",
+            "The Stormlight Archive",
+            "3",
+        ));
+
+        // Queue search also matches series_index tokens (`#3` and `3`)
+        let mut s_book = Book::new(PathBuf::from("/tmp/oath.epub"));
+        s_book.kind = "book".into();
+        s_book.title = "Oathbringer".into();
+        s_book.series = "The Stormlight Archive".into();
+        s_book.series_index = "03.0".into();
+        assert!(book_matches_tokens(
+            &s_book,
+            None,
+            &search_tokens("stormlight #3")
+        ));
+        assert!(book_matches_tokens(
+            &s_book,
+            None,
+            &search_tokens("stormlight 3")
+        ));
+        assert!(!book_matches_tokens(
+            &s_book,
+            None,
+            &search_tokens("stormlight #4")
         ));
     }
 }

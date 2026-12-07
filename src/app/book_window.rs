@@ -707,8 +707,46 @@ impl BookDetailsWindow {
             .cloned()
             .unwrap_or_default();
         let tags = parse_tags(&self.tags_input.read(cx).value());
-        let sort_title = self.sort_title_input.read(cx).value().to_string();
-        let author_sort = self.author_sort_input.read(cx).value().to_string();
+        let mut sort_title = self.sort_title_input.read(cx).value().to_string();
+        let mut author_sort = self.author_sort_input.read(cx).value().to_string();
+
+        let old_title = &self.snapshot.book.title;
+        let old_sort_title = &self.snapshot.book.sort_title;
+        if title != *old_title
+            && sort_title == *old_sort_title
+            && crate::engine::metadata::is_default_sort_title(old_title, old_sort_title)
+        {
+            let next_sort = crate::engine::metadata::compute_sort_title(&title);
+            if next_sort != sort_title {
+                sort_title = next_sort.clone();
+                self.syncing_inputs = true;
+                self.sort_title_input
+                    .update(cx, |input, cx| input.set_value(next_sort, window, cx));
+                self.syncing_inputs = false;
+            }
+        }
+        let old_author = &self.snapshot.book.author;
+        let old_author_sort = &self.snapshot.book.author_sort;
+        if author != *old_author
+            && author_sort == *old_author_sort
+            && (old_author_sort.trim().is_empty()
+                || old_author_sort.trim().eq_ignore_ascii_case(
+                    &crate::engine::metadata::compute_author_sort(old_author),
+                )
+                || old_author_sort
+                    .trim()
+                    .eq_ignore_ascii_case(old_author.trim()))
+        {
+            let next_author_sort = crate::engine::metadata::compute_author_sort(&author);
+            if next_author_sort != author_sort {
+                author_sort = next_author_sort.clone();
+                self.syncing_inputs = true;
+                self.author_sort_input.update(cx, |input, cx| {
+                    input.set_value(next_author_sort, window, cx)
+                });
+                self.syncing_inputs = false;
+            }
+        }
 
         if persist_now {
             self.syncing_inputs = true;

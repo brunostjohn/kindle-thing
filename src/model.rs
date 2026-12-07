@@ -292,6 +292,7 @@ impl Book {
             author: self.author.clone(),
             series: self.series.clone(),
             series_index: self.series_index.clone(),
+            series_title_format: settings.series_title_format,
             isbn: self.isbn.clone(),
             asin: self.asin.clone(),
             description: self.description.clone(),

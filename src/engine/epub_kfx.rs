@@ -7651,25 +7651,25 @@ fn build_reflowable_container(
     if let Some(ref ill) = rich_meta.illustrator {
         title_entries.push(kv("illustrator", IonValue::String(ill.clone())));
     }
-    if let Some(ref tp) = rich_meta.title_pronunciation
+    if let Some(ts) = title_sort.map(str::trim).filter(|s| !s.is_empty()) {
+        title_entries.push(kv("title_pronunciation", IonValue::String(ts.into())));
+    } else if let Some(ref tp) = rich_meta.title_pronunciation
         && !tp.trim().is_empty()
     {
         title_entries.push(kv(
             "title_pronunciation",
             IonValue::String(tp.trim().into()),
         ));
-    } else if let Some(ts) = title_sort.map(str::trim).filter(|s| !s.is_empty()) {
-        title_entries.push(kv("title_pronunciation", IonValue::String(ts.into())));
     }
-    if let Some(ref ap) = rich_meta.author_pronunciation
+    if let Some(asort) = author_sort.map(str::trim).filter(|s| !s.is_empty()) {
+        title_entries.push(kv("author_pronunciation", IonValue::String(asort.into())));
+    } else if let Some(ref ap) = rich_meta.author_pronunciation
         && !ap.trim().is_empty()
     {
         title_entries.push(kv(
             "author_pronunciation",
             IonValue::String(ap.trim().into()),
         ));
-    } else if let Some(asort) = author_sort.map(str::trim).filter(|s| !s.is_empty()) {
-        title_entries.push(kv("author_pronunciation", IonValue::String(asort.into())));
     }
 
     let mut capability_entries = Vec::new();

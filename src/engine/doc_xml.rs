@@ -433,10 +433,10 @@ fn try_fast_inspect_fb2_bytes(bytes: &[u8], fallback_title: &str) -> Option<Insp
                     {
                         series = Some(seq_name.to_owned());
                         if let Some(num) = attr_local(child, "number")
-                            .map(str::trim)
+                            .map(crate::engine::metadata::normalize_series_index)
                             .filter(|s| !s.is_empty())
                         {
-                            series_index = Some(num.to_owned());
+                            series_index = Some(num);
                         }
                     }
                 }
@@ -702,10 +702,10 @@ fn parse_fb2_bytes(bytes: &[u8], fallback_title: &str) -> Result<NormalizedBook>
                         {
                             book.series = Some(seq_name.to_owned());
                             if let Some(num) = attr_local(child, "number")
-                                .map(str::trim)
+                                .map(crate::engine::metadata::normalize_series_index)
                                 .filter(|s| !s.is_empty())
                             {
-                                book.series_index = Some(num.to_owned());
+                                book.series_index = Some(num);
                             }
                         }
                     }

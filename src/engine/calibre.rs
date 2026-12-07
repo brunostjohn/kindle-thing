@@ -41,6 +41,7 @@ pub struct CalibreBookEntry {
     pub publisher: Option<String>,
     pub description: Option<String>,
     pub language: Option<String>,
+    pub sort_title: Option<String>,
     pub cover_path: Option<PathBuf>,
 }
 
@@ -321,6 +322,86 @@ pub fn find_sibling_calibre_sidecar(book_file: &Path) -> Option<CalibreBookEntry
         return None;
     }
     parse_calibre_book_folder(parent).ok()
+}
+
+/// If `book_file` has a sibling `{stem}.opf` sidecar (such as one written by Kindle Thing's
+/// Save Sidecar action), parse and return its metadata for this book.
+pub fn find_sibling_stem_opf_sidecar(book_file: &Path) -> Option<CalibreBookEntry> {
+    let (_, primary_format) = classify_book_file(book_file)?;
+    if !book_file.is_file() {
+        return None;
+    }
+    let parent = match book_file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => return None,
+    };
+    let stem = book_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())?;
+    let exact = parent.join(format!("{stem}.opf"));
+    let opf_path = if exact.is_file() {
+        exact
+    } else {
+        let target = format!("{stem}.opf");
+        let entries = fs::read_dir(parent).ok()?;
+        let mut found = None;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&target))
+            {
+                found = Some(p);
+                break;
+            }
+        }
+        found?
+    };
+    let meta = fs::metadata(&opf_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_OPF_BYTES {
+        return None;
+    }
+    let file = File::open(&opf_path).ok()?;
+    let mut xml_bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_OPF_BYTES + 1)
+        .read_to_end(&mut xml_bytes)
+        .ok()?;
+    if xml_bytes.len() as u64 > MAX_OPF_BYTES {
+        return None;
+    }
+    let xml = String::from_utf8_lossy(&xml_bytes);
+    let doc = roxmltree::Document::parse(&xml).ok()?;
+    let parsed = parse_opf_document(&doc);
+    let title = parsed
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| stem.trim_end_matches(".fb2").trim().to_owned());
+    let cover_path = parsed
+        .guide_cover_href
+        .as_deref()
+        .and_then(|href| resolve_safe_guide_cover(parent, href, None));
+    Some(CalibreBookEntry {
+        book_dir: parent.to_path_buf(),
+        primary_file: book_file.to_path_buf(),
+        primary_format: primary_format.to_owned(),
+        available_formats: vec![(primary_format.to_owned(), book_file.to_path_buf())],
+        title,
+        authors: parsed.authors,
+        series: parsed.series,
+        series_index: parsed.series_index,
+        isbn: parsed.isbn,
+        asin: parsed.asin,
+        tags: parsed.tags,
+        rating: parsed.rating,
+        publisher: parsed.publisher,
+        description: parsed.description,
+        language: parsed.language,
+        sort_title: parsed.sort_title,
+        cover_path,
+    })
 }
 
 // ============================================================================
@@ -712,6 +793,7 @@ fn parse_calibre_book_folder_within(
         publisher: parsed.publisher,
         description: parsed.description,
         language: parsed.language,
+        sort_title: parsed.sort_title,
         cover_path,
     })
 }
@@ -729,6 +811,7 @@ struct ParsedOpfFields {
     publisher: Option<String>,
     description: Option<String>,
     language: Option<String>,
+    sort_title: Option<String>,
     guide_cover_href: Option<String>,
 }
 
@@ -768,6 +851,10 @@ fn parse_opf_document(doc: &roxmltree::Document<'_>) -> ParsedOpfFields {
                 calibre_series_index = normalize_series_index(content_attr);
             } else if name_attr.eq_ignore_ascii_case("calibre:rating") && out.rating.is_none() {
                 out.rating = parse_calibre_rating(content_attr);
+            } else if name_attr.eq_ignore_ascii_case("calibre:title_sort")
+                && out.sort_title.is_none()
+            {
+                out.sort_title = Some(content_attr.to_owned());
             }
         }
 
@@ -816,12 +903,19 @@ fn parse_opf_document(doc: &roxmltree::Document<'_>) -> ParsedOpfFields {
     }
 
     // Resolve series & series_index: Calibre tags first, EPUB 3 fallback second.
-    if calibre_series.is_some() {
-        out.series = calibre_series;
+    if let Some(ref c_series) = calibre_series {
+        out.series = Some(c_series.clone());
         out.series_index = calibre_series_index.or_else(|| {
-            unrefined_group_position
-                .clone()
-                .or_else(|| group_positions.values().next().cloned())
+            collections
+                .iter()
+                .find(|(_, name)| name.eq_ignore_ascii_case(c_series))
+                .and_then(|(id, _)| id.as_deref().and_then(|k| group_positions.get(k)).cloned())
+                .or(unrefined_group_position)
+                .or_else(|| {
+                    collections.iter().find_map(|(id, _)| {
+                        id.as_deref().and_then(|k| group_positions.get(k)).cloned()
+                    })
+                })
         });
     } else if !collections.is_empty() {
         let chosen = collections
@@ -831,18 +925,33 @@ fn parse_opf_document(doc: &roxmltree::Document<'_>) -> ParsedOpfFields {
                     .and_then(|k| collection_types.get(k))
                     .is_some_and(|t| t == "series")
             })
+            .or_else(|| {
+                collections.iter().find(|(id, _)| {
+                    id.as_deref()
+                        .and_then(|k| collection_types.get(k))
+                        .is_none_or(|t| t != "set")
+                })
+            })
             .or_else(|| collections.first());
         if let Some((chosen_id, name)) = chosen {
             out.series = Some(name.clone());
-            out.series_index = calibre_series_index
-                .or_else(|| {
-                    chosen_id
-                        .as_deref()
-                        .and_then(|k| group_positions.get(k))
-                        .cloned()
-                })
+            out.series_index = chosen_id
+                .as_deref()
+                .and_then(|k| group_positions.get(k))
+                .cloned()
+                .or(calibre_series_index)
                 .or(unrefined_group_position)
-                .or_else(|| group_positions.values().next().cloned());
+                .or_else(|| {
+                    (collections.len() == 1)
+                        .then(|| {
+                            collections
+                                .first()
+                                .and_then(|(id, _)| id.as_deref())
+                                .and_then(|k| group_positions.get(k))
+                                .cloned()
+                        })
+                        .flatten()
+                });
         }
     } else {
         out.series_index = calibre_series_index.or(unrefined_group_position);
@@ -1062,21 +1171,8 @@ fn parse_calibre_rating(raw: &str) -> Option<u8> {
 }
 
 fn normalize_series_index(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(val) = trimmed.parse::<f64>()
-        && val.is_finite()
-        && trimmed.contains('.')
-    {
-        let stripped = trimmed.trim_end_matches('0').trim_end_matches('.');
-        if stripped.is_empty() || stripped == "-" || stripped == "+" {
-            return Some("0".to_owned());
-        }
-        return Some(stripped.to_owned());
-    }
-    Some(trimmed.to_owned())
+    let norm = crate::engine::metadata::normalize_series_index(raw);
+    (!norm.is_empty()).then_some(norm)
 }
 
 fn fallback_title_for_folder(dir: &Path, primary_file: &Path) -> String {
@@ -1344,7 +1440,12 @@ fn compare_calibre_books(a: &CalibreBookEntry, b: &CalibreBookEntry) -> Ordering
 }
 
 fn parse_finite_series_index(raw: Option<&str>) -> Option<f64> {
-    let v = raw?.trim().parse::<f64>().ok()?;
+    let v = raw?
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .parse::<f64>()
+        .ok()?;
     v.is_finite().then_some(v)
 }
 
@@ -1465,6 +1566,12 @@ fn book_matches_tokens(book: &CalibreBookEntry, tokens: &[(String, Option<String
             return true;
         }
         if book.series.as_deref().is_some_and(|s| contains_ci(s, tok)) {
+            return true;
+        }
+        if book.series_index.as_deref().is_some_and(|si| {
+            let needle = tok.trim_start_matches('#');
+            !needle.is_empty() && contains_ci(si, needle)
+        }) {
             return true;
         }
         if book.tags.iter().any(|t| contains_ci(t, tok)) {
@@ -1808,6 +1915,7 @@ mod tests {
                 publisher: Some("Ace Books".into()),
                 description: None,
                 language: Some("eng".into()),
+                sort_title: None,
                 cover_path: None,
             },
             CalibreBookEntry {
@@ -1829,6 +1937,7 @@ mod tests {
                 publisher: Some("Bantam Spectra".into()),
                 description: None,
                 language: Some("eng".into()),
+                sort_title: None,
                 cover_path: None,
             },
         ];
@@ -2124,5 +2233,36 @@ mod tests {
             search_calibre_book_indices(&full, "978-0-547-72202-3").len(),
             16
         );
+    }
+
+    #[test]
+    fn reads_sibling_stem_opf_sidecar_and_matches_series_index_search() {
+        let tmp = TestDir::new("stem-opf-sidecar");
+        let epub = tmp.path().join("Words of Radiance.epub");
+        let sidecar = tmp.path().join("Words of Radiance.opf");
+        write_file(&epub, b"epub");
+        let opf = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Words of Radiance</dc:title>
+    <dc:creator>Brandon Sanderson</dc:creator>
+    <meta name="calibre:series" content="The Stormlight Archive"/>
+    <meta name="calibre:series_index" content="02.0"/>
+    <meta name="calibre:title_sort" content="Words of Radiance"/>
+  </metadata>
+</package>"#;
+        write_file(&sidecar, opf.as_bytes());
+
+        let parsed = find_sibling_stem_opf_sidecar(&epub).expect("sibling {stem}.opf must load");
+        assert_eq!(parsed.title, "Words of Radiance");
+        assert_eq!(parsed.series.as_deref(), Some("The Stormlight Archive"));
+        assert_eq!(parsed.series_index.as_deref(), Some("2"));
+        assert_eq!(parsed.sort_title.as_deref(), Some("Words of Radiance"));
+
+        // Search must also match series index tokens (both `2` and `#2`)
+        let books = [parsed];
+        assert_eq!(search_calibre_books(&books, "stormlight #2").len(), 1);
+        assert_eq!(search_calibre_books(&books, "stormlight 2").len(), 1);
+        assert_eq!(search_calibre_books(&books, "stormlight 9").len(), 0);
     }
 }

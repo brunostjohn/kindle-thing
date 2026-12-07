@@ -5,8 +5,8 @@ use crate::{
             inspect_cbr_or_cb7, read_cbr_or_cb7_sample_pages,
         },
         calibre::{
-            CalibreBookEntry, find_sibling_calibre_sidecar, is_calibre_book_folder,
-            parse_calibre_book_folder,
+            CalibreBookEntry, find_sibling_calibre_sidecar, find_sibling_stem_opf_sidecar,
+            is_calibre_book_folder, parse_calibre_book_folder,
         },
         covers::{
             crop_cover_to_kindle_ratio, generate_typographic_cover_jpeg, load_custom_cover_jpeg,
@@ -32,7 +32,8 @@ use crate::{
         },
         metadata::{
             compute_author_sort, compute_sort_title, extract_asin_from_url, extract_isbn_from_text,
-            normalize_asin, normalize_isbn, parse_filename_metadata,
+            extract_series_from_text, normalize_asin, normalize_isbn, normalize_series_index,
+            parse_filename_metadata, resolve_series_kfx_metadata,
         },
         mobi_kfx::compile_mobi_to_kfx_with_overrides,
         pdf_comic::{PdfComicDocument, PdfPageOutput},
@@ -44,7 +45,7 @@ use crate::{
         sidecars::{KindleSidecarBundle, generate_sidecar_bundle, kindle_thumbnail_filename},
         typography::TypographyConfig,
     },
-    settings::{ComicPanelMode, ComicSharpen, KindleModel, SpreadMode},
+    settings::{ComicPanelMode, ComicSharpen, KindleModel, SeriesTitleFormat, SpreadMode},
 };
 use anyhow::{Context, Result, bail};
 use image::{ColorType as ImgColorType, DynamicImage, ImageDecoder as _, ImageReader};
@@ -115,6 +116,8 @@ pub struct ConvertJob {
     pub series: String,
     #[serde(default)]
     pub series_index: String,
+    #[serde(default)]
+    pub series_title_format: SeriesTitleFormat,
     #[serde(default)]
     pub isbn: String,
     #[serde(default)]
@@ -188,6 +191,7 @@ impl Default for ConvertJob {
             author: String::new(),
             series: String::new(),
             series_index: String::new(),
+            series_title_format: SeriesTitleFormat::default(),
             isbn: String::new(),
             asin: String::new(),
             description: String::new(),
@@ -279,6 +283,7 @@ fn apply_filename_fallback_and_sorts(info: &mut InspectedSource, raw_stem: &str)
         raw_trimmed
     };
     if !parse_input.is_empty() {
+        let had_series = !info.series.trim().is_empty();
         let parsed = parse_filename_metadata(parse_input);
         if (title_is_raw || title_has_tags) && !parsed.title.is_empty() {
             info.title = parsed.title;
@@ -287,13 +292,29 @@ fn apply_filename_fallback_and_sorts(info: &mut InspectedSource, raw_stem: &str)
             info.author = parsed.author;
         }
         if info.series.trim().is_empty() && !parsed.series.is_empty() {
-            info.series = parsed.series;
+            info.series = parsed.series.clone();
         }
-        if info.series_index.trim().is_empty() && !parsed.series_index.is_empty() {
+        if info.series_index.trim().is_empty()
+            && !parsed.series_index.is_empty()
+            && (!had_series
+                || parsed.series.is_empty()
+                || parsed.series.eq_ignore_ascii_case(info.series.trim()))
+        {
             info.series_index = parsed.series_index;
         }
         if info.pub_date.trim().is_empty() && !parsed.year.is_empty() {
             info.pub_date = parsed.year;
+        }
+    }
+
+    // Also inspect embedded title text (e.g. EPUB `<dc:title>The Way of Kings (Stormlight Archive, Book 1)</dc:title>`)
+    // when series is still missing after filename inspection.
+    if info.series.trim().is_empty()
+        && let Some((s, idx)) = extract_series_from_text(&info.title)
+    {
+        info.series = s;
+        if info.series_index.trim().is_empty() && !idx.is_empty() {
+            info.series_index = idx;
         }
     }
 
@@ -389,6 +410,12 @@ fn enrich_inspected_with_calibre(
         info.title = new_title.to_owned();
         info.sort_title = compute_sort_title(&info.title);
     }
+    if let Some(ref st) = entry.sort_title
+        && !st.trim().is_empty()
+        && (prefer_calibre_all || info.sort_title.trim().is_empty())
+    {
+        info.sort_title = st.trim().to_owned();
+    }
     let author_disp = entry.author_display();
     if !author_disp.is_empty()
         && (prefer_calibre_all || info.author.trim().is_empty())
@@ -397,17 +424,24 @@ fn enrich_inspected_with_calibre(
         info.author = author_disp;
         info.author_sort = compute_author_sort(&info.author);
     }
+    let mut series_replaced = false;
     if let Some(ref series) = entry.series
         && !series.trim().is_empty()
         && (prefer_calibre_all || info.series.trim().is_empty())
     {
-        info.series = series.trim().to_owned();
+        let next = series.trim();
+        if !info.series.trim().is_empty() && !info.series.trim().eq_ignore_ascii_case(next) {
+            series_replaced = true;
+        }
+        info.series = next.to_owned();
     }
     if let Some(ref si) = entry.series_index
         && !si.trim().is_empty()
         && (prefer_calibre_all || info.series_index.trim().is_empty())
     {
-        info.series_index = si.trim().to_owned();
+        info.series_index = normalize_series_index(si);
+    } else if prefer_calibre_all && series_replaced {
+        info.series_index.clear();
     }
     if let Some(ref isbn) = entry.isbn
         && !isbn.trim().is_empty()
@@ -458,6 +492,34 @@ fn enrich_inspected_with_calibre(
             info.cover = thumb_path.to_string_lossy().into_owned();
         }
         info.custom_cover = Some(cov_path.clone());
+    }
+}
+
+fn enrich_with_sibling_opf_sidecar(
+    info: &mut InspectedSource,
+    book_file: &Path,
+    folder: &Path,
+    fallback_title: Option<&str>,
+    has_embedded_cover: bool,
+) {
+    if let Some(stem_sidecar) = find_sibling_stem_opf_sidecar(book_file) {
+        enrich_inspected_with_calibre(
+            info,
+            &stem_sidecar,
+            folder,
+            true,
+            fallback_title,
+            has_embedded_cover,
+        );
+    } else if let Some(calibre_entry) = find_sibling_calibre_sidecar(book_file) {
+        enrich_inspected_with_calibre(
+            info,
+            &calibre_entry,
+            folder,
+            false,
+            fallback_title,
+            has_embedded_cover,
+        );
     }
 }
 
@@ -662,17 +724,8 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
                 )
             }
         };
-        if let Some(calibre_entry) = find_sibling_calibre_sidecar(&path) {
-            let has_cover = !info.cover.is_empty();
-            enrich_inspected_with_calibre(
-                &mut info,
-                &calibre_entry,
-                folder,
-                false,
-                Some(&raw_stem),
-                has_cover,
-            );
-        }
+        let has_cover = !info.cover.is_empty();
+        enrich_with_sibling_opf_sidecar(&mut info, &path, folder, Some(&raw_stem), has_cover);
         apply_filename_fallback_and_sorts(&mut info, &raw_stem);
         return Ok(info);
     }
@@ -760,25 +813,31 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         if let Some(ref ci) = sibling_ci {
             apply_comic_info_enrichment(&mut info, ci);
         }
-        if let Some(calibre_entry) = find_sibling_calibre_sidecar(&path) {
-            enrich_inspected_with_calibre(
-                &mut info,
-                &calibre_entry,
-                folder,
-                false,
-                Some(&fallback_title),
-                has_embedded_cover,
-            );
-        }
+        enrich_with_sibling_opf_sidecar(
+            &mut info,
+            &path,
+            folder,
+            Some(&fallback_title),
+            has_embedded_cover,
+        );
         apply_filename_fallback_and_sorts(&mut info, &fallback_title);
-        if info.cover.is_empty()
-            && let Ok(bytes) = generate_typographic_cover_jpeg(&info.title, &info.author, None)
-            && !bytes.is_empty()
-        {
-            fs::create_dir_all(folder)?;
-            let thumb_path = folder.join("cover-thumb.jpg");
-            if save_cover_thumbnail_from_bytes(&bytes, &thumb_path).is_ok() {
-                info.cover = thumb_path.to_string_lossy().into_owned();
+        if info.cover.is_empty() {
+            let series_lbl = if info.series.is_empty() {
+                None
+            } else if info.series_index.is_empty() {
+                Some(info.series.clone())
+            } else {
+                Some(format!("{} · Book {}", info.series, info.series_index))
+            };
+            if let Ok(bytes) =
+                generate_typographic_cover_jpeg(&info.title, &info.author, series_lbl.as_deref())
+                && !bytes.is_empty()
+            {
+                fs::create_dir_all(folder)?;
+                let thumb_path = folder.join("cover-thumb.jpg");
+                if save_cover_thumbnail_from_bytes(&bytes, &thumb_path).is_ok() {
+                    info.cover = thumb_path.to_string_lossy().into_owned();
+                }
             }
         }
         return Ok(info);
@@ -852,16 +911,13 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         custom_cover: None,
         pdf_detected_comic: false,
     };
-    if let Some(calibre_entry) = find_sibling_calibre_sidecar(&path) {
-        enrich_inspected_with_calibre(
-            &mut info,
-            &calibre_entry,
-            folder,
-            false,
-            Some(&fallback_title),
-            has_embedded_cover,
-        );
-    }
+    enrich_with_sibling_opf_sidecar(
+        &mut info,
+        &path,
+        folder,
+        Some(&fallback_title),
+        has_embedded_cover,
+    );
     apply_filename_fallback_and_sorts(&mut info, &fallback_title);
     if info.cover.is_empty() {
         let series_lbl = if info.series.is_empty() {
@@ -1043,6 +1099,7 @@ where
         "rainbow_eraser": job.rainbow_eraser,
         "series": job.series,
         "series_index": job.series_index,
+        "series_title_format": job.series_title_format.as_str(),
         "slice_webtoons": job.slice_webtoons,
         "sort_title": job.sort_title,
         "spread_mode": job.spread_mode.as_str(),
@@ -1109,7 +1166,17 @@ where
 
     check_cancelled(cancel)?;
     let started = Instant::now();
-    let (final_output, pending, result_hash, result_bytes, result_pages, cover, img_src, img_out);
+    let (
+        final_output,
+        pending,
+        result_hash,
+        result_bytes,
+        result_pages,
+        result_title,
+        cover,
+        img_src,
+        img_out,
+    );
     let mut pending_guard;
 
     let mut pending_cover_bytes: Option<Vec<u8>> = None;
@@ -1441,8 +1508,13 @@ where
         } else {
             comic_info.issue_date
         };
-        let eff_sort_title =
-            (!job.sort_title.trim().is_empty()).then(|| job.sort_title.trim().to_owned());
+        let (eff_title, eff_sort_title) = resolve_series_kfx_metadata(
+            &job.title,
+            &job.sort_title,
+            eff_series.as_deref().unwrap_or(""),
+            eff_series_pos.as_deref().unwrap_or(""),
+            job.series_title_format,
+        );
         let eff_author_sort =
             (!job.author_sort.trim().is_empty()).then(|| job.author_sort.trim().to_owned());
         let eff_tags: Vec<String> = {
@@ -1498,7 +1570,7 @@ where
         let summary = write_comic_kfx_with_options_cancellable(
             &mut pages,
             &pending,
-            &job.title,
+            &eff_title,
             &job.author,
             &job.direction,
             &identity,
@@ -1517,6 +1589,7 @@ where
         result_hash = summary.content_hash;
         result_bytes = summary.bytes;
         result_pages = summary.pages;
+        result_title = eff_title;
         cover = Some(cover_path.to_string_lossy().into_owned());
     } else {
         let ext = source
@@ -1526,6 +1599,13 @@ where
             .to_ascii_lowercase();
         let custom_cov_bytes = effective_custom_cover.and_then(|p| load_custom_cover_jpeg(p).ok());
         let override_css = job.typography.build_override_css();
+        let (eff_title, eff_sort_title) = resolve_series_kfx_metadata(
+            &job.title,
+            &job.sort_title,
+            &job.series,
+            &job.series_index,
+            job.series_title_format,
+        );
         let overrides = EpubCompileOverrides {
             series: (!job.series.trim().is_empty()).then_some(job.series.trim()),
             series_index: (!job.series_index.trim().is_empty()).then_some(job.series_index.trim()),
@@ -1534,7 +1614,7 @@ where
             pub_date: (!job.pub_date.trim().is_empty()).then_some(job.pub_date.trim()),
             language: (!job.language.trim().is_empty()).then_some(job.language.trim()),
             tags: &job.tags,
-            sort_title: (!job.sort_title.trim().is_empty()).then_some(job.sort_title.trim()),
+            sort_title: eff_sort_title.as_deref(),
             author_sort: (!job.author_sort.trim().is_empty()).then_some(job.author_sort.trim()),
             custom_cover_jpeg: custom_cov_bytes.as_deref(),
             auto_generate_cover: job.auto_generate_covers,
@@ -1560,7 +1640,7 @@ where
             let (summary, sidecars) = compile_doc_to_kfx_with_overrides(
                 &source,
                 &pending,
-                &job.title,
+                &eff_title,
                 &job.author,
                 &identity,
                 normalized_asin.as_deref(),
@@ -1586,7 +1666,7 @@ where
                     let (summary, sidecars) = compile_epub_to_kfx_with_overrides(
                         &source,
                         &pending,
-                        &job.title,
+                        &eff_title,
                         &job.author,
                         &identity,
                         normalized_asin.as_deref(),
@@ -1612,7 +1692,7 @@ where
                         compile_pdf_reflow_to_kfx_with_overrides(
                             &source,
                             &pending,
-                            &job.title,
+                            &eff_title,
                             &job.author,
                             &identity,
                             normalized_asin.as_deref(),
@@ -1637,7 +1717,7 @@ where
                             compile_pdf_to_kfx_with_overrides_and_cover(
                                 &source,
                                 &pending,
-                                &job.title,
+                                &eff_title,
                                 &job.author,
                                 &identity,
                                 normalized_asin.as_deref(),
@@ -1748,7 +1828,7 @@ where
                     if let Ok((summary, sidecars)) = compile_mobi_to_kfx_with_overrides(
                         &source,
                         &pending_kfx,
-                        &job.title,
+                        &eff_title,
                         &job.author,
                         &identity,
                         normalized_asin.as_deref(),
@@ -1797,6 +1877,7 @@ where
                 _ => bail!("Unsupported book format: .{ext}"),
             }
         }
+        result_title = eff_title;
         cover = updated_cover;
     }
 
@@ -1846,7 +1927,7 @@ where
         validated: true,
         fingerprint,
         originals,
-        title: job.title.clone(),
+        title: result_title,
         elapsed_seconds,
         source_unchanged: true,
         cover,
@@ -2310,12 +2391,61 @@ fn read_sibling_comic_info(source: &Path) -> Option<ComicInfo> {
     Some(parse_comic_info_xml(&raw))
 }
 
-fn with_sibling_comic_info_fallback(embedded: ComicInfo, source: &Path) -> ComicInfo {
-    if embedded.is_empty() {
-        read_sibling_comic_info(source).unwrap_or(embedded)
-    } else {
+fn with_sibling_comic_info_fallback(mut embedded: ComicInfo, source: &Path) -> ComicInfo {
+    let Some(sibling) = read_sibling_comic_info(source) else {
+        return embedded;
+    };
+    let series_replaced = sibling.series.as_deref().is_some_and(|s| {
         embedded
+            .series
+            .as_deref()
+            .is_some_and(|old| !old.eq_ignore_ascii_case(s))
+    });
+    if sibling.direction.is_some() {
+        embedded.direction = sibling.direction;
     }
+    if sibling.title.is_some() {
+        embedded.title = sibling.title;
+    }
+    if sibling.writer.is_some() {
+        embedded.writer = sibling.writer;
+    }
+    if sibling.series.is_some() {
+        embedded.series = sibling.series;
+    }
+    if sibling.series_index.is_some() {
+        embedded.series_index = sibling.series_index;
+    } else if series_replaced {
+        embedded.series_index = None;
+    }
+    if sibling.isbn.is_some() {
+        embedded.isbn = sibling.isbn;
+    }
+    if sibling.asin.is_some() {
+        embedded.asin = sibling.asin;
+    }
+    if sibling.publisher.is_some() {
+        embedded.publisher = sibling.publisher;
+    }
+    if sibling.summary.is_some() {
+        embedded.summary = sibling.summary;
+    }
+    if sibling.issue_date.is_some() {
+        embedded.issue_date = sibling.issue_date;
+    }
+    if sibling.illustrator.is_some() {
+        embedded.illustrator = sibling.illustrator;
+    }
+    if sibling.language.is_some() {
+        embedded.language = sibling.language;
+    }
+    if !sibling.tags.is_empty() {
+        embedded.tags = sibling.tags;
+    }
+    if !sibling.page_spread_sides.is_empty() {
+        embedded.page_spread_sides = sibling.page_spread_sides;
+    }
+    embedded
 }
 
 fn write_sidecar_bundle(folder: &Path, bundle: &KindleSidecarBundle) {
@@ -2363,25 +2493,6 @@ struct ComicInfo {
     page_spread_sides: std::collections::HashMap<usize, SpreadSide>,
 }
 
-impl ComicInfo {
-    fn is_empty(&self) -> bool {
-        self.direction.is_none()
-            && self.title.is_none()
-            && self.writer.is_none()
-            && self.series.is_none()
-            && self.series_index.is_none()
-            && self.isbn.is_none()
-            && self.asin.is_none()
-            && self.publisher.is_none()
-            && self.summary.is_none()
-            && self.issue_date.is_none()
-            && self.illustrator.is_none()
-            && self.language.is_none()
-            && self.tags.is_empty()
-            && self.page_spread_sides.is_empty()
-    }
-}
-
 fn is_rtl_language(lang: &str) -> bool {
     let base = lang.split(['-', '_']).next().unwrap_or("");
     matches!(
@@ -2396,6 +2507,8 @@ fn parse_comic_info_xml(raw: &str) -> ComicInfo {
     };
     let mut info = ComicInfo::default();
     let mut lang_dir: Option<&'static str> = None;
+    let mut number: Option<String> = None;
+    let mut volume: Option<String> = None;
     let (mut year, mut month, mut day): (Option<u32>, Option<u32>, Option<u32>) =
         (None, None, None);
 
@@ -2452,8 +2565,11 @@ fn parse_comic_info_xml(raw: &str) -> ComicInfo {
             "Series" if info.series.is_none() => {
                 info.series = Some(text.to_owned());
             }
-            "Number" | "Volume" if info.series_index.is_none() => {
-                info.series_index = Some(text.to_owned());
+            "Number" if number.is_none() => {
+                number = Some(text.to_owned());
+            }
+            "Volume" if volume.is_none() => {
+                volume = Some(text.to_owned());
             }
             "Publisher" if info.publisher.is_none() => {
                 info.publisher = Some(text.to_owned());
@@ -2494,6 +2610,10 @@ fn parse_comic_info_xml(raw: &str) -> ComicInfo {
             _ => {}
         }
     }
+    info.series_index = number
+        .or(volume)
+        .map(|raw_idx| normalize_series_index(&raw_idx))
+        .filter(|s| !s.is_empty());
     if let Some(y) = year {
         info.issue_date = Some(match (month, day) {
             (Some(m), Some(d)) => format!("{y:04}-{m:02}-{d:02}"),
@@ -3348,8 +3468,8 @@ fn inspect_kfx(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata> 
         pub_date: String::new(),
         language: String::new(),
         tags: Vec::new(),
-        sort_title: String::new(),
-        author_sort: String::new(),
+        sort_title: meta.title_pronunciation.unwrap_or_default(),
+        author_sort: meta.author_pronunciation.unwrap_or_default(),
         direction: "ltr".into(),
         cover,
     })

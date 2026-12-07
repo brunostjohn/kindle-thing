@@ -1087,8 +1087,11 @@ pub(crate) fn parse_org_str(
                     book.series = Some(val.to_owned());
                     continue;
                 }
-                "VOLUME" if !val.is_empty() => {
-                    book.series_index = Some(val.to_owned());
+                "VOLUME" | "SERIES_INDEX" if !val.is_empty() => {
+                    let norm = crate::engine::metadata::normalize_series_index(val);
+                    if !norm.is_empty() {
+                        book.series_index = Some(norm);
+                    }
                     continue;
                 }
                 _ => {}
@@ -1546,7 +1549,12 @@ pub(crate) fn parse_asciidoc_str(
                     }
                     "lang" => book.language = val.to_owned(),
                     "series" => book.series = Some(val.to_owned()),
-                    "volume" | "series_index" => book.series_index = Some(val.to_owned()),
+                    "volume" | "series_index" => {
+                        let norm = crate::engine::metadata::normalize_series_index(val);
+                        if !norm.is_empty() {
+                            book.series_index = Some(norm);
+                        }
+                    }
                     "publisher" => book.publisher = Some(val.to_owned()),
                     "description" => book.description = Some(val.to_owned()),
                     "isbn" => book.isbn = Some(val.to_owned()),

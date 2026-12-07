@@ -594,6 +594,7 @@ impl KindleThing {
             .map(KindleModel::as_str)
             .hash(&mut hasher);
         self.settings.kindle_model.as_str().hash(&mut hasher);
+        self.settings.series_title_format.as_str().hash(&mut hasher);
         self.settings.device_folder_layout.label().hash(&mut hasher);
         let before_layout_key = hasher.finish();
 
@@ -736,6 +737,38 @@ impl KindleThing {
                     let (w, h) = self.settings.kindle_model.dimensions();
                     format!("{} ({w}×{h})", self.settings.kindle_model.label())
                 };
+                let series_format_pills: Vec<_> = SeriesTitleFormat::all()
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(idx, fmt)| {
+                        let active = self.settings.series_title_format == fmt;
+                        div()
+                            .id(SharedString::from(format!("setting-series-format-{idx}")))
+                            .h(px(26.))
+                            .px_2p5()
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(!busy, |el| el.cursor_pointer())
+                            .when(active, |el| {
+                                el.bg(colors.background).text_color(colors.foreground)
+                            })
+                            .when(!active, |el| {
+                                el.text_color(colors.muted_foreground).when(!busy, |el| {
+                                    el.hover(move |s| s.text_color(colors.foreground))
+                                })
+                            })
+                            .when(!busy, |el| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_series_title_format(fmt, cx);
+                                }))
+                            })
+                            .child(fmt.label())
+                    })
+                    .collect();
                 let layout_pills: Vec<_> = DeviceFolderLayout::all()
                     .iter()
                     .copied()
@@ -787,6 +820,11 @@ impl KindleThing {
                                     .disabled(busy)
                                     .accessibility_label("Target Kindle model"),
                             ),
+                        ))
+                        .child(SettingRow::new(
+                            "Series library grouping",
+                            self.settings.series_title_format.description(),
+                            SegmentedGroup::new(series_format_pills).wrap(),
                         ))
                         .child(
                             SettingRow::new(
@@ -2747,17 +2785,16 @@ impl KindleThing {
         let is_focused = self.focused_row_index == Some(row_ix);
         let book_dir_check = entry.book_dir.clone();
         let book_dir_click = entry.book_dir.clone();
+        let series_badge = entry.series.as_deref().and_then(|series| {
+            crate::engine::metadata::format_series_badge(
+                series,
+                entry.series_index.as_deref().unwrap_or(""),
+            )
+        });
         let author_text = entry.author_display();
         let mut sub_parts: Vec<String> = Vec::new();
         if !author_text.is_empty() {
             sub_parts.push(author_text);
-        }
-        if let Some(ref series) = entry.series {
-            if let Some(ref si) = entry.series_index {
-                sub_parts.push(format!("{series} #{si}"));
-            } else {
-                sub_parts.push(series.clone());
-            }
         }
         sub_parts.push(entry.primary_format.to_ascii_uppercase());
         if let Some(stars) = entry.rating
@@ -2896,6 +2933,25 @@ impl KindleThing {
                                             .truncate()
                                             .child(entry.title.clone()),
                                     )
+                                    .when_some(series_badge, |row, badge| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .max_w(px(220.))
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .bg(colors.secondary)
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.muted_foreground)
+                                                .child(div().min_w_0().truncate().child(badge)),
+                                        )
+                                    })
                                     .when(on_kindle, |row| {
                                         row.child(
                                             div()
@@ -3777,6 +3833,8 @@ impl KindleThing {
         };
         let is_focused = self.focused_row_index == Some(row_ix);
         let on_kindle = !completed && self.is_book_on_kindle(book);
+        let series_badge =
+            crate::engine::metadata::format_series_badge(&book.series, &book.series_index);
         let override_count = book.overrides.count();
         let is_trimmed =
             book.kind == "comic" && (book.trim_leading_pages > 0 || book.trim_trailing_pages > 0);
@@ -3946,6 +4004,25 @@ impl KindleThing {
                                             .truncate()
                                             .child(book.title.clone()),
                                     )
+                                    .when_some(series_badge, |row, badge| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .max_w(px(220.))
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .bg(colors.secondary)
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.muted_foreground)
+                                                .child(div().min_w_0().truncate().child(badge)),
+                                        )
+                                    })
                                     .when(on_kindle, |row| {
                                         row.child(
                                             div()

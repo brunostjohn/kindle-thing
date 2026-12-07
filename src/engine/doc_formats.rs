@@ -737,13 +737,16 @@ hr {{ margin-top: 1em; margin-bottom: 1em; }}
             "    <meta property=\"belongs-to-collection\" id=\"series\">{}</meta>\n",
             xml_escape(series.trim())
         ));
-        if let Some(ref pos) = book.series_index
-            && !pos.trim().is_empty()
-        {
-            meta_xml.push_str(&format!(
-                "    <meta refines=\"#series\" property=\"group-position\">{}</meta>\n",
-                xml_escape(pos.trim())
-            ));
+        meta_xml
+            .push_str("    <meta refines=\"#series\" property=\"collection-type\">series</meta>\n");
+        if let Some(ref pos) = book.series_index {
+            let norm = crate::engine::metadata::normalize_series_index(pos);
+            if !norm.is_empty() {
+                meta_xml.push_str(&format!(
+                    "    <meta refines=\"#series\" property=\"group-position\">{}</meta>\n",
+                    xml_escape(&norm)
+                ));
+            }
         }
     }
 
