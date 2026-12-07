@@ -179,7 +179,7 @@ struct PageDerivedAssets {
     hdv_tiles: Option<HdvTiledPage>,
 }
 
-/// Deduplication key for top-level Amazon Guided View `$157` style fragments (`s_gv_N`).
+/// Deduplication key for top-level Amazon Guided View & Text Popup `$157` style fragments (`s_gv_N`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct GvStyleKey {
     top: i64,
@@ -189,546 +189,43 @@ struct GvStyleKey {
     clip: bool,
     /// Optional `($70 fill_color, $72 fill_opacity_pct)` pair:
     /// - Backdrop box: `Some((0, 100))` -> `$70: 0`, `$72: 1`
+    /// - Text popup card: `Some((0xFFFF_FBF2, 100))`
     fill: Option<(u32, u8)>,
+    /// Optional `($83 border_color, $93 border_width_px)` solid frame border.
+    border: Option<(u32, u16)>,
+    /// Uniform rounded corner radius (`$459..$462`) in `px` (0 = omit).
+    radius_px: u16,
+    /// Uniform inner padding (`$52..$55`) in `px` (0 = omit).
+    padding_px: u16,
 }
 
-/// Normalize Unicode typography/accents for STIX Two popup card rendering so every character
-/// resolves cleanly to a filled STIX Two vector outline.
-fn normalize_popup_char(ch: char) -> char {
-    if crate::engine::kvg_math_font::lookup_math_glyph(ch, false).is_some() {
-        return ch;
-    }
-    match ch {
-        'À'..='Å' => 'A',
-        'à'..='å' => 'a',
-        'Ç' => 'C',
-        'ç' => 'c',
-        'È'..='Ë' => 'E',
-        'è'..='ë' => 'e',
-        'Ì'..='Ï' => 'I',
-        'ì'..='ï' => 'i',
-        'Ñ' => 'N',
-        'ñ' => 'n',
-        'Ò'..='Ö' | 'Ø' => 'O',
-        'ò'..='ö' | 'ø' => 'o',
-        'Ù'..='Ü' => 'U',
-        'ù'..='ü' => 'u',
-        'Ý' => 'Y',
-        'ý' | 'ÿ' => 'y',
-        '—' | '–' => '−',
-        '‘' | '’' => '\'',
-        '“' | '”' => '"',
-        '…' => '.',
-        '•' => '·',
-        other => other,
-    }
-}
-
-/// Advance width in 1000-UPM font units for a single character rendered with STIX Two outlines.
-fn stix_char_advance_upm(ch: char) -> f64 {
-    if ch.is_whitespace() {
-        return 260.0;
-    }
-    let mapped = normalize_popup_char(ch);
-    crate::engine::kvg_math_font::lookup_math_glyph(mapped, false)
-        .map(|(g, _)| g.adv.max(180) as f64)
-        .unwrap_or(520.0)
-}
-
-/// Measure a string's advance width in logical pixels at `font_px` em size.
-fn measure_stix_text_px(text: &str, font_px: f64) -> f64 {
-    text.chars()
-        .map(|c| stix_char_advance_upm(c) * (font_px / 1000.0))
-        .sum()
-}
-
-/// Word-wrap `text` to fit within `max_w_px` using exact STIX Two glyph advances.
-fn wrap_popup_text_stix(text: &str, font_px: f64, max_w_px: f64) -> Vec<String> {
-    let space_w = 260.0 * (font_px / 1000.0);
-    let mut lines: Vec<String> = Vec::new();
+/// Estimate conservative wrapped line count for a fixed-layout text popup card so the
+/// `$439` overlay box always fits its `$269` live text comfortably without clipping.
+fn estimate_popup_wrapped_lines(text: &str, chars_per_line: usize) -> usize {
+    let cap = chars_per_line.max(8);
+    let mut total = 0usize;
     for para in text.split('\n') {
-        let mut cur = String::new();
-        let mut cur_w = 0.0;
+        let mut line_len = 0usize;
+        let mut para_lines = 0usize;
         for word in para.split_whitespace() {
-            let ww = measure_stix_text_px(word, font_px);
-            if cur.is_empty() {
-                if ww <= max_w_px {
-                    cur.push_str(word);
-                    cur_w = ww;
-                } else {
-                    // Break oversized unbroken token gracefully across lines
-                    for ch in word.chars() {
-                        let cw = stix_char_advance_upm(ch) * (font_px / 1000.0);
-                        if !cur.is_empty() && cur_w + cw > max_w_px {
-                            lines.push(std::mem::take(&mut cur));
-                            cur_w = 0.0;
-                        }
-                        cur.push(ch);
-                        cur_w += cw;
-                    }
-                }
-            } else if cur_w + space_w + ww <= max_w_px {
-                cur.push(' ');
-                cur.push_str(word);
-                cur_w += space_w + ww;
+            let wlen = word.chars().count();
+            if line_len == 0 {
+                let chunks = wlen.div_ceil(cap);
+                para_lines += chunks;
+                let rem = wlen % cap;
+                line_len = if rem == 0 { cap } else { rem };
+            } else if line_len + 1 + wlen <= cap {
+                line_len += 1 + wlen;
             } else {
-                lines.push(std::mem::take(&mut cur));
-                cur.push_str(word);
-                cur_w = ww;
+                let chunks = wlen.div_ceil(cap);
+                para_lines += chunks;
+                let rem = wlen % cap;
+                line_len = if rem == 0 { cap } else { rem };
             }
         }
-        if !cur.is_empty() {
-            lines.push(cur);
-        }
+        total += para_lines.max(1);
     }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
-}
-
-type AsciiStixGlyph = Option<(i16, crate::engine::kvg::KvgPath)>;
-
-/// Cached ASCII (`0..128`) STIX Two glyphs and pre-built `KvgPath`s for popup card rendering.
-fn stix_ascii_glyph_cache() -> &'static [AsciiStixGlyph; 128] {
-    static CACHE: std::sync::OnceLock<Box<[AsciiStixGlyph; 128]>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut arr: Vec<AsciiStixGlyph> = Vec::with_capacity(128);
-        for code in 0u8..128 {
-            let ch = normalize_popup_char(code as char);
-            let entry = crate::engine::kvg_math_font::lookup_math_glyph(ch, false)
-                .map(|(g, _)| (g.adv, g.to_kvg_path()));
-            arr.push(entry);
-        }
-        arr.into_boxed_slice().try_into().ok().unwrap()
-    })
-}
-
-struct PopupRasterScratch {
-    points: Vec<(f64, f64)>,
-    ring_ranges: Vec<(usize, usize)>,
-    scan_bins: Vec<Vec<(f64, i32)>>,
-}
-
-impl PopupRasterScratch {
-    fn new() -> Self {
-        Self {
-            points: Vec::with_capacity(256),
-            ring_ranges: Vec::with_capacity(8),
-            scan_bins: Vec::new(),
-        }
-    }
-}
-
-/// Flatten a `KvgPath` (`0=M, 1=L, 2=Q, 3=C, 4=Z`) into closed polygon rings in reusable flat buffers
-/// scaled and translated to `(ox, baseline_y)` in target pixel coordinates (exact same IEEE-754 math).
-fn flatten_kvg_glyph_rings_into(
-    path: &crate::engine::kvg::KvgPath,
-    ox: f64,
-    baseline_y: f64,
-    scale: f64,
-    points: &mut Vec<(f64, f64)>,
-    ring_ranges: &mut Vec<(usize, usize)>,
-) {
-    points.clear();
-    ring_ranges.clear();
-    let d = &path.0;
-    let mut ring_start = 0usize;
-    let mut cur = (0.0f64, 0.0f64);
-    let mut start = (0.0f64, 0.0f64);
-    let mut i = 0usize;
-    while i < d.len() {
-        match d[i] as i32 {
-            0 if i + 2 < d.len() => {
-                if points.len() - ring_start >= 3 {
-                    ring_ranges.push((ring_start, points.len()));
-                    ring_start = points.len();
-                } else {
-                    points.truncate(ring_start);
-                }
-                let pt = (ox + d[i + 1] * scale, baseline_y + d[i + 2] * scale);
-                points.push(pt);
-                cur = pt;
-                start = pt;
-                i += 3;
-            }
-            1 if i + 2 < d.len() => {
-                let pt = (ox + d[i + 1] * scale, baseline_y + d[i + 2] * scale);
-                points.push(pt);
-                cur = pt;
-                i += 3;
-            }
-            2 if i + 4 < d.len() => {
-                let c = (ox + d[i + 1] * scale, baseline_y + d[i + 2] * scale);
-                let p = (ox + d[i + 3] * scale, baseline_y + d[i + 4] * scale);
-                const STEPS: usize = 8;
-                for s in 1..=STEPS {
-                    let t = s as f64 / STEPS as f64;
-                    let mt = 1.0 - t;
-                    let x = mt * mt * cur.0 + 2.0 * mt * t * c.0 + t * t * p.0;
-                    let y = mt * mt * cur.1 + 2.0 * mt * t * c.1 + t * t * p.1;
-                    points.push((x, y));
-                }
-                cur = p;
-                i += 5;
-            }
-            3 if i + 6 < d.len() => {
-                let c1 = (ox + d[i + 1] * scale, baseline_y + d[i + 2] * scale);
-                let c2 = (ox + d[i + 3] * scale, baseline_y + d[i + 4] * scale);
-                let p = (ox + d[i + 5] * scale, baseline_y + d[i + 6] * scale);
-                const STEPS: usize = 10;
-                for s in 1..=STEPS {
-                    let t = s as f64 / STEPS as f64;
-                    let mt = 1.0 - t;
-                    let mt2 = mt * mt;
-                    let t2 = t * t;
-                    let x = mt2 * mt * cur.0
-                        + 3.0 * mt2 * t * c1.0
-                        + 3.0 * mt * t2 * c2.0
-                        + t2 * t * p.0;
-                    let y = mt2 * mt * cur.1
-                        + 3.0 * mt2 * t * c1.1
-                        + 3.0 * mt * t2 * c2.1
-                        + t2 * t * p.1;
-                    points.push((x, y));
-                }
-                cur = p;
-                i += 7;
-            }
-            4 => {
-                if points.len() - ring_start >= 3 {
-                    if (cur.0 - start.0).abs() > 1e-6 || (cur.1 - start.1).abs() > 1e-6 {
-                        points.push(start);
-                    }
-                    ring_ranges.push((ring_start, points.len()));
-                    ring_start = points.len();
-                } else {
-                    points.truncate(ring_start);
-                }
-                cur = start;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    if points.len() - ring_start >= 3 {
-        ring_ranges.push((ring_start, points.len()));
-    }
-}
-
-/// Edge-first scanline scatter non-zero winding rasterizer writing directly to `img`'s RGB slice.
-/// Produces **100% bit-identical** pixels to the O(H * E) loop while running 6–10× faster.
-fn rasterize_rings_nonzero_fast(
-    img: &mut RgbImage,
-    points: &[(f64, f64)],
-    ring_ranges: &[(usize, usize)],
-    scan_bins: &mut Vec<Vec<(f64, i32)>>,
-    color: [u8; 3],
-) {
-    let (w_u32, h_u32) = img.dimensions();
-    if ring_ranges.is_empty() || w_u32 == 0 || h_u32 == 0 {
-        return;
-    }
-    let w = w_u32 as usize;
-    let h = h_u32 as usize;
-
-    let mut y_min_f = f64::INFINITY;
-    let mut y_max_f = f64::NEG_INFINITY;
-    for &(r0, r1) in ring_ranges {
-        for &(_, y) in &points[r0..r1] {
-            y_min_f = y_min_f.min(y);
-            y_max_f = y_max_f.max(y);
-        }
-    }
-    let y0 = (y_min_f.floor() as i32).max(0) as usize;
-    let y1 = (y_max_f.ceil() as i32).min(h as i32 - 1);
-    if y1 < y0 as i32 {
-        return;
-    }
-    let y1 = y1 as usize;
-    let span_h = y1 - y0 + 1;
-    if scan_bins.len() < span_h {
-        scan_bins.resize_with(span_h, || Vec::with_capacity(8));
-    }
-    for bin in &mut scan_bins[..span_h] {
-        bin.clear();
-    }
-
-    // Scatter each edge ONLY into the scanlines `[ey0..=ey1]` it actually crosses.
-    for &(r0, r1) in ring_ranges {
-        let ring = &points[r0..r1];
-        let n = ring.len();
-        if n < 2 {
-            continue;
-        }
-        for k in 0..n {
-            let (ax, ay) = ring[k];
-            let (bx, by) = ring[if k + 1 == n { 0 } else { k + 1 }];
-            if ay < by {
-                // Upward edge: condition is `ay <= yi + 0.5 < by`
-                let sy0 = ((ay - 0.5).ceil() as i32).max(y0 as i32);
-                let sy1 = ((by - 0.5).floor() as i32).min(y1 as i32);
-                if sy0 <= sy1 {
-                    for yi in sy0..=sy1 {
-                        let sy = yi as f64 + 0.5;
-                        if ay <= sy && by > sy {
-                            let x = ax + ((sy - ay) / (by - ay)) * (bx - ax);
-                            scan_bins[yi as usize - y0].push((x, 1));
-                        }
-                    }
-                }
-            } else if by < ay {
-                // Downward edge: condition is `by <= yi + 0.5 < ay`
-                let sy0 = ((by - 0.5).ceil() as i32).max(y0 as i32);
-                let sy1 = ((ay - 0.5).floor() as i32).min(y1 as i32);
-                if sy0 <= sy1 {
-                    for yi in sy0..=sy1 {
-                        let sy = yi as f64 + 0.5;
-                        if by <= sy && ay > sy {
-                            let x = bx + ((sy - by) / (ay - by)) * (ax - bx);
-                            scan_bins[yi as usize - y0].push((x, -1));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let raw: &mut [u8] = img.as_mut();
-    let row_stride = w * 3;
-    let max_x = w as i32 - 1;
-    for (dy, crossings) in scan_bins[..span_h].iter_mut().enumerate() {
-        if crossings.len() < 2 {
-            continue;
-        }
-        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let row = &mut raw[(y0 + dy) * row_stride..(y0 + dy + 1) * row_stride];
-        let mut winding = 0i32;
-        for pair in crossings.windows(2) {
-            winding += pair[0].1;
-            if winding != 0 {
-                let x_start = (pair[0].0.ceil() as i32).max(0);
-                let x_end = (pair[1].0.floor() as i32).min(max_x);
-                if x_end >= x_start {
-                    let s = x_start as usize * 3;
-                    let e = (x_end as usize + 1) * 3;
-                    for px in row[s..e].as_chunks_mut::<3>().0 {
-                        *px = color;
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[inline]
-fn fill_rgb_rect(img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, color: [u8; 3]) {
-    let w = img.width() as usize;
-    let raw: &mut [u8] = img.as_mut();
-    let row_stride = w * 3;
-    let xs = x0 as usize * 3;
-    let xe = x1 as usize * 3;
-    for y in y0 as usize..y1 as usize {
-        for px in raw[y * row_stride + xs..y * row_stride + xe]
-            .as_chunks_mut::<3>()
-            .0
-        {
-            *px = color;
-        }
-    }
-}
-
-/// Render a `ComicTextPopup` into a crisp, 2x-supersampled anti-aliased editorial JPEG card
-/// using authentic filled STIX Two vector serif outlines (`kvg_math_font`), matching Amazon's
-/// `TargetPanelPopupTransformer` (`$439` -> `$271` image) so double-tapping popups works
-/// identically to Guided View panels on Kindle Scribe & Colorsoft firmware.
-fn render_popup_card_jpeg(popup: &ComicTextPopup) -> Option<(Vec<u8>, u32, u32)> {
-    let text = popup.text.trim();
-    if text.is_empty() {
-        return None;
-    }
-
-    let card_w: u32 = 920;
-    let pad_x: f64 = 56.0;
-    let pad_top: f64 = 58.0;
-    let pad_bottom: f64 = 52.0;
-    let max_text_w = (card_w as f64) - 2.0 * pad_x;
-
-    // Pick comfortable editorial serif font size that keeps the card legible and balanced
-    let mut chosen_font = 38.0f64;
-    let mut lines = wrap_popup_text_stix(text, chosen_font, max_text_w);
-    for &candidate in &[34.0f64, 30.0, 26.0] {
-        if lines.len() <= 7 {
-            break;
-        }
-        chosen_font = candidate;
-        lines = wrap_popup_text_stix(text, chosen_font, max_text_w);
-    }
-
-    let line_h = (chosen_font * 1.42).round();
-    let ascender = chosen_font * 0.74;
-    let text_block_h = if lines.is_empty() {
-        line_h
-    } else {
-        (lines.len() as f64 - 1.0) * line_h + chosen_font * 1.15
-    };
-    let raw_h = (pad_top + text_block_h + pad_bottom).round() as u32;
-    // Keep even height in a balanced card proportion
-    let card_h = (raw_h.clamp(280, 1240) + 1) & !1;
-
-    // Render at 2x supersampled resolution then downsample with exact Triangle filter for crisp AA
-    let ss_w = card_w * 2;
-    let ss_h = card_h * 2;
-
-    let bg_r = ((popup.bg_argb >> 16) & 0xFF) as u8;
-    let bg_g = ((popup.bg_argb >> 8) & 0xFF) as u8;
-    let bg_b = (popup.bg_argb & 0xFF) as u8;
-    let bg_rgb = if bg_r == 255 && bg_g == 255 && bg_b == 255 {
-        image::Rgb([255, 253, 247]) // warm archival ivory for crisp contrast on e-ink
-    } else {
-        image::Rgb([bg_r, bg_g, bg_b])
-    };
-    let fg_rgb = [
-        ((popup.fg_argb >> 16) & 0xFF) as u8,
-        ((popup.fg_argb >> 8) & 0xFF) as u8,
-        (popup.fg_argb & 0xFF) as u8,
-    ];
-    let border_rgb = [30u8, 41, 59]; // dark slate #1E293B
-    let accent_rgb = [30u8, 58, 138]; // deep editorial cobalt #1E3A8A
-    let hairline_rgb = [203u8, 213, 225]; // subtle inner rule #CBD5E1
-
-    let mut canvas = RgbImage::from_pixel(ss_w, ss_h, bg_rgb);
-
-    // Outer frame border (8px at 2x = 4px logical) as 4 tight strip fills
-    let bw = 8u32;
-    fill_rgb_rect(&mut canvas, 0, 0, ss_w, bw, border_rgb);
-    fill_rgb_rect(&mut canvas, 0, ss_h - bw, ss_w, ss_h, border_rgb);
-    fill_rgb_rect(&mut canvas, 0, bw, bw, ss_h - bw, border_rgb);
-    fill_rgb_rect(&mut canvas, ss_w - bw, bw, ss_w, ss_h - bw, border_rgb);
-
-    // Top editorial accent bar (16px at 2x = 8px logical inside outer border)
-    fill_rgb_rect(
-        &mut canvas,
-        bw,
-        bw,
-        ss_w - bw,
-        (bw + 16).min(ss_h - bw),
-        accent_rgb,
-    );
-
-    // Subtle inner hairline frame (2px at 2x = 1px logical)
-    let inset = bw + 24;
-    if ss_w > inset * 2 + 4 && ss_h > inset * 2 + 24 {
-        let top_in = bw + 32;
-        let bot_in = ss_h - inset;
-        let left_in = inset;
-        let right_in = ss_w - inset;
-        fill_rgb_rect(
-            &mut canvas,
-            left_in,
-            top_in,
-            right_in,
-            top_in + 2,
-            hairline_rgb,
-        );
-        fill_rgb_rect(
-            &mut canvas,
-            left_in,
-            bot_in - 2,
-            right_in,
-            bot_in,
-            hairline_rgb,
-        );
-        fill_rgb_rect(
-            &mut canvas,
-            left_in,
-            top_in,
-            left_in + 2,
-            bot_in,
-            hairline_rgb,
-        );
-        fill_rgb_rect(
-            &mut canvas,
-            right_in - 2,
-            top_in,
-            right_in,
-            bot_in,
-            hairline_rgb,
-        );
-    }
-
-    // Vertically center the text block inside the framed content area
-    let inner_top = (bw + 32) as f64 / 2.0;
-    let inner_bot = (ss_h - inset) as f64 / 2.0;
-    let start_y = inner_top + ((inner_bot - inner_top - text_block_h).max(16.0) * 0.5);
-
-    let font_ss = chosen_font * 2.0;
-    let kvg_scale = font_ss / (1000.0 * crate::engine::kvg_math_font::STIX_TO_KVG);
-    let space_adv_ss = 260.0 * (font_ss / 1000.0);
-    let ascii_cache = stix_ascii_glyph_cache();
-    let mut scratch = PopupRasterScratch::new();
-
-    for (line_idx, line) in lines.iter().enumerate() {
-        let baseline_ss = (start_y + ascender + (line_idx as f64) * line_h) * 2.0;
-        let mut pen_x = pad_x * 2.0;
-        for ch in line.chars() {
-            if ch.is_whitespace() {
-                pen_x += space_adv_ss;
-                continue;
-            }
-            if ch.is_ascii() {
-                if let Some((adv, ref path)) = ascii_cache[ch as usize] {
-                    flatten_kvg_glyph_rings_into(
-                        path,
-                        pen_x,
-                        baseline_ss,
-                        kvg_scale,
-                        &mut scratch.points,
-                        &mut scratch.ring_ranges,
-                    );
-                    rasterize_rings_nonzero_fast(
-                        &mut canvas,
-                        &scratch.points,
-                        &scratch.ring_ranges,
-                        &mut scratch.scan_bins,
-                        fg_rgb,
-                    );
-                    pen_x += (adv.max(180) as f64) * (font_ss / 1000.0);
-                } else {
-                    pen_x += space_adv_ss * 1.4;
-                }
-            } else {
-                let mapped = normalize_popup_char(ch);
-                if let Some((glyph, _)) =
-                    crate::engine::kvg_math_font::lookup_math_glyph(mapped, false)
-                {
-                    let path = glyph.to_kvg_path();
-                    flatten_kvg_glyph_rings_into(
-                        &path,
-                        pen_x,
-                        baseline_ss,
-                        kvg_scale,
-                        &mut scratch.points,
-                        &mut scratch.ring_ranges,
-                    );
-                    rasterize_rings_nonzero_fast(
-                        &mut canvas,
-                        &scratch.points,
-                        &scratch.ring_ranges,
-                        &mut scratch.scan_bins,
-                        fg_rgb,
-                    );
-                    pen_x += (glyph.adv.max(180) as f64) * (font_ss / 1000.0);
-                } else {
-                    pen_x += space_adv_ss * 1.4;
-                }
-            }
-        }
-    }
-
-    let final_img = crate::engine::filters::downsample_2x_triangle_rgb_exact(&canvas);
-    let jpg = encode_opaque_jpeg_rgb(&final_img, 92).ok()?;
-    Some((jpg, card_w, card_h))
+    total.max(1)
 }
 
 #[derive(Clone, Debug)]
@@ -1599,8 +1096,13 @@ where
     let has_text_popups = options
         .page_annotations
         .iter()
+        .take(total_pages)
         .any(|a| a.popups.iter().any(|p| !p.text.trim().is_empty()));
-    let has_guided_view_panels = derived.iter().any(|d| !d.panels.is_empty()) || has_text_popups;
+    // Per Amazon `com.amazon.adapter.common.m.i` & `com.amazon.adapter.common.n.a.t`,
+    // `TEXT_POPUP_EXPERIENCE` (`yj_has_text_popups`) and `GUIDED_VIEW_EXPERIENCE`
+    // (`yj_publisher_panels`) are strictly mutually exclusive: any fixed-layout book with
+    // text popups runs in `TEXT_POPUP_EXPERIENCE`, whereas pure comics run in Guided View.
+    let has_guided_view_panels = !has_text_popups && derived.iter().any(|d| !d.panels.is_empty());
     let has_hdv_tiles = derived.iter().any(|d| d.hdv_tiles.is_some());
     let has_hdv_overlapped_tiles = derived
         .iter()
@@ -1674,10 +1176,11 @@ where
     let mut section_first_eids: Vec<(usize, i64)> = Vec::with_capacity(plans.len());
     let mut popup_strings: Vec<String> = Vec::new();
     let mut gv_style_map: FxHashMap<GvStyleKey, u32> = FxHashMap::default();
+    let mut popup_text_style_map: FxHashMap<(i64, u32), u32> = FxHashMap::default();
     let mut backdrop_style_map: FxHashMap<(u32, u8), u32> = FxHashMap::default();
-    let mut popup_card_resources: FxHashMap<(usize, usize), (u32, u32, u32)> = FxHashMap::default();
     let mut has_jpeg_rst_marker = false;
-    let popup_content_sid = has_dual_reading_order.then(|| symtab.intern("content_1"));
+    let popup_content_sid =
+        (has_dual_reading_order || has_text_popups).then(|| symtab.intern("content_1"));
 
     let reflow_text_style_sid = if has_dual_reading_order {
         let sid = symtab.intern("s_reflow_text");
@@ -1715,17 +1218,12 @@ where
         e
     };
 
-    // Distribute Stage 2 progress smoothly across packing, popups, layouts, and disk streaming.
-    let (pack_start, pack_span, popup_start, popup_span, layout_start, layout_span, stream_start) =
-        if ran_stage2 {
-            (
-                0.38f32, 0.22f32, 0.60f32, 0.10f32, 0.70f32, 0.08f32, 0.78f32,
-            )
-        } else {
-            (
-                0.02f32, 0.44f32, 0.46f32, 0.14f32, 0.60f32, 0.16f32, 0.76f32,
-            )
-        };
+    // Distribute Stage 2 progress smoothly across packing, layouts, and disk streaming.
+    let (pack_start, pack_span, layout_start, layout_span, stream_start) = if ran_stage2 {
+        (0.38f32, 0.30f32, 0.68f32, 0.10f32, 0.78f32)
+    } else {
+        (0.02f32, 0.56f32, 0.58f32, 0.18f32, 0.76f32)
+    };
 
     // Emit each page's $164 external_resource (+ optional HDV $635 variant w/ 512x512 tiles + optional $214 thumbnail)
     let mut pack_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
@@ -1968,124 +1466,8 @@ where
         "e0"
     };
 
-    // Pre-render each `ComicTextPopup` in parallel into crisp 2x-supersampled editorial STIX Two
-    // serif JPEG cards (`e_popup_{n}` -> `$164`/`$417`) in exact deterministic `(page_idx, popup_idx)` order.
-    let popup_tasks: Vec<(usize, usize, &ComicTextPopup)> = options
-        .page_annotations
-        .iter()
-        .take(total_pages)
-        .enumerate()
-        .flat_map(|(page_idx, ann)| {
-            ann.popups
-                .iter()
-                .enumerate()
-                .map(move |(popup_idx, popup)| (page_idx, popup_idx, popup))
-        })
-        .collect();
-    let rendered_popups: Vec<Option<(Vec<u8>, u32, u32)>> = if popup_tasks.is_empty() {
-        Vec::new()
-    } else if popup_tasks.len() == 1 {
-        progress(
-            "Building the comic · rendering popup card (1 of 1)",
-            popup_start,
-        );
-        let out = vec![render_popup_card_jpeg(popup_tasks[0].2)];
-        progress(
-            "Building the comic · rendering popup card (1 of 1)",
-            popup_start + popup_span,
-        );
-        out
-    } else {
-        let popup_total = popup_tasks.len();
-        progress(
-            &format!("Building the comic · rendering popup cards (1 of {popup_total})"),
-            popup_start,
-        );
-        let popup_workers = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(2)
-            .clamp(1, 16)
-            .min(popup_total);
-        type PopupSlot = Mutex<Option<Option<(Vec<u8>, u32, u32)>>>;
-        let next_task = AtomicUsize::new(0);
-        let popup_progress =
-            crate::engine::progress::ParallelProgress::new(popup_total, popup_workers);
-        let task_slots: Vec<PopupSlot> = (0..popup_total).map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
-            let tasks_ref = &popup_tasks;
-            let next_ref = &next_task;
-            let prog_ref = &popup_progress;
-            let slots_ref = &task_slots;
-            for _ in 0..popup_workers {
-                scope.spawn(move || {
-                    let _guard = prog_ref.worker_guard();
-                    loop {
-                        let ti = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                        if ti >= tasks_ref.len() {
-                            break;
-                        }
-                        let rendered = render_popup_card_jpeg(tasks_ref[ti].2);
-                        if let Ok(mut g) = slots_ref[ti].lock() {
-                            *g = Some(rendered);
-                        }
-                        prog_ref.inc();
-                    }
-                });
-            }
-            popup_progress.wait_and_report(
-                cancel,
-                crate::engine::progress::DEFAULT_PROGRESS_INTERVAL,
-                |done, tot| {
-                    progress(
-                        &format!("Building the comic · rendering popup cards ({done} of {tot})"),
-                        popup_start + popup_span * (done as f32 / tot as f32),
-                    );
-                },
-            );
-        });
-        task_slots
-            .into_iter()
-            .map(|m| m.into_inner().ok().flatten().flatten())
-            .collect()
-    };
-
-    let mut popup_res_counter: usize = 0;
-    for ((page_idx, popup_idx, _), rendered) in popup_tasks.into_iter().zip(rendered_popups) {
-        if let Some((card_jpg, card_w, card_h)) = rendered {
-            let p_res_sid = symtab.intern(&format!("e_popup_{popup_res_counter}"));
-            let p_loc = format!("resource/rsrc_popup_{popup_res_counter}.jpg");
-            let p_raw_sid = symtab.intern(&p_loc);
-            popup_res_counter += 1;
-            // Self-encoded baseline JPEGs (`encode_opaque_jpeg_rgb`) never contain RST markers.
-            entities.push(KfxEntity {
-                ftype: 164,
-                fid: Some(p_res_sid),
-                payload: EntityPayload::Ion(IonValue::Struct(vec![
-                    (161, IonValue::Symbol(285)),
-                    (162, IonValue::String("image/jpg".into())),
-                    (165, IonValue::String(p_loc)),
-                    (422, IonValue::dec_int(card_w as i128)),
-                    (423, IonValue::dec_int(card_h as i128)),
-                    (175, IonValue::Symbol(p_res_sid)),
-                ])),
-            });
-            entities.push(KfxEntity {
-                ftype: SID_RAW_MEDIA,
-                fid: Some(p_raw_sid),
-                payload: EntityPayload::RawBlob(MediaBlob::Memory(card_jpg)),
-            });
-            contains.push(IonValue::Symbol(p_res_sid));
-            contains.push(IonValue::Symbol(p_raw_sid));
-            dependencies.push(IonValue::Struct(vec![
-                (155, IonValue::Symbol(p_res_sid)),
-                (254, IonValue::List(vec![IonValue::Symbol(p_raw_sid)])),
-            ]));
-            popup_card_resources.insert((page_idx, popup_idx), (p_res_sid, card_w, card_h));
-        }
-    }
-
     // Helper to build a dimensioned pixel struct (`{ $307: v, $306: $319 px }`) matching Amazon
-    // `com.amazon.adapter.common.n.a.s` (`UNIT_PIXEL`) for Guided View / popup coordinates.
+    // `com.amazon.adapter.common.n.a.s` & `com.amazon.adapter.common.l.a.U` (`UNIT_PIXEL`).
     let px = |v: i128| {
         IonValue::Struct(vec![
             (307, IonValue::dec_int(v)),
@@ -2093,9 +1475,9 @@ where
         ])
     };
 
-    // Helper to intern deduplicated Amazon Guided View `$157` style fragments (`s_gv_N`)
-    // matching `com.amazon.adapter.common.n.a.s` so positioning, clipping, and box fill
-    // properties live on top-level `$157` styles rather than inline on storyline nodes.
+    // Helper to intern deduplicated Amazon Guided View & Text Popup `$157` style fragments (`s_gv_N`)
+    // so positioning, clipping, fill, border, radius, and padding live on top-level `$157` styles
+    // rather than inline on storyline nodes.
     let intern_gv_style = |key: GvStyleKey,
                            symtab: &mut SymbolTable,
                            entities: &mut Vec<KfxEntity>,
@@ -2124,6 +1506,21 @@ where
             };
             style_fields.push((72, opacity_val));
         }
+        if let Some((border_color, border_w_px)) = key.border {
+            style_fields.push((83, IonValue::Int(border_color as i128)));
+            style_fields.push((88, IonValue::Symbol(328))); // solid
+            style_fields.push((93, px(border_w_px as i128)));
+        }
+        if key.radius_px > 0 {
+            for r_sid in [459u32, 460, 461, 462] {
+                style_fields.push((r_sid, px(key.radius_px as i128)));
+            }
+        }
+        if key.padding_px > 0 {
+            for p_sid in [52u32, 53, 54, 55] {
+                style_fields.push((p_sid, px(key.padding_px as i128)));
+            }
+        }
         entities.push(KfxEntity {
             ftype: 157,
             fid: Some(sid),
@@ -2131,6 +1528,44 @@ where
         });
         contains.push(IonValue::Symbol(sid));
         gv_style_map.insert(key, sid);
+        sid
+    };
+
+    // Helper to intern deduplicated `$157` live-text styles (`s_popup_txt_N`) for `$269` nodes
+    // inside `TEXT_POPUP_EXPERIENCE` `$439` popup boxes (`com.amazon.adapter.common.l.a.U`).
+    let intern_popup_text_style = |font_px: i64,
+                                   fg_argb: u32,
+                                   symtab: &mut SymbolTable,
+                                   entities: &mut Vec<KfxEntity>,
+                                   contains: &mut Vec<IonValue>,
+                                   popup_text_style_map: &mut FxHashMap<(i64, u32), u32>|
+     -> u32 {
+        let opaque_fg = fg_argb | 0xFF00_0000;
+        let key = (font_px, opaque_fg);
+        if let Some(&sid) = popup_text_style_map.get(&key) {
+            return sid;
+        }
+        let idx = popup_text_style_map.len();
+        let sid = symtab.intern(&format!("s_popup_txt_{idx}"));
+        let style_fields = vec![
+            (173, IonValue::Symbol(sid)),
+            (16, px(font_px as i128)),
+            (
+                42,
+                IonValue::Struct(vec![
+                    (307, IonValue::dec_from_f64(1.35)),
+                    (306, IonValue::Symbol(310)), // lh
+                ]),
+            ),
+            (19, IonValue::Int(opaque_fg as i128)),
+        ];
+        entities.push(KfxEntity {
+            ftype: 157,
+            fid: Some(sid),
+            payload: EntityPayload::Ion(IonValue::Struct(style_fields)),
+        });
+        contains.push(IonValue::Symbol(sid));
+        popup_text_style_map.insert(key, sid);
         sid
     };
 
@@ -2262,7 +1697,7 @@ where
         let mut page_templates: Vec<IonValue> = Vec::new();
         let mut story_items: Vec<IonValue> = Vec::new();
 
-        // Build one page's content nodes (base image box + Guided View activations/targets + text popups)
+        // Build one page's content nodes (base image box + Guided View or Text Popup activations/targets)
         // placed directly inside the page's `scale_fit` container (or `$259` storyline when PT is `scale_fit`).
         let build_page_nodes = |page_idx: usize,
                                 alloc_eid: &mut dyn FnMut() -> i64,
@@ -2273,17 +1708,14 @@ where
                                 entities: &mut Vec<KfxEntity>,
                                 contains: &mut Vec<IonValue>,
                                 gv_style_map: &mut FxHashMap<GvStyleKey, u32>,
-                                backdrop_style_map: &mut FxHashMap<(u32, u8), u32>|
+                                popup_text_style_map: &mut FxHashMap<(i64, u32), u32>,
+                                backdrop_style_map: &mut FxHashMap<(u32, u8), u32>,
+                                popup_strings: &mut Vec<String>|
          -> Vec<IonValue> {
             #[derive(Clone, Copy)]
             enum PageActivationKind<'a> {
                 Panel(&'a DetectedPanel),
-                Popup {
-                    popup: &'a ComicTextPopup,
-                    card_res_sid: u32,
-                    card_w: u32,
-                    card_h: u32,
-                },
+                Popup(&'a ComicTextPopup),
             }
             struct PageActivation<'a> {
                 ordinal: u32,
@@ -2329,10 +1761,9 @@ where
                 ),
             ])];
 
-            // Per Amazon `com.amazon.adapter.common.n.a.s`, merge-sort all Guided View panel and
-            // rasterized text-popup activations by ordinal, emit ALL activation `$270` boxes first,
-            // then ALL full-page `$439 zoom_target` containers, allocating EIDs in exact `$146` tree
-            // traversal order so `$264` and `$265` are strictly monotonically ascending in PID & EID.
+            // Merge-sort all panel and text-popup activations by ordinal, emit ALL activation
+            // `$270` boxes first, then ALL `$439 zoom_target` containers, allocating EIDs in
+            // exact `$146` tree traversal order so `$264` and `$265` stay strictly ascending.
             let page_panels = &derived[page_idx].panels;
             let page_popups: &[ComicTextPopup] = options
                 .page_annotations
@@ -2351,19 +1782,12 @@ where
                 });
             }
             for (orig_idx, popup) in page_popups.iter().enumerate() {
-                if let Some(&(card_res_sid, card_w, card_h)) =
-                    popup_card_resources.get(&(page_idx, orig_idx))
-                {
+                if !popup.text.trim().is_empty() {
                     activations.push(PageActivation {
                         ordinal: popup.ordinal,
                         kind_rank: 1,
                         orig_idx,
-                        kind: PageActivationKind::Popup {
-                            popup,
-                            card_res_sid,
-                            card_w,
-                            card_h,
-                        },
+                        kind: PageActivationKind::Popup(popup),
                     });
                 }
             }
@@ -2390,226 +1814,326 @@ where
                 })
                 .collect();
 
-            // Pass 2: build all full-page `$439 zoom_target` nodes and allocate their EIDs
-            // sequentially in exact `$146` traversal order.
-            let bg_style_sid = intern_backdrop_style(
-                derived[page_idx].backdrop_argb,
-                derived[page_idx].backdrop_opacity_pct,
-                symtab,
-                entities,
-                contains,
-                backdrop_style_map,
-            );
-            let target_style_sid = intern_gv_style(
-                GvStyleKey {
-                    top: 0,
-                    left: 0,
-                    width: w as i64,
-                    height: h as i64,
-                    clip: false,
-                    fill: None,
-                },
-                symtab,
-                entities,
-                contains,
-                gv_style_map,
-            );
-            let backdrop_frame_style_sid = intern_gv_style(
-                GvStyleKey {
-                    top: 0,
-                    left: 0,
-                    width: w as i64,
-                    height: h as i64,
-                    clip: false,
-                    fill: Some((0, 100)),
-                },
-                symtab,
-                entities,
-                contains,
-                gv_style_map,
-            );
+            // Pass 2: build all `$439 zoom_target` nodes and allocate their EIDs sequentially.
             let mut target_eids: Vec<i64> = Vec::with_capacity(activations.len());
             let mut target_nodes: Vec<IonValue> = Vec::with_capacity(activations.len());
 
-            for act in &activations {
-                let target_eid = alloc_eid();
-                let backdrop_eid = alloc_eid();
-                target_eids.push(target_eid);
-                sec_eid_lens.push((target_eid, 1));
-                sec_eid_lens.push((backdrop_eid, 1));
+            if has_text_popups {
+                // Authentic Amazon `TEXT_POPUP_EXPERIENCE` (`com.amazon.adapter.common.l.a.U` + `S`):
+                // - No `$429` backdrop child and no full-page wrapper.
+                // - Each text popup `$439` is a floating styled card box (`$183: $324 fixed`,
+                //   `$58/$59/$56/$57 px`, `$70`, `$83/$88/$93`, `$459..$462`, `$52..$55`) holding
+                //   a live vector `$269` text child (`$145: { name: content_1, $403: idx }`).
+                // - Any image panel mixed on the same page is a clipped `$439` frame holding the
+                //   zoomed `$271` page image.
+                let content_sid = popup_content_sid.expect("content_1 exists when has_text_popups");
+                for act in &activations {
+                    let target_eid = alloc_eid();
+                    target_eids.push(target_eid);
+                    sec_eid_lens.push((target_eid, 1));
 
-                // Child 0: full-page backdrop container matching Amazon `com.amazon.adapter.common.n.a.s.b`
-                // (`$157: s_gv_N` with `$70: 0`, `$72: 1`, plus `$429: $157::s_backdrop_M`).
-                let backdrop_child = IonValue::Struct(vec![
-                    (155, IonValue::Int(backdrop_eid as i128)),
-                    (159, IonValue::Symbol(270)),
-                    (157, IonValue::Symbol(backdrop_frame_style_sid)),
-                    (
-                        429,
-                        IonValue::Annotated(vec![157], Box::new(IonValue::Symbol(bg_style_sid))),
-                    ),
-                ]);
+                    match act.kind {
+                        PageActivationKind::Popup(popup) => {
+                            let text = popup.text.trim();
+                            let txt_eid = alloc_eid();
+                            let char_count = text.chars().count().max(1) as i64;
+                            sec_eid_lens.push((txt_eid, char_count));
 
-                match act.kind {
-                    PageActivationKind::Panel(panel) => {
-                        let clip_eid = alloc_eid();
-                        let inner_img_eid = alloc_eid();
-                        sec_eid_lens.push((clip_eid, 1));
-                        sec_eid_lens.push((inner_img_eid, 1));
+                            let str_idx = popup_strings.len() as i128;
+                            popup_strings.push(text.to_owned());
 
-                        let zoom_x = (w as f64) / (panel.rect.width.max(1) as f64);
-                        let zoom_y = (h as f64) / (panel.rect.height.max(1) as f64);
-                        let zoom = zoom_x.min(zoom_y).clamp(1.0, 2.5);
-                        let zoomed_w =
-                            ((panel.rect.width as f64) * zoom).round().min(w as f64) as i64;
-                        let zoomed_h =
-                            ((panel.rect.height as f64) * zoom).round().min(h as f64) as i64;
-                        let clip_left = (w as i64 - zoomed_w) / 2;
-                        let clip_top = (h as i64 - zoomed_h) / 2;
-                        let scaled_page_w = ((w as f64) * zoom).round() as i64;
-                        let scaled_page_h = ((h as f64) * zoom).round() as i64;
-                        let crop_left = -(((panel.rect.x as f64) * zoom).round() as i64);
-                        let crop_top = -(((panel.rect.y as f64) * zoom).round() as i64);
+                            let card_w = ((w as f64) * 0.84)
+                                .round()
+                                .clamp(280.0, (w as f64 - 32.0).max(1.0))
+                                as i64;
+                            let font_px = ((w as f64) * 0.032).round().clamp(22.0, 42.0) as i64;
+                            let pad_px: u16 = 24;
+                            let border_px: u16 = 4;
+                            let inner_w =
+                                (card_w - 2 * (pad_px as i64 + border_px as i64)).max(120) as f64;
+                            let chars_per_line =
+                                (inner_w / ((font_px as f64) * 0.56)).floor().max(10.0) as usize;
+                            let wrapped_lines = estimate_popup_wrapped_lines(text, chars_per_line);
+                            let line_h = (font_px as f64) * 1.42;
+                            let est_h = (wrapped_lines as f64 + 0.8) * line_h
+                                + 2.0 * (pad_px as f64 + border_px as f64);
+                            let min_h = (popup.popup_rect.height as f64).clamp(160.0, 240.0);
+                            let max_h = ((h as f64) * 0.72).max(min_h);
+                            let card_h = est_h.round().clamp(min_h, max_h) as i64;
+                            let card_left = ((w as i64 - card_w) / 2).max(0);
+                            let target_center_y =
+                                (popup.popup_rect.y as i64) + (popup.popup_rect.height as i64) / 2;
+                            let max_top = (h as i64 - card_h - 32).max(0);
+                            let card_top =
+                                (target_center_y - card_h / 2).clamp(32.min(max_top), max_top);
 
-                        let clip_style_sid = intern_gv_style(
-                            GvStyleKey {
-                                top: clip_top,
-                                left: clip_left,
-                                width: zoomed_w,
-                                height: zoomed_h,
-                                clip: true,
-                                fill: None,
-                            },
-                            symtab,
-                            entities,
-                            contains,
-                            gv_style_map,
-                        );
-                        let zoomed_img_style_sid = intern_gv_style(
-                            GvStyleKey {
-                                top: crop_top,
-                                left: crop_left,
-                                width: scaled_page_w,
-                                height: scaled_page_h,
-                                clip: false,
-                                fill: None,
-                            },
-                            symtab,
-                            entities,
-                            contains,
-                            gv_style_map,
-                        );
+                            let fill_rgb = if (popup.bg_argb & 0x00FF_FFFF) == 0x00FF_FFFF {
+                                0xFFFF_FBF2u32 // warm archival paper for clean contrast on e-ink
+                            } else {
+                                popup.bg_argb | 0xFF00_0000
+                            };
+                            let box_style_sid = intern_gv_style(
+                                GvStyleKey {
+                                    top: card_top,
+                                    left: card_left,
+                                    width: card_w,
+                                    height: card_h,
+                                    clip: false,
+                                    fill: Some((fill_rgb, 100)),
+                                    border: Some((0xFF1E_3A8A, border_px)),
+                                    radius_px: 14,
+                                    padding_px: pad_px,
+                                },
+                                symtab,
+                                entities,
+                                contains,
+                                gv_style_map,
+                            );
+                            let txt_style_sid = intern_popup_text_style(
+                                font_px,
+                                popup.fg_argb,
+                                symtab,
+                                entities,
+                                contains,
+                                popup_text_style_map,
+                            );
 
-                        target_nodes.push(IonValue::Struct(vec![
-                            (155, IonValue::Int(target_eid as i128)),
-                            (159, IonValue::Symbol(439)), // zoom_target
-                            (157, IonValue::Symbol(target_style_sid)),
-                            (
-                                146,
-                                IonValue::List(vec![
-                                    backdrop_child,
-                                    // Child 1: centered clipped panel viewport with zoomed image
-                                    IonValue::Struct(vec![
-                                        (155, IonValue::Int(clip_eid as i128)),
-                                        (159, IonValue::Symbol(270)),
-                                        (157, IonValue::Symbol(clip_style_sid)),
+                            target_nodes.push(IonValue::Struct(vec![
+                                (155, IonValue::Int(target_eid as i128)),
+                                (159, IonValue::Symbol(439)), // zoom_target
+                                (157, IonValue::Symbol(box_style_sid)),
+                                (
+                                    146,
+                                    IonValue::List(vec![IonValue::Struct(vec![
+                                        (155, IonValue::Int(txt_eid as i128)),
+                                        (159, IonValue::Symbol(269)), // live vector text
+                                        (157, IonValue::Symbol(txt_style_sid)),
                                         (
-                                            146,
-                                            IonValue::List(vec![IonValue::Struct(vec![
-                                                (155, IonValue::Int(inner_img_eid as i128)),
-                                                (159, IonValue::Symbol(271)),
-                                                (175, IonValue::Symbol(resource)),
-                                                (157, IonValue::Symbol(zoomed_img_style_sid)),
-                                            ])]),
+                                            145,
+                                            IonValue::Struct(vec![
+                                                (SID_NAME, IonValue::Symbol(content_sid)),
+                                                (403, IonValue::Int(str_idx)),
+                                            ]),
                                         ),
-                                    ]),
-                                ]),
-                            ),
-                        ]));
+                                    ])]),
+                                ),
+                            ]));
+                        }
+                        PageActivationKind::Panel(panel) => {
+                            let inner_img_eid = alloc_eid();
+                            sec_eid_lens.push((inner_img_eid, 1));
+
+                            let zoom_x = ((w as f64) * 0.90) / (panel.rect.width.max(1) as f64);
+                            let zoom_y = ((h as f64) * 0.85) / (panel.rect.height.max(1) as f64);
+                            let zoom = zoom_x.min(zoom_y).clamp(1.0, 2.5);
+                            let zoomed_w =
+                                ((panel.rect.width as f64) * zoom).round().min(w as f64) as i64;
+                            let zoomed_h =
+                                ((panel.rect.height as f64) * zoom).round().min(h as f64) as i64;
+                            let clip_left = (w as i64 - zoomed_w) / 2;
+                            let clip_top = (h as i64 - zoomed_h) / 2;
+                            let scaled_page_w = ((w as f64) * zoom).round() as i64;
+                            let scaled_page_h = ((h as f64) * zoom).round() as i64;
+                            let crop_left = -(((panel.rect.x as f64) * zoom).round() as i64);
+                            let crop_top = -(((panel.rect.y as f64) * zoom).round() as i64);
+
+                            let panel_box_style_sid = intern_gv_style(
+                                GvStyleKey {
+                                    top: clip_top,
+                                    left: clip_left,
+                                    width: zoomed_w,
+                                    height: zoomed_h,
+                                    clip: true,
+                                    fill: None,
+                                    border: Some((0xFF1E_293B, 3)),
+                                    radius_px: 0,
+                                    padding_px: 0,
+                                },
+                                symtab,
+                                entities,
+                                contains,
+                                gv_style_map,
+                            );
+                            let zoomed_img_style_sid = intern_gv_style(
+                                GvStyleKey {
+                                    top: crop_top,
+                                    left: crop_left,
+                                    width: scaled_page_w,
+                                    height: scaled_page_h,
+                                    clip: false,
+                                    fill: None,
+                                    border: None,
+                                    radius_px: 0,
+                                    padding_px: 0,
+                                },
+                                symtab,
+                                entities,
+                                contains,
+                                gv_style_map,
+                            );
+
+                            target_nodes.push(IonValue::Struct(vec![
+                                (155, IonValue::Int(target_eid as i128)),
+                                (159, IonValue::Symbol(439)), // zoom_target
+                                (157, IonValue::Symbol(panel_box_style_sid)),
+                                (
+                                    146,
+                                    IonValue::List(vec![IonValue::Struct(vec![
+                                        (155, IonValue::Int(inner_img_eid as i128)),
+                                        (159, IonValue::Symbol(271)),
+                                        (175, IonValue::Symbol(resource)),
+                                        (157, IonValue::Symbol(zoomed_img_style_sid)),
+                                    ])]),
+                                ),
+                            ]));
+                        }
                     }
-                    PageActivationKind::Popup {
-                        card_res_sid,
-                        card_w,
-                        card_h,
-                        ..
-                    } => {
-                        // Emit rasterized editorial popup card using the EXACT same proven
-                        // `$439 -> [$270 backdrop, $270 clip ($476: true) -> $271 card_image]`
-                        // Guided View structure as image panels (Amazon `TargetPanelPopupTransformer`).
-                        sec_res_deps.push(IonValue::Symbol(card_res_sid));
-                        let clip_eid = alloc_eid();
-                        let card_img_eid = alloc_eid();
-                        sec_eid_lens.push((clip_eid, 1));
-                        sec_eid_lens.push((card_img_eid, 1));
+                }
+            } else {
+                // Pure Comic/Manga `GUIDED_VIEW_EXPERIENCE` (`com.amazon.adapter.common.n.a.s`):
+                // Full-page `$439` -> `[$270 backdrop ($429), $270 clip ($476: true) -> $271 page]`.
+                let bg_style_sid = intern_backdrop_style(
+                    derived[page_idx].backdrop_argb,
+                    derived[page_idx].backdrop_opacity_pct,
+                    symtab,
+                    entities,
+                    contains,
+                    backdrop_style_map,
+                );
+                let target_style_sid = intern_gv_style(
+                    GvStyleKey {
+                        top: 0,
+                        left: 0,
+                        width: w as i64,
+                        height: h as i64,
+                        clip: false,
+                        fill: None,
+                        border: None,
+                        radius_px: 0,
+                        padding_px: 0,
+                    },
+                    symtab,
+                    entities,
+                    contains,
+                    gv_style_map,
+                );
+                let backdrop_frame_style_sid = intern_gv_style(
+                    GvStyleKey {
+                        top: 0,
+                        left: 0,
+                        width: w as i64,
+                        height: h as i64,
+                        clip: false,
+                        fill: Some((0, 100)),
+                        border: None,
+                        radius_px: 0,
+                        padding_px: 0,
+                    },
+                    symtab,
+                    entities,
+                    contains,
+                    gv_style_map,
+                );
 
-                        let max_disp_w = ((w as f64) * 0.90).round().clamp(240.0, w as f64);
-                        let max_disp_h = ((h as f64) * 0.85).round().clamp(180.0, h as f64);
-                        let aspect = (card_w.max(1) as f64) / (card_h.max(1) as f64);
-                        let (disp_w_f, disp_h_f) = if max_disp_w / aspect <= max_disp_h {
-                            (max_disp_w, max_disp_w / aspect)
-                        } else {
-                            (max_disp_h * aspect, max_disp_h)
-                        };
-                        let disp_w = disp_w_f.round().clamp(1.0, w as f64) as i64;
-                        let disp_h = disp_h_f.round().clamp(1.0, h as f64) as i64;
-                        let clip_left = (w as i64 - disp_w) / 2;
-                        let clip_top = (h as i64 - disp_h) / 2;
+                for act in &activations {
+                    let PageActivationKind::Panel(panel) = act.kind else {
+                        continue;
+                    };
+                    let target_eid = alloc_eid();
+                    let backdrop_eid = alloc_eid();
+                    let clip_eid = alloc_eid();
+                    let inner_img_eid = alloc_eid();
+                    target_eids.push(target_eid);
+                    sec_eid_lens.push((target_eid, 1));
+                    sec_eid_lens.push((backdrop_eid, 1));
+                    sec_eid_lens.push((clip_eid, 1));
+                    sec_eid_lens.push((inner_img_eid, 1));
 
-                        let clip_style_sid = intern_gv_style(
-                            GvStyleKey {
-                                top: clip_top,
-                                left: clip_left,
-                                width: disp_w,
-                                height: disp_h,
-                                clip: true,
-                                fill: None,
-                            },
-                            symtab,
-                            entities,
-                            contains,
-                            gv_style_map,
-                        );
-                        let card_img_style_sid = intern_gv_style(
-                            GvStyleKey {
-                                top: 0,
-                                left: 0,
-                                width: disp_w,
-                                height: disp_h,
-                                clip: false,
-                                fill: None,
-                            },
-                            symtab,
-                            entities,
-                            contains,
-                            gv_style_map,
-                        );
-
-                        target_nodes.push(IonValue::Struct(vec![
-                            (155, IonValue::Int(target_eid as i128)),
-                            (159, IonValue::Symbol(439)), // zoom_target
-                            (157, IonValue::Symbol(target_style_sid)),
-                            (
-                                146,
-                                IonValue::List(vec![
-                                    backdrop_child,
-                                    IonValue::Struct(vec![
-                                        (155, IonValue::Int(clip_eid as i128)),
-                                        (159, IonValue::Symbol(270)),
-                                        (157, IonValue::Symbol(clip_style_sid)),
-                                        (
-                                            146,
-                                            IonValue::List(vec![IonValue::Struct(vec![
-                                                (155, IonValue::Int(card_img_eid as i128)),
-                                                (159, IonValue::Symbol(271)),
-                                                (175, IonValue::Symbol(card_res_sid)),
-                                                (157, IonValue::Symbol(card_img_style_sid)),
-                                            ])]),
-                                        ),
-                                    ]),
-                                ]),
+                    let backdrop_child = IonValue::Struct(vec![
+                        (155, IonValue::Int(backdrop_eid as i128)),
+                        (159, IonValue::Symbol(270)),
+                        (157, IonValue::Symbol(backdrop_frame_style_sid)),
+                        (
+                            429,
+                            IonValue::Annotated(
+                                vec![157],
+                                Box::new(IonValue::Symbol(bg_style_sid)),
                             ),
-                        ]));
-                    }
+                        ),
+                    ]);
+
+                    let zoom_x = (w as f64) / (panel.rect.width.max(1) as f64);
+                    let zoom_y = (h as f64) / (panel.rect.height.max(1) as f64);
+                    let zoom = zoom_x.min(zoom_y).clamp(1.0, 2.5);
+                    let zoomed_w = ((panel.rect.width as f64) * zoom).round().min(w as f64) as i64;
+                    let zoomed_h = ((panel.rect.height as f64) * zoom).round().min(h as f64) as i64;
+                    let clip_left = (w as i64 - zoomed_w) / 2;
+                    let clip_top = (h as i64 - zoomed_h) / 2;
+                    let scaled_page_w = ((w as f64) * zoom).round() as i64;
+                    let scaled_page_h = ((h as f64) * zoom).round() as i64;
+                    let crop_left = -(((panel.rect.x as f64) * zoom).round() as i64);
+                    let crop_top = -(((panel.rect.y as f64) * zoom).round() as i64);
+
+                    let clip_style_sid = intern_gv_style(
+                        GvStyleKey {
+                            top: clip_top,
+                            left: clip_left,
+                            width: zoomed_w,
+                            height: zoomed_h,
+                            clip: true,
+                            fill: None,
+                            border: None,
+                            radius_px: 0,
+                            padding_px: 0,
+                        },
+                        symtab,
+                        entities,
+                        contains,
+                        gv_style_map,
+                    );
+                    let zoomed_img_style_sid = intern_gv_style(
+                        GvStyleKey {
+                            top: crop_top,
+                            left: crop_left,
+                            width: scaled_page_w,
+                            height: scaled_page_h,
+                            clip: false,
+                            fill: None,
+                            border: None,
+                            radius_px: 0,
+                            padding_px: 0,
+                        },
+                        symtab,
+                        entities,
+                        contains,
+                        gv_style_map,
+                    );
+
+                    target_nodes.push(IonValue::Struct(vec![
+                        (155, IonValue::Int(target_eid as i128)),
+                        (159, IonValue::Symbol(439)), // zoom_target
+                        (157, IonValue::Symbol(target_style_sid)),
+                        (
+                            146,
+                            IonValue::List(vec![
+                                backdrop_child,
+                                IonValue::Struct(vec![
+                                    (155, IonValue::Int(clip_eid as i128)),
+                                    (159, IonValue::Symbol(270)),
+                                    (157, IonValue::Symbol(clip_style_sid)),
+                                    (
+                                        146,
+                                        IonValue::List(vec![IonValue::Struct(vec![
+                                            (155, IonValue::Int(inner_img_eid as i128)),
+                                            (159, IonValue::Symbol(271)),
+                                            (175, IonValue::Symbol(resource)),
+                                            (157, IonValue::Symbol(zoomed_img_style_sid)),
+                                        ])]),
+                                    ),
+                                ]),
+                            ]),
+                        ),
+                    ]));
                 }
             }
 
@@ -2619,7 +2143,7 @@ where
                 let target_eid = target_eids[idx];
                 let rect = match act.kind {
                     PageActivationKind::Panel(panel) => panel.rect,
-                    PageActivationKind::Popup { popup, .. } => popup.source_rect,
+                    PageActivationKind::Popup(popup) => popup.source_rect,
                 };
                 let act_style_sid = intern_gv_style(
                     GvStyleKey {
@@ -2629,6 +2153,9 @@ where
                         height: rect.height as i64,
                         clip: false,
                         fill: None,
+                        border: None,
+                        radius_px: 0,
+                        padding_px: 0,
                     },
                     symtab,
                     entities,
@@ -2709,7 +2236,9 @@ where
                     &mut entities,
                     &mut contains,
                     &mut gv_style_map,
+                    &mut popup_text_style_map,
                     &mut backdrop_style_map,
+                    &mut popup_strings,
                 );
                 story_items.extend(nodes);
                 fixed_locations.push(IonValue::Struct(vec![
@@ -2755,7 +2284,9 @@ where
                     &mut entities,
                     &mut contains,
                     &mut gv_style_map,
+                    &mut popup_text_style_map,
                     &mut backdrop_style_map,
+                    &mut popup_strings,
                 );
                 story_items.push(IonValue::Struct(vec![
                     (155, IonValue::Int(page_box_eid as i128)),
@@ -2814,7 +2345,9 @@ where
                         &mut entities,
                         &mut contains,
                         &mut gv_style_map,
+                        &mut popup_text_style_map,
                         &mut backdrop_style_map,
+                        &mut popup_strings,
                     );
                     story_items.push(IonValue::Struct(vec![
                         (155, IonValue::Int(page_box_eid as i128)),
@@ -2962,14 +2495,23 @@ where
         ])])
     };
 
-    // $585 content_features — emit ONLY features genuinely present in the book
+    // $585 content_features — emit ONLY features genuinely present in the book.
+    // Per Amazon `com.amazon.adapter.common.n.a.t` & `a.a.c`, `yj_has_text_popups` and
+    // `yj_publisher_panels` are strictly mutually exclusive.
     let mut features = vec![feature_entry(
         "com.amazon.yjconversion",
         "yj_non_pdf_fixed_layout",
         2,
         0,
     )];
-    if has_guided_view_panels {
+    if has_text_popups {
+        features.push(feature_entry(
+            "com.amazon.yjconversion",
+            "yj_has_text_popups",
+            1,
+            0,
+        ));
+    } else if has_guided_view_panels {
         features.push(feature_entry(
             "com.amazon.yjconversion",
             "yj_publisher_panels",
@@ -3045,7 +2587,10 @@ where
     let kv =
         |k: &str, v: IonValue| IonValue::Struct(vec![(492, IonValue::String(k.into())), (307, v)]);
     let mut cap_entries = vec![kv("yj_fixed_layout", IonValue::Int(1))];
-    if has_guided_view_panels {
+    if has_text_popups {
+        cap_entries.push(kv("yj_has_text_popups", IonValue::Int(1)));
+        cap_entries.push(kv("continuous_popup_progression", IonValue::Int(1)));
+    } else if has_guided_view_panels {
         cap_entries.push(kv("yj_publisher_panels", IonValue::Int(1)));
     }
     if has_facing_spread {
@@ -3217,13 +2762,10 @@ where
         (581, IonValue::Symbol(441)), // pan_zoom: enabled
         (169, reading_order),
     ];
-    if has_text_popups {
-        // Fixed-layout books with text/card popups MUST use `yj.content_defined` ($667)
-        // instead of `yj.guided_view` ($666). Under `$666` (`yj.guided_view`), Kindle's
-        // comic Guided View animator ignores alternate `$175` popup resources inside `$439`
-        // and always crops/zooms the page's base image `eN` instead.
-        doc_data_fields.push((665, IonValue::Symbol(667))); // yj.comic_panel_view_mode: yj.content_defined
-    } else if has_guided_view_panels {
+    if has_guided_view_panels {
+        // Only emit `$665: $666` (`yj.guided_view`) for pure comic/manga Guided View books.
+        // In `TEXT_POPUP_EXPERIENCE` (`yj_has_text_popups = 1`), `$665` MUST be omitted
+        // (`com.amazon.adapter.common.i.a.e.g()`) so Kindle runs the Text Popup Overlay renderer.
         doc_data_fields.push((665, IonValue::Symbol(666))); // yj.comic_panel_view_mode: yj.guided_view
     }
     if options.auto_contrast {
@@ -3834,11 +3376,11 @@ mod tests {
         let data = fs::read(&out).unwrap();
         let c = KfxContainer::deserialize(&data).unwrap();
         let feats = feature_names(&c);
-        assert!(feats.contains(&"yj_publisher_panels".to_owned()));
+        // Books containing text popups run in Amazon `TEXT_POPUP_EXPERIENCE` (`yj_has_text_popups`
+        // v1.0) and MUST NOT emit conflicting `yj_publisher_panels` alongside it.
+        assert!(feats.contains(&"yj_has_text_popups".to_owned()));
+        assert!(!feats.contains(&"yj_publisher_panels".to_owned()));
         assert!(feats.contains(&"yj_hdv".to_owned()));
-        // Text popups are rasterized into `$271` card images inside Guided View `$439` targets
-        // so we never emit conflicting `yj_has_text_popups` alongside `yj_publisher_panels`.
-        assert!(!feats.contains(&"yj_has_text_popups".to_owned()));
         assert!(feats.contains(&"yj_forced_continuous_scroll".to_owned()));
         // Regular PDOC/EBOK fixed-layout books must NEVER emit magazine dual reading orders even
         // when `reflow_text` annotations are supplied.
@@ -3848,7 +3390,7 @@ mod tests {
             "s_reflow_text must not be emitted when dual reading order is inactive"
         );
 
-        // Verify `$585` feature versions: `yj_publisher_panels` v3.0 and `yj_forced_continuous_scroll` v1.0
+        // Verify `$585` feature versions: `yj_has_text_popups` v1.0 and `yj_forced_continuous_scroll` v1.0
         let feat_version = |name: &str| -> Option<(i64, i64)> {
             c.root_ion(585)?
                 .field(590)?
@@ -3859,10 +3401,11 @@ mod tests {
                 .and_then(|v| v.field(SID_VERSION))
                 .and_then(|v| Some((v.field(587)?.as_i64()?, v.field(588)?.as_i64()?)))
         };
-        assert_eq!(feat_version("yj_publisher_panels"), Some((3, 0)));
+        assert_eq!(feat_version("yj_has_text_popups"), Some((1, 0)));
         assert_eq!(feat_version("yj_forced_continuous_scroll"), Some((1, 0)));
 
-        // Verify `$490` capability & title metadata (M5, M7, C7 `continuous_popup_progression = 0`)
+        // Verify `$490` capability & title metadata (`yj_has_text_popups = 1`,
+        // `continuous_popup_progression = 1`, no `yj_publisher_panels`)
         let meta_entries = |cat: &str| -> Vec<(String, IonValue)> {
             c.root_ion(490)
                 .unwrap()
@@ -3888,10 +3431,16 @@ mod tests {
                 .any(|(k, v)| k == "yj_forced_continuous_scroll" && v.as_str() == Some("vertical"))
         );
         assert!(
-            !cap_meta
+            cap_meta
                 .iter()
-                .any(|(k, _)| k == "yj_has_text_popups" || k == "continuous_popup_progression")
+                .any(|(k, v)| k == "yj_has_text_popups" && v.as_i64() == Some(1))
         );
+        assert!(
+            cap_meta
+                .iter()
+                .any(|(k, v)| k == "continuous_popup_progression" && v.as_i64() == Some(1))
+        );
+        assert!(!cap_meta.iter().any(|(k, _)| k == "yj_publisher_panels"));
         let title_meta = meta_entries("kindle_title_metadata");
         for forbidden_key in [
             "series_name",
@@ -3923,10 +3472,13 @@ mod tests {
                 .any(|(k, v)| k == "illustrator" && v.as_str() == Some("Test Illustrator"))
         );
 
-        // Verify Content-Defined panel view mode ($665: $667) when popups are present,
+        // Verify `TEXT_POPUP_EXPERIENCE` omits `$665 yj.comic_panel_view_mode`,
         // single $351 reading order (no $701/$702), no $830
         let doc = c.root_ion(538).unwrap();
-        assert_eq!(doc.field(665).and_then(IonValue::as_symbol), Some(667));
+        assert!(
+            doc.field(665).is_none(),
+            "TEXT_POPUP_EXPERIENCE must omit $665 yj.comic_panel_view_mode"
+        );
         assert!(doc.field(830).is_none());
         assert!(
             doc.field(702).is_none(),
@@ -4082,10 +3634,22 @@ mod tests {
         let mut seen_ordinals: Vec<i64> = Vec::new();
         let mut act_targets: Vec<i64> = Vec::new();
         let mut target_eids: Vec<i64> = Vec::new();
-        let mut target_style_sids: Vec<u32> = Vec::new();
-        let mut backdrop_frame_style_sids: Vec<u32> = Vec::new();
         let mut saw_popup_target = false;
         let mut saw_panel_target = false;
+        let content_1_sid = c.symtab.lookup("content_1").expect("popup $145 content_1");
+        let content_1_list = c
+            .entity_ion(145, content_1_sid)
+            .unwrap()
+            .field(146)
+            .unwrap()
+            .as_list()
+            .unwrap();
+        assert!(
+            content_1_list
+                .iter()
+                .any(|s| s.as_str() == Some("Hello Kindle popup!"))
+        );
+
         for node in l1_items {
             if let Some(ord) = node.field(427).and_then(IonValue::as_i64) {
                 assert_eq!(node.field(159).and_then(IonValue::as_symbol), Some(270));
@@ -4105,88 +3669,46 @@ mod tests {
                     "$439 zoom_target must not carry duplicate $427"
                 );
                 assert_no_inline_gv_style_props(node, "$439 zoom_target");
-                let (tgt_sid, tgt_st) = lookup_gv_style(node, "$439 zoom_target");
-                assert_eq!(
-                    tgt_st.field(58).unwrap().field(307).unwrap().as_i64(),
-                    Some(0)
-                );
-                assert_eq!(
-                    tgt_st.field(59).unwrap().field(307).unwrap().as_i64(),
-                    Some(0)
-                );
-                assert_eq!(
-                    tgt_st.field(56).unwrap().field(307).unwrap().as_i64(),
-                    Some(2100)
-                );
-                assert_eq!(
-                    tgt_st.field(57).unwrap().field(307).unwrap().as_i64(),
-                    Some(1400)
-                );
-                target_style_sids.push(tgt_sid);
+                let (_, tgt_st) = lookup_gv_style(node, "$439 zoom_target");
 
                 let children = node.field(146).unwrap().as_list().unwrap();
-                assert_eq!(children.len(), 2, "$439 must have backdrop + content child");
-                // Child 0: backdrop box with deduplicated $157 frame style + $429 backdrop_style
-                let bd = &children[0];
-                assert_eq!(bd.field(159).and_then(IonValue::as_symbol), Some(270));
-                assert_no_inline_gv_style_props(bd, "backdrop box");
-                assert!(bd.field(429).is_some());
-                let (bd_sid, bd_st) = lookup_gv_style(bd, "backdrop box");
-                assert_eq!(bd_st.field(70).and_then(IonValue::as_i64), Some(0));
-                assert_eq!(bd_st.field(72).and_then(IonValue::as_i64), Some(1));
-                backdrop_frame_style_sids.push(bd_sid);
-
-                // Child 1: centered clipped viewport with either zoomed page image or rasterized popup card JPEG
-                let c1 = &children[1];
-                assert_eq!(c1.field(159).and_then(IonValue::as_symbol), Some(270));
-                assert_no_inline_gv_style_props(c1, "zoom_target child 1");
-                let (_, c1_st) = lookup_gv_style(c1, "zoom_target child 1");
-                assert_eq!(c1_st.field(476), Some(&IonValue::Bool(true)));
-                let leaf = &c1.field(146).unwrap().as_list().unwrap()[0];
                 assert_eq!(
-                    leaf.field(159).and_then(IonValue::as_symbol),
-                    Some(271),
-                    "all Guided View panel and popup targets must use $271 images inside $439"
+                    children.len(),
+                    1,
+                    "TEXT_POPUP_EXPERIENCE $439 must contain 1 direct child (no $429 backdrop)"
                 );
-                assert_no_inline_gv_style_props(leaf, "zoom_target image");
-                let res_sid = leaf.field(175).and_then(IonValue::as_symbol).unwrap();
-                let res_name = sym_name(res_sid).unwrap_or("");
-                let (_, img_st) = lookup_gv_style(leaf, "zoom_target image");
-                assert!(img_st.field(476).is_none());
-                if res_name.starts_with("e_popup_") {
-                    saw_popup_target = true;
-                    // Verify rendered popup card JPEG exists and decodes cleanly
-                    let res_ent = c.entity_ion(164, res_sid).expect("popup $164 resource");
-                    let loc = res_ent.field(165).and_then(IonValue::as_str).unwrap();
-                    let raw_sid = c.symtab.lookup(loc).expect("popup $417 symbol");
-                    let raw_bytes = c
-                        .entities
-                        .iter()
-                        .find(|e| e.ftype == SID_RAW_MEDIA && e.fid == Some(raw_sid))
-                        .and_then(|e| match &e.payload {
-                            EntityPayload::Raw(b) => Some(b.as_slice()),
-                            _ => None,
-                        })
-                        .expect("popup $417 raw JPEG");
-                    assert!(raw_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
-                } else {
-                    saw_panel_target = true;
+                let child = &children[0];
+                assert!(
+                    child.field(429).is_none(),
+                    "TEXT_POPUP_EXPERIENCE must not emit $429 backdrop"
+                );
+                match child.field(159).and_then(IonValue::as_symbol) {
+                    Some(269) => {
+                        saw_popup_target = true;
+                        // Floating styled card box with fill, border, rounded corners, and padding
+                        assert!(tgt_st.field(70).is_some());
+                        assert!(tgt_st.field(83).is_some());
+                        assert!(tgt_st.field(459).is_some());
+                        assert!(tgt_st.field(52).is_some());
+                        let content_ref = child.field(145).expect("live $269 popup $145");
+                        assert_eq!(
+                            content_ref.field(SID_NAME).and_then(IonValue::as_symbol),
+                            Some(content_1_sid)
+                        );
+                        let txt_sid = child.field(157).and_then(IonValue::as_symbol).unwrap();
+                        assert!(sym_name(txt_sid).unwrap_or("").starts_with("s_popup_txt_"));
+                    }
+                    Some(271) => {
+                        saw_panel_target = true;
+                        assert_eq!(tgt_st.field(476), Some(&IonValue::Bool(true)));
+                        assert_no_inline_gv_style_props(child, "zoom_target image");
+                        let (_, img_st) = lookup_gv_style(child, "zoom_target image");
+                        assert!(img_st.field(476).is_none());
+                    }
+                    other => panic!("unexpected $439 child type {other:?}"),
                 }
             }
         }
-        // Verify deduplication: all full-page $439 containers share one s_gv_N style,
-        // and all full-page backdrop frames share one s_gv_N style.
-        assert!(target_style_sids.len() >= 2);
-        assert!(
-            target_style_sids.iter().all(|&s| s == target_style_sids[0]),
-            "identical full-page $439 styles must deduplicate: {target_style_sids:?}"
-        );
-        assert!(
-            backdrop_frame_style_sids
-                .iter()
-                .all(|&s| s == backdrop_frame_style_sids[0]),
-            "identical full-page backdrop frame styles must deduplicate: {backdrop_frame_style_sids:?}"
-        );
         // Verify EVERY emitted $157 style is listed in $419 container_entity_map AND referenced >= 1 time.
         let cem_contains: std::collections::HashSet<u32> = c
             .root_ion(SID_ENTITY_MAP)
@@ -4318,9 +3840,44 @@ mod tests {
         assert_eq!(e1_hd.field(638).and_then(IonValue::as_i64), Some(512));
         assert_eq!(e1_hd.field(797).and_then(IonValue::as_i64), Some(4));
 
-        // Verify Guided View backdrop_style ($429) references a real top-level $157 style fragment
-        // with opaque `$70` and no `$19 text_color`
-        let backdrop_sid = c.symtab.lookup("s_backdrop_0").unwrap();
+        // TEXT_POPUP_EXPERIENCE must NOT emit unused `$429` `s_backdrop_0` styles
+        assert!(c.symtab.lookup("s_backdrop_0").is_none());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pure_comic_guided_view_emits_publisher_panels_and_backdrop() {
+        let dir = std::env::temp_dir().join(format!("kindle-comic-gv-only-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("gv_only.kfx");
+
+        let mut pages = vec![make_page(1000, 1400, true, Some("Ch 1"))];
+        let opts = ComicKfxOptions {
+            panel_mode: ComicPanelMode::GuidedView,
+            ..Default::default()
+        };
+        let id = Uuid::new_v4().to_string();
+        write_comic_kfx_with_options(
+            &mut pages,
+            &out,
+            "Pure Guided Comic",
+            "Artist",
+            "ltr",
+            &id,
+            None,
+            &opts,
+            |_, _| {},
+        )
+        .unwrap();
+
+        let c = KfxContainer::deserialize(&fs::read(&out).unwrap()).unwrap();
+        let feats = feature_names(&c);
+        assert!(feats.contains(&"yj_publisher_panels".to_owned()));
+        assert!(!feats.contains(&"yj_has_text_popups".to_owned()));
+        let doc = c.root_ion(538).unwrap();
+        assert_eq!(doc.field(665).and_then(IonValue::as_symbol), Some(666));
+        let backdrop_sid = c.symtab.lookup("s_backdrop_0").expect("s_backdrop_0");
         let backdrop_ion = c.entity_ion(157, backdrop_sid).unwrap();
         assert!(backdrop_ion.field(70).and_then(IonValue::as_i64).unwrap() >= 0xFF00_0000);
         assert!(backdrop_ion.field(19).is_none());

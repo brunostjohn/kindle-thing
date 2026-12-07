@@ -24,9 +24,11 @@ use crate::engine::{
     kfx_comic::ComicKfxOptions,
     kfx_extras::{
         CssGradient, IllustratedTrigger, ListStyleKind, TableMetrics, append_text_flow_ion,
-        build_illustrated_page_templates, conditional_structure_feature_entry,
-        gradient_fallback_argb, illustrated_layout_feature_entry, list_style_from_html_type,
-        list_style_kfx_symbol, rasterize_gradient_jpeg,
+        build_illustrated_full_bleed_template, build_illustrated_range_condition,
+        build_illustrated_template_style, build_plain_storyline_template,
+        conditional_structure_feature_entry, gradient_fallback_argb,
+        illustrated_layout_feature_entry, list_style_from_html_type, list_style_kfx_symbol,
+        rasterize_gradient_jpeg, rasterize_gradient_png_rounded,
     },
     kvg::{
         KvgDrawing, MathMlBlock, PathBundleBuilder, compile_mathml_dom, compile_svg_dom,
@@ -170,13 +172,23 @@ impl StyleKey {
             if let Some(c) = r.text_color {
                 fields.push((19, IonValue::Int(c as i128)));
             }
-            let effective_bg = r.bg_color.or_else(|| {
-                if !self.is_inline {
-                    r.bg_gradient.as_ref().map(gradient_fallback_argb)
-                } else {
-                    None
-                }
-            });
+            let has_bg_image = !self.is_inline
+                && r.bg_image_res
+                    .as_ref()
+                    .is_some_and(|bg_res| res_sid_map.contains_key(bg_res));
+            let effective_bg = if has_bg_image {
+                // Amazon KP3 3.107.0 never emits `$70 fill_color` alongside `$479 background_image`
+                // on the same `$157` style (verified in `bg-border.kpf` `s8`/`sD`).
+                None
+            } else {
+                r.bg_color.or_else(|| {
+                    if !self.is_inline {
+                        r.bg_gradient.as_ref().map(gradient_fallback_argb)
+                    } else {
+                        None
+                    }
+                })
+            };
             if let Some(bg) = effective_bg {
                 if self.is_inline {
                     fields.push((21, IonValue::Int(bg as i128))); // inline text_background_color
@@ -195,9 +207,7 @@ impl StyleKey {
                 }
             }
             // Official KP3 3.107.0 background image encoding:
-            // - `background-size: cover` / `data-kindle-bg`: `$479 + $480: 50% + $481: 50% + $482: 100% + $483: 100% + $484: $487`
-            //   paired with `$645 yj.max_crop: {0%, 0%, 100%, 100%}` on the `$270` node so backdrops fill
-            //   100% of every tall or short page fragment proportionally without squishing or list overflow.
+            // - `background-size: cover`: `$479 + $480: 50% + $481: 50% + $482: 100% + $483: 100% + $484: $487`
             // - CSS gradients: `$479 + $482: 100% + $483: 100% + $484: $487` (fill box edge-to-edge).
             // - Plain CSS `background-image: url(...)`: `$479 + $482: 100% + $484: $487` (`100% auto`).
             if !self.is_inline
@@ -1161,6 +1171,21 @@ enum StoryItem {
         footnote_role: Option<FootnoteRole>,
         items: Vec<StoryItem>,
     },
+}
+
+impl StoryItem {
+    fn eid(&self) -> i64 {
+        match self {
+            StoryItem::Text(tb) => tb.eid,
+            StoryItem::Image { eid, .. }
+            | StoryItem::Kvg { eid, .. }
+            | StoryItem::Math { eid, .. }
+            | StoryItem::Hr { eid, .. }
+            | StoryItem::List { eid, .. }
+            | StoryItem::Table { eid, .. }
+            | StoryItem::Container { eid, .. } => *eid,
+        }
+    }
 }
 
 struct ChapterSection {
@@ -2176,7 +2201,7 @@ struct EpubBuilder<'a> {
     sections: Vec<ChapterSection>,
     images: Vec<ImageAsset>,
     image_by_path: FxHashMap<String, (String, u32, u32)>,
-    gradient_by_key: FxHashMap<CssGradient, String>,
+    gradient_by_key: FxHashMap<(CssGradient, [u16; 4]), String>,
     targets: TargetMap,
     headings: Vec<HeadingEntry>,
     path_bundle: PathBundleBuilder,
@@ -2350,15 +2375,31 @@ impl<'a> EpubBuilder<'a> {
         Some(self.register_prepared_image(key, w, h, has_rst_marker, blob))
     }
 
-    fn register_gradient_image(&mut self, grad: &CssGradient) -> Option<String> {
-        if let Some(existing) = self.gradient_by_key.get(grad) {
+    fn register_gradient_image(
+        &mut self,
+        grad: &CssGradient,
+        inner_corner_radii_pt_x10: [u16; 4],
+    ) -> Option<String> {
+        let key = (grad.clone(), inner_corner_radii_pt_x10);
+        if let Some(existing) = self.gradient_by_key.get(&key) {
             return Some(existing.clone());
         }
-        const GRAD_W: u32 = 256;
-        const GRAD_H: u32 = 128;
-        let bytes = rasterize_gradient_jpeg(grad, GRAD_W, GRAD_H)?;
-        // `rasterize_gradient_jpeg` encodes via `encode_opaque_jpeg_rgb` (never emits DRI/RST).
-        let has_rst_marker = false;
+        let has_rounded_corners = inner_corner_radii_pt_x10.iter().any(|&r| r > 0);
+        let (grad_w, grad_h, format_sid, bytes) = if has_rounded_corners {
+            // Render rounded-corner gradients as RGBA8 PNG ($284) with anti-aliased transparent
+            // corners matching the outer container's border-radius (inset by adjacent borders) so
+            // inner `$479` boxes never bleed sharp corners outside rounded borders on Kindle.
+            const PNG_W: u32 = 512;
+            const PNG_H: u32 = 192;
+            let radii_px = inner_corner_radii_pt_x10.map(|r| (r as f32 / 10.0) * 1.6);
+            let bytes = rasterize_gradient_png_rounded(grad, PNG_W, PNG_H, radii_px)?;
+            (PNG_W, PNG_H, 284u32, bytes)
+        } else {
+            const JPG_W: u32 = 256;
+            const JPG_H: u32 = 128;
+            let bytes = rasterize_gradient_jpeg(grad, JPG_W, JPG_H)?;
+            (JPG_W, JPG_H, 285u32, bytes)
+        };
         let blob = self.spool.store(bytes).ok()?;
         let grad_idx = self.gradient_by_key.len();
         let res_name = format!("e_grad_{grad_idx}");
@@ -2366,13 +2407,13 @@ impl<'a> EpubBuilder<'a> {
         self.images.push(ImageAsset {
             res_name: res_name.clone(),
             raw_name,
-            format_sid: 285,
-            width: GRAD_W,
-            height: GRAD_H,
-            has_rst_marker,
+            format_sid,
+            width: grad_w,
+            height: grad_h,
+            has_rst_marker: false,
             blob,
         });
-        self.gradient_by_key.insert(grad.clone(), res_name.clone());
+        self.gradient_by_key.insert(key, res_name.clone());
         Some(res_name)
     }
 }
@@ -2668,6 +2709,102 @@ struct FinalizeState<'a, 'b> {
     pending_ids: Vec<String>,
 }
 
+fn inner_corner_radii_pt_x10(r: &RichCssProps) -> [u16; 4] {
+    let Some(rad) = r.border_radius_pt_x10.filter(|&v| v > 0) else {
+        return [0; 4];
+    };
+    let bt = r.border_top.or(r.border_all).map_or(0, |b| b.width_pt_x10);
+    let br = r
+        .border_right
+        .or(r.border_all)
+        .map_or(0, |b| b.width_pt_x10);
+    let bb = r
+        .border_bottom
+        .or(r.border_all)
+        .map_or(0, |b| b.width_pt_x10);
+    let bl = r.border_left.or(r.border_all).map_or(0, |b| b.width_pt_x10);
+    [
+        rad.saturating_sub(bt.max(bl)),
+        rad.saturating_sub(bt.max(br)),
+        rad.saturating_sub(bb.max(br)),
+        rad.saturating_sub(bb.max(bl)),
+    ]
+}
+
+/// On Kindle KRF4 hardware, placing `$479 background_image` on the same `$270` container as
+/// borders (`$83..$97`), `border-radius` (`$459..$462`), or `box-shadow` (`$496`) causes the
+/// renderer to suppress all three frame decorations. Splitting into Outer (frame) -> Inner (`$479`)
+/// lets Kindle draw crisp native borders, rounded corners, and drop shadows around the background.
+fn needs_bg_image_frame_split(style: &StyleKey) -> bool {
+    if style.is_inline {
+        return false;
+    }
+    style.rich.as_deref().is_some_and(|r| {
+        r.bg_image_res.is_some()
+            && (r.border_all.is_some()
+                || r.border_top.is_some()
+                || r.border_left.is_some()
+                || r.border_bottom.is_some()
+                || r.border_right.is_some()
+                || r.border_radius_pt_x10.is_some_and(|rad| rad > 0)
+                || r.box_shadow.is_some())
+    })
+}
+
+fn split_bg_frame_style(mut inner: StyleKey) -> (StyleKey, StyleKey) {
+    let mut outer = StyleKey {
+        margin_top_milli: inner.margin_top_milli,
+        margin_bottom_milli: inner.margin_bottom_milli,
+        margin_left_pct_x10: inner.margin_left_pct_x10,
+        margin_right_pct_x10: inner.margin_right_pct_x10,
+        width_pct: inner.width_pct,
+        keep_with_next: inner.keep_with_next,
+        ..Default::default()
+    };
+    inner.margin_top_milli = 0;
+    inner.margin_bottom_milli = 0;
+    inner.margin_left_pct_x10 = 0;
+    inner.margin_right_pct_x10 = 0;
+    inner.width_pct = 0;
+    inner.keep_with_next = false;
+
+    if let Some(ir) = inner.rich.as_deref_mut() {
+        let mut or = RichCssProps {
+            border_all: ir.border_all.take(),
+            border_top: ir.border_top.take(),
+            border_left: ir.border_left.take(),
+            border_bottom: ir.border_bottom.take(),
+            border_right: ir.border_right.take(),
+            border_radius_pt_x10: ir.border_radius_pt_x10.take(),
+            box_shadow: ir.box_shadow.take(),
+            break_before: ir.break_before.take(),
+            break_after: ir.break_after.take(),
+            break_inside: ir.break_inside.take(),
+            keep_lines_together: ir.keep_lines_together.take(),
+            float_sid: ir.float_sid.take(),
+            clear_sid: ir.clear_sid.take(),
+            direction_sid: ir.direction_sid,
+            writing_mode_sid: ir.writing_mode_sid,
+            ..Default::default()
+        };
+        if or.box_shadow.is_some() {
+            // Give shadowed outer wrappers a faint 3% alpha fill matching the gradient/background
+            // tone so Kindle KRF4 always paints the rounded outer geometry and casts `$496`.
+            let fallback = ir
+                .bg_gradient
+                .as_ref()
+                .map(gradient_fallback_argb)
+                .or(ir.bg_color)
+                .unwrap_or(0xFF00_0000);
+            or.bg_color = Some((fallback & 0x00FF_FFFF) | 0x0800_0000);
+        }
+        ir.bg_color = None;
+        outer.rich = Some(Box::new(or));
+    }
+
+    (outer, inner)
+}
+
 impl<'a, 'b> FinalizeState<'a, 'b> {
     fn resolve_style_backgrounds(&mut self, style: &mut StyleKey) {
         if style.is_inline {
@@ -2677,7 +2814,8 @@ impl<'a, 'b> FinalizeState<'a, 'b> {
             return;
         };
         if let Some(ref grad) = r.bg_gradient {
-            if let Some(res_name) = self.builder.register_gradient_image(grad) {
+            let inner_radii = inner_corner_radii_pt_x10(r);
+            if let Some(res_name) = self.builder.register_gradient_image(grad, inner_radii) {
                 self.used_resources.insert(res_name.clone());
                 r.bg_image_res = Some(res_name);
             }
@@ -2742,21 +2880,50 @@ impl<'a, 'b> FinalizeState<'a, 'b> {
                     is_caption,
                 } => {
                     self.resolve_style_backgrounds(&mut style);
-                    let eid = self.builder.alloc_eid();
-                    self.record_eid(eid, id.as_deref());
-                    if let Some(lvl) = heading_level {
-                        self.builder.headings.push(HeadingEntry { level: lvl, eid });
+                    if needs_bg_image_frame_split(&style) {
+                        let (outer_style, inner_style) = split_bg_frame_style(style);
+                        let outer_eid = self.builder.alloc_eid();
+                        let text_eid = self.builder.alloc_eid();
+                        self.record_eid(outer_eid, id.as_deref());
+                        if let Some(lvl) = heading_level {
+                            self.builder.headings.push(HeadingEntry {
+                                level: lvl,
+                                eid: text_eid,
+                            });
+                        }
+                        out.push(StoryItem::Container {
+                            eid: outer_eid,
+                            style: outer_style,
+                            is_sidebar,
+                            footnote_role,
+                            items: vec![StoryItem::Text(TextBlock {
+                                eid: text_eid,
+                                text,
+                                style: inner_style,
+                                heading_level,
+                                spans,
+                                footnote_role: None,
+                                is_sidebar: false,
+                                is_caption,
+                            })],
+                        });
+                    } else {
+                        let eid = self.builder.alloc_eid();
+                        self.record_eid(eid, id.as_deref());
+                        if let Some(lvl) = heading_level {
+                            self.builder.headings.push(HeadingEntry { level: lvl, eid });
+                        }
+                        out.push(StoryItem::Text(TextBlock {
+                            eid,
+                            text,
+                            style,
+                            heading_level,
+                            spans,
+                            footnote_role,
+                            is_sidebar,
+                            is_caption,
+                        }));
                     }
-                    out.push(StoryItem::Text(TextBlock {
-                        eid,
-                        text,
-                        style,
-                        heading_level,
-                        spans,
-                        footnote_role,
-                        is_sidebar,
-                        is_caption,
-                    }));
                 }
                 DraftItem::Image {
                     id,
@@ -3042,13 +3209,31 @@ impl<'a, 'b> FinalizeState<'a, 'b> {
                             container_eid,
                         );
                     }
-                    out.push(StoryItem::Container {
-                        eid: container_eid,
-                        style,
-                        is_sidebar,
-                        footnote_role,
-                        items: children,
-                    });
+                    if needs_bg_image_frame_split(&style) {
+                        let (outer_style, inner_style) = split_bg_frame_style(style);
+                        let inner_eid = self.builder.alloc_eid();
+                        out.push(StoryItem::Container {
+                            eid: container_eid,
+                            style: outer_style,
+                            is_sidebar,
+                            footnote_role,
+                            items: vec![StoryItem::Container {
+                                eid: inner_eid,
+                                style: inner_style,
+                                is_sidebar: false,
+                                footnote_role: None,
+                                items: children,
+                            }],
+                        });
+                    } else {
+                        out.push(StoryItem::Container {
+                            eid: container_eid,
+                            style,
+                            is_sidebar,
+                            footnote_role,
+                            items: children,
+                        });
+                    }
                 }
             }
         }
@@ -3404,7 +3589,6 @@ fn has_box_styling(css: &CssProps) -> bool {
         || r.border_radius_pt_x10.is_some_and(|rad| rad > 0)
         || r.box_shadow.is_some()
         || r.padding_pt_x10.is_some_and(|p| p.iter().any(|&v| v > 0))
-        || r.column_count.is_some_and(|c| c >= 2)
         || r.break_inside.is_some()
         || r.float_sid.is_some()
         || r.clear_sid.is_some()
@@ -3764,24 +3948,16 @@ fn walk_dom_blocks(root: &Handle, state: &mut DraftWalkState<'_>, root_ctx: Bloc
                         }
 
                         // Check for Illustrated Layout background trigger attribute (`data-kindle-bg="..."`).
-                        // Emit BOTH the `$171` Illustrated Layout trigger AND Amazon KP3's exact
-                        // `background-size: cover; background-position: center center` pattern
-                        // (`$479 + $480: 50% + $481: 50% + $482: 100% + $483: 100% + $484: $487`
-                        // paired with `$645 yj.max_crop: {0%, 0%, 100%, 100%}` on `$270`), plus
-                        // comfortable inner padding when CSS omits it so lists/figures never overflow
-                        // or touch the backdrop edges across multi-page chapters.
+                        // Register the backdrop for `$141` full-bleed page templates (`com.amazon.adapter.common.b.a.j`
+                        // `$156: $324 fixed`, `$639..$642: -100` outer / `+100` inner storyline child) rather than
+                        // attaching `$479` onto a flowing `$270` container (which clips on partial pages and restarts
+                        // under text on continuation slices).
                         if let Some(bg_href) = kindle_bg_attr
                             .filter(|s| !s.trim().is_empty())
                             .or_else(|| data_bg_attr.filter(|s| !s.trim().is_empty()))
                         {
                             let resolved = resolve_zip_relative(&state.doc_path, bg_href.trim());
                             state.referenced_images.push(resolved.clone());
-                            let rich = css.rich_mut();
-                            rich.background_image_href = Some(resolved.clone());
-                            rich.bg_cover = Some(true);
-                            if rich.padding_pt_x10.is_none() {
-                                rich.padding_pt_x10 = Some([100, 140, 100, 140]); // 10pt 14pt
-                            }
                             state.items.push(DraftItem::PendingBg(resolved));
                         }
 
@@ -6860,6 +7036,9 @@ fn build_reflowable_container(
     let mut location_entries: Vec<IonValue> = Vec::new();
     let mut semantic_groups: Vec<IonValue> = Vec::new();
     let mut illustrated_anchor_defs: Vec<(u32, IonValue)> = Vec::new();
+    let mut illustrated_style_defs: Vec<(u32, IonValue)> = Vec::new();
+    let mut illustrated_style_by_res: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut has_conditional_illustrated = false;
     let mut cur_pid: i64 = 0;
     let mut max_section_pid_count: i64 = 0;
     let mut next_loc_pid: i64 = 0;
@@ -6870,9 +7049,13 @@ fn build_reflowable_container(
         let ad_sid = symtab.intern(&format!("{}-ad", section.sec_name));
         section_sids.push(sec_sid);
 
-        // Section page templates ($141): cover, reflowable, or Illustrated Layout conditional overlays
+        // Section page templates ($141): cover, reflowable, or authentic Amazon Illustrated Layout
+        // full-bleed `$270 ($156: $324, $157: s_il_N, $645) -> $146: [{ $159: $269, $176, $639..$642: 100 }]`.
         let mut cond_tpl_map: FxHashMap<i64, Vec<i64>> = FxHashMap::default();
+        let mut initial_tpl_eids: Vec<i64> = Vec::new();
+
         let page_templates = if let Some((w, h)) = section.cover_dims {
+            initial_tpl_eids.push(section.template_eid);
             vec![IonValue::Struct(vec![
                 (155, IonValue::Int(section.template_eid as i128)),
                 (176, IonValue::Symbol(story_sid)),
@@ -6882,40 +7065,122 @@ fn build_reflowable_container(
                 (140, IonValue::Symbol(320)),
                 (159, IonValue::Symbol(270)),
             ])]
-        } else if !section.illustrated_triggers.is_empty() {
-            let mut trig_tuples = Vec::new();
-            for trig in &section.illustrated_triggers {
-                if let Some(&res_sid) = res_sid_map.get(&trig.res_name) {
-                    let anc_name = format!("a_il_{}", illustrated_anchor_defs.len());
-                    let anc_sid = symtab.intern(&anc_name);
-                    illustrated_anchor_defs.push((
-                        anc_sid,
-                        IonValue::Struct(vec![
-                            (180, IonValue::Symbol(anc_sid)),
-                            (
-                                183,
-                                IonValue::Struct(vec![(
-                                    155,
-                                    IonValue::Int(trig.anchor_eid as i128),
-                                )]),
-                            ),
-                        ]),
-                    ));
-                    let tpl_eid = alloc_extra_eid();
-                    cond_tpl_map
-                        .entry(trig.anchor_eid)
-                        .or_default()
-                        .push(tpl_eid);
-                    trig_tuples.push((tpl_eid, anc_sid, res_sid, trig.width, trig.height));
+        } else {
+            let mut valid_trigs: Vec<(i64, u32)> = Vec::new();
+            for t in &section.illustrated_triggers {
+                if let Some(&res_sid) = res_sid_map.get(&t.res_name) {
+                    if let Some(last) = valid_trigs.last_mut()
+                        && last.0 == t.anchor_eid
+                    {
+                        last.1 = res_sid;
+                    } else {
+                        valid_trigs.push((t.anchor_eid, res_sid));
+                    }
                 }
             }
-            build_illustrated_page_templates(section.template_eid, story_sid, &trig_tuples)
-        } else {
-            vec![IonValue::Struct(vec![
-                (155, IonValue::Int(section.template_eid as i128)),
-                (176, IonValue::Symbol(story_sid)),
-                (159, IonValue::Symbol(269)),
-            ])]
+            if valid_trigs.is_empty() {
+                initial_tpl_eids.push(section.template_eid);
+                vec![build_plain_storyline_template(
+                    section.template_eid,
+                    story_sid,
+                    None,
+                )]
+            } else {
+                let mut intern_il_style = |res_sid: u32, symtab: &mut SymbolTable| -> u32 {
+                    if let Some(&sid) = illustrated_style_by_res.get(&res_sid) {
+                        return sid;
+                    }
+                    let idx = illustrated_style_defs.len();
+                    let sid = symtab.intern(&format!("s_il_{idx}"));
+                    illustrated_style_defs
+                        .push((sid, build_illustrated_template_style(sid, res_sid)));
+                    illustrated_style_by_res.insert(res_sid, sid);
+                    sid
+                };
+                let first_item_eid = section.items.first().map(StoryItem::eid);
+                let starts_at_first = first_item_eid == Some(valid_trigs[0].0);
+
+                if valid_trigs.len() == 1 && starts_at_first {
+                    // Whole-section full-bleed backdrop: single unconditional `$141` template so
+                    // every page (first, continuation, partial final) gets full edge-to-edge coverage
+                    // with clean +100% restored user text margins.
+                    let il_style_sid = intern_il_style(valid_trigs[0].1, &mut symtab);
+                    let story_tpl_eid = alloc_extra_eid();
+                    initial_tpl_eids.push(section.template_eid);
+                    initial_tpl_eids.push(story_tpl_eid);
+                    vec![build_illustrated_full_bleed_template(
+                        section.template_eid,
+                        story_tpl_eid,
+                        il_style_sid,
+                        story_sid,
+                        None,
+                    )]
+                } else {
+                    // Mid-section or multi-backdrop chapter: Amazon `$298` (`<`) range chain
+                    // followed by the final unconditional full-bleed fallback template.
+                    has_conditional_illustrated = true;
+                    let mut anchor_sids: Vec<u32> = Vec::with_capacity(valid_trigs.len());
+                    for &(anchor_eid, _) in &valid_trigs {
+                        let anc_name = format!("a_il_{}", illustrated_anchor_defs.len());
+                        let anc_sid = symtab.intern(&anc_name);
+                        illustrated_anchor_defs.push((
+                            anc_sid,
+                            IonValue::Struct(vec![
+                                (180, IonValue::Symbol(anc_sid)),
+                                (
+                                    183,
+                                    IonValue::Struct(vec![(
+                                        155,
+                                        IonValue::Int(anchor_eid as i128),
+                                    )]),
+                                ),
+                            ]),
+                        ));
+                        anchor_sids.push(anc_sid);
+                    }
+                    let mut tpls: Vec<IonValue> = Vec::with_capacity(valid_trigs.len() + 1);
+                    if !starts_at_first {
+                        let pre_eid = alloc_extra_eid();
+                        initial_tpl_eids.push(pre_eid);
+                        tpls.push(build_plain_storyline_template(
+                            pre_eid,
+                            story_sid,
+                            Some(build_illustrated_range_condition(anchor_sids[0])),
+                        ));
+                    }
+                    for (idx, &(anchor_eid, res_sid)) in valid_trigs.iter().enumerate() {
+                        let is_last = idx + 1 == valid_trigs.len();
+                        let il_style_sid = intern_il_style(res_sid, &mut symtab);
+                        let outer_eid = if is_last {
+                            section.template_eid
+                        } else {
+                            alloc_extra_eid()
+                        };
+                        let inner_eid = alloc_extra_eid();
+                        let cond = if is_last {
+                            None
+                        } else {
+                            Some(build_illustrated_range_condition(anchor_sids[idx + 1]))
+                        };
+                        tpls.push(build_illustrated_full_bleed_template(
+                            outer_eid,
+                            inner_eid,
+                            il_style_sid,
+                            story_sid,
+                            cond,
+                        ));
+                        if idx == 0 && starts_at_first {
+                            initial_tpl_eids.push(outer_eid);
+                            initial_tpl_eids.push(inner_eid);
+                        } else {
+                            let entry = cond_tpl_map.entry(anchor_eid).or_default();
+                            entry.push(outer_eid);
+                            entry.push(inner_eid);
+                        }
+                    }
+                    tpls
+                }
+            }
         };
 
         entities.push(KfxEntity {
@@ -6941,22 +7206,25 @@ fn build_reflowable_container(
             ])),
         });
 
-        // Record base template PID; conditional ($171) Illustrated Layout templates are spliced
-        // immediately before their trigger anchor EID during storyline traversal (matching kfxlib).
+        // Record initial page template PID(s); any conditional ($171) Illustrated Layout templates
+        // starting later in the chapter are spliced right before their anchor EID during traversal.
         let sec_start_pid = cur_pid;
-        let mut sec_eids = vec![section.template_eid];
-        pid_offsets.push(IonValue::Struct(vec![
-            (184, IonValue::Int(cur_pid as i128)),
-            (185, IonValue::Int(section.template_eid as i128)),
-        ]));
-        if section.cover_dims.is_none() && cur_pid >= next_loc_pid {
-            location_entries.push(IonValue::Struct(vec![
-                (155, IonValue::Int(section.template_eid as i128)),
-                (143, IonValue::Int(0)),
+        let mut sec_eids: Vec<i64> = Vec::with_capacity(initial_tpl_eids.len() + 16);
+        for &tpl_eid in &initial_tpl_eids {
+            sec_eids.push(tpl_eid);
+            pid_offsets.push(IonValue::Struct(vec![
+                (184, IonValue::Int(cur_pid as i128)),
+                (185, IonValue::Int(tpl_eid as i128)),
             ]));
-            next_loc_pid = cur_pid + 128;
+            if section.cover_dims.is_none() && cur_pid >= next_loc_pid {
+                location_entries.push(IonValue::Struct(vec![
+                    (155, IonValue::Int(tpl_eid as i128)),
+                    (143, IonValue::Int(0)),
+                ]));
+                next_loc_pid = cur_pid + 128;
+            }
+            cur_pid += 1;
         }
-        cur_pid += 1;
 
         // Build storyline content_list ($146) by moving text strings without cloning
         let mut story_nodes = Vec::with_capacity(section.items.len());
@@ -7064,7 +7332,7 @@ fn build_reflowable_container(
             ])),
         });
     }
-    for (sid, ion) in style_defs {
+    for (sid, ion) in style_defs.into_iter().chain(illustrated_style_defs) {
         entities.push(KfxEntity {
             ftype: 157,
             fid: Some(sid),
@@ -7349,7 +7617,9 @@ fn build_reflowable_container(
     }
     if builder.has_illustrated_layout {
         features.push(illustrated_layout_feature_entry());
-        features.push(conditional_structure_feature_entry());
+        if has_conditional_illustrated {
+            features.push(conditional_structure_feature_entry());
+        }
     }
     features.push(feature_entry(
         "SDK.Marker",
@@ -9082,14 +9352,27 @@ mod tests {
             panic!("$260 must be Ion");
         };
         let tpls = sec_ion.field(141).and_then(IonValue::as_list).unwrap();
-        assert_eq!(tpls.len(), 3, "2 conditional templates + 1 base template");
-        let base_tpl = tpls.last().unwrap();
-        assert!(
-            base_tpl.field(171).is_none(),
-            "last template must be unconditional base storyline"
+        assert_eq!(
+            tpls.len(),
+            3,
+            "1 pre-trigger plain template + 1 range illustrated template + 1 unconditional illustrated fallback"
         );
-        assert_eq!(base_tpl.field(159).and_then(IonValue::as_symbol), Some(269));
-        let base_tpl_eid = base_tpl.field(155).and_then(IonValue::as_i64).unwrap();
+        // Template 0: plain `$269` storyline while `position < anc_0` (`$298`)
+        assert_eq!(tpls[0].field(159).and_then(IonValue::as_symbol), Some(269));
+        let pre_tpl_eid = tpls[0].field(155).and_then(IonValue::as_i64).unwrap();
+        // Templates 1 & 2: Amazon full-bleed `$270 ($156: $324, $645) -> $146: [$269 with $639..$642: 100]`
+        for tpl in &tpls[1..] {
+            assert_eq!(tpl.field(159).and_then(IonValue::as_symbol), Some(270));
+            assert_eq!(tpl.field(156).and_then(IonValue::as_symbol), Some(324));
+            assert!(tpl.field(645).is_some());
+            let inner = &tpl.field(146).and_then(IonValue::as_list).unwrap()[0];
+            assert_eq!(inner.field(159).and_then(IonValue::as_symbol), Some(269));
+            assert_eq!(inner.field(639), Some(&IonValue::dec_int(100)));
+        }
+        assert!(
+            tpls[2].field(171).is_none(),
+            "last template must be unconditional fallback"
+        );
 
         let anchor_to_eid: FxHashMap<u32, i64> = container
             .entities
@@ -9105,18 +9388,18 @@ mod tests {
             })
             .collect();
 
-        let mut expected_pairs = Vec::new();
-        for tpl in &tpls[..tpls.len() - 1] {
-            let tpl_eid = tpl.field(155).and_then(IonValue::as_i64).unwrap();
+        // Extract ($298 $183 ($266 anc_sid)) range anchors from conditional templates 0 and 1
+        let mut range_anchor_eids = Vec::new();
+        for tpl in &tpls[..2] {
             let IonValue::SExp(cond) = tpl.field(171).unwrap() else {
                 panic!("expected SExp $171 condition");
             };
+            assert_eq!(cond[0].as_symbol(), Some(298)); // LESS_THAN
             let IonValue::SExp(anc_expr) = &cond[2] else {
                 panic!("expected nested ($266 anchor_sid) SExp");
             };
             let anc_sid = anc_expr[1].as_symbol().unwrap();
-            let anc_eid = anchor_to_eid[&anc_sid];
-            expected_pairs.push((tpl_eid, anc_eid));
+            range_anchor_eids.push(anchor_to_eid[&anc_sid]);
         }
 
         let pos_map_ent = container.entities.iter().find(|e| e.ftype == 264).unwrap();
@@ -9130,7 +9413,7 @@ mod tests {
             .iter()
             .map(|v| v.as_i64().unwrap())
             .collect();
-        assert_eq!(sec_eids[0], base_tpl_eid);
+        assert_eq!(sec_eids[0], pre_tpl_eid);
 
         let pid_ent = container.entities.iter().find(|e| e.ftype == 265).unwrap();
         let EntityPayload::Ion(IonValue::List(pid_entries)) = &pid_ent.payload else {
@@ -9146,24 +9429,29 @@ mod tests {
             })
             .collect();
 
-        for (tpl_eid, anc_eid) in expected_pairs {
-            let tpl_idx = sec_eids.iter().position(|&e| e == tpl_eid).unwrap();
+        // Templates 1 and 2 each splice [outer_eid, inner_eid] immediately before range_anchor_eids[0] and [1]
+        for (tpl, anc_eid) in tpls[1..].iter().zip(range_anchor_eids) {
+            let outer_eid = tpl.field(155).and_then(IonValue::as_i64).unwrap();
+            let inner_eid = tpl.field(146).and_then(IonValue::as_list).unwrap()[0]
+                .field(155)
+                .and_then(IonValue::as_i64)
+                .unwrap();
+            let outer_idx = sec_eids.iter().position(|&e| e == outer_eid).unwrap();
             assert!(
-                tpl_idx > 1,
-                "mid-section conditional template {tpl_eid} must not be clustered at section start"
+                outer_idx > 1,
+                "mid-section illustrated template {outer_eid} must not be clustered at section start"
             );
+            assert_eq!(sec_eids[outer_idx + 1], inner_eid);
             assert_eq!(
-                sec_eids[tpl_idx + 1],
+                sec_eids[outer_idx + 2],
                 anc_eid,
-                "conditional template {tpl_eid} must be spliced immediately before anchor {anc_eid}"
+                "illustrated template [{outer_eid}, {inner_eid}] must splice immediately before anchor {anc_eid}"
             );
-            let pid_idx = pid_pairs.iter().position(|&(_, e)| e == tpl_eid).unwrap();
-            assert_eq!(pid_pairs[pid_idx + 1].1, anc_eid);
-            assert_eq!(
-                pid_pairs[pid_idx + 1].0 - pid_pairs[pid_idx].0,
-                1,
-                "conditional template must occupy exactly 1 PID"
-            );
+            let pid_idx = pid_pairs.iter().position(|&(_, e)| e == outer_eid).unwrap();
+            assert_eq!(pid_pairs[pid_idx + 1].1, inner_eid);
+            assert_eq!(pid_pairs[pid_idx + 2].1, anc_eid);
+            assert_eq!(pid_pairs[pid_idx + 1].0 - pid_pairs[pid_idx].0, 1);
+            assert_eq!(pid_pairs[pid_idx + 2].0 - pid_pairs[pid_idx + 1].0, 1);
         }
 
         // C2: Verify both MathML blocks (inside <li> and top-level) advance +1 per [eid, seg_eid, kvg_eid]
@@ -9579,7 +9867,8 @@ mod tests {
 
         let container = KfxContainer::deserialize(&std::fs::read(&out_path).unwrap()).unwrap();
 
-        // $585 features: reflow-style v14 + yj.illustrated_layout v1 + yj.conditional_structure v1
+        // $585 features: reflow-style v14 + yj.illustrated_layout v1 (whole-section unconditional
+        // full-bleed page template does not need yj.conditional_structure).
         assert_eq!(
             find_feature_major(&container, "com.amazon.yjconversion", "reflow-style"),
             Some(14)
@@ -9598,7 +9887,7 @@ mod tests {
                 "com.amazon.yjconversion",
                 "yj.conditional_structure"
             ),
-            Some(1)
+            None
         );
 
         let styles: FxHashMap<u32, &IonValue> = container
@@ -9611,13 +9900,28 @@ mod tests {
             })
             .collect();
 
-        // Zero $71 fill_gradient on $157 styles; 4 rasterized gradient styles have $479/$482/$483/$484,
-        // `<section data-kindle-bg>` uses KP3 `background-size: cover` ($479/$480:50%/$481:50%/$482:100%/$483:100%/$484:$487
-        // paired with `$645 yj.max_crop` on its `$270` container), and plain `.bg-url` uses `100% auto` (no `$483`).
+        // Zero $71 fill_gradient on $157 styles; never mix `$70` or borders/radius/shadow on a `$479`
+        // style (gradient boxes split into Outer frame `$270` -> Inner `$479` rounded PNG `$270`),
+        // `<section data-kindle-bg>` lives on the `$141` full-bleed page template (`s_il_0` with
+        // `$639..$642: -100`), and plain `.bg-url` uses `100% auto` (no `$483`).
         assert!(
             styles.values().all(|s| s.field(71).is_none()),
             "must NOT emit $71 on $157"
         );
+        for st in styles.values() {
+            if st.field(479).is_some() {
+                assert!(
+                    st.field(70).is_none(),
+                    "must NOT emit $70 alongside $479 on the same $157 style"
+                );
+                for forbidden in [83u32, 84, 85, 86, 87, 459, 460, 461, 462, 496] {
+                    assert!(
+                        st.field(forbidden).is_none(),
+                        "frame property ${forbidden} must be split onto an outer $270 wrapper, not combined with $479"
+                    );
+                }
+            }
+        }
         let stretched_grad_styles: Vec<&&IonValue> = styles
             .values()
             .filter(|s| {
@@ -9644,12 +9948,13 @@ mod tests {
                     && s.field(482).is_some()
                     && s.field(483).is_some()
                     && s.field(484).and_then(IonValue::as_symbol) == Some(487)
+                    && s.field(639) == Some(&IonValue::dec_int(-100))
             })
             .collect();
         assert_eq!(
             cover_bg_styles.len(),
             1,
-            "expected 1 KP3 cover background-image style (<section data-kindle-bg>), got {}",
+            "expected 1 full-bleed illustrated page-template style (`s_il_0`), got {}",
             cover_bg_styles.len()
         );
         let aspect_bg_styles: Vec<&&IonValue> = styles
@@ -10164,18 +10469,28 @@ mod tests {
                 find_feature_major(&c, "com.amazon.yjconversion", "yj.illustrated_layout"),
                 Some(1)
             );
-            assert_eq!(
-                find_feature_major(&c, "com.amazon.yjconversion", "yj.conditional_structure"),
-                Some(1)
-            );
-            // Must have rasterized gradient resources and zero $71/$715/$716/$408
+            // Book 32 uses whole-section backdrops -> unconditional full-bleed `$141` templates
+            // (no conditional `$171` needed) and split outer/inner `$270` gradient frames.
             assert!(c.symtab.lookup("e_grad_0").is_some());
+            assert!(c.symtab.lookup("s_il_0").is_some());
             for e in &c.entities {
                 if e.ftype == 157
                     && let EntityPayload::Ion(ion) = &e.payload
                 {
                     assert!(ion.field(71).is_none(), "Book 32 style must not emit $71");
                     assert!(ion.field(716).is_none(), "Book 32 style must not emit $716");
+                    if ion.field(479).is_some() {
+                        assert!(
+                            ion.field(70).is_none(),
+                            "Book 32 $479 style must not mix $70"
+                        );
+                        for forbidden in [83u32, 84, 85, 86, 87, 459, 460, 461, 462, 496] {
+                            assert!(
+                                ion.field(forbidden).is_none(),
+                                "Book 32 $479 style must not carry frame prop ${forbidden}"
+                            );
+                        }
+                    }
                 }
             }
         }

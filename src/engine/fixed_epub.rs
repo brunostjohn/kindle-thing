@@ -800,13 +800,18 @@ mod tests {
             .iter()
             .filter_map(|f| f.field(492).and_then(|v| v.as_str()).map(str::to_owned))
             .collect();
-        // Rasterized popup cards run natively through Guided View (`yj_publisher_panels`)
-        // without emitting conflicting `yj_has_text_popups`.
-        assert!(feats.contains(&"yj_publisher_panels".to_owned()));
-        assert!(!feats.contains(&"yj_has_text_popups".to_owned()));
+        // Fixed-layout EPUBs with text popups run in Amazon `TEXT_POPUP_EXPERIENCE`
+        // (`yj_has_text_popups` v1.0, `continuous_popup_progression = 1`, live `$269` text inside
+        // `$439` via `content_1`, without conflicting `yj_publisher_panels` or `$665`).
+        assert!(feats.contains(&"yj_has_text_popups".to_owned()));
+        assert!(!feats.contains(&"yj_publisher_panels".to_owned()));
         assert!(
-            kfx.symtab.lookup("e_popup_0").is_some(),
-            "fixed-layout EPUB text popup must emit rasterized $164 e_popup_0 card resource"
+            kfx.symtab.lookup("content_1").is_some(),
+            "fixed-layout EPUB text popup must emit $145 content_1 live text fragment"
+        );
+        assert!(
+            kfx.symtab.lookup("s_popup_txt_0").is_some(),
+            "fixed-layout EPUB text popup must emit $157 s_popup_txt_0 text style"
         );
         // Regular PDOC/EBOK fixed-layout EPUBs must emit a single `$351` reading order containing
         // the illustrated plates (never `$701`/`$702` magazine dual reading orders).
@@ -817,6 +822,10 @@ mod tests {
             "s_reflow_text must not be emitted on non-magazine fixed-layout EPUBs"
         );
         let doc = kfx.root_ion(538).unwrap();
+        assert!(
+            doc.field(665).is_none(),
+            "TEXT_POPUP_EXPERIENCE must omit $665 yj.comic_panel_view_mode"
+        );
         assert!(doc.field(702).is_none());
         let reading_orders = doc.field(169).unwrap().as_list().unwrap();
         assert_eq!(reading_orders.len(), 1);
@@ -950,6 +959,52 @@ mod tests {
             .as_list()
             .unwrap();
         assert_eq!(mag_ros.len(), 2);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn real_fixture_book33_emits_clean_text_popup_experience() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let book33 = root.join(
+            "adversarial-fixtures/05-kfx-complete-features/33-fxl-dual-reading-order-popups.epub",
+        );
+        if !book33.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kt-book33-verify-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_kfx = dir.join("book33.kfx");
+
+        let opts = ComicKfxOptions::default();
+        compile_fixed_layout_epub_to_kfx(
+            &book33,
+            &out_kfx,
+            "Atlas of Radiant Skies — FXL Dual Reading Edition",
+            "Maya Lin-Sato",
+            &Uuid::new_v4().to_string(),
+            None,
+            &opts,
+            |_, _| {},
+        )
+        .unwrap();
+
+        let kfx = KfxContainer::deserialize(&std::fs::read(&out_kfx).unwrap()).unwrap();
+        let feats: Vec<String> = kfx
+            .root_ion(585)
+            .unwrap()
+            .field(590)
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f.field(492).and_then(|v| v.as_str()).map(str::to_owned))
+            .collect();
+        assert!(feats.contains(&"yj_has_text_popups".to_owned()));
+        assert!(!feats.contains(&"yj_publisher_panels".to_owned()));
+        assert!(kfx.root_ion(538).unwrap().field(665).is_none());
+        assert!(kfx.symtab.lookup("content_1").is_some());
+        assert!(kfx.symtab.lookup("s_backdrop_0").is_none());
 
         let _ = std::fs::remove_dir_all(dir);
     }

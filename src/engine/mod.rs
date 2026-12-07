@@ -5363,10 +5363,12 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             styles.iter().any(|s| ion_has_field_sym(s, 674, 676)),
             "missing $674:$676 bidi isolate style"
         );
-        // Illustrated Layout conditional page template ($171) in $260 section
+        // Illustrated Layout full-bleed `$141` page template (`$156: $324`, `$645`, child `$639..$642: 100`)
         assert!(
-            sections.iter().any(|s| ion_has_field(s, 171)),
-            "missing $171 Illustrated Layout conditional template in $260 section"
+            sections
+                .iter()
+                .any(|s| ion_has_field(s, 645) && ion_has_field(s, 639)),
+            "missing Amazon full-bleed Illustrated Layout page template in $260 section"
         );
 
         // Verify generated sidecars (lockscreen cover thumbnail + X-Ray .asc + Word Wise .kll)
