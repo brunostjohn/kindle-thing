@@ -175,6 +175,8 @@ pub struct Book {
     pub isbn_pending_lookup: bool,
     #[serde(skip)]
     pub manual_lookup: bool,
+    #[serde(skip)]
+    pub cached_source_ext: Option<String>,
 }
 
 impl Book {
@@ -226,6 +228,7 @@ impl Book {
             asin_edited: false,
             isbn_pending_lookup: false,
             manual_lookup: false,
+            cached_source_ext: None,
         }
     }
 

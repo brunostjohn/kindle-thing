@@ -26,7 +26,7 @@ pub enum ListStyleKind {
 }
 
 pub fn parse_css_list_style_type(val: &str) -> Option<ListStyleKind> {
-    match val.trim().to_ascii_lowercase().as_str() {
+    crate::engine::epub_rich::with_ascii_lower(val.trim(), |s| match s {
         "disc" => Some(ListStyleKind::Disc),
         "circle" => Some(ListStyleKind::Circle),
         "square" => Some(ListStyleKind::Square),
@@ -47,7 +47,7 @@ pub fn parse_css_list_style_type(val: &str) -> Option<ListStyleKind> {
         "persian" => Some(ListStyleKind::Persian),
         "none" => Some(ListStyleKind::None),
         _ => None,
-    }
+    })
 }
 
 /// Map `ListStyleKind` to its verified official Amazon `YJ_symbols` v10 ID.
@@ -74,10 +74,13 @@ pub const fn list_style_kfx_symbol(kind: ListStyleKind) -> u32 {
 }
 
 pub fn parse_css_list_style_position(val: &str) -> Option<u32> {
-    match val.trim().to_ascii_lowercase().as_str() {
-        "inside" => Some(552),
-        "outside" => Some(553),
-        _ => None,
+    let t = val.trim();
+    if t.eq_ignore_ascii_case("inside") {
+        Some(552)
+    } else if t.eq_ignore_ascii_case("outside") {
+        Some(553)
+    } else {
+        None
     }
 }
 
@@ -275,21 +278,25 @@ fn parse_css_angle_deg(raw: &str) -> Option<f64> {
 
 pub fn parse_css_gradient(raw: &str) -> Option<CssGradient> {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
+    // Fast reject: almost all `background` values are solid colors or `url(...)`, not gradients.
+    let tb = trimmed.as_bytes();
+    if !crate::engine::epub_rich::contains_ascii_ignore_case(trimmed, "gradient(") {
+        return None;
+    }
 
     let candidates = [
         (
-            lower.find("linear-gradient("),
+            crate::engine::epub_rich::find_ascii_ignore_case(tb, b"linear-gradient("),
             "linear-gradient(".len(),
             GradientKind::Linear,
         ),
         (
-            lower.find("conic-gradient("),
+            crate::engine::epub_rich::find_ascii_ignore_case(tb, b"conic-gradient("),
             "conic-gradient(".len(),
             GradientKind::Conic,
         ),
         (
-            lower.find("radial-gradient("),
+            crate::engine::epub_rich::find_ascii_ignore_case(tb, b"radial-gradient("),
             "radial-gradient(".len(),
             GradientKind::Radial,
         ),
@@ -585,37 +592,49 @@ pub fn rasterize_gradient_jpeg(grad: &CssGradient, width: u32, height: u32) -> O
             let vy = -rad.cos();
             let denom = (vx.abs() + vy.abs()).max(1e-6);
 
+            let raw: &mut [u8] = rgb.as_mut();
+            let row_stride = (width as usize) * 3;
             for y in 0..height {
                 let dy = (y as f64 + 0.5) / h_f - 0.5;
-                for x in 0..width {
+                let dy_vy = dy * vy;
+                let row = &mut raw[(y as usize) * row_stride..(y as usize + 1) * row_stride];
+                for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let dx = (x as f64 + 0.5) / w_f - 0.5;
-                    let t = (0.5 + (dx * vx + dy * vy) / denom).clamp(0.0, 1.0);
-                    rgb.put_pixel(x, y, image::Rgb(sample_gradient_rgb(&stops, t)));
+                    let t = (0.5 + (dx * vx + dy_vy) / denom).clamp(0.0, 1.0);
+                    *px = sample_gradient_rgb(&stops, t);
                 }
             }
         }
         GradientKind::Conic => {
             let start_deg = grad.angle_deg.unwrap_or(0) as f64;
+            let raw: &mut [u8] = rgb.as_mut();
+            let row_stride = (width as usize) * 3;
             for y in 0..height {
                 let dy = (y as f64 + 0.5) / h_f - 0.5;
-                for x in 0..width {
+                let neg_dy = -dy;
+                let row = &mut raw[(y as usize) * row_stride..(y as usize + 1) * row_stride];
+                for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let dx = (x as f64 + 0.5) / w_f - 0.5;
                     // CSS conic angle: 0deg is straight up (0, -1), increasing clockwise
-                    let theta_deg = dx.atan2(-dy).to_degrees();
+                    let theta_deg = dx.atan2(neg_dy).to_degrees();
                     let t = (theta_deg - start_deg).rem_euclid(360.0) / 360.0;
-                    rgb.put_pixel(x, y, image::Rgb(sample_gradient_rgb(&stops, t)));
+                    *px = sample_gradient_rgb(&stops, t);
                 }
             }
         }
         GradientKind::Radial => {
             let max_dist = std::f64::consts::FRAC_1_SQRT_2;
+            let raw: &mut [u8] = rgb.as_mut();
+            let row_stride = (width as usize) * 3;
             for y in 0..height {
                 let dy = (y as f64 + 0.5) / h_f - 0.5;
-                for x in 0..width {
+                let dy2 = dy * dy;
+                let row = &mut raw[(y as usize) * row_stride..(y as usize + 1) * row_stride];
+                for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let dx = (x as f64 + 0.5) / w_f - 0.5;
-                    let dist = (dx * dx + dy * dy).sqrt();
+                    let dist = (dx * dx + dy2).sqrt();
                     let t = (dist / max_dist).clamp(0.0, 1.0);
-                    rgb.put_pixel(x, y, image::Rgb(sample_gradient_rgb(&stops, t)));
+                    *px = sample_gradient_rgb(&stops, t);
                 }
             }
         }

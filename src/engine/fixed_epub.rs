@@ -3,12 +3,11 @@ use crate::engine::{
     epub_rich::parse_opf_rich_metadata,
     images::{
         DecodeBudget, MAX_INFLIGHT_DECODE_BYTES, MediaSpool, PreparedPage, encode_opaque_jpeg_rgb,
-        into_flatten_to_rgb, is_baseline_jpeg, jpeg_scan_has_restart_marker,
+        into_flatten_to_rgb, is_baseline_jpeg,
     },
     kfx::ValidationSummary,
     kfx_comic::{
         ComicExtraMetadata, ComicKfxOptions, ComicPageAnnotations, ComicTextPopup, SpreadSide,
-        write_comic_kfx_with_options,
     },
     panels::{DetectedPanel, PanelRect},
 };
@@ -22,10 +21,9 @@ use std::{
     io::{Cursor, Read},
     path::Path,
     sync::{
-        Condvar, Mutex,
+        Mutex,
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     },
-    time::{Duration, Instant},
 };
 
 #[allow(dead_code)]
@@ -445,10 +443,14 @@ where
 
     let spool = Mutex::new(MediaSpool::new(output.with_extension("fxl.spool")));
     let total = spine_entries.len();
+    progress(
+        &format!("Reading fixed-layout manifest & spine ({total} pages)"),
+        0.04,
+    );
     let workers = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
-        .clamp(1, 8)
+        .clamp(1, 16)
         .min(total);
     let budget = DecodeBudget::new(MAX_INFLIGHT_DECODE_BYTES);
 
@@ -483,10 +485,11 @@ where
             && matches!(orig_color, ImgColorType::Rgb8 | ImgColorType::L8)
             && orientation == image::metadata::Orientation::NoTransforms
             && is_baseline_jpeg(&raw_img);
-        let (w, h, encoded, has_rst_marker) = if can_passthrough {
+        // `is_baseline_jpeg` already rejects DRI/RST markers, and `encode_opaque_jpeg_rgb`
+        // never emits restart markers.
+        let (w, h, encoded) = if can_passthrough {
             drop(decoder);
-            let has_rst = jpeg_scan_has_restart_marker(&raw_img);
-            (orig_w, orig_h, raw_img, has_rst)
+            (orig_w, orig_h, raw_img)
         } else {
             let est = (orig_w as usize)
                 .saturating_mul(orig_h as usize)
@@ -499,7 +502,7 @@ where
             let (w, h) = (decoded.width(), decoded.height());
             let rgb = into_flatten_to_rgb(decoded);
             let encoded = encode_opaque_jpeg_rgb(&rgb, 90).ok()?;
-            (w, h, encoded, false)
+            (w, h, encoded)
         };
         let out_bytes = encoded.len() as u64;
         let blob = spool.lock().ok()?.store(encoded).ok()?;
@@ -519,7 +522,7 @@ where
                 chapter: None,
                 source_page_index: 0,
                 was_split: false,
-                has_rst_marker,
+                has_rst_marker: false,
             },
             ComicPageAnnotations {
                 panels,
@@ -536,11 +539,15 @@ where
     let mut annotations: Vec<ComicPageAnnotations> = Vec::with_capacity(total);
 
     if workers <= 1 {
+        let mut page_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
         for (idx, (doc_path, spread_side)) in spine_entries.iter().enumerate() {
-            progress(
-                &format!("Reading fixed-layout page {} of {total}", idx + 1),
-                0.05 + 0.45 * ((idx + 1) as f32 / total as f32),
-            );
+            let done = idx + 1;
+            if page_throttler.should_emit(done, total) {
+                progress(
+                    &format!("Reading fixed-layout page {done} of {total}"),
+                    0.05 + 0.45 * (done as f32 / total as f32),
+                );
+            }
             if let Some((mut page, ann)) = process_spine_entry(&mut archive, doc_path, *spread_side)
             {
                 page.source_page_index = idx;
@@ -550,49 +557,36 @@ where
         }
         drop(archive);
     } else {
-        struct ProgressState {
-            done: usize,
-            active_workers: usize,
-        }
-        struct ActiveWorkerGuard<'a>(&'a (Mutex<ProgressState>, Condvar));
-        impl Drop for ActiveWorkerGuard<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut st) = self.0.0.lock() {
-                    st.active_workers = st.active_workers.saturating_sub(1);
-                    self.0.1.notify_all();
-                }
-            }
-        }
-
         let next_idx = AtomicUsize::new(0);
-        let progress_sync = (
-            Mutex::new(ProgressState {
-                done: 0,
-                active_workers: workers,
-            }),
-            Condvar::new(),
-        );
+        let parallel_progress = crate::engine::progress::ParallelProgress::new(total, workers);
         let slots: Vec<Mutex<Option<(PreparedPage, ComicPageAnnotations)>>> =
             (0..total).map(|_| Mutex::new(None)).collect();
 
-        // Reuse the already-open initial `archive` as worker 0 instead of dropping & reopening it.
-        let mut worker_zips = Vec::with_capacity(workers);
-        worker_zips.push(archive);
-        for _ in 1..workers {
-            worker_zips.push(zip::ZipArchive::new(File::open(epub_path)?)?);
-        }
+        // Reuse the already-open initial `archive` for worker 0; workers 1..N open in parallel.
+        let mut seed_archive = Some(archive);
 
         let mut worker_panicked = false;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
-            for mut worker_zip in worker_zips {
+            for _ in 0..workers {
+                let initial_zip = seed_archive.take();
                 let next_ref = &next_idx;
-                let sync_ref = &progress_sync;
+                let prog_ref = &parallel_progress;
                 let slots_ref = &slots;
                 let entries_ref = &spine_entries;
                 let process_ref = &process_spine_entry;
                 handles.push(scope.spawn(move || {
-                    let _worker_guard = ActiveWorkerGuard(sync_ref);
+                    let _worker_guard = prog_ref.worker_guard();
+                    let mut worker_zip = match initial_zip {
+                        Some(z) => z,
+                        None => match File::open(epub_path)
+                            .ok()
+                            .and_then(|f| zip::ZipArchive::new(f).ok())
+                        {
+                            Some(z) => z,
+                            None => return,
+                        },
+                    };
                     loop {
                         let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
                         if idx >= total {
@@ -607,55 +601,21 @@ where
                                 *slot = Some((page, ann));
                             }
                         }
-                        if let Ok(mut st) = sync_ref.0.lock() {
-                            st.done += 1;
-                            sync_ref.1.notify_one();
-                        }
+                        prog_ref.inc();
                     }
                 }));
             }
 
-            let mut last_reported = 0usize;
-            let mut last_tick: Option<Instant> = None;
-            let (lock, cvar) = &progress_sync;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                let done = guard.done;
-                let active = guard.active_workers;
-                let finished = done >= total || active == 0;
-                let should_report = done > last_reported
-                    && (finished
-                        || last_tick.is_none_or(|t| t.elapsed() >= Duration::from_millis(60)));
-                if should_report {
-                    drop(guard);
+            parallel_progress.wait_and_report(
+                None,
+                crate::engine::progress::DEFAULT_PROGRESS_INTERVAL,
+                |done, tot| {
                     progress(
-                        &format!("Reading fixed-layout page {done} of {total}"),
-                        0.05 + 0.45 * (done as f32 / total as f32),
+                        &format!("Reading fixed-layout page {done} of {tot}"),
+                        0.05 + 0.45 * (done as f32 / tot as f32),
                     );
-                    last_reported = done;
-                    last_tick = Some(Instant::now());
-                    if finished {
-                        break;
-                    }
-                    guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                if finished {
-                    drop(guard);
-                    break;
-                }
-                if done > last_reported {
-                    let wait_dur = last_tick
-                        .map(|t| Duration::from_millis(60).saturating_sub(t.elapsed()))
-                        .unwrap_or(Duration::from_millis(60));
-                    let (g, _) = cvar
-                        .wait_timeout(guard, wait_dur)
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard = g;
-                } else {
-                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                }
-            }
+                },
+            );
             for h in handles {
                 if h.join().is_err() {
                     worker_panicked = true;
@@ -760,7 +720,7 @@ where
         tags: merged_tags,
     };
 
-    let summary = write_comic_kfx_with_options(
+    let summary = crate::engine::kfx_comic::write_comic_kfx_with_options_cancellable(
         &mut pages,
         output,
         title,
@@ -769,6 +729,9 @@ where
         identity,
         asin,
         &opts,
+        None,
+        Some(&spool),
+        None,
         |msg, frac| progress(msg, 0.50 + 0.50 * frac.clamp(0.0, 1.0)),
     )?;
     drop(pages);

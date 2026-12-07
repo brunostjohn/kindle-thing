@@ -130,6 +130,7 @@ pub struct KindleThing {
     device_free_bytes: Option<u64>,
     device_total_bytes: Option<u64>,
     device_books: Vec<crate::engine::device::RemoteBookEntry>,
+    device_index: RemoteDeviceIndex,
     device_loading: bool,
     device_search_input: Entity<InputState>,
     remote_cover_images: HashMap<u64, Arc<RenderImage>>,
@@ -188,6 +189,7 @@ pub struct KindleThing {
     settings_header_view: Entity<CachedSettingsHeaderView>,
     notice: Option<String>,
     active: Option<String>,
+    last_progress_notify: Option<std::time::Instant>,
     cancelling_id: Option<String>,
     splitting_id: Option<String>,
     pending: VecDeque<String>,
@@ -424,6 +426,7 @@ impl KindleThing {
             device_free_bytes: None,
             device_total_bytes: None,
             device_books: Vec::new(),
+            device_index: RemoteDeviceIndex::default(),
             device_loading: false,
             device_search_input,
             remote_cover_images: HashMap::new(),
@@ -482,6 +485,7 @@ impl KindleThing {
             settings_header_view,
             notice: notice.or(settings_notice),
             active: None,
+            last_progress_notify: None,
             cancelling_id: None,
             splitting_id: None,
             pending: VecDeque::new(),
@@ -815,13 +819,17 @@ impl KindleThing {
     }
 
     pub(super) fn is_book_on_kindle(&self, book: &Book) -> bool {
-        matches_remote_device_books(&book.title, &book.author, &book.asin, &self.device_books)
+        self.device_index
+            .matches(&book.title, &book.author, &book.asin)
     }
 
     pub(super) fn is_calibre_entry_on_kindle(&self, entry: &CalibreBookEntry) -> bool {
+        if self.device_index.is_empty() {
+            return false;
+        }
         let author = entry.author_display();
         let asin = entry.asin.as_deref().unwrap_or("");
-        matches_remote_device_books(&entry.title, &author, asin, &self.device_books)
+        self.device_index.matches(&entry.title, &author, asin)
     }
 
     pub(super) fn invalidate_book_caches(&mut self) {
@@ -835,7 +843,10 @@ impl KindleThing {
         let mut needs_conv = false;
         let mut mergeable_comics = 0usize;
         let mut mergeable_docs = 0usize;
-        for book in &self.books {
+        for book in &mut self.books {
+            if book.cached_source_ext.is_none() {
+                book.cached_source_ext = Some(resolved_source_extension(&book.source));
+            }
             self.queued_sources.insert(book.source.clone());
             if book.status == Status::Complete {
                 completed += 1;
@@ -867,6 +878,7 @@ impl KindleThing {
 
     pub(super) fn invalidate_device_cache(&mut self) {
         self.device_cache.invalidate();
+        self.device_index = RemoteDeviceIndex::from_books(&self.device_books);
     }
 
     pub(super) fn invalidate_calibre_cache(&mut self) {
@@ -1142,7 +1154,7 @@ impl KindleThing {
 
     fn book_details_snapshot(&self, id: &str) -> Option<BookDetailsSnapshot> {
         let book = self.books.iter().find(|b| b.id == id)?.clone();
-        let source_ext = resolved_source_extension(&book.source);
+        let source_ext = book_source_ext(&book);
         let (toc, toc_loaded) = match self.book_toc_cache.get(&book.id) {
             Some((entries, _)) => (entries.clone(), true),
             None => (Vec::new(), false),
@@ -1474,7 +1486,7 @@ impl KindleThing {
             if book.overrides.pdf_mode != overrides.pdf_mode {
                 overrides.pdf_reflow = None;
             }
-            let is_pdf = resolved_source_extension(&book.source) == "pdf";
+            let is_pdf = book_is_pdf(book);
             let overrides_changed = book.overrides != overrides;
             if overrides_changed {
                 book.overrides = overrides;
@@ -1521,7 +1533,7 @@ impl KindleThing {
                 && self.active.as_deref() != Some(book.id.as_str())
                 && self.splitting_id.as_deref() != Some(book.id.as_str())
                 && book.editable()
-                && resolved_source_extension(&book.source) == "pdf"
+                && book_is_pdf(book)
         }) {
             let prev_mode = book.overrides.pdf_mode;
             let prev_reflow = book.overrides.pdf_reflow;
@@ -2623,7 +2635,7 @@ impl KindleThing {
                 && book.overrides.pdf_mode.is_none()
                 && book.overrides.pdf_reflow.is_none()
                 && !(book.pdf_detected_comic && auto_detect_comics)
-                && resolved_source_extension(&book.source) == "pdf"
+                && book_is_pdf(book)
             {
                 book.invalidate_output_on_edit();
                 changed = true;
@@ -2646,7 +2658,7 @@ impl KindleThing {
             if book.editable()
                 && self.active.as_deref() != Some(book.id.as_str())
                 && self.splitting_id.as_deref() != Some(book.id.as_str())
-                && resolved_source_extension(&book.source) == "pdf"
+                && book_is_pdf(book)
                 && book.pdf_detected_comic
                 && book.overrides.pdf_mode.is_none()
                 && book.overrides.pdf_reflow.is_none()
@@ -5279,7 +5291,7 @@ impl KindleThing {
                 if book.status == Status::Ready
                     && self.active.as_deref() != Some(book.id.as_str())
                     && book.overrides.kindle_model.is_none()
-                    && (book.kind == "comic" || resolved_source_extension(&book.source) == "pdf")
+                    && (book.kind == "comic" || book_is_pdf(book))
                 {
                     book.invalidate_output_on_edit();
                     changed = true;
@@ -5668,6 +5680,20 @@ impl KindleThing {
     }
 }
 
+fn book_source_ext(book: &Book) -> String {
+    if let Some(ref ext) = book.cached_source_ext {
+        return ext.clone();
+    }
+    resolved_source_extension(&book.source)
+}
+
+fn book_is_pdf(book: &Book) -> bool {
+    if let Some(ref ext) = book.cached_source_ext {
+        return ext == "pdf";
+    }
+    resolved_source_extension(&book.source) == "pdf"
+}
+
 fn resolved_source_extension(source: &Path) -> String {
     if source.is_dir()
         && crate::engine::calibre::is_calibre_book_folder(source)
@@ -5785,50 +5811,82 @@ fn authors_loosely_match(a: &str, b: &str) -> bool {
     shorter.iter().all(|t| longer.contains(t))
 }
 
+/// Pre-indexed remote Kindle library lookup built once per device refresh so per-row
+/// "On Kindle" badge checks run in O(1) hash lookups instead of O(N_device) string scans.
+#[derive(Default)]
+struct RemoteDeviceIndex {
+    asins: rustc_hash::FxHashSet<String>,
+    by_title: rustc_hash::FxHashMap<String, Vec<String>>,
+}
+
+impl RemoteDeviceIndex {
+    fn from_books(remote_books: &[crate::engine::device::RemoteBookEntry]) -> Self {
+        let mut asins = rustc_hash::FxHashSet::default();
+        let mut by_title: rustc_hash::FxHashMap<String, Vec<String>> =
+            rustc_hash::FxHashMap::default();
+        asins.reserve(remote_books.len());
+        by_title.reserve(remote_books.len());
+        for entry in remote_books {
+            if let Some(norm_asin) = entry
+                .asin
+                .as_deref()
+                .and_then(crate::engine::metadata::normalize_asin)
+            {
+                asins.insert(norm_asin);
+            }
+            let remote_title_raw = if entry.title.trim().is_empty() {
+                remote_filename_stem(&entry.filename)
+            } else {
+                entry.title.as_str()
+            };
+            let norm_title = normalize_match_key(remote_title_raw);
+            if !norm_title.is_empty() {
+                by_title
+                    .entry(norm_title)
+                    .or_default()
+                    .push(entry.author.clone());
+            }
+        }
+        Self { asins, by_title }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.asins.is_empty() && self.by_title.is_empty()
+    }
+
+    fn matches(&self, title: &str, author: &str, asin: &str) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if let Some(target_asin) = crate::engine::metadata::normalize_asin(asin)
+            && self.asins.contains(target_asin.as_str())
+        {
+            return true;
+        }
+        let norm_title = normalize_match_key(title);
+        if norm_title.is_empty() {
+            return false;
+        }
+        let Some(remote_authors) = self.by_title.get(&norm_title) else {
+            return false;
+        };
+        let has_author = !author.trim().is_empty();
+        remote_authors.iter().any(|remote_author| {
+            !has_author
+                || remote_author.trim().is_empty()
+                || authors_loosely_match(author, remote_author)
+        })
+    }
+}
+
+#[cfg(test)]
 pub(super) fn matches_remote_device_books(
     title: &str,
     author: &str,
     asin: &str,
     remote_books: &[crate::engine::device::RemoteBookEntry],
 ) -> bool {
-    if remote_books.is_empty() {
-        return false;
-    }
-    if let Some(target_asin) = crate::engine::metadata::normalize_asin(asin)
-        && remote_books.iter().any(|entry| {
-            entry
-                .asin
-                .as_deref()
-                .and_then(crate::engine::metadata::normalize_asin)
-                .as_deref()
-                == Some(target_asin.as_str())
-        })
-    {
-        return true;
-    }
-    let norm_title = normalize_match_key(title);
-    if norm_title.is_empty() {
-        return false;
-    }
-    let has_author = !author.trim().is_empty();
-    for entry in remote_books {
-        let remote_title_raw = if entry.title.trim().is_empty() {
-            remote_filename_stem(&entry.filename)
-        } else {
-            entry.title.as_str()
-        };
-        let remote_title = normalize_match_key(remote_title_raw);
-        if remote_title.is_empty() || remote_title != norm_title {
-            continue;
-        }
-        let author_ok = !has_author
-            || entry.author.trim().is_empty()
-            || authors_loosely_match(author, &entry.author);
-        if author_ok {
-            return true;
-        }
-    }
-    false
+    RemoteDeviceIndex::from_books(remote_books).matches(title, author, asin)
 }
 
 fn search_tokens(query: &str) -> Vec<String> {

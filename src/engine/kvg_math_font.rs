@@ -69,14 +69,14 @@ impl MathFontGlyph {
 /// mathematical-italic outline was matched (so the caller should NOT apply synthetic skew).
 pub(crate) fn lookup_math_glyph(ch: char, italic: bool) -> Option<(MathFontGlyph, bool)> {
     let cp = ch as u32;
-    if italic && let Ok(idx) = GLYPHS.binary_search_by_key(&(cp, true), |g| (g.codepoint, g.italic))
-    {
-        return Some((GLYPHS[idx], true));
+    match GLYPHS.binary_search_by_key(&(cp, italic), |g| (g.codepoint, g.italic)) {
+        Ok(idx) => Some((GLYPHS[idx], italic)),
+        Err(idx) if italic && idx > 0 && GLYPHS[idx - 1].codepoint == cp => {
+            // `GLYPHS` is sorted by `(codepoint, italic)` so `(cp, false)` immediately precedes `(cp, true)`.
+            Some((GLYPHS[idx - 1], false))
+        }
+        Err(_) => None,
     }
-    if let Ok(idx) = GLYPHS.binary_search_by_key(&(cp, false), |g| (g.codepoint, g.italic)) {
-        return Some((GLYPHS[idx], false));
-    }
-    None
 }
 
 static GLYPHS: &[MathFontGlyph] = &[

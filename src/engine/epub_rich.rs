@@ -1079,6 +1079,7 @@ pub struct RichCssProps {
     pub bg_gradient: Option<crate::engine::kfx_extras::CssGradient>,
     pub background_image_href: Option<String>,
     pub bg_image_res: Option<String>,
+    pub bg_cover: Option<bool>,
     pub column_count: Option<u8>,
 }
 
@@ -1126,6 +1127,7 @@ impl RichCssProps {
             && self.bg_gradient.is_none()
             && self.background_image_href.is_none()
             && self.bg_image_res.is_none()
+            && self.bg_cover.is_none()
             && self.column_count.is_none()
     }
 }
@@ -1380,6 +1382,15 @@ pub(crate) fn apply_rich_css_declaration(
             } else if let Some(href) = extract_css_url(raw_val) {
                 rich.get_or_insert_with(Default::default)
                     .background_image_href = Some(href);
+            }
+        }
+        "background-size" => {
+            if raw_val.eq_ignore_ascii_case("cover") {
+                rich.get_or_insert_with(Default::default).bg_cover = Some(true);
+            } else if raw_val.eq_ignore_ascii_case("contain")
+                || raw_val.eq_ignore_ascii_case("auto")
+            {
+                rich.get_or_insert_with(Default::default).bg_cover = Some(false);
             }
         }
         "background" => {
@@ -1845,6 +1856,7 @@ pub fn merge_rich_css(dst: &mut RichCssProps, src: &RichCssProps) {
     opt!(bg_gradient);
     opt!(background_image_href);
     opt!(bg_image_res);
+    opt!(bg_cover);
     opt!(column_count);
     crate::engine::kfx_extras::merge_text_flow(&mut dst.text_flow, &src.text_flow);
 }

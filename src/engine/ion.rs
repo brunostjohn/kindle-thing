@@ -603,11 +603,23 @@ impl IonEncoder {
                 self.prepend_byte(if *b { 0x11 } else { 0x10 });
             }
             IonValue::Int(v) => {
-                if *v == 0 {
+                let v = *v;
+                if v == 0 {
                     self.prepend_byte(0x20);
+                } else if (1..=255).contains(&v) {
+                    self.ensure(2);
+                    self.cursor -= 2;
+                    self.buf[self.cursor] = 0x21;
+                    self.buf[self.cursor + 1] = v as u8;
+                } else if (256..=65535).contains(&v) {
+                    self.ensure(3);
+                    self.cursor -= 3;
+                    self.buf[self.cursor] = 0x22;
+                    self.buf[self.cursor + 1] = (v >> 8) as u8;
+                    self.buf[self.cursor + 2] = v as u8;
                 } else {
-                    let (type_code, mag) = if *v > 0 {
-                        (0x2u8, *v as u128)
+                    let (type_code, mag) = if v > 0 {
+                        (0x2u8, v as u128)
                     } else {
                         (0x3u8, v.unsigned_abs())
                     };
@@ -653,11 +665,23 @@ impl IonEncoder {
                 self.prepend_typed_len(0x6, raw.len());
             }
             IonValue::Symbol(sid) => {
-                if *sid == 0 {
+                let s = *sid;
+                if s == 0 {
                     self.prepend_byte(0x70);
+                } else if s <= 0xFF {
+                    self.ensure(2);
+                    self.cursor -= 2;
+                    self.buf[self.cursor] = 0x71;
+                    self.buf[self.cursor + 1] = s as u8;
+                } else if s <= 0xFFFF {
+                    self.ensure(3);
+                    self.cursor -= 3;
+                    self.buf[self.cursor] = 0x72;
+                    self.buf[self.cursor + 1] = (s >> 8) as u8;
+                    self.buf[self.cursor + 2] = s as u8;
                 } else {
-                    let bytes = sid.to_be_bytes();
-                    let start = (sid.leading_zeros() / 8) as usize;
+                    let bytes = s.to_be_bytes();
+                    let start = (s.leading_zeros() / 8) as usize;
                     let slice = &bytes[start..];
                     self.prepend_slice(slice);
                     self.prepend_byte(0x70 | (slice.len() as u8));

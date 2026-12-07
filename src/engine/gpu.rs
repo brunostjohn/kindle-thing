@@ -1,19 +1,32 @@
 //! Cross-platform `wgpu` + WGSL GPU compute accelerator (Metal on macOS, DX12/Vulkan on Windows,
 //! Vulkan on Linux) with automatic, silent CPU fallback when no GPU adapter is available or when
 //! all GPU command slots are currently saturated by other worker threads.
+//!
+//! Runs the Kaleido 3 / Colorsoft 2D Radix-4 FFT rainbow eraser (`try_erase_rainbow_luma_gpu`)
+//! with 0-LSB IEEE-754 bit-exact agreement with CPU `erase_rainbow_luma_cpu` (using the exact
+//! same `f64`-derived twiddle tables and FMA-free complex multiplications).
 
 use bytemuck::{Pod, Zeroable};
+use sha2::{Digest, Sha256};
 use std::f32::consts::PI;
-use std::sync::{Mutex, OnceLock};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering as AtomicOrdering},
+};
+
+const PIPELINE_CACHE_MAGIC: &[u8; 8] = b"KTGPU001";
+const MAX_PIPELINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 const FFT_TILE: usize = 256;
 const FFT_HALO: usize = 32;
 const FFT_STRIDE: usize = FFT_TILE - 2 * FFT_HALO; // 192
-const MAX_BATCH_PAIRS: usize = 64; // 128 real 256x256 tiles per single GPU dispatch (32 MiB)
+const MAX_BATCH_PAIRS: usize = 32; // 64 real 256x256 tiles per dispatch (covers full 1066x1600 manga page in 1 dispatch)
 const TILE_OUT_U32_STRIDE: usize = FFT_STRIDE / 4; // 48 u32s = 192 bytes per tile row
 const TILE_OUT_U32S: usize = FFT_STRIDE * TILE_OUT_U32_STRIDE; // 9,216 u32s = 36 KiB per tile
-const MAX_GPU_SLOTS: usize = 2;
-/// Minimum pixel count before GPU dispatch overhead pays off over SIMD CPU.
+const MAX_GPU_SLOTS: usize = 8;
+/// Minimum pixel count before GPU dispatch overhead pays off over SIMD CPU for 2D FFT.
 const GPU_MIN_PIXELS: usize = 512 * 512;
 /// Maximum packed luma page size allowed on GPU (128 MiB = 134M pixels) to prevent VRAM exhaustion.
 const MAX_GPU_SRC_BYTES: usize = 128 * 1024 * 1024;
@@ -36,6 +49,20 @@ struct TilePair {
     yb: u32,
 }
 
+/// Packed Radix-4 twiddle entry matching `filters::Radix4Twiddle` (`3 * vec2<f32>` padded to 32B).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuRadix4Twiddle {
+    w1_re: f32,
+    w1_im: f32,
+    w2_re: f32,
+    w2_im: f32,
+    w3_re: f32,
+    w3_im: f32,
+    _pad0: f32,
+    _pad1: f32,
+}
+
 const RAINBOW_FFT_WGSL: &str = r#"
 struct Params {
     width: u32,
@@ -51,6 +78,13 @@ struct TilePair {
     yb: u32,
 };
 
+struct Radix4Tw {
+    w1: vec2<f32>,
+    w2: vec2<f32>,
+    w3: vec2<f32>,
+    _pad: vec2<f32>,
+};
+
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> tile_pairs: array<TilePair>;
 @group(0) @binding(2) var<storage, read> src_packed: array<u32>;
@@ -58,8 +92,13 @@ struct TilePair {
 @group(0) @binding(4) var<storage, read_write> buf_a: array<vec2<f32>>;
 @group(0) @binding(5) var<storage, read_write> buf_b: array<vec2<f32>>;
 @group(0) @binding(6) var<storage, read_write> out_packed: array<u32>;
+@group(0) @binding(7) var<storage, read> twiddles: array<Radix4Tw>;
 
 var<workgroup> sh: array<vec2<f32>, 256>;
+
+fn rev4_u8(x: u32) -> u32 {
+    return ((x & 3u) << 6u) | ((x & 12u) << 2u) | ((x & 48u) >> 2u) | ((x & 192u) >> 6u);
+}
 
 fn mirror_coord(v_in: i32, len_i: i32) -> u32 {
     if (len_i <= 1) {
@@ -86,36 +125,95 @@ fn read_luma_u8(x: u32, y: u32) -> f32 {
     return f32((word >> shift) & 0xFFu);
 }
 
-fn fft256_in_place(tid: u32, sign: f32) {
-    var half: u32 = 1u;
-    for (var stage: u32 = 0u; stage < 8u; stage = stage + 1u) {
-        let len: u32 = half << 1u;
-        let block: u32 = tid / len;
-        let offset: u32 = tid - block * len;
-        let is_upper: bool = offset < half;
-        let k: u32 = select(offset - half, offset, is_upper);
-        let base: u32 = block * len;
-        let idx_lo: u32 = base + k;
-        let idx_hi: u32 = idx_lo + half;
+fn no_fma_mul(a: f32, b: f32) -> f32 {
+    // Prevent Metal/DX12/Vulkan shader compilers from contracting `a * b ± c * d` into FMA,
+    // guaranteeing 0-LSB IEEE-754 bit-exact agreement with CPU `erase_rainbow_luma_cpu`.
+    return bitcast<f32>(bitcast<u32>(a * b) ^ params._pad);
+}
 
-        let u: vec2<f32> = sh[idx_lo];
-        let v_raw: vec2<f32> = sh[idx_hi];
+fn cmul_strict(a: vec2<f32>, w: vec2<f32>) -> vec2<f32> {
+    let re: f32 = no_fma_mul(a.x, w.x) - no_fma_mul(a.y, w.y);
+    let im: f32 = no_fma_mul(a.x, w.y) + no_fma_mul(a.y, w.x);
+    return vec2<f32>(re, im);
+}
+
+// Exact 4-stage Radix-4 (4^4 = 256) in-place FFT matching CPU `fft256_radix4_x8`
+// (`twiddles` layout: [0..4] fwd s1, [4..20] fwd s2, [20..84] fwd s3, [84..168] inv).
+fn fft256_radix4(tid: u32, inverse: bool) {
+    let inv_base: u32 = select(0u, 84u, inverse);
+
+    // Stage 0: m = 1, len = 4 (all twiddles = 1 + 0i)
+    {
+        let i0: u32 = tid * 4u;
+        let a0: vec2<f32> = sh[i0];
+        let a1: vec2<f32> = sh[i0 + 1u];
+        let a2: vec2<f32> = sh[i0 + 2u];
+        let a3: vec2<f32> = sh[i0 + 3u];
+
+        let u0: vec2<f32> = a0 + a2;
+        let u1: vec2<f32> = a0 - a2;
+        let v0: vec2<f32> = a1 + a3;
+        let v1: vec2<f32> = a1 - a3;
+
+        sh[i0] = u0 + v0;
+        sh[i0 + 2u] = u0 - v0;
+        if (inverse) {
+            sh[i0 + 1u] = vec2<f32>(u1.x - v1.y, u1.y + v1.x);
+            sh[i0 + 3u] = vec2<f32>(u1.x + v1.y, u1.y - v1.x);
+        } else {
+            sh[i0 + 1u] = vec2<f32>(u1.x + v1.y, u1.y - v1.x);
+            sh[i0 + 3u] = vec2<f32>(u1.x - v1.y, u1.y + v1.x);
+        }
         workgroupBarrier();
+    }
 
-        let angle: f32 = sign * (6.283185307179586 / f32(len)) * f32(k);
-        let w: vec2<f32> = vec2<f32>(cos(angle), sin(angle));
-        let v: vec2<f32> = vec2<f32>(
-            v_raw.x * w.x - v_raw.y * w.y,
-            v_raw.x * w.y + v_raw.y * w.x
-        );
+    // Stages 1..3: m = 4, 16, 64
+    var m: u32 = 4u;
+    var tw_off: u32 = inv_base;
+    for (var stage: u32 = 1u; stage < 4u; stage = stage + 1u) {
+        let blk: u32 = tid / m;
+        let j: u32 = tid - blk * m;
+        let i0: u32 = blk * (m * 4u) + j;
+        let i1: u32 = i0 + m;
+        let i2: u32 = i0 + 2u * m;
+        let i3: u32 = i0 + 3u * m;
 
-        sh[tid] = select(u - v, u + v, is_upper);
+        let a0: vec2<f32> = sh[i0];
+        let a1: vec2<f32> = sh[i1];
+        let a2: vec2<f32> = sh[i2];
+        let a3: vec2<f32> = sh[i3];
+
+        var t1: vec2<f32> = a1;
+        var t2: vec2<f32> = a2;
+        var t3: vec2<f32> = a3;
+        if (j != 0u) {
+            let tw: Radix4Tw = twiddles[tw_off + j];
+            t1 = cmul_strict(a1, tw.w1);
+            t2 = cmul_strict(a2, tw.w2);
+            t3 = cmul_strict(a3, tw.w3);
+        }
+
+        let u0: vec2<f32> = a0 + t2;
+        let u1: vec2<f32> = a0 - t2;
+        let v0: vec2<f32> = t1 + t3;
+        let v1: vec2<f32> = t1 - t3;
+
+        sh[i0] = u0 + v0;
+        sh[i2] = u0 - v0;
+        if (inverse) {
+            sh[i1] = vec2<f32>(u1.x - v1.y, u1.y + v1.x);
+            sh[i3] = vec2<f32>(u1.x + v1.y, u1.y - v1.x);
+        } else {
+            sh[i1] = vec2<f32>(u1.x + v1.y, u1.y - v1.x);
+            sh[i3] = vec2<f32>(u1.x - v1.y, u1.y + v1.x);
+        }
         workgroupBarrier();
-        half = len;
+        tw_off = tw_off + m;
+        m = m * 4u;
     }
 }
 
-@compute @workgroup_size(256, 1, 1)
+@compute @workgroup_size(64, 1, 1)
 fn pass1_row_fft(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -123,32 +221,37 @@ fn pass1_row_fft(
     let row: u32 = wg.x;
     let pair_idx: u32 = wg.y;
     let tid: u32 = lid.x;
-    let src_x: u32 = reverseBits(tid) >> 24u;
     let tp: TilePair = tile_pairs[pair_idx];
     let w_i: i32 = i32(params.width);
     let h_i: i32 = i32(params.height);
-
     let sya: u32 = mirror_coord(i32(tp.ya) + i32(row) - 32, h_i);
-    let sxa: u32 = mirror_coord(i32(tp.xa) + i32(src_x) - 32, w_i);
-    let va: f32 = read_luma_u8(sxa, sya);
+    let has_b: bool = tp.xb != 0xFFFFFFFFu;
+    let syb: u32 = select(0u, mirror_coord(i32(tp.yb) + i32(row) - 32, h_i), has_b);
 
-    var vb: f32 = 0.0;
-    if (tp.xb != 0xFFFFFFFFu) {
-        let syb: u32 = mirror_coord(i32(tp.yb) + i32(row) - 32, h_i);
-        let sxb: u32 = mirror_coord(i32(tp.xb) + i32(src_x) - 32, w_i);
-        vb = read_luma_u8(sxb, syb);
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        let idx: u32 = tid + k * 64u;
+        let src_x: u32 = rev4_u8(idx);
+        let sxa: u32 = mirror_coord(i32(tp.xa) + i32(src_x) - 32, w_i);
+        let va: f32 = read_luma_u8(sxa, sya);
+        var vb: f32 = 0.0;
+        if (has_b) {
+            let sxb: u32 = mirror_coord(i32(tp.xb) + i32(src_x) - 32, w_i);
+            vb = read_luma_u8(sxb, syb);
+        }
+        sh[idx] = vec2<f32>(va, vb);
     }
-
-    sh[tid] = vec2<f32>(va, vb);
     workgroupBarrier();
-    fft256_in_place(tid, -1.0);
+    fft256_radix4(tid, false);
 
-    // Write transposed: (pair_idx, col=tid, row=row)
     let tile_base: u32 = pair_idx * 65536u;
-    buf_a[tile_base + tid * 256u + row] = sh[tid];
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        let idx: u32 = tid + k * 64u;
+        // Transpose-write `[pair][kx][row]` so pass2 reads one contiguous 256-elem line per workgroup.
+        buf_a[tile_base + idx * 256u + row] = sh[idx];
+    }
 }
 
-@compute @workgroup_size(256, 1, 1)
+@compute @workgroup_size(64, 1, 1)
 fn pass2_col_fft_mask_ifft(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -156,48 +259,69 @@ fn pass2_col_fft_mask_ifft(
     let col: u32 = wg.x;
     let pair_idx: u32 = wg.y;
     let tid: u32 = lid.x;
-    let rev: u32 = reverseBits(tid) >> 24u;
     let tile_base: u32 = pair_idx * 65536u;
 
-    sh[tid] = buf_a[tile_base + col * 256u + rev];
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        let idx: u32 = tid + k * 64u;
+        let rev: u32 = rev4_u8(idx);
+        sh[idx] = buf_a[tile_base + col * 256u + rev];
+    }
     workgroupBarrier();
-    fft256_in_place(tid, -1.0);
+    fft256_radix4(tid, false);
 
-    // Apply pre-scaled (1 / 65536) symmetric diagonal attenuation mask
-    let gain: f32 = mask_buf[col * 256u + tid];
-    sh[tid] = sh[tid] * gain;
+    // Apply pre-scaled (1 / 65536) symmetric diagonal mask & base-4 digit-reverse in shared mem
+    // (exact `[ky * 256 + kx]` indexing matching CPU `rainbow_mask_scaled()`).
+    let r0: u32 = rev4_u8(tid);
+    let r1: u32 = rev4_u8(tid + 64u);
+    let r2: u32 = rev4_u8(tid + 128u);
+    let r3: u32 = rev4_u8(tid + 192u);
+    var masked0: vec2<f32> = sh[r0] * mask_buf[r0 * 256u + col];
+    var masked1: vec2<f32> = sh[r1] * mask_buf[r1 * 256u + col];
+    var masked2: vec2<f32> = sh[r2] * mask_buf[r2 * 256u + col];
+    var masked3: vec2<f32> = sh[r3] * mask_buf[r3 * 256u + col];
+    workgroupBarrier();
+    sh[tid] = masked0;
+    sh[tid + 64u] = masked1;
+    sh[tid + 128u] = masked2;
+    sh[tid + 192u] = masked3;
     workgroupBarrier();
 
-    // Bit-reverse inside shared memory before inverse column FFT
-    let v_rev: vec2<f32> = sh[rev];
-    workgroupBarrier();
-    sh[tid] = v_rev;
-    workgroupBarrier();
+    fft256_radix4(tid, true);
 
-    fft256_in_place(tid, 1.0);
-
-    // Write transposed back: (pair_idx, row=tid, col=col)
-    buf_b[tile_base + tid * 256u + col] = sh[tid];
+    // Transpose-write ONLY the 192 valid interior rows [32..224] as `[pair][dy][col]`
+    // so pass3 reads one contiguous 256-elem line per workgroup (`dy * 256 + rev`).
+    let tile_base_192: u32 = pair_idx * 49152u;
+    if (tid >= 32u) {
+        buf_b[tile_base_192 + (tid - 32u) * 256u + col] = sh[tid];
+    }
+    buf_b[tile_base_192 + (tid + 32u) * 256u + col] = sh[tid + 64u];
+    buf_b[tile_base_192 + (tid + 96u) * 256u + col] = sh[tid + 128u];
+    if (tid < 32u) {
+        buf_b[tile_base_192 + (tid + 160u) * 256u + col] = sh[tid + 192u];
+    }
 }
 
-@compute @workgroup_size(256, 1, 1)
+@compute @workgroup_size(64, 1, 1)
 fn pass3_row_ifft_pack(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let row: u32 = wg.x;
+    // Dispatched for ONLY the 192 valid interior rows (`dy = 0..192`) — 25% less work than 256!
+    let dy: u32 = wg.x;
     let pair_idx: u32 = wg.y;
     let tid: u32 = lid.x;
-    let rev: u32 = reverseBits(tid) >> 24u;
-    let tile_base: u32 = pair_idx * 65536u;
+    let tile_base_192: u32 = pair_idx * 49152u;
 
-    sh[tid] = buf_b[tile_base + row * 256u + rev];
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        let idx: u32 = tid + k * 64u;
+        let rev: u32 = rev4_u8(idx);
+        sh[idx] = buf_b[tile_base_192 + dy * 256u + rev];
+    }
     workgroupBarrier();
-    fft256_in_place(tid, 1.0);
+    fft256_radix4(tid, true);
 
-    // Pack valid 192-pixel interior [32..224] for rows [32..224] (48 u32s per row, zero races)
-    if (row >= 32u && row < 224u && tid < 48u) {
-        let dy: u32 = row - 32u;
+    // Pack valid 192-pixel interior [32..224] (48 u32s per row, zero races)
+    if (tid < 48u) {
         let bx: u32 = 32u + tid * 4u;
         let a0: u32 = u32(clamp(sh[bx].x, 0.0, 255.0) + 0.5);
         let a1: u32 = u32(clamp(sh[bx + 1u].x, 0.0, 255.0) + 0.5);
@@ -231,7 +355,6 @@ struct GpuSlot {
     out_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    upload_scratch: Vec<u8>,
 }
 
 struct GpuCompute {
@@ -239,11 +362,12 @@ struct GpuCompute {
     queue: wgpu::Queue,
     bgl: wgpu::BindGroupLayout,
     mask_buf: wgpu::Buffer,
+    twiddle_buf: wgpu::Buffer,
     pass1: wgpu::ComputePipeline,
     pass2: wgpu::ComputePipeline,
     pass3: wgpu::ComputePipeline,
     max_src_bytes: usize,
-    slots: Vec<Mutex<GpuSlot>>,
+    slots: Vec<Mutex<Option<GpuSlot>>>,
 }
 
 fn build_rainbow_mask_bytes() -> Vec<f32> {
@@ -288,6 +412,172 @@ fn build_rainbow_mask_bytes() -> Vec<f32> {
     mask
 }
 
+/// Build the exact same `f64`-derived Radix-4 twiddle tables as `filters::radix4_twiddle_tables()`.
+/// Layout: fwd s1 (4) + fwd s2 (16) + fwd s3 (64) + inv s1 (4) + inv s2 (16) + inv s3 (64) = 168.
+fn build_radix4_twiddle_bytes() -> Vec<GpuRadix4Twiddle> {
+    let mut out = Vec::with_capacity(168);
+    for &inverse in &[false, true] {
+        for &m in &[4usize, 16, 64] {
+            let len = (m * 4) as f64;
+            let step = (2.0 * std::f64::consts::PI) / len;
+            for j in 0..m {
+                let a = step * (j as f64);
+                let (s1, c1) = a.sin_cos();
+                let (s2, c2) = (2.0 * a).sin_cos();
+                let (s3, c3) = (3.0 * a).sin_cos();
+                let sign = if inverse { 1.0 } else { -1.0 };
+                out.push(GpuRadix4Twiddle {
+                    w1_re: c1 as f32,
+                    w1_im: (sign * s1) as f32,
+                    w2_re: c2 as f32,
+                    w2_im: (sign * s2) as f32,
+                    w3_re: c3 as f32,
+                    w3_im: (sign * s3) as f32,
+                    _pad0: 0.0,
+                    _pad1: 0.0,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Upload `src` into a 4-byte-aligned GPU buffer without any heap scratch allocation or full copy.
+fn write_packed_u8_buffer(queue: &wgpu::Queue, buf: &wgpu::Buffer, src: &[u8]) {
+    let aligned_len = src.len() & !3;
+    if aligned_len > 0 {
+        queue.write_buffer(buf, 0, &src[..aligned_len]);
+    }
+    let rem = src.len() - aligned_len;
+    if rem > 0 {
+        let mut tail = [0u8; 4];
+        tail[..rem].copy_from_slice(&src[aligned_len..]);
+        queue.write_buffer(buf, aligned_len as u64, &tail);
+    }
+}
+
+fn shader_source_digest() -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(RAINBOW_FFT_WGSL.as_bytes());
+    hasher.finalize().into()
+}
+
+fn pipeline_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("KINDLE_THING_SHADER_CACHE_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    directories::ProjectDirs::from("com", "kindlething", "KindleThing")
+        .map(|dirs| dirs.cache_dir().join("shader-cache"))
+}
+
+fn pipeline_cache_filename(cache_key: &str, shader_digest: &[u8; 32]) -> String {
+    let safe_key: String = cache_key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let short_hash = hex::encode(&shader_digest[..8]);
+    format!("{safe_key}_{short_hash}.bin")
+}
+
+fn encode_pipeline_cache_envelope(shader_digest: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+    let payload_digest: [u8; 32] = Sha256::digest(payload).into();
+    let mut out = Vec::with_capacity(8 + 32 + 32 + payload.len());
+    out.extend_from_slice(PIPELINE_CACHE_MAGIC);
+    out.extend_from_slice(shader_digest);
+    out.extend_from_slice(&payload_digest);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn decode_pipeline_cache_envelope(
+    raw: &[u8],
+    expected_shader_digest: &[u8; 32],
+) -> Option<Vec<u8>> {
+    const HEADER_LEN: usize = 8 + 32 + 32;
+    if raw.len() <= HEADER_LEN || raw.len() - HEADER_LEN > MAX_PIPELINE_CACHE_BYTES {
+        return None;
+    }
+    if &raw[..8] != PIPELINE_CACHE_MAGIC {
+        return None;
+    }
+    if &raw[8..40] != expected_shader_digest {
+        return None;
+    }
+    let payload = &raw[HEADER_LEN..];
+    let actual_digest: [u8; 32] = Sha256::digest(payload).into();
+    if actual_digest.as_slice() != &raw[40..72] {
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+fn load_pipeline_cache_bytes(cache_path: &Path, shader_digest: &[u8; 32]) -> Option<Vec<u8>> {
+    let meta = fs::metadata(cache_path).ok()?;
+    if !meta.is_file() || meta.len() > (MAX_PIPELINE_CACHE_BYTES as u64 + 72) {
+        return None;
+    }
+    let raw = fs::read(cache_path).ok()?;
+    decode_pipeline_cache_envelope(&raw, shader_digest)
+}
+
+fn save_pipeline_cache_bytes(
+    cache_dir: &Path,
+    cache_key: &str,
+    cache_path: &Path,
+    shader_digest: &[u8; 32],
+    payload: &[u8],
+) {
+    if payload.is_empty() || payload.len() > MAX_PIPELINE_CACHE_BYTES {
+        return;
+    }
+    if fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let encoded = encode_pipeline_cache_envelope(shader_digest, payload);
+    let tmp_path = cache_path.with_extension(format!("tmp.{}", std::process::id()));
+    if fs::write(&tmp_path, &encoded).is_ok() {
+        if crate::platform::replace_file(&tmp_path, cache_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        } else {
+            // Prune stale cache files for this adapter key from older WGSL shader revisions.
+            let prefix = format!(
+                "{}_",
+                cache_key
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect::<String>()
+            );
+            let keep_name = cache_path.file_name();
+            if let Ok(entries) = fs::read_dir(cache_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if Some(name.as_os_str()) == keep_name {
+                        continue;
+                    }
+                    let s = name.to_string_lossy();
+                    if s.starts_with(&prefix) && s.ends_with(".bin") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl GpuCompute {
     fn get() -> Option<&'static Self> {
         static INSTANCE: OnceLock<Option<GpuCompute>> = OnceLock::new();
@@ -307,7 +597,8 @@ impl GpuCompute {
         .ok()?;
 
         // Skip slow CPU software rasterizers — our SIMD CPU path is much faster than SwiftShader/WARP.
-        if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        let adapter_info = adapter.get_info();
+        if adapter_info.device_type == wgpu::DeviceType::Cpu {
             return None;
         }
 
@@ -316,8 +607,8 @@ impl GpuCompute {
         if adapter_limits.max_compute_workgroup_size_x < 256
             || adapter_limits.max_compute_invocations_per_workgroup < 256
             || adapter_limits.max_compute_workgroups_per_dimension < 256
-            || adapter_limits.max_compute_workgroup_storage_size < 2048
-            || adapter_limits.max_storage_buffers_per_shader_stage < 6
+            || adapter_limits.max_compute_workgroup_storage_size < 8192
+            || adapter_limits.max_storage_buffers_per_shader_stage < 7
             || adapter_limits.max_storage_buffer_binding_size < min_buf_bytes
             || adapter_limits.max_buffer_size < min_buf_bytes
         {
@@ -330,7 +621,7 @@ impl GpuCompute {
         let mut required_limits =
             wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits);
         required_limits.max_storage_buffers_per_shader_stage =
-            required_limits.max_storage_buffers_per_shader_stage.max(6);
+            required_limits.max_storage_buffers_per_shader_stage.max(7);
         required_limits.max_storage_buffer_binding_size = max_src_bytes as u64;
         required_limits.max_buffer_size = max_src_bytes as u64;
         required_limits.max_compute_workgroup_size_x =
@@ -342,11 +633,18 @@ impl GpuCompute {
             .max_compute_workgroups_per_dimension
             .max(256);
         required_limits.max_compute_workgroup_storage_size =
-            required_limits.max_compute_workgroup_storage_size.max(2048);
+            required_limits.max_compute_workgroup_storage_size.max(8192);
+
+        let supports_pipeline_cache = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
+        let required_features = if supports_pipeline_cache {
+            wgpu::Features::PIPELINE_CACHE
+        } else {
+            wgpu::Features::empty()
+        };
 
         let (device, queue) = smol::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("kindle-thing-compute"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -354,84 +652,83 @@ impl GpuCompute {
         }))
         .ok()?;
 
+        // Persistent on-disk compiled pipeline cache (active on Vulkan; Metal/DX12 also persist
+        // compiled shaders natively via OS driver caches, and will light up automatically here
+        // once wgpu enables `Features::PIPELINE_CACHE` on those backends).
+        let shader_digest = shader_source_digest();
+        let disk_cache_target = supports_pipeline_cache
+            .then(|| {
+                let key = wgpu::util::pipeline_cache_key(&adapter_info)?;
+                let dir = pipeline_cache_dir()?;
+                let path = dir.join(pipeline_cache_filename(&key, &shader_digest));
+                Some((dir, key, path))
+            })
+            .flatten();
+        let loaded_cache_bytes = disk_cache_target
+            .as_ref()
+            .and_then(|(_, _, path)| load_pipeline_cache_bytes(path, &shader_digest));
+        let pipeline_cache = supports_pipeline_cache.then(|| {
+            // SAFETY: `loaded_cache_bytes`, when `Some`, was produced by a prior call to
+            // `PipelineCache::get_data` for this exact `(adapter_key, shader_digest)` and passed
+            // our magic header + SHA-256 integrity verification (`decode_pipeline_cache_envelope`).
+            // `fallback: true` guarantees graceful rebuild if the GPU driver version changed.
+            unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("kindle-thing-pipeline-cache"),
+                    data: loaded_cache_bytes.as_deref(),
+                    fallback: true,
+                })
+            }
+        });
+
+        // --- Pipeline 1: Rainbow 2D Radix-4 FFT ---
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rainbow-fft-wgsl"),
             source: wgpu::ShaderSource::Wgsl(RAINBOW_FFT_WGSL.into()),
         });
 
+        let ro_storage = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let rw_storage = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let uniform = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rainbow-fft-bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                uniform(0),
+                ro_storage(1),
+                ro_storage(2),
+                ro_storage(3),
+                rw_storage(4),
+                rw_storage(5),
+                rw_storage(6),
+                ro_storage(7),
             ],
         });
 
@@ -441,6 +738,7 @@ impl GpuCompute {
             immediate_size: 0,
         });
 
+        let cache_ref = pipeline_cache.as_ref();
         let make_pipeline = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
@@ -448,13 +746,26 @@ impl GpuCompute {
                 module: &shader,
                 entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
+                cache: cache_ref,
             })
         };
 
-        let pass1 = make_pipeline("pass1_row_fft");
-        let pass2 = make_pipeline("pass2_col_fft_mask_ifft");
-        let pass3 = make_pipeline("pass3_row_ifft_pack");
+        // Compile all 3 FFT compute pipelines concurrently across CPU cores so cold init is fast.
+        let (pass1, pass2, pass3) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| make_pipeline("pass1_row_fft"));
+            let h2 = s.spawn(|| make_pipeline("pass2_col_fft_mask_ifft"));
+            let p3 = make_pipeline("pass3_row_ifft_pack");
+            (h1.join().ok(), h2.join().ok(), p3)
+        });
+        let (pass1, pass2) = (pass1?, pass2?);
+
+        if let (Some(cache), Some((cache_dir, cache_key, cache_path))) =
+            (pipeline_cache.as_ref(), disk_cache_target.as_ref())
+            && let Some(new_data) = cache.get_data()
+            && loaded_cache_bytes.as_deref() != Some(new_data.as_slice())
+        {
+            save_pipeline_cache_bytes(cache_dir, cache_key, cache_path, &shader_digest, &new_data);
+        }
 
         let mask = build_rainbow_mask_bytes();
         let mask_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -465,9 +776,18 @@ impl GpuCompute {
         });
         queue.write_buffer(&mask_buf, 0, bytemuck::cast_slice(&mask));
 
+        let twiddles = build_radix4_twiddle_bytes();
+        let twiddle_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rainbow-twiddles"),
+            size: (twiddles.len() * std::mem::size_of::<GpuRadix4Twiddle>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&twiddle_buf, 0, bytemuck::cast_slice(&twiddles));
+
         let mut slots = Vec::with_capacity(MAX_GPU_SLOTS);
         for _ in 0..MAX_GPU_SLOTS {
-            slots.push(Mutex::new(Self::create_slot(&device, &bgl, &mask_buf)));
+            slots.push(Mutex::new(None));
         }
 
         Some(Self {
@@ -475,6 +795,7 @@ impl GpuCompute {
             queue,
             bgl,
             mask_buf,
+            twiddle_buf,
             pass1,
             pass2,
             pass3,
@@ -494,6 +815,7 @@ impl GpuCompute {
         buf_a: &wgpu::Buffer,
         buf_b: &wgpu::Buffer,
         out_buf: &wgpu::Buffer,
+        twiddle_buf: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rainbow-fft-bg"),
@@ -527,6 +849,10 @@ impl GpuCompute {
                     binding: 6,
                     resource: out_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: twiddle_buf.as_entire_binding(),
+                },
             ],
         })
     }
@@ -535,6 +861,7 @@ impl GpuCompute {
         device: &wgpu::Device,
         bgl: &wgpu::BindGroupLayout,
         mask_buf: &wgpu::Buffer,
+        twiddle_buf: &wgpu::Buffer,
     ) -> GpuSlot {
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fft-params"),
@@ -548,7 +875,7 @@ impl GpuCompute {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let initial_src_cap = 8 * 1024 * 1024; // 8 MiB covers up to ~2800x2800 without realloc
+        let initial_src_cap = 4 * 1024 * 1024; // 4 MiB covers up to ~2048x2048 without realloc
         let src_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fft-src"),
             size: initial_src_cap as u64,
@@ -562,9 +889,11 @@ impl GpuCompute {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        // `buf_b` only stores the 192 valid interior rows per pair (12 MiB, 25% less VRAM)
+        let buf_b_bytes = (MAX_BATCH_PAIRS * FFT_STRIDE * FFT_TILE * 8) as u64;
         let buf_b = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fft-buf-b"),
-            size: complex_tile_bytes,
+            size: buf_b_bytes,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -591,6 +920,7 @@ impl GpuCompute {
             &buf_a,
             &buf_b,
             &out_buf,
+            twiddle_buf,
         );
         GpuSlot {
             params_buf,
@@ -602,7 +932,6 @@ impl GpuCompute {
             out_buf,
             staging_buf,
             bind_group,
-            upload_scratch: Vec::new(),
         }
     }
 
@@ -638,18 +967,11 @@ impl GpuCompute {
                 &slot.buf_a,
                 &slot.buf_b,
                 &slot.out_buf,
+                &self.twiddle_buf,
             );
         }
 
-        if src.len() == padded_len {
-            self.queue.write_buffer(&slot.src_buf, 0, src);
-        } else {
-            slot.upload_scratch.clear();
-            slot.upload_scratch.extend_from_slice(src);
-            slot.upload_scratch.resize(padded_len, 0);
-            self.queue
-                .write_buffer(&slot.src_buf, 0, &slot.upload_scratch);
-        }
+        write_packed_u8_buffer(&self.queue, &slot.src_buf, src);
 
         let mut pair_buf = [TilePair::zeroed(); MAX_BATCH_PAIRS];
         let tile_out_bytes = TILE_OUT_U32S * 4; // 36,864 bytes
@@ -702,7 +1024,7 @@ impl GpuCompute {
                 cpass.set_pipeline(&self.pass2);
                 cpass.dispatch_workgroups(FFT_TILE as u32, num_pairs as u32, 1);
                 cpass.set_pipeline(&self.pass3);
-                cpass.dispatch_workgroups(FFT_TILE as u32, num_pairs as u32, 1);
+                cpass.dispatch_workgroups(FFT_STRIDE as u32, num_pairs as u32, 1);
             }
             encoder.copy_buffer_to_buffer(&slot.out_buf, 0, &slot.staging_buf, 0, copy_bytes);
             let submission = self.queue.submit(Some(encoder.finish()));
@@ -747,7 +1069,7 @@ impl GpuCompute {
 }
 
 /// Attempt to run the Kaleido 3 / Colorsoft 2D FFT rainbow-eraser filter on the GPU using
-/// cross-platform `wgpu` compute shaders.
+/// cross-platform `wgpu` compute shaders (exact 4-stage Radix-4 matching CPU `erase_rainbow_luma_cpu`).
 ///
 /// Uses non-blocking `try_lock()` across the GPU slot pool so multi-core CPU workers never stall
 /// waiting on the GPU; returns `true` if the GPU processed all `active_tiles`, or `false` if the
@@ -773,15 +1095,86 @@ pub(crate) fn try_erase_rainbow_luma_gpu(
         return false;
     };
     for slot_mutex in &gpu.slots {
-        if let Ok(mut slot) = slot_mutex.try_lock() {
-            return gpu.run_luma_in_slot(&mut slot, src, dst, width, height, active_tiles);
+        if let Ok(mut guard) = slot_mutex.try_lock() {
+            let slot = guard.get_or_insert_with(|| {
+                GpuCompute::create_slot(&gpu.device, &gpu.bgl, &gpu.mask_buf, &gpu.twiddle_buf)
+            });
+            return gpu.run_luma_in_slot(slot, src, dst, width, height, active_tiles);
         }
     }
     false
+}
+
+/// Warm up the GPU device and compiled shader pipelines asynchronously at app startup so the
+/// very first conversion pays 0 ms shader compilation latency.
+#[cfg_attr(any(test, feature = "fake-ui"), allow(dead_code))]
+pub(crate) fn prewarm_async() {
+    if std::env::var_os("KINDLE_THING_DISABLE_GPU").is_some() {
+        return;
+    }
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, AtomicOrdering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-gpu-warm".into())
+        .spawn(|| {
+            let _ = GpuCompute::get();
+        });
 }
 
 /// Returns `true` if a hardware `wgpu` compute adapter is available on this machine.
 #[cfg(test)]
 pub(crate) fn is_gpu_compute_available() -> bool {
     GpuCompute::get().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_cache_envelope_validates_integrity_and_prunes_stale_entries() {
+        let digest_a = shader_source_digest();
+        let mut digest_b = digest_a;
+        digest_b[0] ^= 0xFF;
+
+        let payload = b"vulkan-pipeline-cache-binary-blob-v1";
+        let encoded = encode_pipeline_cache_envelope(&digest_a, payload);
+        assert_eq!(
+            decode_pipeline_cache_envelope(&encoded, &digest_a).as_deref(),
+            Some(payload.as_slice())
+        );
+
+        // Reject shader source mismatch
+        assert!(decode_pipeline_cache_envelope(&encoded, &digest_b).is_none());
+
+        // Reject corrupted payload byte
+        let mut corrupted = encoded.clone();
+        *corrupted.last_mut().unwrap() ^= 0x01;
+        assert!(decode_pipeline_cache_envelope(&corrupted, &digest_a).is_none());
+
+        // Reject bad magic & truncated file
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_pipeline_cache_envelope(&bad_magic, &digest_a).is_none());
+        assert!(decode_pipeline_cache_envelope(&encoded[..40], &digest_a).is_none());
+
+        // Disk save + load + stale-revision pruning
+        let dir =
+            std::env::temp_dir().join(format!("kt-shader-cache-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let key = "wgpu_pipeline_cache_vulkan_4318_9999";
+        let old_path = dir.join(pipeline_cache_filename(key, &digest_b));
+        let new_path = dir.join(pipeline_cache_filename(key, &digest_a));
+        fs::write(&old_path, b"stale").unwrap();
+
+        save_pipeline_cache_bytes(&dir, key, &new_path, &digest_a, payload);
+        assert!(!old_path.exists(), "stale cache file should be pruned");
+        assert_eq!(
+            load_pipeline_cache_bytes(&new_path, &digest_a).as_deref(),
+            Some(payload.as_slice())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

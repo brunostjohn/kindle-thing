@@ -514,7 +514,15 @@ fn stopword_set() -> &'static HashSet<&'static str> {
 
 /// Extract recurring proper-noun characters, places, and terms from chapter texts with
 /// context sentences and offsets for Kindle's X-Ray drawer.
+#[allow(dead_code)]
 pub fn extract_xray_entities_from_chapters(chapters: &[(String, String)]) -> Vec<XRayEntityInput> {
+    extract_xray_entities_from_chapters_with_progress(chapters, None)
+}
+
+fn extract_xray_entities_from_chapters_with_progress(
+    chapters: &[(String, String)],
+    progress: Option<&crate::engine::progress::ParallelProgress>,
+) -> Vec<XRayEntityInput> {
     let stopwords = stopword_set();
     let mut counts: HashMap<&str, Vec<(i64, i64)>> = HashMap::new();
     // Store raw slice coordinates `(chapter_text, sentence_start, phrase_end)` and only
@@ -635,6 +643,9 @@ pub fn extract_xray_entities_from_chapters(chapters: &[(String, String)]) -> Vec
                 .or_insert((text.as_str(), sentence_start, phrase_end));
         }
         global_offset += text.len() as i64 + 1;
+        if let Some(p) = progress {
+            p.inc();
+        }
     }
 
     let mut ranked: Vec<(&str, Vec<(i64, i64)>)> = counts
@@ -1003,9 +1014,18 @@ fn wordwise_dict_map() -> &'static HashMap<&'static str, (i64, &'static str, i64
 
 /// Build a genuine Kindle Word Wise SQLite 3 database (`LanguageLayer.en.<ASIN>.kll`) when
 /// matching vocabulary terms appear in the book's text.
+#[allow(dead_code)]
 pub fn build_wordwise_sidecar(
     asin: &str,
     chapters: &[(String, String)],
+) -> Result<Option<Vec<u8>>> {
+    build_wordwise_sidecar_with_progress(asin, chapters, None)
+}
+
+fn build_wordwise_sidecar_with_progress(
+    asin: &str,
+    chapters: &[(String, String)],
+    progress: Option<&crate::engine::progress::ParallelProgress>,
 ) -> Result<Option<Vec<u8>>> {
     let dict_map = wordwise_dict_map();
 
@@ -1060,6 +1080,9 @@ pub fn build_wordwise_sidecar(
             }
         }
         global_offset += text.len() as i64 + 1;
+        if let Some(p) = progress {
+            p.inc();
+        }
     }
 
     if gloss_rows.is_empty() {
@@ -1127,6 +1150,27 @@ pub fn generate_sidecar_bundle(
     cover_bytes: Option<&[u8]>,
     chapters: &[(String, String)],
 ) -> KindleSidecarBundle {
+    generate_sidecar_bundle_with_progress(
+        book_stem,
+        asin,
+        cde_content_type,
+        cover_bytes,
+        chapters,
+        |_, _| {},
+    )
+}
+
+pub(crate) fn generate_sidecar_bundle_with_progress<F>(
+    book_stem: &str,
+    asin: &str,
+    cde_content_type: &str,
+    cover_bytes: Option<&[u8]>,
+    chapters: &[(String, String)],
+    mut on_progress: F,
+) -> KindleSidecarBundle
+where
+    F: FnMut(usize, usize),
+{
     let mut bundle = KindleSidecarBundle::default();
     let want_text_sidecars = !chapters.is_empty() && !asin.is_empty();
 
@@ -1137,25 +1181,54 @@ pub fn generate_sidecar_bundle(
             bundle.thumbnail_filename = Some(kindle_thumbnail_filename(asin, cde_content_type));
             bundle.thumbnail_jpeg = Some(thumb);
         }
+        on_progress(1, 1);
         return bundle;
     }
 
     // Run cover thumbnail resize/encode, X-Ray extraction+SQLite, and Word Wise scan+SQLite concurrently.
+    let worker_count = 2 + usize::from(cover_bytes.is_some());
+    let total_steps = chapters.len() * 2 + 2 + usize::from(cover_bytes.is_some());
+    let tracker = crate::engine::progress::ParallelProgress::new(total_steps, worker_count);
+
     let (thumb_opt, xray_opt, ww_opt) = std::thread::scope(|scope| {
-        let thumb_h =
-            cover_bytes.map(|cov| scope.spawn(move || generate_kindle_cover_thumbnail(cov).ok()));
+        let tracker_ref = &tracker;
+        let thumb_h = cover_bytes.map(|cov| {
+            scope.spawn(move || {
+                let _g = tracker_ref.worker_guard();
+                let res = generate_kindle_cover_thumbnail(cov).ok();
+                tracker_ref.inc();
+                res
+            })
+        });
         let xray_h = scope.spawn(move || {
+            let _g = tracker_ref.worker_guard();
             let total_chars: i64 = chapters.iter().map(|(_, t)| t.len() as i64).sum();
-            let entities = extract_xray_entities_from_chapters(chapters);
-            if entities.is_empty() {
+            let entities =
+                extract_xray_entities_from_chapters_with_progress(chapters, Some(tracker_ref));
+            let res = if entities.is_empty() {
                 None
             } else {
                 build_xray_sidecar(asin, total_chars, &entities).ok()
-            }
+            };
+            tracker_ref.inc();
+            res
         });
-        let ww_opt = build_wordwise_sidecar(asin, chapters).ok().flatten();
+        let ww_h = scope.spawn(move || {
+            let _g = tracker_ref.worker_guard();
+            let res = build_wordwise_sidecar_with_progress(asin, chapters, Some(tracker_ref))
+                .ok()
+                .flatten();
+            tracker_ref.inc();
+            res
+        });
+        tracker.wait_and_report(
+            None,
+            crate::engine::progress::DEFAULT_PROGRESS_INTERVAL,
+            on_progress,
+        );
         let thumb_opt = thumb_h.and_then(|h| h.join().ok().flatten());
         let xray_opt = xray_h.join().ok().flatten();
+        let ww_opt = ww_h.join().ok().flatten();
         (thumb_opt, xray_opt, ww_opt)
     });
 

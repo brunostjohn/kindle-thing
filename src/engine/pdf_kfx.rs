@@ -1,7 +1,7 @@
 use crate::engine::{
     doc_formats::{
-        NormalizedBook, NormalizedChapter, NormalizedImage, write_normalized_book_as_staged_epub,
-        xml_escape,
+        NormalizedBook, NormalizedChapter, NormalizedImage,
+        write_normalized_book_as_staged_epub_with_progress, xml_escape,
     },
     epub_kfx::{EpubCompileOverrides, compile_epub_to_kfx_with_overrides},
     images::{MediaBlob, encode_opaque_jpeg_rgb},
@@ -115,10 +115,20 @@ pub fn inspect_pdf_with_cover(
     Ok((meta, cover))
 }
 
-/// Single-pass full PDF inspection (metadata + comic classification + cover JPEG) backed by
-/// the seeking [`PdfFileIndex`] so large 500 MB–2 GB PDFs are never read into RAM.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn inspect_pdf_full(path: &Path) -> Result<PdfFullInspection> {
+/// Single-pass PDF inspection optimized for desktop UI queueing (`books::inspect_source`):
+/// returns the raw page-0 [`PdfPageOutput`] rendered at `400 px` max edge (for `280×400` UI
+/// thumbnails, avoiding throwaway 960 px rasterization & JPEG encode→decode roundtrips) alongside
+/// the reusable [`PdfFileIndex`], `page_nodes`, and lazy `hayro::Pdf`.
+pub(crate) struct PdfUiInspection {
+    pub info: PdfMetadata,
+    pub is_comic: bool,
+    pub cover: Option<crate::engine::pdf_comic::PdfPageOutput>,
+    pub index: PdfFileIndex,
+    pub page_nodes: Vec<PdfPageNodeInfo>,
+    pub parsed_hayro: Option<Arc<hayro::hayro_syntax::Pdf>>,
+}
+
+pub(crate) fn inspect_pdf_for_ui(path: &Path) -> Result<PdfUiInspection> {
     let fallback_title = path
         .file_stem()
         .unwrap_or_default()
@@ -141,20 +151,90 @@ pub fn inspect_pdf_full(path: &Path) -> Result<PdfFullInspection> {
         file_opt.as_mut(),
     )
     .is_comic;
-    let mut cover_jpeg = crate::engine::pdf_comic::extract_pdf_cover_jpeg_if_raster_indexed(
-        path,
+    let (mut cover, parsed_hayro) =
+        crate::engine::pdf_comic::extract_pdf_cover_output_if_raster_indexed_with_hayro(
+            path,
+            &index,
+            &page_nodes,
+            file_opt.as_mut(),
+            400,
+        );
+    if cover.is_none()
+        && index.file_len() <= 32 * 1024 * 1024
+        && let Some(raw_jpg) =
+            extract_first_embedded_jpeg_from_index(path, &index, 32 * 1024 * 1024)
+    {
+        cover = Some(crate::engine::pdf_comic::PdfPageOutput::RawJpeg(raw_jpg));
+    }
+    Ok(PdfUiInspection {
+        info,
+        is_comic,
+        cover,
+        index,
+        page_nodes,
+        parsed_hayro,
+    })
+}
+
+pub(crate) type IndexedPdfInspection = (
+    PdfFullInspection,
+    PdfFileIndex,
+    Vec<PdfPageNodeInfo>,
+    Option<Arc<hayro::hayro_syntax::Pdf>>,
+);
+
+/// Single-pass full PDF inspection returning [`IndexedPdfInspection`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn inspect_pdf_full_with_index(path: &Path) -> Result<IndexedPdfInspection> {
+    let fallback_title = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .trim_end_matches(".fb2")
+        .to_owned();
+    let index = PdfFileIndex::open(path)?;
+    if index.is_encrypted() {
+        bail!("Encrypted or DRM-protected PDFs are not supported.");
+    }
+    let mut file_opt = index.open_file_if_seeking()?;
+    let (info, page_nodes) = {
+        let mut reader = index.reader(file_opt.as_mut());
+        inspect_pdf_and_nodes_from_source(&mut reader, &fallback_title)?
+    };
+    let is_comic = crate::engine::pdf_comic::analyze_pdf_is_comic_indexed(
         &index,
         &page_nodes,
+        Some(path),
         file_opt.as_mut(),
-    );
+    )
+    .is_comic;
+    let (mut cover_jpeg, parsed_hayro) =
+        crate::engine::pdf_comic::extract_pdf_cover_jpeg_if_raster_indexed_with_hayro(
+            path,
+            &index,
+            &page_nodes,
+            file_opt.as_mut(),
+        );
     if cover_jpeg.is_none() && index.file_len() <= 32 * 1024 * 1024 {
         cover_jpeg = extract_first_embedded_jpeg_from_index(path, &index, 32 * 1024 * 1024);
     }
-    Ok(PdfFullInspection {
-        info,
-        is_comic,
-        cover_jpeg,
-    })
+    Ok((
+        PdfFullInspection {
+            info,
+            is_comic,
+            cover_jpeg,
+        },
+        index,
+        page_nodes,
+        parsed_hayro,
+    ))
+}
+
+/// Single-pass full PDF inspection (metadata + comic classification + cover JPEG) backed by
+/// the seeking [`PdfFileIndex`] so large 500 MB–2 GB PDFs are never read into RAM.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn inspect_pdf_full(path: &Path) -> Result<PdfFullInspection> {
+    Ok(inspect_pdf_full_with_index(path)?.0)
 }
 
 const MAX_OBJSTM_BYTES: usize = 32 * 1024 * 1024;
@@ -3517,55 +3597,120 @@ fn page_output_to_thumb_jpeg(
 }
 
 /// Render crisp low-DPI JPEG page thumbnails (max 160x240, baseline q75) for every page of a
-/// Print Replica PDF so Kindle Page Flip and Scrubber views display accurate page previews
-/// instead of broken image icons or unscaled 72-DPI frames.
-fn render_print_replica_thumbnails<F>(
+type PageThumb = (Vec<u8>, u32, u32);
+
+/// Print Replica PDF reusing an already-open [`PdfComicDocument`], parallelizing from `count >= 2`
+/// across up to 16 workers with work-stealing, and optionally extracting page-0 cover concurrently.
+fn render_print_replica_thumbnails_and_cover<F>(
     pdf_path: &Path,
+    doc: &crate::engine::pdf_comic::PdfComicDocument,
     total_pages: usize,
+    extract_cover: bool,
     progress: &mut F,
-) -> Vec<Option<(Vec<u8>, u32, u32)>>
+) -> (Vec<Option<PageThumb>>, Option<Vec<u8>>)
 where
     F: FnMut(&str, f32),
 {
     const THUMB_RENDER_EDGE: u32 = 240;
+    let mut extracted_cover: Option<Vec<u8>> = None;
     if total_pages == 0 {
-        return Vec::new();
+        if extract_cover {
+            extracted_cover = doc.extract_cover_jpeg_if_raster().or_else(|| {
+                extract_first_embedded_jpeg_from_index(pdf_path, doc.file_index(), 32 * 1024 * 1024)
+            });
+        }
+        return (Vec::new(), extracted_cover);
     }
-    let Ok(doc) = crate::engine::pdf_comic::PdfComicDocument::open_lazy(pdf_path) else {
-        return vec![None; total_pages];
-    };
-    let count = total_pages.min(doc.page_count());
-    let mut out: Vec<Option<(Vec<u8>, u32, u32)>> = vec![None; total_pages];
 
-    if count >= 8 {
-        progress("Rendering Print Replica page thumbnails", 0.12);
+    let count = total_pages.min(doc.page_count());
+    let mut out: Vec<Option<PageThumb>> = vec![None; total_pages];
+
+    if count >= 2 || extract_cover {
+        progress(
+            &format!("Rendering Print Replica thumbnails · page 1 of {count}"),
+            0.08,
+        );
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 8)
-            .min(count / 2)
+            .clamp(1, 16)
+            .min(count)
             .max(1);
-        let chunk_size = count.div_ceil(workers);
-        let doc_ref = &doc;
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let total_tasks = count + usize::from(extract_cover);
+        let total_workers = workers + usize::from(extract_cover);
+        let parallel_progress =
+            crate::engine::progress::ParallelProgress::new(total_tasks, total_workers);
+        let slots: Vec<std::sync::Mutex<Option<PageThumb>>> =
+            (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+
         std::thread::scope(|s| {
-            for (chunk_idx, slot_chunk) in out[..count].chunks_mut(chunk_size).enumerate() {
-                let start = chunk_idx * chunk_size;
+            let next_ref = &next_idx;
+            let prog_ref = &parallel_progress;
+            let slots_ref = &slots;
+            let cover_handle = extract_cover.then(|| {
                 s.spawn(move || {
-                    let Ok(mut session) = doc_ref.new_worker_session() else {
+                    let _g = prog_ref.worker_guard();
+                    let cov = doc.extract_cover_jpeg_if_raster().or_else(|| {
+                        extract_first_embedded_jpeg_from_index(
+                            pdf_path,
+                            doc.file_index(),
+                            32 * 1024 * 1024,
+                        )
+                    });
+                    prog_ref.inc();
+                    cov
+                })
+            });
+
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(move || {
+                    let _g = prog_ref.worker_guard();
+                    let Ok(mut session) = doc.new_worker_session() else {
                         return;
                     };
-                    for (rel, slot) in slot_chunk.iter_mut().enumerate() {
-                        if let Ok(page_out) = doc_ref.extract_page_output(
-                            start + rel,
-                            THUMB_RENDER_EDGE,
-                            &mut session,
-                        ) {
-                            *slot = page_output_to_thumb_jpeg(page_out);
+                    loop {
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= count {
+                            break;
                         }
+                        if let Ok(page_out) =
+                            doc.extract_page_output(i, THUMB_RENDER_EDGE, &mut session)
+                            && let Some(thumb) = page_output_to_thumb_jpeg(page_out)
+                        {
+                            *slots_ref[i].lock().unwrap() = Some(thumb);
+                        }
+                        prog_ref.inc();
                     }
-                });
+                }));
+            }
+
+            parallel_progress.wait_and_report(
+                None,
+                crate::engine::progress::DEFAULT_PROGRESS_INTERVAL,
+                |done, tot| {
+                    let shown_page = done.min(count).max(1);
+                    progress(
+                        &format!(
+                            "Rendering Print Replica thumbnails · page {shown_page} of {count}"
+                        ),
+                        0.08 + 0.47 * (done as f32 / tot as f32),
+                    );
+                },
+            );
+
+            for h in handles {
+                let _ = h.join();
+            }
+            if let Some(h) = cover_handle {
+                extracted_cover = h.join().ok().flatten();
             }
         });
+
+        for (dst, slot) in out[..count].iter_mut().zip(slots) {
+            *dst = slot.into_inner().ok().flatten();
+        }
     } else if let Ok(mut session) = doc.new_worker_session() {
         for (i, slot) in out.iter_mut().enumerate().take(count) {
             if let Ok(page_out) = doc.extract_page_output(i, THUMB_RENDER_EDGE, &mut session) {
@@ -3576,11 +3721,11 @@ where
                     "Rendering Print Replica thumbnail · page {} of {total_pages}",
                     i + 1
                 ),
-                0.10 + 0.30 * ((i + 1) as f32 / total_pages as f32),
+                0.08 + 0.47 * ((i + 1) as f32 / count.max(1) as f32),
             );
         }
     }
-    out
+    (out, extracted_cover)
 }
 
 fn jpeg_has_rst_marker(bytes: &[u8]) -> bool {
@@ -3627,6 +3772,7 @@ where
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn compile_pdf_to_kfx_with_overrides<F>(
     pdf_path: &Path,
@@ -3636,20 +3782,86 @@ pub fn compile_pdf_to_kfx_with_overrides<F>(
     identity: &str,
     asin: Option<&str>,
     overrides: &crate::engine::epub_kfx::EpubCompileOverrides<'_>,
-    mut progress: F,
+    progress: F,
 ) -> Result<ValidationSummary>
 where
     F: FnMut(&str, f32),
 {
-    progress("Inspecting PDF structure & page boxes", 0.05);
+    Ok(compile_pdf_to_kfx_with_overrides_and_cover(
+        pdf_path, output, title, author, identity, asin, overrides, false, progress,
+    )?
+    .0)
+}
+
+/// Single-open Print Replica KFX compiler: parses `PdfFileIndex` and `/Pages` once, then renders
+/// all page thumbnails AND optionally extracts the embedded/raster PDF cover concurrently using the
+/// same [`crate::engine::pdf_comic::PdfComicDocument`] (eliminating 2 redundant PDF opens and 1
+/// redundant `hayro::Pdf` parse). Returns `(summary, extracted_cover_jpeg)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_pdf_to_kfx_with_overrides_and_cover<F>(
+    pdf_path: &Path,
+    output: &Path,
+    title: &str,
+    author: &str,
+    identity: &str,
+    asin: Option<&str>,
+    overrides: &crate::engine::epub_kfx::EpubCompileOverrides<'_>,
+    extract_cover_when_missing: bool,
+    mut progress: F,
+) -> Result<(ValidationSummary, Option<Vec<u8>>)>
+where
+    F: FnMut(&str, f32),
+{
+    progress("Opening PDF index & page tree…", 0.02);
     let pdf_len = fs::metadata(pdf_path)
         .with_context(|| format!("Couldn't stat PDF {}", pdf_path.display()))?
         .len();
-    let meta = inspect_pdf(pdf_path, title)?;
+    let index = PdfFileIndex::open(pdf_path)?;
+    if index.is_encrypted() {
+        bail!("Encrypted or DRM-protected PDFs are not supported.");
+    }
+    let (meta, page_nodes) = {
+        let mut file_opt = index.open_file_if_seeking()?;
+        let mut reader = index.reader(file_opt.as_mut());
+        inspect_pdf_and_nodes_from_source(&mut reader, title)?
+    };
     let total_pages = meta.page_count;
+    progress(
+        &format!(
+            "Inspecting PDF structure & page boxes ({total_pages} {})",
+            if total_pages == 1 { "page" } else { "pages" }
+        ),
+        0.06,
+    );
+    let need_extract_cover = extract_cover_when_missing && overrides.custom_cover_jpeg.is_none();
 
-    // Render crisp per-page JPEG thumbnails (160x240 max) for Page Flip & Scrubber views.
-    let mut page_thumbs = render_print_replica_thumbnails(pdf_path, total_pages, &mut progress);
+    // Render crisp per-page JPEG thumbnails (160x240 max) and optional cover concurrently on ONE doc.
+    let (mut page_thumbs, mut extracted_pdf_cov) = if let Ok(doc) =
+        crate::engine::pdf_comic::PdfComicDocument::from_indexed(
+            pdf_path,
+            index,
+            &page_nodes,
+            HashMap::new(),
+            None,
+        ) {
+        render_print_replica_thumbnails_and_cover(
+            pdf_path,
+            &doc,
+            total_pages,
+            need_extract_cover,
+            &mut progress,
+        )
+    } else {
+        (vec![None; total_pages], None)
+    };
+    if need_extract_cover
+        && extracted_pdf_cov.is_none()
+        && overrides.auto_generate_cover
+        && let Ok(generated) =
+            crate::engine::covers::generate_typographic_cover_jpeg(title, author, overrides.series)
+    {
+        extracted_pdf_cov = Some(generated);
+    }
     let has_thumbnails = page_thumbs.iter().any(Option::is_some);
 
     let id_uuid = Uuid::parse_str(identity).context("Invalid PDF book identity")?;
@@ -3692,8 +3904,11 @@ where
     });
     contains.push(IonValue::Symbol(pdf_raw_sid));
 
-    let (cover_jpg, cover_w, cover_h) = if let Some(custom) =
-        overrides.custom_cover_jpeg.filter(|b| !b.is_empty())
+    let effective_custom_cover: Option<&[u8]> = overrides
+        .custom_cover_jpeg
+        .filter(|b| !b.is_empty())
+        .or_else(|| extracted_pdf_cov.as_deref().filter(|b| !b.is_empty()));
+    let (cover_jpg, cover_w, cover_h) = if let Some(custom) = effective_custom_cover
         && let Some((w, h)) = image::ImageReader::new(std::io::Cursor::new(custom))
             .with_guessed_format()
             .ok()
@@ -3777,6 +3992,7 @@ where
     };
 
     let mut cur_pid = 0i64;
+    let mut page_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
     for (i, page_box) in meta.pages.iter().enumerate() {
         let sec_sid = symtab.intern(&format!("c{i}"));
         let story_sid = symtab.intern(&format!("l{i}"));
@@ -4012,13 +4228,11 @@ where
             cur_pid += 1;
         }
 
-        if i == 0 || (i + 1) == total_pages || i % 25 == 0 {
+        let done_pages = i + 1;
+        if page_throttler.should_emit_strided(done_pages, total_pages, 4) {
             progress(
-                &format!(
-                    "Building Print Replica PDF · page {} of {total_pages}",
-                    i + 1
-                ),
-                0.45 + 0.35 * ((i + 1) as f32 / total_pages as f32),
+                &format!("Building Print Replica PDF · page {done_pages} of {total_pages}"),
+                0.56 + 0.22 * (done_pages as f32 / total_pages.max(1) as f32),
             );
         }
     }
@@ -4443,7 +4657,7 @@ where
     });
 
     entities.sort_by_key(|e| (fragment_order(e.ftype), e.fid.unwrap_or(0)));
-    progress("Streaming Print Replica KFX to disk", 0.85);
+    progress("Streaming Print Replica KFX to disk", 0.80);
     let mut container = KfxContainer {
         container_id,
         creator_app: "Kindle Thing".into(),
@@ -4452,13 +4666,29 @@ where
         format_capabilities: IonValue::List(Vec::new()),
         entities,
     };
-    let (bytes, content_hash) = container.write_to_file(output)?;
+    let (bytes, content_hash) =
+        container.write_to_file_with_progress(output, |written, total| {
+            let frac = if total > 0 {
+                (written as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let label = crate::engine::progress::format_bytes_progress(
+                "Streaming Print Replica KFX to disk",
+                written,
+                total,
+            );
+            progress(&label, 0.80 + 0.19 * frac);
+        })?;
     progress("Print Replica PDF ready", 1.0);
-    Ok(ValidationSummary {
-        content_hash,
-        bytes,
-        pages: total_pages,
-    })
+    Ok((
+        ValidationSummary {
+            content_hash,
+            bytes,
+            pages: total_pages,
+        },
+        extracted_pdf_cov,
+    ))
 }
 
 // ============================================================================
@@ -4474,18 +4704,94 @@ impl Drop for PdfTempGuard {
     }
 }
 
+/// Descend ONLY the leftmost branch of `/Pages` in `O(depth)` to fetch page 0's node info
+/// (for standalone cover extraction without walking thousands of interior pages).
+#[allow(dead_code)]
+fn collect_first_page_node_from_source(src: &mut impl PdfObjectSource) -> Option<PdfPageNodeInfo> {
+    let catalog_num = find_catalog_obj_num_from_source(src)?;
+    let catalog_obj = src.get_object(catalog_num)?;
+    let mut node_num = find_ref_after(&catalog_obj.dict, "/Pages")?;
+    let mut cur_media = [0.0, 0.0, DEFAULT_PAGE_W_PT, DEFAULT_PAGE_H_PT];
+    let mut cur_crop: Option<[f64; 4]> = None;
+    let mut cur_rot: i32 = 0;
+    let mut cur_res: Option<Arc<str>> = None;
+    let mut visited = HashSet::new();
+
+    for _ in 0..128 {
+        if !visited.insert(node_num) {
+            return None;
+        }
+        let obj = src.get_object(node_num)?;
+        let body = &obj.dict;
+        let mut node_type: Option<&str> = None;
+        let mut media_raw: Option<&str> = None;
+        let mut crop_raw: Option<&str> = None;
+        let mut rot_raw: Option<&str> = None;
+        let mut res_raw: Option<&str> = None;
+        let mut kids_raw: Option<&str> = None;
+        for (k, v) in PdfDictIter::new(body) {
+            match k {
+                "/Type" => node_type = Some(v),
+                "/MediaBox" => media_raw = Some(v),
+                "/CropBox" => crop_raw = Some(v),
+                "/Rotate" => rot_raw = Some(v),
+                "/Resources" => res_raw = Some(v),
+                "/Kids" => kids_raw = Some(v),
+                _ => {}
+            }
+        }
+        if let Some(r) = media_raw.and_then(|r| extract_pdf_rect_from_raw(r, src)) {
+            cur_media = r;
+        }
+        if let Some(r) = crop_raw.and_then(|r| extract_pdf_rect_from_raw(r, src)) {
+            cur_crop = Some(r);
+        }
+        if let Some(r) = rot_raw.and_then(|r| r.trim().parse::<i64>().ok()) {
+            cur_rot = r as i32;
+        }
+        if let Some(r) = res_raw {
+            cur_res = Some(Arc::<str>::from(r));
+        }
+
+        if node_type == Some("/Page") {
+            return Some(PdfPageNodeInfo {
+                obj_num: node_num,
+                page_box: effective_page_rect(cur_media, cur_crop),
+                rotation: cur_rot,
+                resources_raw: cur_res,
+            });
+        } else if node_type == Some("/Pages") {
+            let kids = kids_raw
+                .map(|r| parse_kids_refs_from_raw(r, src))
+                .unwrap_or_default();
+            node_num = *kids.first()?;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
 /// Extract the cover image from a PDF (preferring page-0 raster cover extraction, with fallback
 /// to the first full-size embedded JPEG stream) for library thumbnails and Kindle cover sidecars.
+#[allow(dead_code)]
 pub fn extract_pdf_cover_jpeg(pdf_path: &Path) -> Option<Vec<u8>> {
     let index = PdfFileIndex::open(pdf_path).ok()?;
     if index.is_encrypted() {
         return None;
     }
     let mut file_opt = index.open_file_if_seeking().ok()?;
-    let page_nodes = {
+    let first_node = {
         let mut reader = index.reader(file_opt.as_mut());
-        let (_meta, nodes) = inspect_pdf_and_nodes_from_source(&mut reader, "").ok()?;
-        nodes
+        collect_first_page_node_from_source(&mut reader)
+    };
+    let page_nodes: Vec<PdfPageNodeInfo> = match first_node {
+        Some(n) => vec![n],
+        None => {
+            let mut reader = index.reader(file_opt.as_mut());
+            let (_meta, nodes) = inspect_pdf_and_nodes_from_source(&mut reader, "").ok()?;
+            nodes
+        }
     };
     crate::engine::pdf_comic::extract_pdf_cover_jpeg_if_raster_indexed(
         pdf_path,
@@ -4540,13 +4846,32 @@ fn extract_first_embedded_jpeg_from_index(
             let cand_max =
                 (16 * 1024 * 1024).min(index.file_len().saturating_sub(abs_start as u64) as usize);
             if cand_max >= 512 {
-                let mut probe = vec![0u8; cand_max];
-                if let Ok(read_n) =
-                    (&mut file, index.file_len()).read_at(abs_start as u64, &mut probe)
+                // Probe 64 KiB header first to reject icons/false SOI hits without allocating 16 MiB.
+                let hdr_len = cand_max.min(64 * 1024);
+                let mut hdr = vec![0u8; hdr_len];
+                if let Ok(hdr_n) = (&mut file, index.file_len()).read_at(abs_start as u64, &mut hdr)
                 {
-                    probe.truncate(read_n);
-                    if let Some((found, _)) = check_jpeg_candidate_at_start(&probe) {
-                        return Some(found);
+                    hdr.truncate(hdr_n);
+                    let dim_ok = image::ImageReader::new(Cursor::new(&hdr))
+                        .with_guessed_format()
+                        .ok()
+                        .and_then(|r| r.into_dimensions().ok())
+                        .is_some_and(|(w, h)| w >= 120 && h >= 160);
+                    if dim_ok {
+                        if let Some((found, _)) = check_jpeg_candidate_at_start(&hdr) {
+                            return Some(found);
+                        }
+                        if cand_max > hdr_len {
+                            let mut probe = vec![0u8; cand_max];
+                            if let Ok(read_n) =
+                                (&mut file, index.file_len()).read_at(abs_start as u64, &mut probe)
+                            {
+                                probe.truncate(read_n);
+                                if let Some((found, _)) = check_jpeg_candidate_at_start(&probe) {
+                                    return Some(found);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -6071,7 +6396,20 @@ fn reconstruct_page_blocks(
 /// from a text-based PDF into a clean reflowable `NormalizedBook` with running-header/folio
 /// stripping, heuristic paragraph merging, dehyphenation, heading hierarchy, and cross-page
 /// sentence continuation — ready for Enhanced Typesetting KFX + X-Ray + Word Wise!
+#[allow(dead_code)]
 pub fn extract_pdf_text_as_book(pdf_path: &Path, fallback_title: &str) -> Result<NormalizedBook> {
+    extract_pdf_text_as_book_with_progress(pdf_path, fallback_title, |_, _| {})
+}
+
+fn extract_pdf_text_as_book_with_progress<F>(
+    pdf_path: &Path,
+    fallback_title: &str,
+    mut progress: F,
+) -> Result<NormalizedBook>
+where
+    F: FnMut(&str, f32),
+{
+    progress("Opening PDF structure & outlines…", 0.02);
     let index = PdfFileIndex::open(pdf_path)?;
     if index.is_encrypted() {
         bail!("Encrypted or DRM-protected PDFs are not supported.");
@@ -6083,23 +6421,34 @@ pub fn extract_pdf_text_as_book(pdf_path: &Path, fallback_title: &str) -> Result
         let mut reader = index.reader(file_opt.as_mut());
         inspect_pdf_and_nodes_from_source(&mut reader, fallback_title)?
     };
+    let total_pages = page_nodes.len().max(1);
+    progress(
+        &format!("Extracting PDF text · page 1 of {total_pages}"),
+        0.05,
+    );
 
-    let mut page_layouts: Vec<PdfPageLayout> = if page_nodes.len() >= 16 {
+    let mut page_layouts: Vec<PdfPageLayout> = if page_nodes.len() >= 4 {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 8)
-            .min(page_nodes.len() / 4)
+            .clamp(1, 16)
+            .min(page_nodes.len())
             .max(1);
         let chunk_size = page_nodes.len().div_ceil(workers);
+        let actual_chunks = page_nodes.len().div_ceil(chunk_size);
+        let parallel_progress =
+            crate::engine::progress::ParallelProgress::new(page_nodes.len(), actual_chunks);
         let mut out = vec![PdfPageLayout::default(); page_nodes.len()];
         std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(actual_chunks);
             for (nodes_chunk, out_chunk) in page_nodes
                 .chunks(chunk_size)
                 .zip(out.chunks_mut(chunk_size))
             {
                 let index_ref = &index;
-                s.spawn(move || {
+                let prog_ref = &parallel_progress;
+                handles.push(s.spawn(move || {
+                    let _g = prog_ref.worker_guard();
                     let mut worker_file = index_ref.open_file_if_seeking().ok().flatten();
                     let mut raw_buf = Vec::new();
                     for (node, slot) in nodes_chunk.iter().zip(out_chunk.iter_mut()) {
@@ -6109,28 +6458,65 @@ pub fn extract_pdf_text_as_book(pdf_path: &Path, fallback_title: &str) -> Result
                             worker_file.as_mut(),
                             &mut raw_buf,
                         );
+                        prog_ref.inc();
                     }
-                });
+                }));
+            }
+            parallel_progress.wait_and_report(
+                None,
+                crate::engine::progress::DEFAULT_PROGRESS_INTERVAL,
+                |done, tot| {
+                    progress(
+                        &format!("Extracting PDF text · page {done} of {tot}"),
+                        0.05 + 0.09 * (done as f32 / tot as f32),
+                    );
+                },
+            );
+            for h in handles {
+                let _ = h.join();
             }
         });
         out
     } else {
         let mut raw_buf = Vec::new();
+        let mut throttler = crate::engine::progress::ProgressThrottler::default_cadence();
         page_nodes
             .iter()
-            .map(|node| extract_single_page_layout(&index, node, file_opt.as_mut(), &mut raw_buf))
+            .enumerate()
+            .map(|(i, node)| {
+                let layout =
+                    extract_single_page_layout(&index, node, file_opt.as_mut(), &mut raw_buf);
+                let done = i + 1;
+                if throttler.should_emit(done, total_pages) {
+                    progress(
+                        &format!("Extracting PDF text · page {done} of {total_pages}"),
+                        0.05 + 0.09 * (done as f32 / total_pages as f32),
+                    );
+                }
+                layout
+            })
             .collect()
     };
 
     // Fallback: if /Contents traversal missed streams (e.g. XRef stream PDFs), extract from all text streams
     if page_layouts.iter().all(|p| p.lines.is_empty()) {
+        progress("Scanning fallback PDF text streams…", 0.14);
         let mut nums = index.all_object_nums();
         nums.sort_unstable();
         let mut raw_buf = Vec::new();
         let empty_fonts = HashMap::new();
         let default_box = [0.0, 0.0, DEFAULT_PAGE_W_PT, DEFAULT_PAGE_H_PT];
         let mut fallback_pages = Vec::new();
-        for num in nums {
+        let total_objs = nums.len().max(1);
+        let mut obj_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
+        for (oi, num) in nums.into_iter().enumerate() {
+            let done_objs = oi + 1;
+            if obj_throttler.should_emit_strided(done_objs, total_objs, 32) {
+                progress(
+                    &format!("Scanning PDF text objects · {done_objs} of {total_objs}"),
+                    0.14 + 0.01 * (done_objs as f32 / total_objs as f32),
+                );
+            }
             let Some(stream_obj) = index.get_object_with_file(num, file_opt.as_mut()) else {
                 continue;
             };
@@ -6181,6 +6567,7 @@ pub fn extract_pdf_text_as_book(pdf_path: &Path, fallback_title: &str) -> Result
     }
 
     // Cross-page running header, running footer, and folio/page-number stripping.
+    progress("Reconstructing PDF paragraphs, headings & chapters…", 0.15);
     strip_running_headers_and_folios(&mut page_layouts);
     let (body_fs, median_dy) = compute_doc_typography_stats(&page_layouts);
 
@@ -6476,16 +6863,30 @@ pub fn compile_pdf_reflow_to_kfx_with_overrides<F>(
 where
     F: FnMut(&str, f32),
 {
-    progress("Extracting reflowable text from PDF…", 0.05);
     let fallback = pdf_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Document");
-    let mut book = extract_pdf_text_as_book(pdf_path, fallback)?;
+    let mut book = extract_pdf_text_as_book_with_progress(pdf_path, fallback, |msg, frac| {
+        progress(msg, frac);
+    })?;
     let staged_epub = output.with_extension("pdf-reflow.epub");
     let _guard = PdfTempGuard(Some(staged_epub.clone()));
-    progress("Staging reflowable PDF chapters…", 0.16);
-    write_normalized_book_as_staged_epub(&book, &staged_epub, title, author)?;
+    let ch_count = book.chapters.len();
+    progress(
+        &format!(
+            "Staging {ch_count} reflowable PDF {}…",
+            if ch_count == 1 { "chapter" } else { "chapters" }
+        ),
+        0.17,
+    );
+    write_normalized_book_as_staged_epub_with_progress(
+        &book,
+        &staged_epub,
+        title,
+        author,
+        |msg, frac| progress(msg, 0.17 + 0.03 * frac.clamp(0.0, 1.0)),
+    )?;
     let eff_title = if title.trim().is_empty() {
         std::mem::take(&mut book.title)
     } else {

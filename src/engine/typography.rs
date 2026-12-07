@@ -507,12 +507,61 @@ fn format_milli_em(milli: u16) -> String {
     }
 }
 
+/// Conservative O(N) scan returning `true` only when `raw` is already normalized ASCII CSS under
+/// `MAX_CUSTOM_CSS_BYTES` containing none of the tokens `sanitize_custom_css_pass` could ever
+/// strip (`<`, `>`, `@`, `(`, `behavior`, `-moz-binding`, `javascript:`, `vbscript:`).
+fn is_trivially_clean_custom_css(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() > MAX_CUSTOM_CSS_BYTES {
+        return false;
+    }
+    let mut has_colon = false;
+    for &b in bytes {
+        if !matches!(b, 0x20..=0x7E | b'\n' | b'\t') {
+            return false;
+        }
+        if matches!(b, b'<' | b'>' | b'@' | b'(') {
+            return false;
+        }
+        if b == b':' {
+            has_colon = true;
+        }
+    }
+    if has_colon {
+        if bytes.len() >= 8
+            && bytes
+                .windows(8)
+                .any(|w| w.eq_ignore_ascii_case(b"behavior") || w.eq_ignore_ascii_case(b"vbscript"))
+        {
+            return false;
+        }
+        if bytes.len() >= 10
+            && bytes
+                .windows(10)
+                .any(|w| w.eq_ignore_ascii_case(b"javascript"))
+        {
+            return false;
+        }
+        if bytes.len() >= 12
+            && bytes
+                .windows(12)
+                .any(|w| w.eq_ignore_ascii_case(b"-moz-binding"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Sanitize user-supplied custom CSS by removing control characters, HTML breakout tags,
 /// `@import` rules, unsafe script/network URIs, and legacy script expressions, then safely
 /// capping the UTF-8 byte length at [`MAX_CUSTOM_CSS_BYTES`] (32 KiB).
 pub fn sanitize_custom_css(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
+    }
+    if is_trivially_clean_custom_css(raw) {
+        return raw.trim().to_owned();
     }
 
     // Pass 1: normalize CRLF/CR to LF and strip NUL / disallowed control characters / bidi overrides.
@@ -2846,6 +2895,12 @@ fn draw_glyph_aa(
 
     let inv_scale = 1.0 / scale;
     let norm = scale * scale;
+    let stride = (img_w as usize) * 3;
+    let raw: &mut [u8] = img.as_mut();
+    let [fg_r, fg_g, fg_b] = color.0;
+    let fg_rf = fg_r as f32;
+    let fg_gf = fg_g as f32;
+    let fg_bf = fg_b as f32;
 
     for py in py0..py1 {
         let sy0 = (py as f32 - y) * inv_scale;
@@ -2856,6 +2911,25 @@ fn draw_glyph_aa(
             continue;
         }
 
+        // Precompute non-empty glyph rows and their vertical overlap weights once per scanline.
+        let mut active_rows = [(0u8, 0.0f32); 12];
+        let mut active_len = 0usize;
+        for iy in iy0..=iy1 {
+            let row_bits = effective_rows[iy as usize];
+            if row_bits == 0 {
+                continue;
+            }
+            let oy = (sy1.min((iy + 1) as f32) - sy0.max(iy as f32)).max(0.0);
+            if oy > 0.0 {
+                active_rows[active_len] = (row_bits, oy);
+                active_len += 1;
+            }
+        }
+        if active_len == 0 {
+            continue;
+        }
+
+        let dst_row = &mut raw[(py as usize) * stride..((py as usize) + 1) * stride];
         for px in px0..px1 {
             let sx0 = (px as f32 - x) * inv_scale;
             let sx1 = sx0 + inv_scale;
@@ -2866,15 +2940,7 @@ fn draw_glyph_aa(
             }
 
             let mut area = 0.0f32;
-            for iy in iy0..=iy1 {
-                let row_bits = effective_rows[iy as usize];
-                if row_bits == 0 {
-                    continue;
-                }
-                let oy = (sy1.min((iy + 1) as f32) - sy0.max(iy as f32)).max(0.0);
-                if oy <= 0.0 {
-                    continue;
-                }
+            for &(row_bits, oy) in &active_rows[..active_len] {
                 for ix in ix0..=ix1 {
                     if (row_bits >> (7 - ix)) & 1 != 0 {
                         let ox = (sx1.min((ix + 1) as f32) - sx0.max(ix as f32)).max(0.0);
@@ -2884,30 +2950,22 @@ fn draw_glyph_aa(
             }
 
             let alpha = (area * norm).clamp(0.0, 1.0);
-            blend_pixel_aa(img, px as u32, py as u32, color, alpha);
+            if alpha <= 0.004 {
+                continue;
+            }
+            let off = (px as usize) * 3;
+            if alpha >= 0.996 {
+                dst_row[off] = fg_r;
+                dst_row[off + 1] = fg_g;
+                dst_row[off + 2] = fg_b;
+            } else {
+                let inv = 1.0 - alpha;
+                dst_row[off] = (fg_rf * alpha + dst_row[off] as f32 * inv).round() as u8;
+                dst_row[off + 1] = (fg_gf * alpha + dst_row[off + 1] as f32 * inv).round() as u8;
+                dst_row[off + 2] = (fg_bf * alpha + dst_row[off + 2] as f32 * inv).round() as u8;
+            }
         }
     }
-}
-
-fn blend_pixel_aa(img: &mut RgbImage, x: u32, y: u32, fg: Rgb<u8>, alpha: f32) {
-    if alpha <= 0.004 {
-        return;
-    }
-    if alpha >= 0.996 {
-        img.put_pixel(x, y, fg);
-        return;
-    }
-    let bg = *img.get_pixel(x, y);
-    let inv = 1.0 - alpha;
-    img.put_pixel(
-        x,
-        y,
-        Rgb([
-            (fg.0[0] as f32 * alpha + bg.0[0] as f32 * inv).round() as u8,
-            (fg.0[1] as f32 * alpha + bg.0[1] as f32 * inv).round() as u8,
-            (fg.0[2] as f32 * alpha + bg.0[2] as f32 * inv).round() as u8,
-        ]),
-    );
 }
 
 /// Complete 8×12 printable ASCII + typographic punctuation glyph table.

@@ -32,7 +32,9 @@ use crate::engine::{
         KvgDrawing, MathMlBlock, PathBundleBuilder, compile_mathml_dom, compile_svg_dom,
         kvg_drawing_to_ion, mathml_to_ion,
     },
-    sidecars::{KindleSidecarBundle, generate_sidecar_bundle},
+    sidecars::{
+        KindleSidecarBundle, generate_sidecar_bundle, generate_sidecar_bundle_with_progress,
+    },
     syntax::{
         HighlightState, SyntaxLang, detect_language, highlight_line, parse_lang_from_class_attr,
         parse_lang_hint,
@@ -51,10 +53,9 @@ use std::{
     path::Path,
     rc::Rc,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     },
-    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -193,16 +194,24 @@ impl StyleKey {
                     }
                 }
             }
-            // Official KP3 3.107.0 background image ($479 + $482: 100% [+ $483: 100% for gradients] + $484: $487).
-            // Gradients stretch to fill their box ($482 + $483), while explicit CSS background-image URLs
-            // omit $483 so photos and decorative artwork keep their natural aspect ratio without squishing.
+            // Official KP3 3.107.0 background image encoding:
+            // - `background-size: cover` / `data-kindle-bg`: `$479 + $480: 50% + $481: 50% + $482: 100% + $483: 100% + $484: $487`
+            //   paired with `$645 yj.max_crop: {0%, 0%, 100%, 100%}` on the `$270` node so backdrops fill
+            //   100% of every tall or short page fragment proportionally without squishing or list overflow.
+            // - CSS gradients: `$479 + $482: 100% + $483: 100% + $484: $487` (fill box edge-to-edge).
+            // - Plain CSS `background-image: url(...)`: `$479 + $482: 100% + $484: $487` (`100% auto`).
             if !self.is_inline
                 && let Some(ref bg_res) = r.bg_image_res
                 && let Some(&bg_res_sid) = res_sid_map.get(bg_res)
             {
                 fields.push((479, IonValue::Symbol(bg_res_sid)));
+                let is_cover = r.bg_cover == Some(true) && r.bg_gradient.is_none();
+                if is_cover {
+                    fields.push((480, measure(IonValue::dec_int(50), 314)));
+                    fields.push((481, measure(IonValue::dec_int(50), 314)));
+                }
                 fields.push((482, measure(IonValue::dec_int(100), 314)));
-                if r.bg_gradient.is_some() {
+                if r.bg_gradient.is_some() || is_cover {
                     fields.push((483, measure(IonValue::dec_int(100), 314)));
                 }
                 fields.push((484, IonValue::Symbol(487))); // no_repeat
@@ -1298,8 +1307,15 @@ where
     if is_dictionary_epub_opf(&opf_doc) {
         drop(archive);
         let summary = compile_dictionary_epub_to_kfx(
-            epub_path, output, title, author, identity, asin, progress,
+            epub_path,
+            output,
+            title,
+            author,
+            identity,
+            asin,
+            |msg, frac| progress(msg, 0.03 + 0.92 * frac.clamp(0.0, 1.0)),
         )?;
+        progress("Generating cover thumbnail sidecar", 0.96);
         let sidecars = generate_sidecar_bundle(
             "book",
             &eff_asin,
@@ -1307,6 +1323,7 @@ where
             overrides.custom_cover_jpeg.filter(|b| !b.is_empty()),
             &[],
         );
+        progress("Kindle Dictionary ready", 1.0);
         return Ok((summary, sidecars));
     }
 
@@ -1420,10 +1437,19 @@ where
         }
         drop(archive);
         let summary = compile_fixed_layout_epub_to_kfx(
-            epub_path, output, title, author, identity, asin, &fxl_opts, progress,
+            epub_path,
+            output,
+            title,
+            author,
+            identity,
+            asin,
+            &fxl_opts,
+            |msg, frac| progress(msg, 0.03 + 0.92 * frac.clamp(0.0, 1.0)),
         )?;
+        progress("Generating cover thumbnail sidecar", 0.96);
         let sidecars =
             generate_sidecar_bundle("book", &eff_asin, eff_cde, fxl_cover_bytes.as_deref(), &[]);
+        progress("Fixed-layout KFX ready", 1.0);
         return Ok((summary, sidecars));
     }
 
@@ -1644,6 +1670,20 @@ where
     drop(nav_dom);
 
     // Pre-parse all manifest CSS stylesheets once + optional override CSS once for zero-reparse sharing.
+    if !manifest_css_paths.is_empty() {
+        let n_css = manifest_css_paths.len();
+        progress(
+            &format!(
+                "Parsing {n_css} {}…",
+                if n_css == 1 {
+                    "stylesheet"
+                } else {
+                    "stylesheets"
+                }
+            ),
+            0.08,
+        );
+    }
     let mut css_cache_map: CssCache = FxHashMap::default();
     for css_path in manifest_css_paths {
         if let Some(bytes) = read_zip_entry(&mut archive, &css_path) {
@@ -1752,33 +1792,15 @@ where
             extra_zips.push(zip::ZipArchive::new(File::open(epub_path)?)?);
         }
 
-        struct Phase1Progress {
-            done: usize,
-            active_workers: usize,
-        }
-        struct Phase1WorkerGuard<'a>(&'a (Mutex<Phase1Progress>, Condvar));
-        impl Drop for Phase1WorkerGuard<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut st) = self.0.0.lock() {
-                    st.active_workers = st.active_workers.saturating_sub(1);
-                    self.0.1.notify_all();
-                }
-            }
-        }
-
         let next_idx = AtomicUsize::new(0);
-        let progress_sync = (
-            Mutex::new(Phase1Progress {
-                done: 0,
-                active_workers: workers,
-            }),
-            Condvar::new(),
-        );
+        let phase1_progress =
+            crate::engine::progress::ParallelProgress::new(spine_files.len(), workers);
         let slots: Vec<Mutex<Option<DraftChapter>>> =
             (0..spine_files.len()).map(|_| Mutex::new(None)).collect();
         let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         let mut worker_panicked = false;
 
+        progress(&format!("Converting chapter 1 of {total_chapters}"), 0.10);
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             let mut zip_refs: Vec<&mut zip::ZipArchive<File>> = Vec::with_capacity(workers);
@@ -1789,7 +1811,7 @@ where
 
             for worker_zip in zip_refs {
                 let next_ref = &next_idx;
-                let sync_ref = &progress_sync;
+                let prog_ref = &phase1_progress;
                 let slots_ref = &slots;
                 let err_ref = &first_err;
                 let spine_ref = &spine_files;
@@ -1797,7 +1819,7 @@ where
                 let ov_ref = override_sheet.as_ref();
                 let auto_drop_caps = overrides.auto_drop_caps;
                 handles.push(scope.spawn(move || {
-                    let _guard = Phase1WorkerGuard(sync_ref);
+                    let _guard = prog_ref.worker_guard();
                     loop {
                         let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
                         if idx >= spine_ref.len() {
@@ -1829,55 +1851,21 @@ where
                                 break;
                             }
                         }
-                        if let Ok(mut st) = sync_ref.0.lock() {
-                            st.done += 1;
-                            sync_ref.1.notify_one();
-                        }
+                        prog_ref.inc();
                     }
                 }));
             }
 
-            let mut last_reported = 0usize;
-            let mut last_tick: Option<Instant> = None;
-            let (lock, cvar) = &progress_sync;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                let done = guard.done;
-                let active = guard.active_workers;
-                let finished = done >= spine_files.len() || active == 0;
-                let should_report = done > last_reported
-                    && (finished
-                        || last_tick.is_none_or(|t| t.elapsed() >= Duration::from_millis(50)));
-                if should_report {
-                    drop(guard);
+            phase1_progress.wait_and_report(
+                None,
+                crate::engine::progress::DEFAULT_PROGRESS_INTERVAL,
+                |done, tot| {
                     progress(
-                        &format!("Converting chapter {done} of {total_chapters}"),
-                        0.10 + 0.50 * (done as f32 / total_chapters as f32),
+                        &format!("Converting chapter {done} of {tot}"),
+                        0.10 + 0.46 * (done as f32 / tot as f32),
                     );
-                    last_reported = done;
-                    last_tick = Some(Instant::now());
-                    if finished {
-                        break;
-                    }
-                    guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                if finished {
-                    drop(guard);
-                    break;
-                }
-                if done > last_reported {
-                    let wait_dur = last_tick
-                        .map(|t| Duration::from_millis(50).saturating_sub(t.elapsed()))
-                        .unwrap_or(Duration::from_millis(50));
-                    let (g, _) = cvar
-                        .wait_timeout(guard, wait_dur)
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard = g;
-                } else {
-                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                }
-            }
+                },
+            );
 
             for h in handles {
                 if h.join().is_err() {
@@ -1898,18 +1886,14 @@ where
             .collect()
     } else {
         let mut out = Vec::with_capacity(spine_files.len());
-        let mut last_chapter_report: Option<Instant> = None;
+        let mut chapter_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
         for (idx, doc_path) in spine_files.iter().enumerate() {
             let done = idx + 1;
-            if done == 1
-                || done == total_chapters
-                || last_chapter_report.is_none_or(|t| t.elapsed() >= Duration::from_millis(50))
-            {
+            if chapter_throttler.should_emit(done, total_chapters) {
                 progress(
                     &format!("Converting chapter {done} of {total_chapters}"),
-                    0.10 + 0.50 * (idx as f32 / total_chapters as f32),
+                    0.10 + 0.46 * (done as f32 / total_chapters as f32),
                 );
-                last_chapter_report = Some(Instant::now());
             }
             out.push(parse_chapter_draft(
                 doc_path,
@@ -1942,7 +1926,7 @@ where
 
     if unique_images.len() >= 2 && max_workers > 1 {
         let img_count = unique_images.len();
-        progress(&format!("Optimizing {img_count} embedded images"), 0.62);
+        progress(&format!("Optimizing image 1 of {img_count}"), 0.56);
         let img_workers = max_workers.min(img_count);
         while extra_zips.len() + 1 < img_workers {
             extra_zips.push(zip::ZipArchive::new(File::open(epub_path)?)?);
@@ -1957,6 +1941,7 @@ where
         let budget = DecodeBudget::new(MAX_INFLIGHT_DECODE_BYTES);
         let spool_mtx = Mutex::new(&mut *builder.spool);
         let next_img = AtomicUsize::new(0);
+        let img_progress = crate::engine::progress::ParallelProgress::new(img_count, img_workers);
         let img_slots: Vec<Mutex<Option<PreparedImage>>> =
             (0..img_count).map(|_| Mutex::new(None)).collect();
         let mut img_panicked = false;
@@ -1971,11 +1956,13 @@ where
 
             for worker_zip in zip_refs {
                 let next_ref = &next_img;
+                let prog_ref = &img_progress;
                 let slots_ref = &img_slots;
                 let paths_ref = &unique_images;
                 let budget_ref = &budget;
                 let spool_ref = &spool_mtx;
                 handles.push(scope.spawn(move || {
+                    let _guard = prog_ref.worker_guard();
                     loop {
                         let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
                         if idx >= img_count {
@@ -1998,9 +1985,21 @@ where
                                 });
                             }
                         }
+                        prog_ref.inc();
                     }
                 }));
             }
+
+            img_progress.wait_and_report(
+                None,
+                crate::engine::progress::DEFAULT_PROGRESS_INTERVAL,
+                |done, tot| {
+                    progress(
+                        &format!("Optimizing image {done} of {tot}"),
+                        0.56 + 0.12 * (done as f32 / tot as f32),
+                    );
+                },
+            );
 
             for h in handles {
                 if h.join().is_err() {
@@ -2024,16 +2023,33 @@ where
                 );
             }
         }
-    } else {
-        for path in unique_images {
+    } else if !unique_images.is_empty() {
+        let img_count = unique_images.len();
+        let mut img_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
+        for (idx, path) in unique_images.into_iter().enumerate() {
+            let done = idx + 1;
+            if img_throttler.should_emit(done, img_count) {
+                progress(
+                    &format!("Optimizing image {done} of {img_count}"),
+                    0.56 + 0.12 * (done as f32 / img_count as f32),
+                );
+            }
             builder.register_image(&mut archive, &path);
         }
     }
     drop(extra_zips);
 
     // Phase 3: Fast deterministic sequential EID assignment, target registration & KVG path merging.
-    progress("Finalizing chapters & internal references", 0.70);
+    let draft_total = drafts.len().max(1);
+    let mut finalize_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
     for (idx, draft_opt) in drafts.into_iter().enumerate() {
+        let done = idx + 1;
+        if finalize_throttler.should_emit_strided(done, draft_total, 4) {
+            progress(
+                &format!("Finalizing chapter {done} of {draft_total} & cross-references"),
+                0.69 + 0.05 * (done as f32 / draft_total as f32),
+            );
+        }
         let Some(draft) = draft_opt else {
             continue;
         };
@@ -2053,17 +2069,33 @@ where
     }
 
     // Load verified embedded TTF/OTF publisher fonts referenced by @font-face
-    progress("Loading embedded publisher fonts", 0.74);
+    if !builder.font_specs.is_empty() {
+        let font_n = builder.font_specs.len();
+        progress(
+            &format!(
+                "Loading {font_n} embedded publisher {}",
+                if font_n == 1 { "font" } else { "fonts" }
+            ),
+            0.75,
+        );
+    }
     let embedded_fonts = load_embedded_fonts(&mut archive, &builder.font_specs);
 
     // Build Kindle USB sidecars (X-Ray .asc, Word Wise .kll, lockscreen cover thumbnail)
-    progress("Generating X-Ray, Word Wise & cover sidecars", 0.78);
-    let sidecars = generate_sidecar_bundle(
+    progress("Generating X-Ray, Word Wise & cover sidecars", 0.76);
+    let sidecars = generate_sidecar_bundle_with_progress(
         "book",
         &eff_asin,
         eff_cde,
         cover_raw_bytes.as_deref(),
         &builder.chapter_plain_texts,
+        |done, total| {
+            let pct = ((done as f32 / total.max(1) as f32) * 100.0).round() as u32;
+            progress(
+                &format!("Generating X-Ray, Word Wise & cover sidecars ({pct}%)"),
+                0.76 + 0.09 * (done as f32 / total.max(1) as f32),
+            );
+        },
     );
     // Free chapter plain texts before building the KFX Ion AST to keep peak RAM tight.
     builder.chapter_plain_texts.clear();
@@ -2079,7 +2111,7 @@ where
                 "sections"
             }
         ),
-        0.84,
+        0.86,
     );
 
     // Assemble final CONT v2 KFX container
@@ -2106,8 +2138,21 @@ where
         asin,
     );
 
-    progress("Streaming KFX file to disk", 0.91);
-    let (expected_len, payload_sha1) = container.write_to_file(output)?;
+    progress("Streaming KFX file to disk", 0.89);
+    let (expected_len, payload_sha1) =
+        container.write_to_file_with_progress(output, |written, total| {
+            let frac = if total > 0 {
+                (written as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let label = crate::engine::progress::format_bytes_progress(
+                "Streaming KFX file to disk",
+                written,
+                total,
+            );
+            progress(&label, 0.89 + 0.10 * frac);
+        })?;
     drop(container);
     drop(spool);
     progress("Reflowable KFX ready", 1.0);
@@ -2312,7 +2357,8 @@ impl<'a> EpubBuilder<'a> {
         const GRAD_W: u32 = 256;
         const GRAD_H: u32 = 128;
         let bytes = rasterize_gradient_jpeg(grad, GRAD_W, GRAD_H)?;
-        let has_rst_marker = jpeg_scan_has_restart_marker(&bytes);
+        // `rasterize_gradient_jpeg` encodes via `encode_opaque_jpeg_rgb` (never emits DRI/RST).
+        let has_rst_marker = false;
         let blob = self.spool.store(bytes).ok()?;
         let grad_idx = self.gradient_by_key.len();
         let res_name = format!("e_grad_{grad_idx}");
@@ -3718,17 +3764,24 @@ fn walk_dom_blocks(root: &Handle, state: &mut DraftWalkState<'_>, root_ctx: Bloc
                         }
 
                         // Check for Illustrated Layout background trigger attribute (`data-kindle-bg="..."`).
-                        // Emit BOTH the `$171` Illustrated Layout trigger AND aspect-preserving `$479`
-                        // (`$482: 100%, $484: $487`, NO `$483` — exact Amazon KP3 `background-size: 100% auto`)
-                        // so chapter backdrops render visibly on sideloaded Kindle Scribe/Colorsoft PDOCs
-                        // without vertical squishing across multi-page sections.
+                        // Emit BOTH the `$171` Illustrated Layout trigger AND Amazon KP3's exact
+                        // `background-size: cover; background-position: center center` pattern
+                        // (`$479 + $480: 50% + $481: 50% + $482: 100% + $483: 100% + $484: $487`
+                        // paired with `$645 yj.max_crop: {0%, 0%, 100%, 100%}` on `$270`), plus
+                        // comfortable inner padding when CSS omits it so lists/figures never overflow
+                        // or touch the backdrop edges across multi-page chapters.
                         if let Some(bg_href) = kindle_bg_attr
                             .filter(|s| !s.trim().is_empty())
                             .or_else(|| data_bg_attr.filter(|s| !s.trim().is_empty()))
                         {
                             let resolved = resolve_zip_relative(&state.doc_path, bg_href.trim());
                             state.referenced_images.push(resolved.clone());
-                            css.rich_mut().background_image_href = Some(resolved.clone());
+                            let rich = css.rich_mut();
+                            rich.background_image_href = Some(resolved.clone());
+                            rich.bg_cover = Some(true);
+                            if rich.padding_pt_x10.is_none() {
+                                rich.padding_pt_x10 = Some([100, 140, 100, 140]); // 10pt 14pt
+                            }
                             state.items.push(DraftItem::PendingBg(resolved));
                         }
 
@@ -3799,15 +3852,16 @@ fn walk_dom_blocks(root: &Handle, state: &mut DraftWalkState<'_>, root_ctx: Bloc
                                         && child_ctx.dir_sid != Some(375)
                                         && !is_blockquote
                                         && css.rich.as_deref().is_some_and(|r| {
-                                            r.bg_color.is_some()
-                                                || r.bg_gradient.is_some()
-                                                || r.border_all.is_some()
-                                                || r.border_top.is_some()
-                                                || r.border_left.is_some()
-                                                || r.border_bottom.is_some()
-                                                || r.border_right.is_some()
-                                                || r.padding_pt_x10
-                                                    .is_some_and(|p| p.iter().any(|&v| v > 0))
+                                            r.bg_cover != Some(true)
+                                                && (r.bg_color.is_some()
+                                                    || r.bg_gradient.is_some()
+                                                    || r.border_all.is_some()
+                                                    || r.border_top.is_some()
+                                                    || r.border_left.is_some()
+                                                    || r.border_bottom.is_some()
+                                                    || r.border_right.is_some()
+                                                    || r.padding_pt_x10
+                                                        .is_some_and(|p| p.iter().any(|&v| v > 0)))
                                         });
                                     let mut box_style =
                                         build_container_style(&css, &ctx, is_blockquote);
@@ -4287,23 +4341,47 @@ fn emit_image(
     });
 }
 
-fn format_code_line_preserving_spaces(line: &str) -> (String, Vec<usize>) {
+fn format_code_line_preserving_spaces(line: &str) -> (String, Option<Vec<usize>>, usize) {
     if line.is_empty() {
-        return ("\u{00A0}".to_owned(), vec![0]);
+        return ("\u{00A0}".to_owned(), None, 0);
     }
-    let chars: Vec<char> = line.chars().collect();
+    let bytes = line.as_bytes();
+    if !bytes.contains(&b'\t') {
+        // Fast path: without tabs, every Unicode scalar maps 1-to-1 (identity `char_map`),
+        // eliminating both `Vec<char>` and `Vec<usize>` allocations per code line.
+        let mut out = String::with_capacity(line.len() + 16);
+        let mut in_leading = true;
+        let mut char_count = 0usize;
+        for (byte_i, ch) in line.char_indices() {
+            if ch == ' ' {
+                let is_consecutive = (byte_i > 0 && bytes[byte_i - 1] == b' ')
+                    || (byte_i + 1 < bytes.len() && bytes[byte_i + 1] == b' ');
+                if in_leading || is_consecutive {
+                    out.push('\u{00A0}');
+                } else {
+                    out.push(' ');
+                }
+            } else {
+                in_leading = false;
+                out.push(ch);
+            }
+            char_count += 1;
+        }
+        return (out, None, char_count);
+    }
+
     let mut out = String::with_capacity(line.len() + 16);
-    let mut char_map = Vec::with_capacity(chars.len() + 1);
+    let mut char_map = Vec::with_capacity(line.len() + 1);
     let mut out_chars = 0usize;
     let mut in_leading = true;
-    for (i, &ch) in chars.iter().enumerate() {
+    for (byte_i, ch) in line.char_indices() {
         char_map.push(out_chars);
         if ch == '\t' {
             out.push_str("\u{00A0}\u{00A0}\u{00A0}\u{00A0}");
             out_chars += 4;
         } else if ch == ' ' {
-            let is_consecutive =
-                (i > 0 && chars[i - 1] == ' ') || (i + 1 < chars.len() && chars[i + 1] == ' ');
+            let is_consecutive = (byte_i > 0 && bytes[byte_i - 1] == b' ')
+                || (byte_i + 1 < bytes.len() && bytes[byte_i + 1] == b' ');
             if in_leading || is_consecutive {
                 out.push('\u{00A0}');
             } else {
@@ -4317,7 +4395,8 @@ fn format_code_line_preserving_spaces(line: &str) -> (String, Vec<usize>) {
         }
     }
     char_map.push(out_chars);
-    (out, char_map)
+    let max_idx = char_map.len().saturating_sub(1);
+    (out, Some(char_map), max_idx)
 }
 
 fn extract_code_lang_from_elem(node: &Handle) -> Option<SyntaxLang> {
@@ -4467,20 +4546,35 @@ fn emit_pre_code_block(
 
         let mut hl_state = HighlightState::default();
         let mut line_items = Vec::with_capacity(line_ranges.len());
+        let mut span_cursor = 0usize;
         for (lc_start, lc_end, slice) in line_ranges {
             state.note_plain_text(slice, None);
-            let (line_text, char_map) = format_code_line_preserving_spaces(slice);
+            let (line_text, char_map_opt, max_idx) = format_code_line_preserving_spaces(slice);
+            let map_idx = |i: usize| -> usize {
+                match char_map_opt.as_deref() {
+                    Some(cm) => cm[i],
+                    None => i,
+                }
+            };
             let mut line_spans = Vec::new();
             if lc_end > lc_start {
-                for sp in &spans {
+                while span_cursor < spans.len()
+                    && spans[span_cursor].offset + spans[span_cursor].len <= lc_start
+                {
+                    span_cursor += 1;
+                }
+                for sp in &spans[span_cursor..] {
+                    if sp.offset >= lc_end {
+                        break;
+                    }
                     let sp_end = sp.offset + sp.len;
                     let ov_start = sp.offset.max(lc_start);
                     let ov_end = sp_end.min(lc_end);
                     if ov_start < ov_end {
                         let rel_s = ov_start - lc_start;
                         let rel_e = ov_end - lc_start;
-                        let mapped_s = char_map[rel_s];
-                        let mapped_e = char_map[rel_e];
+                        let mapped_s = map_idx(rel_s);
+                        let mapped_e = map_idx(rel_e);
                         if mapped_e > mapped_s {
                             let mut sp_style = sp.style.clone();
                             if let Some(ref mut sk) = sp_style
@@ -4514,15 +4608,14 @@ fn emit_pre_code_block(
             if !has_author_colors && code_lang != SyntaxLang::Plain {
                 let hl_spans = highlight_line(slice, code_lang, &mut hl_state);
                 if line_spans.is_empty() && !slice.is_empty() {
-                    let max_idx = char_map.len().saturating_sub(1);
                     for hs in hl_spans {
                         if hs.kind.is_default_ink() {
                             continue;
                         }
                         let end_idx = (hs.start + hs.len).min(max_idx);
                         let start_idx = hs.start.min(end_idx);
-                        let mapped_s = char_map[start_idx];
-                        let mapped_e = char_map[end_idx];
+                        let mapped_s = map_idx(start_idx);
+                        let mapped_e = map_idx(end_idx);
                         if mapped_e > mapped_s {
                             let ts = hs.kind.style();
                             let token_style = StyleKey {
@@ -6586,13 +6679,7 @@ fn build_reflowable_container(
         if asset.width.max(asset.height) > 1920 {
             has_hdv_image = true;
         }
-        if asset.format_sid == 285
-            && (asset.has_rst_marker
-                || matches!(
-                    asset.blob,
-                    MediaBlob::Memory(ref bytes) if jpeg_scan_has_restart_marker(bytes)
-                ))
-        {
+        if asset.format_sid == 285 && asset.has_rst_marker {
             has_jpeg_rst_marker = true;
         }
         let res_sid = symtab.intern(&asset.res_name);
@@ -8181,6 +8268,26 @@ fn serialize_story_items<FS, FA, FC, FE>(
                     (156, IonValue::Symbol(323)), // vertical layout
                     (157, IonValue::Symbol(style_sid)),
                 ];
+                if style.rich.as_deref().is_some_and(|r| {
+                    r.bg_cover == Some(true) && r.bg_image_res.is_some() && r.bg_gradient.is_none()
+                }) {
+                    let pct = |v: i128| {
+                        IonValue::Struct(vec![
+                            (307, IonValue::dec_int(v)),
+                            (306, IonValue::Symbol(314)),
+                        ])
+                    };
+                    // Official Amazon KP3 3.107.0 `$645 yj.max_crop` for `background-size: cover`
+                    fields.push((
+                        645,
+                        IonValue::Struct(vec![
+                            (58, pct(0)),
+                            (59, pct(0)),
+                            (60, pct(100)),
+                            (61, pct(100)),
+                        ]),
+                    ));
+                }
                 if let Some(fn_role) = footnote_role {
                     fields.push((615, IonValue::Symbol(fn_role.classification_sid())));
                     fields.push((183, IonValue::Symbol(455))); // footer
@@ -9505,8 +9612,8 @@ mod tests {
             .collect();
 
         // Zero $71 fill_gradient on $157 styles; 4 rasterized gradient styles have $479/$482/$483/$484,
-        // and explicit CSS `.bg-url` + `<section data-kindle-bg>` have $479/$482/$484 WITHOUT $483
-        // (exact Amazon KP3 `background-size: 100% auto`) so artwork renders visibly with zero squishing.
+        // `<section data-kindle-bg>` uses KP3 `background-size: cover` ($479/$480:50%/$481:50%/$482:100%/$483:100%/$484:$487
+        // paired with `$645 yj.max_crop` on its `$270` container), and plain `.bg-url` uses `100% auto` (no `$483`).
         assert!(
             styles.values().all(|s| s.field(71).is_none()),
             "must NOT emit $71 on $157"
@@ -9515,6 +9622,8 @@ mod tests {
             .values()
             .filter(|s| {
                 s.field(479).is_some()
+                    && s.field(480).is_none()
+                    && s.field(481).is_none()
                     && s.field(482).is_some()
                     && s.field(483).is_some()
                     && s.field(484).and_then(IonValue::as_symbol) == Some(487)
@@ -9525,6 +9634,23 @@ mod tests {
             4,
             "expected 4 stretched gradient styles with $479/$482/$483/$484, got {}",
             stretched_grad_styles.len()
+        );
+        let cover_bg_styles: Vec<&&IonValue> = styles
+            .values()
+            .filter(|s| {
+                s.field(479).is_some()
+                    && s.field(480).is_some()
+                    && s.field(481).is_some()
+                    && s.field(482).is_some()
+                    && s.field(483).is_some()
+                    && s.field(484).and_then(IonValue::as_symbol) == Some(487)
+            })
+            .collect();
+        assert_eq!(
+            cover_bg_styles.len(),
+            1,
+            "expected 1 KP3 cover background-image style (<section data-kindle-bg>), got {}",
+            cover_bg_styles.len()
         );
         let aspect_bg_styles: Vec<&&IonValue> = styles
             .values()
@@ -9537,8 +9663,8 @@ mod tests {
             .collect();
         assert_eq!(
             aspect_bg_styles.len(),
-            2,
-            "expected 2 aspect-preserving background-image styles (<section data-kindle-bg> + .bg-url), got {}",
+            1,
+            "expected 1 aspect-preserving background-image style (.bg-url), got {}",
             aspect_bg_styles.len()
         );
 

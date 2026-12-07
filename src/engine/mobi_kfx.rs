@@ -972,7 +972,16 @@ fn split_mobi_html_into_chapters(html: &str) -> Vec<(String, String)> {
 
 /// Extract full text chapters, embedded images, and rich EXTH metadata from a DRM-free
 /// `.mobi` or `.azw3` (KF8 / combo) file.
+#[allow(dead_code)]
 pub fn extract_mobi_content(path: &Path) -> Result<ExtractedMobi> {
+    extract_mobi_content_with_progress(path, |_, _| {})
+}
+
+fn extract_mobi_content_with_progress<F>(path: &Path, mut progress: F) -> Result<ExtractedMobi>
+where
+    F: FnMut(&str, f32),
+{
+    progress("Reading MOBI/AZW3 headers & metadata…", 0.02);
     let mut file = File::open(path)
         .with_context(|| format!("Couldn't open MOBI/AZW3 file {}", path.display()))?;
     let (pdb_name, spans) = read_pdb_records(&mut file)?;
@@ -1128,7 +1137,9 @@ pub fn extract_mobi_content(path: &Path) -> Result<ExtractedMobi> {
         .min(MAX_TOTAL_TEXT_BYTES);
     let mut raw_html = Vec::with_capacity(est_text_bytes);
     let mut rec_bytes = Vec::new();
-    for &span in &spans[first_text..end_text] {
+    let total_text_recs = end_text.saturating_sub(first_text).max(1);
+    let mut text_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
+    for (rec_idx, &span) in spans[first_text..end_text].iter().enumerate() {
         read_record_into(&mut file, span, &mut rec_bytes)?;
         let trimmed = strip_trailing_entries(&rec_bytes, extra_data_flags);
         let prev_len = raw_html.len();
@@ -1145,6 +1156,13 @@ pub fn extract_mobi_content(path: &Path) -> Result<ExtractedMobi> {
         if raw_html.len() > MAX_TOTAL_TEXT_BYTES {
             raw_html.truncate(prev_len);
             break;
+        }
+        let done_recs = rec_idx + 1;
+        if text_throttler.should_emit_strided(done_recs, total_text_recs, 32) {
+            progress(
+                &format!("Decompressing MOBI/AZW3 text · record {done_recs} of {total_text_recs}"),
+                0.04 + 0.06 * (done_recs as f32 / total_text_recs as f32),
+            );
         }
     }
     drop(rec_bytes);
@@ -1165,7 +1183,16 @@ pub fn extract_mobi_content(path: &Path) -> Result<ExtractedMobi> {
     let mut cover_image_name = None;
     let img_start = first_image_index;
     if img_start < spans.len() {
+        let total_img_recs = spans.len().saturating_sub(img_start).max(1);
+        let mut img_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
         for (offset, rec_i) in (img_start..spans.len()).enumerate() {
+            let done_img = offset + 1;
+            if img_throttler.should_emit_strided(done_img, total_img_recs, 8) {
+                progress(
+                    &format!("Extracting MOBI/AZW3 media · {done_img} of {total_img_recs}"),
+                    0.10 + 0.04 * (done_img as f32 / total_img_recs as f32),
+                );
+            }
             let Ok(bytes) = read_record(&mut file, spans[rec_i]) else {
                 continue;
             };
@@ -1189,6 +1216,8 @@ pub fn extract_mobi_content(path: &Path) -> Result<ExtractedMobi> {
             images.push((filename, bytes));
         }
     }
+
+    progress("Splitting MOBI/AZW3 chapters…", 0.145);
 
     let rewritten_owned: Option<String> = match rewrite_recindex_images(&html_str, &recindex_map) {
         Cow::Owned(owned) => Some(owned),
@@ -1412,11 +1441,26 @@ pub fn compile_mobi_to_kfx_with_overrides<F>(
 where
     F: FnMut(&str, f32),
 {
-    progress("Extracting MOBI/AZW3 text & images", 0.05);
-    let mut extracted = extract_mobi_content(mobi_path)?;
+    let mut extracted = extract_mobi_content_with_progress(mobi_path, |msg, frac| {
+        progress(msg, frac);
+    })?;
     let staged_epub = output.with_extension("mobi-stage.epub");
     let _guard = TempFileGuard(Some(staged_epub.clone()));
-    progress("Preparing Enhanced Typesetting KFX pipeline", 0.15);
+    let ch_n = extracted.chapters.len();
+    let img_n = extracted.images.len();
+    let stage_msg = if img_n > 0 {
+        format!(
+            "Staging {ch_n} {} & {img_n} {} for Enhanced Typesetting…",
+            if ch_n == 1 { "chapter" } else { "chapters" },
+            if img_n == 1 { "image" } else { "images" }
+        )
+    } else {
+        format!(
+            "Staging {ch_n} {} for Enhanced Typesetting…",
+            if ch_n == 1 { "chapter" } else { "chapters" }
+        )
+    };
+    progress(&stage_msg, 0.16);
     // Stage with Stored entries (no wasted Deflate+Inflate round-trip on a temp file)
     // and release extracted chapter/image buffers before compiling KFX.
     write_extracted_mobi_as_epub_inner(&extracted, &staged_epub, title, author, false)?;

@@ -74,10 +74,59 @@ struct CachedDecodedPage {
     page_file_stamp: Option<(u64, u128)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreviewFilterKey {
+    page_index: usize,
+    apply_filters: bool,
+    compress: bool,
+    crop_margins: bool,
+    clean_scans: bool,
+    rainbow_eraser: bool,
+    auto_contrast: bool,
+    comic_sharpen: ComicSharpen,
+    comic_gamma_pct: u16,
+    kindle_model: KindleModel,
+}
+
+impl PreviewFilterKey {
+    fn from_req(page_index: usize, req: &ComicPreviewRequest) -> Self {
+        Self {
+            page_index,
+            apply_filters: req.apply_filters,
+            compress: req.compress,
+            crop_margins: req.crop_margins,
+            clean_scans: req.clean_scans,
+            rainbow_eraser: req.rainbow_eraser,
+            auto_contrast: req.auto_contrast,
+            comic_sharpen: req.comic_sharpen,
+            comic_gamma_pct: if req.comic_gamma_pct == 0 {
+                100
+            } else {
+                req.comic_gamma_pct
+            },
+            kindle_model: req.kindle_model,
+        }
+    }
+}
+
+struct CachedFilteredPage {
+    source_image_ptr: usize,
+    filter_key: PreviewFilterKey,
+    orig_w: u32,
+    orig_h: u32,
+    /// Pre-scaled 720px-max preview RGB canvas (zero re-filter and zero re-resize on overlay toggle).
+    scaled_canvas: Arc<RgbImage>,
+    /// Full-resolution filtered image (kept lazily for Guided View panel detection if panel mode toggles).
+    filtered_rgb: Arc<RgbImage>,
+    /// Cached Guided View panels for `(panel_mode, rtl)`.
+    cached_panels: Option<(ComicPanelMode, bool, Vec<PanelRect>)>,
+}
+
 struct PreviewCache {
     key: PreviewCacheKey,
     source: CachedPreviewSource,
     last_page: Option<CachedDecodedPage>,
+    last_filtered: Option<CachedFilteredPage>,
 }
 
 struct LoadedPreviewPage {
@@ -157,102 +206,191 @@ pub fn render_comic_page_preview(
     }
     let total_pages = loaded.total_pages;
     let clamped_idx = loaded.page_index;
-    let mut rgb = (*loaded.image).clone();
+    let source_image_ptr = Arc::as_ptr(&loaded.image) as usize;
+    let filter_key = PreviewFilterKey::from_req(clamped_idx, req);
+    let need_panels = (req.show_panel_boxes || cfg!(test)) && req.panel_mode != ComicPanelMode::Off;
 
-    if req.apply_filters {
-        let is_cover = clamped_idx == 0;
-        let effective_gamma = if req.comic_gamma_pct == 0 {
-            100
-        } else {
-            req.comic_gamma_pct
-        };
-        if req.compress && req.crop_margins && !is_cover {
-            let (out, _) = crop_page_margins(rgb);
-            rgb = out;
-        }
-        if req.compress
-            && let Some((nw, nh)) =
-                target_dimensions_for_model(rgb.width(), rgb.height(), req.kindle_model)
-        {
-            rgb = resize_rgb_fast(&rgb, nw, nh, ResamplingFunction::CatmullRom);
-        }
-        if req.compress && req.clean_scans && has_highlights_for_scan_cleanup(&rgb) {
-            clean_comic_scan_rgb(&mut rgb, is_cover);
-        }
-        let bw =
-            req.compress && !is_cover && is_bw_page_for_model(&rgb, req.kindle_model.is_color());
-        if bw {
-            let raw: &mut [u8] = rgb.as_mut();
-            for px in raw.as_chunks_mut::<3>().0 {
-                let [r, g, b] = *px;
-                let y = if r == g && g == b {
-                    r
-                } else {
-                    ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32 + 128) >> 8) as u8
+    // Fast path: reuse cached filtered canvas & panel boxes when toggling `show_panel_boxes`
+    // or switching `panel_mode` / `rtl` on the same decoded page + filter parameters.
+    let cached_hit = {
+        let guard = preview_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .and_then(|c| c.last_filtered.as_ref())
+            .filter(|f| f.source_image_ptr == source_image_ptr && f.filter_key == filter_key)
+            .map(|f| {
+                let panels_hit = f
+                    .cached_panels
+                    .as_ref()
+                    .filter(|(pm, rtl, _)| *pm == req.panel_mode && *rtl == req.rtl)
+                    .map(|(_, _, p)| p.clone());
+                (
+                    f.orig_w,
+                    f.orig_h,
+                    Arc::clone(&f.scaled_canvas),
+                    Arc::clone(&f.filtered_rgb),
+                    panels_hit,
+                )
+            })
+    };
+
+    let (orig_w, orig_h, mut canvas, panels) =
+        if let Some((orig_w, orig_h, scaled_canvas, filtered_rgb, panels_hit)) = cached_hit {
+            let panels = if !need_panels {
+                Vec::new()
+            } else if let Some(p) = panels_hit {
+                p
+            } else {
+                let computed = match req.panel_mode {
+                    ComicPanelMode::GuidedView => {
+                        let dyn_img = DynamicImage::ImageRgb8((*filtered_rgb).clone());
+                        let analysis = detect_panels_from_image(&dyn_img, req.rtl);
+                        if analysis.panels.is_empty() {
+                            virtual_quadrants(orig_w, orig_h, req.rtl)
+                        } else {
+                            analysis.panels.into_iter().map(|p| p.rect).collect()
+                        }
+                    }
+                    ComicPanelMode::VirtualPanels => virtual_quadrants(orig_w, orig_h, req.rtl),
+                    ComicPanelMode::Off => Vec::new(),
                 };
-                px[0] = y;
-                px[1] = y;
-                px[2] = y;
-            }
-        }
-        if req.compress && req.rainbow_eraser && !is_cover {
-            erase_rainbow_rgb(&mut rgb);
-        }
-        if req.auto_contrast && !req.clean_scans {
-            apply_preview_auto_contrast(&mut rgb);
-        }
-        if effective_gamma != 100 {
-            apply_gamma_rgb(&mut rgb, effective_gamma);
-        }
-        if req.comic_sharpen != ComicSharpen::Off {
-            sharpen_rgb(&mut rgb, req.comic_sharpen.amount());
-        }
-    }
+                let mut guard = preview_cache()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(f) = guard.as_mut().and_then(|c| c.last_filtered.as_mut())
+                    && f.source_image_ptr == source_image_ptr
+                    && f.filter_key == filter_key
+                {
+                    f.cached_panels = Some((req.panel_mode, req.rtl, computed.clone()));
+                }
+                computed
+            };
+            (orig_w, orig_h, (*scaled_canvas).clone(), panels)
+        } else {
+            let mut rgb = (*loaded.image).clone();
 
-    let orig_w = rgb.width().max(1);
-    let orig_h = rgb.height().max(1);
-
-    // Detect panels using the exact same production algorithm as KFX output without cloning `rgb`.
-    // Skip hidden panel detection in production when panel boxes are not being drawn.
-    let panels: Vec<PanelRect> =
-        if (req.show_panel_boxes || cfg!(test)) && req.panel_mode != ComicPanelMode::Off {
-            match req.panel_mode {
-                ComicPanelMode::GuidedView => {
-                    let dyn_img = DynamicImage::ImageRgb8(rgb);
-                    let analysis = detect_panels_from_image(&dyn_img, req.rtl);
-                    let DynamicImage::ImageRgb8(back) = dyn_img else {
-                        unreachable!()
-                    };
-                    rgb = back;
-                    if analysis.panels.is_empty() {
-                        virtual_quadrants(orig_w, orig_h, req.rtl)
-                    } else {
-                        analysis.panels.into_iter().map(|p| p.rect).collect()
+            if req.apply_filters {
+                let is_cover = clamped_idx == 0;
+                let effective_gamma = if req.comic_gamma_pct == 0 {
+                    100
+                } else {
+                    req.comic_gamma_pct
+                };
+                if req.compress && req.crop_margins && !is_cover {
+                    let (out, _) = crop_page_margins(rgb);
+                    rgb = out;
+                }
+                if req.compress
+                    && let Some((nw, nh)) =
+                        target_dimensions_for_model(rgb.width(), rgb.height(), req.kindle_model)
+                {
+                    rgb = resize_rgb_fast(&rgb, nw, nh, ResamplingFunction::CatmullRom);
+                }
+                if req.compress && req.clean_scans && has_highlights_for_scan_cleanup(&rgb) {
+                    clean_comic_scan_rgb(&mut rgb, is_cover);
+                }
+                let bw = req.compress
+                    && !is_cover
+                    && is_bw_page_for_model(&rgb, req.kindle_model.is_color());
+                if bw {
+                    let raw: &mut [u8] = rgb.as_mut();
+                    for px in raw.as_chunks_mut::<3>().0 {
+                        let [r, g, b] = *px;
+                        let y = if r == g && g == b {
+                            r
+                        } else {
+                            ((77u16 * u16::from(r)
+                                + 150u16 * u16::from(g)
+                                + 29u16 * u16::from(b)
+                                + 128)
+                                >> 8) as u8
+                        };
+                        px[0] = y;
+                        px[1] = y;
+                        px[2] = y;
                     }
                 }
-                ComicPanelMode::VirtualPanels => virtual_quadrants(orig_w, orig_h, req.rtl),
-                ComicPanelMode::Off => Vec::new(),
+                if req.compress && req.rainbow_eraser && !is_cover {
+                    erase_rainbow_rgb(&mut rgb);
+                }
+                if req.auto_contrast && !req.clean_scans {
+                    apply_preview_auto_contrast(&mut rgb);
+                }
+                if effective_gamma != 100 {
+                    apply_gamma_rgb(&mut rgb, effective_gamma);
+                }
+                if req.comic_sharpen != ComicSharpen::Off {
+                    sharpen_rgb(&mut rgb, req.comic_sharpen.amount());
+                }
             }
-        } else {
-            Vec::new()
-        };
 
-    // Scale down to a snappy UI preview size (max 720px on longest edge) before drawing crisp boxes
-    let max_edge = 720u32;
-    let (pw, ph) = if orig_w.max(orig_h) > max_edge {
-        let scale = max_edge as f64 / orig_w.max(orig_h) as f64;
-        (
-            ((orig_w as f64 * scale).round() as u32).max(1),
-            ((orig_h as f64 * scale).round() as u32).max(1),
-        )
-    } else {
-        (orig_w, orig_h)
-    };
-    let mut canvas = if (pw, ph) != (orig_w, orig_h) {
-        resize_rgb_fast(&rgb, pw, ph, ResamplingFunction::Bilinear)
-    } else {
-        rgb
-    };
+            let orig_w = rgb.width().max(1);
+            let orig_h = rgb.height().max(1);
+
+            // Detect panels using the exact same production algorithm as KFX output without cloning `rgb`.
+            // Skip hidden panel detection in production when panel boxes are not being drawn.
+            let panels: Vec<PanelRect> = if need_panels {
+                match req.panel_mode {
+                    ComicPanelMode::GuidedView => {
+                        let dyn_img = DynamicImage::ImageRgb8(rgb);
+                        let analysis = detect_panels_from_image(&dyn_img, req.rtl);
+                        let DynamicImage::ImageRgb8(back) = dyn_img else {
+                            unreachable!()
+                        };
+                        rgb = back;
+                        if analysis.panels.is_empty() {
+                            virtual_quadrants(orig_w, orig_h, req.rtl)
+                        } else {
+                            analysis.panels.into_iter().map(|p| p.rect).collect()
+                        }
+                    }
+                    ComicPanelMode::VirtualPanels => virtual_quadrants(orig_w, orig_h, req.rtl),
+                    ComicPanelMode::Off => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+
+            // Scale down to a snappy UI preview size (max 720px on longest edge) before drawing crisp boxes
+            let max_edge = 720u32;
+            let (pw, ph) = if orig_w.max(orig_h) > max_edge {
+                let scale = max_edge as f64 / orig_w.max(orig_h) as f64;
+                (
+                    ((orig_w as f64 * scale).round() as u32).max(1),
+                    ((orig_h as f64 * scale).round() as u32).max(1),
+                )
+            } else {
+                (orig_w, orig_h)
+            };
+            let scaled = if (pw, ph) != (orig_w, orig_h) {
+                resize_rgb_fast(&rgb, pw, ph, ResamplingFunction::Bilinear)
+            } else {
+                rgb.clone()
+            };
+            let scaled_arc = Arc::new(scaled);
+            let filtered_arc = Arc::new(rgb);
+            {
+                let mut guard = preview_cache()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(cache) = guard.as_mut() {
+                    cache.last_filtered = Some(CachedFilteredPage {
+                        source_image_ptr,
+                        filter_key,
+                        orig_w,
+                        orig_h,
+                        scaled_canvas: Arc::clone(&scaled_arc),
+                        filtered_rgb: filtered_arc,
+                        cached_panels: need_panels
+                            .then(|| (req.panel_mode, req.rtl, panels.clone())),
+                    });
+                }
+            }
+            (orig_w, orig_h, (*scaled_arc).clone(), panels)
+        };
+    let (pw, ph) = canvas.dimensions();
 
     if req.show_panel_boxes && !panels.is_empty() {
         let sx = pw as f64 / orig_w as f64;
@@ -334,6 +472,12 @@ fn file_stamp(path: &Path) -> Result<(u64, u128)> {
 }
 
 fn decode_image_bytes_to_rgb(raw_bytes: &[u8]) -> Result<RgbImage> {
+    if let Some(rgb) = crate::engine::images::try_decode_simple_jpeg_rgb(raw_bytes)
+        && rgb.width() > 0
+        && rgb.height() > 0
+    {
+        return Ok(rgb);
+    }
     let reader = ImageReader::new(Cursor::new(raw_bytes))
         .with_guessed_format()
         .context("Couldn't detect comic page image format.")?;
@@ -649,6 +793,7 @@ fn load_comic_page_rgb(
                         pdf_target_max_edge: cached_pdf_edge,
                         page_file_stamp,
                     }),
+                    last_filtered: None,
                 });
             }
             Ok(LoadedPreviewPage {
@@ -782,6 +927,7 @@ fn update_cached_page(key: &PreviewCacheKey, page: CachedDecodedPage) {
         && &cache.key == key
     {
         cache.last_page = Some(page);
+        cache.last_filtered = None;
     }
 }
 

@@ -597,19 +597,93 @@ pub fn analyze_pdf_bytes_is_comic(
 }
 
 /// Reuse an already-open [`PdfFileIndex`] and pre-walked `page_nodes` for single-pass
-/// [`crate::engine::pdf_kfx::inspect_pdf_full`].
+/// [`crate::engine::pdf_kfx::inspect_pdf_full`]. Parallelizes per-page content stream analysis
+/// across the up-to-10 sampled interior pages when `page_count >= 5`.
 pub(crate) fn analyze_pdf_is_comic_indexed(
     index: &PdfFileIndex,
     page_nodes: &[PdfPageNodeInfo],
     path_hint: Option<&Path>,
-    file: Option<&mut File>,
+    mut file: Option<&mut File>,
 ) -> PdfComicAnalysis {
     if index.is_encrypted() {
         return PdfComicAnalysis::default();
     }
     let nodes: Vec<PageNodeEntry> = page_nodes.iter().map(PageNodeEntry::from).collect();
+    let page_count = nodes.len();
+    if page_count < 3 {
+        return PdfComicAnalysis {
+            is_comic: false,
+            page_count,
+            ..Default::default()
+        };
+    }
+    let has_hint = {
+        let mut src = ComicIndexSource::FileIndex {
+            index,
+            file: file.as_deref_mut(),
+        };
+        detect_comic_hint_from_source(&mut src, path_hint)
+    };
+    let (lo, hi) = if page_count >= 5 {
+        (1usize, page_count - 2)
+    } else {
+        (0usize, page_count - 1)
+    };
+    let span = hi - lo + 1;
+    let sample_indices: Vec<usize> = if span <= 10 {
+        (lo..=hi).collect()
+    } else {
+        (0..10).map(|k| lo + (k * (span - 1)) / 9).collect()
+    };
+
+    if sample_indices.len() >= 4 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(sample_indices.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<IndexedComicPage>>> = (0..sample_indices.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|s| {
+            let next_ref = &next;
+            let indices_ref = &sample_indices;
+            let nodes_ref = &nodes;
+            let slots_ref = &slots;
+            for _ in 0..workers {
+                s.spawn(move || {
+                    let mut owned_file = index.open_file_if_seeking().ok().flatten();
+                    let mut src = ComicIndexSource::FileIndex {
+                        index,
+                        file: owned_file.as_mut(),
+                    };
+                    loop {
+                        let k = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= indices_ref.len() {
+                            break;
+                        }
+                        let analyzed = analyze_page_node(&nodes_ref[indices_ref[k]], &mut src);
+                        if let Ok(mut g) = slots_ref[k].lock() {
+                            *g = Some(analyzed);
+                        }
+                    }
+                });
+            }
+        });
+        let analyzed_pages: Vec<IndexedComicPage> = slots
+            .into_iter()
+            .filter_map(|m| m.into_inner().ok().flatten())
+            .collect();
+        return finalize_comic_analysis(page_count, has_hint, &analyzed_pages);
+    }
+
     let mut src = ComicIndexSource::FileIndex { index, file };
-    analyze_comic_pages(&nodes, &mut src, path_hint)
+    let analyzed_pages: Vec<IndexedComicPage> = sample_indices
+        .iter()
+        .map(|&idx| analyze_page_node(&nodes[idx], &mut src))
+        .collect();
+    finalize_comic_analysis(page_count, has_hint, &analyzed_pages)
 }
 
 fn analyze_comic_pages(
@@ -641,7 +715,19 @@ fn analyze_comic_pages(
         (0..10).map(|k| lo + (k * (span - 1)) / 9).collect()
     };
 
-    let sampled_pages = sample_indices.len();
+    let analyzed_pages: Vec<IndexedComicPage> = sample_indices
+        .into_iter()
+        .map(|idx| analyze_page_node(&page_nodes[idx], src))
+        .collect();
+    finalize_comic_analysis(page_count, has_hint, &analyzed_pages)
+}
+
+fn finalize_comic_analysis(
+    page_count: usize,
+    has_hint: bool,
+    analyzed_pages: &[IndexedComicPage],
+) -> PdfComicAnalysis {
+    let sampled_pages = analyzed_pages.len();
     let mut image_dominant_pages = 0usize;
     let mut heavy_prose_pages = 0usize;
     let mut one_bit_dom_pages = 0usize;
@@ -650,9 +736,7 @@ fn analyze_comic_pages(
     let mut ocr_counts = Vec::with_capacity(sampled_pages);
     let mut total_text_counts = Vec::with_capacity(sampled_pages);
 
-    for idx in sample_indices {
-        let node = &page_nodes[idx];
-        let analyzed = analyze_page_node(node, src);
+    for analyzed in analyzed_pages {
         let has_400x400 = analyzed
             .drawn_images
             .iter()
@@ -842,6 +926,137 @@ impl PdfComicDocument {
         })
     }
 
+    /// Construct a lazy [`PdfComicDocument`] reusing an already-open [`PdfFileIndex`],
+    /// pre-walked `page_nodes`, optional pre-extracted `chapters`, and optional pre-parsed
+    /// `hayro` [`Pdf`] handle (avoiding duplicate file opens, XRef parses, and page-tree walks).
+    pub(crate) fn from_indexed(
+        path: &Path,
+        index: PdfFileIndex,
+        page_nodes_info: &[PdfPageNodeInfo],
+        chapters: HashMap<usize, String>,
+        preparsed_hayro: Option<Arc<Pdf>>,
+    ) -> Result<Self> {
+        if index.is_encrypted() {
+            bail!("Encrypted or DRM-protected PDFs are not supported.");
+        }
+        let page_nodes: Vec<PageNodeEntry> =
+            page_nodes_info.iter().map(PageNodeEntry::from).collect();
+        let raw_bytes = OnceLock::new();
+        if let Some(arc) = index.raw_bytes_arc() {
+            let _ = raw_bytes.set(Ok(arc));
+        }
+        let mut pages: Vec<OnceLock<IndexedComicPage>> =
+            (0..page_nodes.len()).map(|_| OnceLock::new()).collect();
+        let hayro_pdf = OnceLock::new();
+        if let Some(pdf) = preparsed_hayro {
+            let _ = hayro_pdf.set(Ok(pdf));
+        }
+
+        if pages.is_empty() {
+            let bytes_res = raw_bytes
+                .get_or_init(|| {
+                    fs::read(path)
+                        .map(Arc::new)
+                        .map_err(|e| format!("Couldn't read PDF {}: {e}", path.display()))
+                })
+                .clone();
+            if let Ok(arc_bytes) = bytes_res
+                && let Ok(pdf) = parse_hayro_pdf(arc_bytes)
+            {
+                let count = pdf.pages().len().min(MAX_INDEXED_PAGES);
+                if count > 0 {
+                    pages = (0..count)
+                        .map(|_| {
+                            let cell = OnceLock::new();
+                            let _ = cell.set(IndexedComicPage {
+                                page_box: DEFAULT_PAGE_RECT,
+                                rotation: 0,
+                                drawn_images: Vec::new(),
+                                total_image_coverage: 0.0,
+                                visible_text_chars: 0,
+                                ocr_text_chars: 0,
+                                vector_paint_ops: 0,
+                                has_inline_image: false,
+                            });
+                            cell
+                        })
+                        .collect();
+                    let _ = hayro_pdf.set(Ok(pdf));
+                }
+            }
+        }
+
+        if pages.is_empty() {
+            bail!("This PDF contains no readable pages.");
+        }
+
+        Ok(Self {
+            inner: Box::new(PdfComicDocumentInner {
+                path: path.to_path_buf(),
+                index,
+                page_nodes,
+                pages,
+                chapters,
+                raw_bytes,
+                hayro_pdf,
+            }),
+        })
+    }
+
+    /// Extract page 0 as a cover JPEG only if page 0 actually contains a raster cover image,
+    /// reusing this document's [`PdfFileIndex`], page-0 analysis cache, and lazy `hayro::Pdf`.
+    pub(crate) fn extract_cover_jpeg_if_raster(&self) -> Option<Vec<u8>> {
+        if self.inner.index.is_encrypted() || self.inner.pages.is_empty() {
+            return None;
+        }
+        let mut owned_file = self.inner.index.open_file_if_seeking().ok().flatten();
+        let page0 = self.get_or_analyze_page(0, owned_file.as_mut());
+        let has_raster = page0.has_inline_image
+            || page0.total_image_coverage >= 0.15
+            || page0
+                .drawn_images
+                .iter()
+                .any(|img| img.width >= 120 && img.height >= 160);
+        if !has_raster {
+            return None;
+        }
+
+        let tier1 = if let Some(raw) = self.inner.index.raw_bytes_slice() {
+            let mut src = StreamSource::Slice(raw);
+            try_extract_page_tier1_output(page0, &mut src)
+        } else if let Some(f) = owned_file.as_mut() {
+            let mut src = StreamSource::File(f);
+            try_extract_page_tier1_output(page0, &mut src)
+        } else {
+            None
+        };
+        if let Some(output) = tier1 {
+            return normalize_cover_output(output, COVER_TARGET_MAX_DIM);
+        }
+
+        if let Ok(pdf) = self.get_hayro_pdf() {
+            let cache = RenderCache::new();
+            if let Ok(rgb) = render_page_hayro_rgb(pdf, 0, COVER_TARGET_MAX_DIM, &cache) {
+                return normalize_cover_rgb(rgb, COVER_TARGET_MAX_DIM);
+            }
+        }
+
+        let best = if let Some(raw) = self.inner.index.raw_bytes_slice() {
+            let mut src = StreamSource::Slice(raw);
+            try_extract_largest_image_best_effort_output(page0, &mut src)
+        } else if let Some(f) = owned_file.as_mut() {
+            let mut src = StreamSource::File(f);
+            try_extract_largest_image_best_effort_output(page0, &mut src)
+        } else {
+            None
+        };
+        best.and_then(|out| normalize_cover_output(out, COVER_TARGET_MAX_DIM))
+    }
+
+    pub(crate) fn file_index(&self) -> &PdfFileIndex {
+        &self.inner.index
+    }
+
     /// Pre-index all unanalyzed pages in parallel using `std::thread::scope` (ideal before bulk
     /// conversion), reusing one `File` handle per worker thread.
     pub fn prewarm_all_pages(&self) {
@@ -849,7 +1064,7 @@ impl PdfComicDocument {
         if total == 0 {
             return;
         }
-        if total < 8 {
+        if total < 4 {
             let mut file_opt = self.inner.index.open_file_if_seeking().ok().flatten();
             for idx in 0..total {
                 let _ = self.get_or_analyze_page(idx, file_opt.as_mut());
@@ -859,8 +1074,8 @@ impl PdfComicDocument {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 8)
-            .min(total / 2)
+            .clamp(1, 16)
+            .min(total)
             .max(1);
         let chunk_size = total.div_ceil(workers);
         std::thread::scope(|s| {
@@ -1033,18 +1248,23 @@ pub fn extract_pdf_page_image_bytes(
     Ok((bytes, total))
 }
 
-/// Cover helper reusing an already-open [`PdfFileIndex`] and `page_nodes` (zero full-file read
-/// for Tier-1 covers; lazy `Arc<Vec<u8>>` sharing for Tier-2 `hayro` covers).
-pub(crate) fn extract_pdf_cover_jpeg_if_raster_indexed(
+/// Raw cover output helper reusing an already-open [`PdfFileIndex`] and `page_nodes` with a
+/// caller-specified `target_max_dim` for Tier-2 `hayro` rendering. Returns the raw [`PdfPageOutput`]
+/// directly without re-encoding to an intermediate JPEG, plus any lazily parsed `hayro::Pdf`.
+pub(crate) fn extract_pdf_cover_output_if_raster_indexed_with_hayro(
     path: &Path,
     index: &PdfFileIndex,
     page_nodes: &[PdfPageNodeInfo],
     mut file: Option<&mut File>,
-) -> Option<Vec<u8>> {
+    target_max_dim: u32,
+) -> (Option<PdfPageOutput>, Option<Arc<Pdf>>) {
     if index.is_encrypted() {
-        return None;
+        return (None, None);
     }
-    let first_node = PageNodeEntry::from(page_nodes.first()?);
+    let Some(first_info) = page_nodes.first() else {
+        return (None, None);
+    };
+    let first_node = PageNodeEntry::from(first_info);
     let mut owned_file = if file.is_none() {
         index.open_file_if_seeking().ok().flatten()
     } else {
@@ -1066,7 +1286,7 @@ pub(crate) fn extract_pdf_cover_jpeg_if_raster_indexed(
             .iter()
             .any(|img| img.width >= 120 && img.height >= 160);
     if !has_raster {
-        return None;
+        return (None, None);
     }
 
     // Tier 1: extract directly via seeking File or in-memory slice without encoding/decoding twice.
@@ -1080,10 +1300,11 @@ pub(crate) fn extract_pdf_cover_jpeg_if_raster_indexed(
         None
     };
     if let Some(output) = tier1 {
-        return normalize_cover_output(output, COVER_TARGET_MAX_DIM);
+        return (Some(output), None);
     }
 
     // Tier 2 (`hayro`): lazily share `Arc<Vec<u8>>` zero-copy with `parse_hayro_pdf`.
+    let mut parsed_hayro: Option<Arc<Pdf>> = None;
     let arc_bytes = index
         .raw_bytes_arc()
         .or_else(|| fs::read(path).ok().map(Arc::new));
@@ -1091,8 +1312,12 @@ pub(crate) fn extract_pdf_cover_jpeg_if_raster_indexed(
         && let Ok(pdf) = parse_hayro_pdf(bytes)
     {
         let cache = RenderCache::new();
-        if let Ok(rgb) = render_page_hayro_rgb(&pdf, 0, COVER_TARGET_MAX_DIM, &cache) {
-            return normalize_cover_rgb(rgb, COVER_TARGET_MAX_DIM);
+        let res = render_page_hayro_rgb(&pdf, 0, target_max_dim, &cache)
+            .ok()
+            .map(PdfPageOutput::Rgb);
+        parsed_hayro = Some(pdf);
+        if res.is_some() {
+            return (res, parsed_hayro);
         }
     }
 
@@ -1105,7 +1330,40 @@ pub(crate) fn extract_pdf_cover_jpeg_if_raster_indexed(
     } else {
         None
     };
-    best.and_then(|out| normalize_cover_output(out, COVER_TARGET_MAX_DIM))
+    (best, parsed_hayro)
+}
+
+/// Cover helper reusing an already-open [`PdfFileIndex`] and `page_nodes` (zero full-file read
+/// for Tier-1 covers; lazy `Arc<Vec<u8>>` sharing for Tier-2 `hayro` covers). Also returns the
+/// lazily parsed `hayro::Pdf` if Tier-2 was invoked so callers can reuse it without re-parsing.
+pub(crate) fn extract_pdf_cover_jpeg_if_raster_indexed_with_hayro(
+    path: &Path,
+    index: &PdfFileIndex,
+    page_nodes: &[PdfPageNodeInfo],
+    file: Option<&mut File>,
+) -> (Option<Vec<u8>>, Option<Arc<Pdf>>) {
+    let (out, parsed_hayro) = extract_pdf_cover_output_if_raster_indexed_with_hayro(
+        path,
+        index,
+        page_nodes,
+        file,
+        COVER_TARGET_MAX_DIM,
+    );
+    (
+        out.and_then(|o| normalize_cover_output(o, COVER_TARGET_MAX_DIM)),
+        parsed_hayro,
+    )
+}
+
+/// Cover helper reusing an already-open [`PdfFileIndex`] and `page_nodes` (zero full-file read
+/// for Tier-1 covers; lazy `Arc<Vec<u8>>` sharing for Tier-2 `hayro` covers).
+pub(crate) fn extract_pdf_cover_jpeg_if_raster_indexed(
+    path: &Path,
+    index: &PdfFileIndex,
+    page_nodes: &[PdfPageNodeInfo],
+    file: Option<&mut File>,
+) -> Option<Vec<u8>> {
+    extract_pdf_cover_jpeg_if_raster_indexed_with_hayro(path, index, page_nodes, file).0
 }
 
 /// Zero-copy `Arc<Vec<u8>>` cover helper sharing the buffer directly with `hayro::hayro_syntax::Pdf`.
@@ -3293,13 +3551,18 @@ fn scale_sample_to_u8(val: u16, bpc: u8) -> u8 {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn cmyk_to_rgb(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
-    let k_inv = 255u16 - u16::from(k);
-    let r = (((255u16 - u16::from(c)) * k_inv) / 255) as u8;
-    let g = (((255u16 - u16::from(m)) * k_inv) / 255) as u8;
-    let b = (((255u16 - u16::from(y)) * k_inv) / 255) as u8;
-    [r, g, b]
+    let k_inv = 255u32 - u32::from(k);
+    let pr = (255u32 - u32::from(c)) * k_inv;
+    let pg = (255u32 - u32::from(m)) * k_inv;
+    let pb = (255u32 - u32::from(y)) * k_inv;
+    // Exact `/ 255` for all products in `0..=65025` without hardware division (SIMD-vectorizable).
+    [
+        ((pr + 1 + (pr >> 8)) >> 8) as u8,
+        ((pg + 1 + (pg >> 8)) >> 8) as u8,
+        ((pb + 1 + (pb >> 8)) >> 8) as u8,
+    ]
 }
 
 fn jpeg_sof_components(data: &[u8]) -> Option<u8> {

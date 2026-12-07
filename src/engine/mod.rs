@@ -14,6 +14,7 @@ pub mod epub_kfx;
 pub mod epub_rich;
 #[cfg(feature = "fake-ui")]
 pub mod fake;
+pub(crate) mod fast_jpeg;
 pub mod filters;
 pub mod fixed_epub;
 pub(crate) mod gpu;
@@ -31,6 +32,7 @@ pub mod panels;
 pub mod pdf_comic;
 pub mod pdf_kfx;
 pub mod preview;
+pub(crate) mod progress;
 pub mod sdr_backup;
 pub mod sidecars;
 pub mod splitter;
@@ -341,6 +343,10 @@ pub enum Event {
         path: PathBuf,
         notice: String,
     },
+    TaskProgress {
+        message: String,
+        progress: f32,
+    },
     ComicPreviewReady {
         book_id: String,
         request_id: u64,
@@ -409,6 +415,8 @@ impl Engine {
 
     #[cfg_attr(feature = "fake-ui", allow(dead_code))]
     fn start_with_device(root: &Path, device: KindleDevice) -> Result<(Self, Receiver<Event>)> {
+        #[cfg(not(test))]
+        gpu::prewarm_async();
         let root = root.to_path_buf();
         fs::create_dir_all(&root)?;
         fs::create_dir_all(root.join("books"))?;
@@ -1831,8 +1839,20 @@ fn spawn_usb_worker(
                     }
                     UsbCommand::BackupDeviceSdrs => {
                         let backups_root = root.join("sdr-backups");
-                        let summary =
-                            sdr_backup::backup_device_sdrs(&mut device, &backups_root, |_, _| {})?;
+                        let events_prog = events.clone();
+                        let summary = sdr_backup::backup_device_sdrs(
+                            &mut device,
+                            &backups_root,
+                            move |msg, frac| {
+                                emit(
+                                    &events_prog,
+                                    Event::TaskProgress {
+                                        message: msg.to_owned(),
+                                        progress: frac.clamp(0.0, 1.0),
+                                    },
+                                );
+                            },
+                        )?;
                         emit_connected_device(&events, device.info());
                         let all_backups = sdr_backup::list_sdr_backups(&backups_root);
                         emit(
@@ -1846,8 +1866,20 @@ fn spawn_usb_worker(
                     }
                     UsbCommand::RestoreDeviceSdrs { backup_dir } => {
                         device.set_defer_sync(true);
-                        let restore_res =
-                            sdr_backup::restore_device_sdrs(&mut device, &backup_dir, |_, _| {});
+                        let events_prog = events.clone();
+                        let restore_res = sdr_backup::restore_device_sdrs(
+                            &mut device,
+                            &backup_dir,
+                            move |msg, frac| {
+                                emit(
+                                    &events_prog,
+                                    Event::TaskProgress {
+                                        message: msg.to_owned(),
+                                        progress: frac.clamp(0.0, 1.0),
+                                    },
+                                );
+                            },
+                        );
                         let flush_res = device.flush_writes();
                         device.set_defer_sync(false);
                         let (book_count, file_count) = restore_res?;
@@ -2405,6 +2437,8 @@ fn run_worker(ctx: WorkerContext) {
                     .name("kindle-thing-split".into())
                     .spawn(move || {
                         let _cancel_guard = cancel_guard;
+                        let mut split_throttler = progress::ProgressThrottler::default_cadence();
+                        let events_split = events_bg.clone();
                         match splitter::split_comic_into_cbz_volumes(
                             &source,
                             &dest_dir,
@@ -2413,7 +2447,21 @@ fn run_worker(ctx: WorkerContext) {
                             trim_leading,
                             trim_trailing,
                             Some(cancel_flag.as_ref()),
-                            |_, _| {},
+                            move |done, total| {
+                                if split_throttler.should_emit(done, total.max(1)) {
+                                    emit(
+                                        &events_split,
+                                        Event::TaskProgress {
+                                            message: format!(
+                                                "Splitting comic volume · page {done} of {}",
+                                                total.max(done)
+                                            ),
+                                            progress: (done as f32 / total.max(1) as f32)
+                                                .clamp(0.0, 1.0),
+                                        },
+                                    );
+                                }
+                            },
                         ) {
                             Ok(split) => {
                                 emit(
@@ -2498,7 +2546,24 @@ fn run_worker(ctx: WorkerContext) {
                     .name("kindle-thing-web".into())
                     .spawn(move || {
                         let res = (|| -> Result<(PathBuf, String)> {
-                            let book = web_article::fetch_web_article_as_book(&url, |_, _| {})?;
+                            let events_web = events_bg.clone();
+                            let book =
+                                web_article::fetch_web_article_as_book(&url, move |msg, frac| {
+                                    emit(
+                                        &events_web,
+                                        Event::TaskProgress {
+                                            message: msg.to_owned(),
+                                            progress: (0.90 * frac.clamp(0.0, 1.0)),
+                                        },
+                                    );
+                                })?;
+                            emit(
+                                &events_bg,
+                                Event::TaskProgress {
+                                    message: "Packaging web article as EPUB…".into(),
+                                    progress: 0.94,
+                                },
+                            );
                             fs::create_dir_all(&staging_dir)?;
                             let slug: String = book
                                 .title
@@ -2580,6 +2645,7 @@ fn run_worker(ctx: WorkerContext) {
                             let uid = &Uuid::new_v4().simple().to_string()[..6];
                             if is_comic {
                                 let dest = staging_dir.join(format!("{stem}-{uid}.cbz"));
+                                let events_merge = events_bg.clone();
                                 let pages = merger::merge_comic_chapters_to_cbz(
                                     &paths,
                                     &dest,
@@ -2588,7 +2654,15 @@ fn run_worker(ctx: WorkerContext) {
                                     (!series.trim().is_empty()).then_some(series.as_str()),
                                     (!volume.trim().is_empty()).then_some(volume.as_str()),
                                     &direction,
-                                    |_, _| {},
+                                    move |msg, frac| {
+                                        emit(
+                                            &events_merge,
+                                            Event::TaskProgress {
+                                                message: msg.to_owned(),
+                                                progress: frac.clamp(0.0, 1.0),
+                                            },
+                                        );
+                                    },
                                 )?;
                                 Ok((
                                     dest,
@@ -2600,12 +2674,21 @@ fn run_worker(ctx: WorkerContext) {
                                 ))
                             } else {
                                 let dest = staging_dir.join(format!("{stem}-{uid}.epub"));
+                                let events_merge = events_bg.clone();
                                 let chs = merger::merge_documents_to_epub(
                                     &paths,
                                     &dest,
                                     &title,
                                     &author,
-                                    |_, _| {},
+                                    move |msg, frac| {
+                                        emit(
+                                            &events_merge,
+                                            Event::TaskProgress {
+                                                message: msg.to_owned(),
+                                                progress: frac.clamp(0.0, 1.0),
+                                            },
+                                        );
+                                    },
                                 )?;
                                 Ok((
                                     dest,
@@ -3844,7 +3927,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         let mut saw_lookup = false;
         loop {
             match rx.recv_blocking().unwrap() {
-                Event::Device { .. } => continue,
+                Event::Device { .. } | Event::TaskProgress { .. } => continue,
                 Event::Inspected {
                     id: got_id,
                     info,
@@ -3911,7 +3994,7 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
         loop {
             match rx.recv_blocking().unwrap() {
                 Event::Closed => break,
-                Event::Device { .. } => continue,
+                Event::Device { .. } | Event::TaskProgress { .. } => continue,
                 Event::MetadataLookedUp { id: got_id, .. } => {
                     assert_eq!(got_id, id);
                     saw_lookup = true;
@@ -8479,7 +8562,7 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
                     assert!(output_paths.iter().all(|p| p.is_file()));
                     break;
                 }
-                Event::Device { .. } => continue,
+                Event::Device { .. } | Event::TaskProgress { .. } => continue,
                 other => panic!("expected SplitFinished, got {other:?}"),
             }
         }
@@ -9674,6 +9757,265 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
                 break;
             }
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn every_conversion_pipeline_emits_granular_monotonic_progress() {
+        let root = std::env::temp_dir().join(format!("kt-progress-vis-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        let assert_monotonic = |label: &str, events: &[(String, String, f32)]| {
+            assert!(
+                events.len() >= 5,
+                "{label}: expected rich progress updates, got {events:?}"
+            );
+            for w in events.windows(2) {
+                assert!(
+                    w[1].2 >= w[0].2,
+                    "{label}: progress moved backward: {:?} -> {:?}",
+                    w[0],
+                    w[1]
+                );
+            }
+            assert!(
+                (events.last().unwrap().2 - 1.0).abs() < 1e-5,
+                "{label}: expected final progress 1.0, got {:?}",
+                events.last()
+            );
+        };
+
+        // 1. Reflowable EPUB (with chapters, sidecars, streaming KFX)
+        let mut epub_events = Vec::new();
+        let epub_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: fixtures_dir().join("ordinary-book.epub"),
+            title: "Progress EPUB".into(),
+            author: "Tester".into(),
+            direction: "ltr".into(),
+            compress: true,
+            ..Default::default()
+        };
+        let epub_res = convert(&epub_job, &root.join("epub-out"), |st, msg, frac| {
+            epub_events.push((st.to_owned(), msg.to_owned(), frac));
+        })
+        .unwrap();
+        assert_monotonic("epub", &epub_events);
+        assert!(
+            epub_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Converting chapter"))
+        );
+        assert!(
+            epub_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Finalizing chapter"))
+        );
+        assert!(
+            epub_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Streaming KFX"))
+        );
+
+        // 2. KFX passthrough
+        let mut kfx_events = Vec::new();
+        let kfx_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: PathBuf::from(&epub_res.output),
+            title: "Progress KFX".into(),
+            author: "Tester".into(),
+            direction: "ltr".into(),
+            compress: true,
+            ..Default::default()
+        };
+        convert(&kfx_job, &root.join("kfx-out"), |st, msg, frac| {
+            kfx_events.push((st.to_owned(), msg.to_owned(), frac));
+        })
+        .unwrap();
+        assert_monotonic("kfx", &kfx_events);
+        assert!(
+            kfx_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Checking KFX structure"))
+        );
+        assert!(
+            kfx_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Staging KFX book"))
+        );
+
+        // 3. Markdown document -> staged EPUB -> KFX
+        let md_path = root.join("sample.md");
+        fs::write(
+            &md_path,
+            "# Chapter One\n\nSome prose with *emphasis* and details.\n\n# Chapter Two\n\nMore content here.\n",
+        )
+        .unwrap();
+        let mut doc_events = Vec::new();
+        let doc_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: md_path,
+            title: "Progress MD".into(),
+            author: "Tester".into(),
+            direction: "ltr".into(),
+            compress: true,
+            ..Default::default()
+        };
+        convert(&doc_job, &root.join("doc-out"), |st, msg, frac| {
+            doc_events.push((st.to_owned(), msg.to_owned(), frac));
+        })
+        .unwrap();
+        assert_monotonic("markdown", &doc_events);
+        assert!(
+            doc_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Parsing Markdown"))
+        );
+        assert!(doc_events.iter().any(|(_, m, _)| m.contains("Staging")));
+        assert!(
+            doc_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Streaming KFX"))
+        );
+
+        // 4. Synthetic 2-page PDF: both Print Replica AND Reflowable PDF modes
+        let pdf_path = root.join("sample.pdf");
+        let build_two_page_pdf = || -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"%PDF-1.4\n");
+            let mut offs = Vec::new();
+            let push_obj = |b: &mut Vec<u8>, o: &mut Vec<usize>, body: &str| {
+                o.push(b.len());
+                b.extend_from_slice(body.as_bytes());
+            };
+            push_obj(
+                &mut buf,
+                &mut offs,
+                "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            );
+            push_obj(
+                &mut buf,
+                &mut offs,
+                "2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n",
+            );
+            push_obj(
+                &mut buf,
+                &mut offs,
+                "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+            );
+            let s1 =
+                "BT /F1 12 Tf 72 720 Td (Chapter One: First page of synthetic PDF text.) Tj ET";
+            push_obj(
+                &mut buf,
+                &mut offs,
+                &format!(
+                    "4 0 obj\n<< /Length {} >>\nstream\n{s1}\nendstream\nendobj\n",
+                    s1.len()
+                ),
+            );
+            push_obj(
+                &mut buf,
+                &mut offs,
+                "5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>\nendobj\n",
+            );
+            let s2 = "BT /F1 12 Tf 72 720 Td (Second page of synthetic PDF text for reflowable mode.) Tj ET";
+            push_obj(
+                &mut buf,
+                &mut offs,
+                &format!(
+                    "6 0 obj\n<< /Length {} >>\nstream\n{s2}\nendstream\nendobj\n",
+                    s2.len()
+                ),
+            );
+            push_obj(
+                &mut buf,
+                &mut offs,
+                "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+            );
+            let xref_pos = buf.len();
+            buf.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes(),
+            );
+            for o in &offs {
+                buf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+            }
+            buf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                    offs.len() + 1
+                )
+                .as_bytes(),
+            );
+            buf
+        };
+        fs::write(&pdf_path, build_two_page_pdf()).unwrap();
+
+        let mut pr_events = Vec::new();
+        let pr_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: pdf_path.clone(),
+            title: "Progress Print Replica".into(),
+            author: "Tester".into(),
+            direction: "ltr".into(),
+            compress: true,
+            pdf_comic: false,
+            pdf_reflow: false,
+            ..Default::default()
+        };
+        convert(&pr_job, &root.join("pr-out"), |st, msg, frac| {
+            pr_events.push((st.to_owned(), msg.to_owned(), frac));
+        })
+        .unwrap();
+        assert_monotonic("print_replica_pdf", &pr_events);
+        assert!(
+            pr_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Rendering Print Replica"))
+        );
+        assert!(
+            pr_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Building Print Replica PDF"))
+        );
+        assert!(
+            pr_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Streaming Print Replica KFX"))
+        );
+
+        let mut rf_events = Vec::new();
+        let rf_job = ConvertJob {
+            id: Uuid::new_v4().to_string(),
+            source: pdf_path,
+            title: "Progress Reflow PDF".into(),
+            author: "Tester".into(),
+            direction: "ltr".into(),
+            compress: true,
+            pdf_comic: false,
+            pdf_reflow: true,
+            ..Default::default()
+        };
+        convert(&rf_job, &root.join("rf-out"), |st, msg, frac| {
+            rf_events.push((st.to_owned(), msg.to_owned(), frac));
+        })
+        .unwrap();
+        assert_monotonic("reflow_pdf", &rf_events);
+        assert!(
+            rf_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Extracting PDF text"))
+        );
+        assert!(
+            rf_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Reconstructing PDF"))
+        );
+        assert!(
+            rf_events
+                .iter()
+                .any(|(_, m, _)| m.contains("Streaming KFX"))
+        );
+
         let _ = fs::remove_dir_all(root);
     }
 }

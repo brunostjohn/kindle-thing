@@ -290,7 +290,11 @@ where
     if dict.entries.is_empty() {
         bail!("Dictionary contains no headword entries.");
     }
-    progress("Sorting dictionary headwords & inflection index", 0.10);
+    let entry_count = dict.entries.len();
+    progress(
+        &format!("Sorting {entry_count} dictionary headwords & inflection index"),
+        0.10,
+    );
     let mut sorted = dict.entries.clone();
     sorted.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
 
@@ -420,6 +424,7 @@ where
     };
 
     let total_groups = groups.len().max(1);
+    let mut group_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
     for (g_idx, (letter, group_entries)) in groups.into_iter().enumerate() {
         let sec_name = format!("c{g_idx}");
         let sec_sid = symtab.intern(&sec_name);
@@ -602,10 +607,15 @@ where
             (181, IonValue::List(sec_eids)),
         ]));
         max_section_pid_count = max_section_pid_count.max(cur_pid - sec_start_pid);
-        progress(
-            &format!("Compiling dictionary section '{letter}'"),
-            0.20 + 0.60 * ((g_idx + 1) as f32 / total_groups as f32),
-        );
+        let done_groups = g_idx + 1;
+        if group_throttler.should_emit(done_groups, total_groups) {
+            progress(
+                &format!(
+                    "Compiling dictionary section '{letter}' ({done_groups} of {total_groups})"
+                ),
+                0.20 + 0.64 * (done_groups as f32 / total_groups as f32),
+            );
+        }
     }
 
     for (content_sid, content_strings) in content_frags {
@@ -859,7 +869,7 @@ where
         )])),
     });
     entities.sort_by_key(|e| (fragment_order(e.ftype), e.fid.unwrap_or(0)));
-    progress("Streaming Kindle Dictionary KFX to disk", 0.90);
+    progress("Streaming Kindle Dictionary KFX to disk", 0.85);
     let mut container = KfxContainer {
         container_id,
         creator_app: "Kindle Thing".into(),
@@ -871,7 +881,20 @@ where
         ])]),
         entities,
     };
-    let (bytes, content_hash) = container.write_to_file(output)?;
+    let (bytes, content_hash) =
+        container.write_to_file_with_progress(output, |written, total| {
+            let frac = if total > 0 {
+                (written as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let label = crate::engine::progress::format_bytes_progress(
+                "Streaming Kindle Dictionary KFX to disk",
+                written,
+                total,
+            );
+            progress(&label, 0.85 + 0.14 * frac);
+        })?;
     progress("Kindle Dictionary ready", 1.0);
     Ok(ValidationSummary {
         content_hash,
@@ -893,6 +916,7 @@ pub fn compile_dictionary_epub_to_kfx<F>(
 where
     F: FnMut(&str, f32),
 {
+    progress("Opening dictionary EPUB archive…", 0.02);
     let file = File::open(epub_path)?;
     let mut archive = zip::ZipArchive::new(file)?;
     let mut container_xml = String::new();
@@ -954,7 +978,7 @@ where
             }
         }
     }
-    let mut entries = Vec::new();
+    let mut spine_paths = Vec::new();
     if let Some(spine) = opf_doc
         .descendants()
         .find(|n| n.tag_name().name() == "spine")
@@ -966,19 +990,33 @@ where
             if let Some(idref) = ir.attribute("idref")
                 && let Some(path) = manifest.get(idref)
             {
-                let decoded = percent_decode(path);
-                let mut html = String::new();
-                let ok = if let Ok(mut f) = archive.by_name(path) {
-                    f.read_to_string(&mut html).is_ok()
-                } else if let Ok(mut f) = archive.by_name(&decoded) {
-                    f.read_to_string(&mut html).is_ok()
-                } else {
-                    false
-                };
-                if ok {
-                    entries.extend(extract_dictionary_entries_from_html(&html));
-                }
+                spine_paths.push(path.as_str());
             }
+        }
+    }
+    let total_files = spine_paths.len().max(1);
+    let mut file_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
+    let mut entries = Vec::new();
+    for (idx, path) in spine_paths.iter().enumerate() {
+        let decoded = percent_decode(path);
+        let mut html = String::new();
+        let ok = if let Ok(mut f) = archive.by_name(path) {
+            f.read_to_string(&mut html).is_ok()
+        } else if let Ok(mut f) = archive.by_name(&decoded) {
+            f.read_to_string(&mut html).is_ok()
+        } else {
+            false
+        };
+        if ok {
+            entries.extend(extract_dictionary_entries_from_html(&html));
+        }
+        let done = idx + 1;
+        if file_throttler.should_emit(done, total_files) {
+            let count = entries.len();
+            progress(
+                &format!("Reading dictionary file {done} of {total_files} ({count} entries)"),
+                0.04 + 0.16 * (done as f32 / total_files as f32),
+            );
         }
     }
 
@@ -988,7 +1026,7 @@ where
         entries,
     };
     compile_dictionary_to_kfx(&dict, output, title, author, identity, asin, |m, f| {
-        progress(m, f)
+        progress(m, 0.20 + 0.80 * f.clamp(0.0, 1.0))
     })
 }
 

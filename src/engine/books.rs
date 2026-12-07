@@ -20,9 +20,10 @@ use crate::{
             PrepareStats, PreparedPage, cbz_scan_central_dir, check_cancelled, decode_cover_to_rgb,
             encode_cover_thumbnail_from_rgb, encode_opaque_jpeg_rgb, image_paths,
             into_flatten_to_rgb, is_bw_page, is_comic_source, is_pdf_path,
-            prepare_comic_with_derived_cancellable,
+            peek_simple_jpeg_no_exif, prepare_comic_with_derived_cancellable,
             prepare_streamed_archive_with_derived_cancellable, save_cover_thumbnail_from_bytes,
-            save_cover_thumbnail_from_file, source_fingerprint,
+            save_cover_thumbnail_from_file, save_cover_thumbnail_from_rgb, source_fingerprint,
+            try_decode_simple_jpeg_rgb,
         },
         kfx::{CoverData, KfxContainer},
         kfx_comic::{
@@ -36,8 +37,9 @@ use crate::{
         mobi_kfx::compile_mobi_to_kfx_with_overrides,
         pdf_comic::{PdfComicDocument, PdfPageOutput},
         pdf_kfx::{
-            compile_pdf_reflow_to_kfx_with_overrides, compile_pdf_to_kfx_with_overrides,
-            extract_pdf_cover_jpeg, inspect_pdf_full,
+            PdfFileIndex, PdfPageNodeInfo, PdfUiInspection,
+            compile_pdf_reflow_to_kfx_with_overrides, compile_pdf_to_kfx_with_overrides_and_cover,
+            inspect_pdf_for_ui,
         },
         sidecars::{KindleSidecarBundle, generate_sidecar_bundle, kindle_thumbnail_filename},
         typography::TypographyConfig,
@@ -689,19 +691,28 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         .to_owned();
 
     if ext == "pdf" {
-        let full = inspect_pdf_full(&path)?;
-        let pdf_meta = full.info;
-        let is_pdf_comic = full.is_comic;
-        let extracted_pdf_cov = full.cover_jpeg;
+        let PdfUiInspection {
+            info: pdf_meta,
+            is_comic: is_pdf_comic,
+            cover: extracted_pdf_cov,
+            index: pdf_index,
+            page_nodes,
+            parsed_hayro,
+        } = inspect_pdf_for_ui(&path)?;
 
         let mut cover = String::new();
         let has_embedded_cover = extracted_pdf_cov.is_some();
-        if let Some(bytes) = extracted_pdf_cov
-            && !bytes.is_empty()
-        {
+        if let Some(cov_out) = extracted_pdf_cov {
             fs::create_dir_all(folder)?;
             let thumb_path = folder.join("cover-thumb.jpg");
-            if save_cover_thumbnail_from_bytes(&bytes, &thumb_path).is_ok() {
+            let saved = match cov_out {
+                PdfPageOutput::RawJpeg(bytes) if !bytes.is_empty() => {
+                    save_cover_thumbnail_from_bytes(&bytes, &thumb_path).is_ok()
+                }
+                PdfPageOutput::Rgb(rgb) => save_cover_thumbnail_from_rgb(&rgb, &thumb_path).is_ok(),
+                PdfPageOutput::RawJpeg(_) => false,
+            };
+            if saved {
                 cover = thumb_path.to_string_lossy().into_owned();
             }
         }
@@ -711,17 +722,14 @@ pub fn inspect_source(source: &Path, folder: &Path) -> Result<InspectedSource> {
         let (kind, pdf_detected_comic, direction) = if is_pdf_comic {
             let empty_ci = ComicInfo::default();
             let ci_ref = sibling_ci.as_ref().unwrap_or(&empty_ci);
-            let mut lazy_doc: Option<Option<PdfComicDocument>> = None;
-            let dir = detect_comic_direction_common(&path, pages, &[], ci_ref, |idx| {
-                let doc_opt =
-                    lazy_doc.get_or_insert_with(|| PdfComicDocument::open_lazy(&path).ok());
-                let doc = doc_opt.as_ref()?;
-                let mut session = doc.new_worker_session().ok()?;
-                match doc.extract_page_output(idx, 600, &mut session).ok()? {
-                    PdfPageOutput::RawJpeg(bytes) => Some(bytes),
-                    PdfPageOutput::Rgb(rgb) => encode_opaque_jpeg_rgb(&rgb, 80).ok(),
-                }
-            });
+            let dir = detect_comic_direction_pdf(
+                &path,
+                pages,
+                ci_ref,
+                pdf_index,
+                &page_nodes,
+                parsed_hayro,
+            );
             ("comic".into(), true, dir)
         } else {
             ("book".into(), false, "ltr".into())
@@ -1124,6 +1132,7 @@ where
             None
         };
         let (cbz_entries, cbz_comic_info) = if archive_kind == Some(ComicArchiveKind::Cbz) {
+            progress("converting", "Reading CBZ archive index…", 0.02);
             let file = File::open(&source)
                 .with_context(|| format!("Couldn't open CBZ archive {}", source.display()))?;
             let mut archive = zip::ZipArchive::new(file)
@@ -1136,6 +1145,7 @@ where
         };
         let (cbt_index, cbt_entries, cbt_comic_info) =
             if archive_kind == Some(ComicArchiveKind::Cbt) {
+                progress("converting", "Indexing CBT archive…", 0.02);
                 let idx = CbtArchiveIndex::open(&source)?;
                 let entries = idx.image_entries()?;
                 let mut cbt_file = File::open(&source)?;
@@ -1277,7 +1287,16 @@ where
                         Ok((p, pre, None))
                     })
                 };
+                let is_streamed_unpack = matches!(
+                    archive_kind,
+                    Some(ComicArchiveKind::Cbr | ComicArchiveKind::Cb7)
+                );
+                let mut prep_throttler =
+                    crate::engine::progress::ProgressThrottler::default_cadence();
                 while let Ok(stats) = stats_rx.recv() {
+                    if stats.total > 8 && !prep_throttler.should_emit(stats.done, stats.total) {
+                        continue;
+                    }
                     let pct_note = if compress
                         && stats.source_bytes > 0
                         && stats.output_bytes < stats.source_bytes
@@ -1292,9 +1311,19 @@ where
                     } else {
                         String::new()
                     };
+                    let mode_note = if is_pdf_comic {
+                        " (PDF)"
+                    } else if is_streamed_unpack {
+                        " (unpacking)"
+                    } else {
+                        ""
+                    };
                     progress(
                         "converting",
-                        &format!("Preparing page {} of {}{pct_note}", stats.done, stats.total),
+                        &format!(
+                            "Preparing page {} of {}{mode_note}{pct_note}",
+                            stats.done, stats.total
+                        ),
                         prep_base + prep_span * (stats.done as f32 / stats.total.max(1) as f32),
                     );
                 }
@@ -1355,6 +1384,7 @@ where
             ),
         };
         check_cancelled(cancel)?;
+        progress("converting", "Preparing cover & Kindle thumbnail…", 0.70);
         let (sidecar_bundle, ui_thumb) =
             build_cover_thumbnails_once(&cover_bytes, &eff_asin, eff_cde);
         if let Some(thumb_jpg) = ui_thumb {
@@ -1599,44 +1629,25 @@ where
                         result_pages = summary.pages;
                     } else {
                         check_cancelled(cancel)?;
-                        let extracted_pdf_cov = if custom_cov_bytes.is_none() {
-                            extract_pdf_cover_jpeg(&source).or_else(|| {
-                                job.auto_generate_covers
-                                    .then(|| {
-                                        generate_typographic_cover_jpeg(
-                                            &job.title,
-                                            &job.author,
-                                            overrides.series,
-                                        )
-                                        .ok()
-                                    })
-                                    .flatten()
-                            })
-                        } else {
-                            None
-                        };
+                        let (summary, extracted_pdf_cov) =
+                            compile_pdf_to_kfx_with_overrides_and_cover(
+                                &source,
+                                &pending,
+                                &job.title,
+                                &job.author,
+                                &identity,
+                                normalized_asin.as_deref(),
+                                &overrides,
+                                custom_cov_bytes.is_none(),
+                                |msg, frac| {
+                                    progress("converting", msg, 0.03 + 0.93 * frac.clamp(0.0, 1.0));
+                                },
+                            )?;
                         let pdf_cov_slice: Option<&[u8]> =
                             custom_cov_bytes.as_deref().or(extracted_pdf_cov.as_deref());
-                        let mut pdf_overrides = overrides;
-                        if pdf_overrides.custom_cover_jpeg.is_none()
-                            && let Some(cov_bytes) = pdf_cov_slice
-                        {
-                            pdf_overrides.custom_cover_jpeg = Some(cov_bytes);
-                        }
-                        let summary = compile_pdf_to_kfx_with_overrides(
-                            &source,
-                            &pending,
-                            &job.title,
-                            &job.author,
-                            &identity,
-                            normalized_asin.as_deref(),
-                            &pdf_overrides,
-                            |msg, frac| {
-                                progress("converting", msg, 0.03 + 0.94 * frac.clamp(0.0, 1.0));
-                            },
-                        )?;
                         check_cancelled(cancel)?;
                         if let Some(cov_bytes) = pdf_cov_slice {
+                            progress("converting", "Generating cover thumbnail sidecar…", 0.97);
                             let (eff_asin, eff_cde) = match normalized_asin.as_deref() {
                                 Some(a) => (a.to_owned(), "EBOK"),
                                 None => (
@@ -1673,7 +1684,7 @@ where
                     }
                 }
                 "kfx" => {
-                    progress("converting", "Checking KFX structure…", 0.25);
+                    progress("converting", "Checking KFX structure…", 0.15);
                     let (kfx_meta, kfx_cover) = KfxContainer::inspect_file(&source)?;
                     check_cancelled(cancel)?;
                     let cov_bytes = custom_cov_bytes
@@ -1682,6 +1693,7 @@ where
                     if let Some(cov_bytes) = cov_bytes
                         && !kfx_meta.asin.is_empty()
                     {
+                        progress("converting", "Generating cover thumbnail sidecar…", 0.35);
                         let cde = if kfx_meta.cde_content_type.is_empty() {
                             "PDOC"
                         } else {
@@ -1700,8 +1712,25 @@ where
                     final_output = folder.join("book.kfx");
                     pending = folder.join("book.pending.kfx");
                     pending_guard = PendingFileGuard::new(pending.clone());
-                    progress("converting", "Staging KFX book…", 0.72);
-                    result_bytes = fs::copy(&source, &pending)?;
+                    progress("converting", "Staging KFX book…", 0.50);
+                    result_bytes = crate::engine::progress::copy_file_with_progress(
+                        &source,
+                        &pending,
+                        cancel,
+                        |written, total| {
+                            let frac = if total > 0 {
+                                (written as f32 / total as f32).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let label = crate::engine::progress::format_bytes_progress(
+                                "Staging KFX book",
+                                written,
+                                total,
+                            );
+                            progress("converting", &label, 0.50 + 0.47 * frac);
+                        },
+                    )?;
                     result_hash = fingerprint.clone();
                     result_pages = 0;
                 }
@@ -1738,8 +1767,25 @@ where
                         final_output = folder.join(format!("book.{ext}"));
                         pending = folder.join(format!("book.pending.{ext}"));
                         pending_guard = PendingFileGuard::new(pending.clone());
-                        progress("converting", "Staging Kindle book…", 0.72);
-                        result_bytes = fs::copy(&source, &pending)?;
+                        progress("converting", "Staging Kindle book…", 0.50);
+                        result_bytes = crate::engine::progress::copy_file_with_progress(
+                            &source,
+                            &pending,
+                            cancel,
+                            |written, total| {
+                                let frac = if total > 0 {
+                                    (written as f32 / total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                };
+                                let label = crate::engine::progress::format_bytes_progress(
+                                    "Staging Kindle book",
+                                    written,
+                                    total,
+                                );
+                                progress("converting", &label, 0.50 + 0.47 * frac);
+                            },
+                        )?;
                         result_hash = fingerprint.clone();
                         result_pages = 0;
                     }
@@ -1762,6 +1808,7 @@ where
     }
 
     check_cancelled(cancel)?;
+    progress("converting", "Finalizing book & sidecars…", 0.99);
     crate::platform::replace_file(&pending, &final_output)?;
     pending_guard.disarm();
 
@@ -2599,19 +2646,14 @@ fn visual_sample_indices(page_count: usize) -> Vec<usize> {
         .collect()
 }
 
-fn detect_comic_direction_common<F>(
+fn detect_comic_direction_metadata(
     source: &Path,
-    page_count: usize,
     sample_filenames: &[String],
     comic_info: &ComicInfo,
-    mut load_page_bytes: F,
-) -> String
-where
-    F: FnMut(usize) -> Option<Vec<u8>>,
-{
+) -> std::result::Result<String, (bool, bool)> {
     // Tier 1: Explicit ComicInfo.xml metadata
     if let Some(dir) = comic_info.direction {
-        return dir.into();
+        return Ok(dir.into());
     }
 
     // Collect source name (stem for CBZ, dir name for folder) + immediate parent folder name
@@ -2643,10 +2685,10 @@ where
         .iter()
         .any(|p| contains_ascii_phrase(&joined_lower, p));
     if explicit_rtl && !explicit_ltr {
-        return "rtl".into();
+        return Ok("rtl".into());
     }
     if explicit_ltr && !explicit_rtl {
-        return "ltr".into();
+        return Ok("ltr".into());
     }
 
     // Tier 2b: Strong manga vs western/manhwa keywords
@@ -2701,10 +2743,10 @@ where
         .iter()
         .any(|p| contains_ascii_phrase(&joined_lower, p));
     if strong_manga && !strong_ltr {
-        return "rtl".into();
+        return Ok("rtl".into());
     }
     if strong_ltr && !strong_manga {
-        return "ltr".into();
+        return Ok("ltr".into());
     }
 
     // Tier 2c: Japanese Kana (RTL) vs Korean Hangul (LTR) in folder or page filenames
@@ -2713,10 +2755,10 @@ where
         script_samples.push(name.as_str());
     }
     if script_samples.iter().any(|s| contains_japanese_kana(s)) {
-        return "rtl".into();
+        return Ok("rtl".into());
     }
     if script_samples.iter().any(|s| contains_korean_hangul(s)) {
-        return "ltr".into();
+        return Ok("ltr".into());
     }
 
     // Weak path tie-breakers for B&W western comics (e.g. Comics/The Walking Dead #001)
@@ -2725,52 +2767,17 @@ where
     let has_issue_tag = path_labels
         .first()
         .is_some_and(|s| has_western_issue_pattern(&s.to_ascii_lowercase()));
+    Err((has_comics_label, has_issue_tag))
+}
 
-    // Tier 3: Visual sampling of up to 7 evenly spaced interior pages
-    let sample_indices = visual_sample_indices(page_count);
-    let mut sampled_webtoon = 0usize;
-    let mut sampled_dims = 0usize;
-    let mut bw_pages = 0usize;
-    let mut color_pages = 0usize;
-
-    for sample_idx in sample_indices {
-        let Some(bytes) = load_page_bytes(sample_idx) else {
-            continue;
-        };
-        let Ok(reader) = ImageReader::new(Cursor::new(&bytes)).with_guessed_format() else {
-            continue;
-        };
-        let Ok(decoder) = reader.into_decoder() else {
-            continue;
-        };
-        let (w, h) = decoder.dimensions();
-        if w == 0 || h == 0 {
-            continue;
-        }
-        sampled_dims += 1;
-        if (h as f32) / (w as f32) >= 2.0 {
-            sampled_webtoon += 1;
-        }
-        if matches!(
-            decoder.color_type(),
-            ImgColorType::L8 | ImgColorType::La8 | ImgColorType::L16 | ImgColorType::La16
-        ) {
-            bw_pages += 1;
-            continue;
-        }
-        if (w as u64).saturating_mul(h as u64) > MAX_INSPECT_SAMPLE_PIXELS {
-            continue;
-        }
-        if let Ok(img) = DynamicImage::from_decoder(decoder) {
-            let rgb = into_flatten_to_rgb(img);
-            if is_bw_page(&rgb) {
-                bw_pages += 1;
-            } else {
-                color_pages += 1;
-            }
-        }
-    }
-
+fn finalize_comic_direction_visual(
+    sampled_dims: usize,
+    sampled_webtoon: usize,
+    bw_pages: usize,
+    color_pages: usize,
+    has_comics_label: bool,
+    has_issue_tag: bool,
+) -> String {
     // Vertical strip webtoons / manhwa are always LTR
     if sampled_dims > 0 && sampled_webtoon * 2 >= sampled_dims {
         return "ltr".into();
@@ -2792,6 +2799,223 @@ where
     } else {
         "rtl".into()
     }
+}
+
+fn classify_direction_sample_bytes(bytes: &[u8]) -> (usize, usize, usize, usize) {
+    // Fast direct JPEG header peek + `zune-jpeg` path (skips `ImageReader` / `DynamicImage`
+    // overhead; L8 grayscale pages return immediately with zero pixel decoding).
+    if let Some((w, h, comps)) = peek_simple_jpeg_no_exif(bytes) {
+        let webtoon = usize::from((h as f32) / (w as f32) >= 2.0);
+        if comps == 1 {
+            return (1, webtoon, 1, 0);
+        }
+        if (w as u64).saturating_mul(h as u64) > MAX_INSPECT_SAMPLE_PIXELS {
+            return (1, webtoon, 0, 0);
+        }
+        if let Some(rgb) = try_decode_simple_jpeg_rgb(bytes) {
+            return if is_bw_page(&rgb) {
+                (1, webtoon, 1, 0)
+            } else {
+                (1, webtoon, 0, 1)
+            };
+        }
+    }
+    let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
+        return (0, 0, 0, 0);
+    };
+    let Ok(decoder) = reader.into_decoder() else {
+        return (0, 0, 0, 0);
+    };
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        return (0, 0, 0, 0);
+    }
+    let webtoon = usize::from((h as f32) / (w as f32) >= 2.0);
+    if matches!(
+        decoder.color_type(),
+        ImgColorType::L8 | ImgColorType::La8 | ImgColorType::L16 | ImgColorType::La16
+    ) {
+        return (1, webtoon, 1, 0);
+    }
+    if (w as u64).saturating_mul(h as u64) > MAX_INSPECT_SAMPLE_PIXELS {
+        return (1, webtoon, 0, 0);
+    }
+    if let Ok(img) = DynamicImage::from_decoder(decoder) {
+        let rgb = into_flatten_to_rgb(img);
+        if is_bw_page(&rgb) {
+            (1, webtoon, 1, 0)
+        } else {
+            (1, webtoon, 0, 1)
+        }
+    } else {
+        (1, webtoon, 0, 0)
+    }
+}
+
+fn eval_pdf_direction_sample<'a>(
+    doc: &'a PdfComicDocument,
+    idx: usize,
+    session: &mut crate::engine::pdf_comic::PdfWorkerSession<'a>,
+) -> (usize, usize, usize, usize) {
+    match doc.extract_page_output(idx, 600, session) {
+        Ok(PdfPageOutput::RawJpeg(bytes)) => classify_direction_sample_bytes(&bytes),
+        Ok(PdfPageOutput::Rgb(rgb)) => {
+            let (w, h) = rgb.dimensions();
+            if w == 0 || h == 0 {
+                return (0, 0, 0, 0);
+            }
+            let webtoon = usize::from((h as f32) / (w as f32) >= 2.0);
+            if (w as u64).saturating_mul(h as u64) > MAX_INSPECT_SAMPLE_PIXELS {
+                return (1, webtoon, 0, 0);
+            }
+            if is_bw_page(&rgb) {
+                (1, webtoon, 1, 0)
+            } else {
+                (1, webtoon, 0, 1)
+            }
+        }
+        Err(_) => (0, 0, 0, 0),
+    }
+}
+
+/// Fast PDF comic reading-direction detector: reuses the already-open [`PdfFileIndex`],
+/// `page_nodes`, and lazy `hayro::Pdf` from `inspect_pdf_full_with_index`, evaluates `PdfPageOutput::Rgb`
+/// directly in RAM without JPEG encode/decode roundtrips, and samples pages in parallel.
+fn detect_comic_direction_pdf(
+    source: &Path,
+    page_count: usize,
+    comic_info: &ComicInfo,
+    pdf_index: PdfFileIndex,
+    page_nodes: &[PdfPageNodeInfo],
+    parsed_hayro: Option<std::sync::Arc<hayro::hayro_syntax::Pdf>>,
+) -> String {
+    let (has_comics_label, has_issue_tag) =
+        match detect_comic_direction_metadata(source, &[], comic_info) {
+            Ok(dir) => return dir,
+            Err(flags) => flags,
+        };
+
+    let sample_indices = visual_sample_indices(page_count);
+    let Ok(doc) = PdfComicDocument::from_indexed(
+        source,
+        pdf_index,
+        page_nodes,
+        std::collections::HashMap::new(),
+        parsed_hayro,
+    ) else {
+        return finalize_comic_direction_visual(0, 0, 0, 0, has_comics_label, has_issue_tag);
+    };
+
+    let mut sampled_dims = 0usize;
+    let mut sampled_webtoon = 0usize;
+    let mut bw_pages = 0usize;
+    let mut color_pages = 0usize;
+
+    if sample_indices.len() >= 2 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(sample_indices.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let counts: Vec<std::sync::Mutex<(usize, usize, usize, usize)>> = (0..workers)
+            .map(|_| std::sync::Mutex::new((0, 0, 0, 0)))
+            .collect();
+        std::thread::scope(|s| {
+            let next_ref = &next;
+            let indices_ref = &sample_indices;
+            let doc_ref = &doc;
+            for slot in &counts {
+                s.spawn(move || {
+                    let Ok(mut session) = doc_ref.new_worker_session() else {
+                        return;
+                    };
+                    let mut local = (0usize, 0usize, 0usize, 0usize);
+                    loop {
+                        let k = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= indices_ref.len() {
+                            break;
+                        }
+                        let (d, wt, bw, col) =
+                            eval_pdf_direction_sample(doc_ref, indices_ref[k], &mut session);
+                        local.0 += d;
+                        local.1 += wt;
+                        local.2 += bw;
+                        local.3 += col;
+                    }
+                    *slot.lock().unwrap() = local;
+                });
+            }
+        });
+        for slot in counts {
+            let (d, wt, bw, col) = slot.into_inner().unwrap();
+            sampled_dims += d;
+            sampled_webtoon += wt;
+            bw_pages += bw;
+            color_pages += col;
+        }
+    } else if let Ok(mut session) = doc.new_worker_session() {
+        for idx in sample_indices {
+            let (d, wt, bw, col) = eval_pdf_direction_sample(&doc, idx, &mut session);
+            sampled_dims += d;
+            sampled_webtoon += wt;
+            bw_pages += bw;
+            color_pages += col;
+        }
+    }
+
+    finalize_comic_direction_visual(
+        sampled_dims,
+        sampled_webtoon,
+        bw_pages,
+        color_pages,
+        has_comics_label,
+        has_issue_tag,
+    )
+}
+
+fn detect_comic_direction_common<F>(
+    source: &Path,
+    page_count: usize,
+    sample_filenames: &[String],
+    comic_info: &ComicInfo,
+    mut load_page_bytes: F,
+) -> String
+where
+    F: FnMut(usize) -> Option<Vec<u8>>,
+{
+    let (has_comics_label, has_issue_tag) =
+        match detect_comic_direction_metadata(source, sample_filenames, comic_info) {
+            Ok(dir) => return dir,
+            Err(flags) => flags,
+        };
+
+    // Tier 3: Visual sampling of up to 7 evenly spaced interior pages
+    let sample_indices = visual_sample_indices(page_count);
+    let mut sampled_webtoon = 0usize;
+    let mut sampled_dims = 0usize;
+    let mut bw_pages = 0usize;
+    let mut color_pages = 0usize;
+
+    for sample_idx in sample_indices {
+        let Some(bytes) = load_page_bytes(sample_idx) else {
+            continue;
+        };
+        let (d, wt, bw, col) = classify_direction_sample_bytes(&bytes);
+        sampled_dims += d;
+        sampled_webtoon += wt;
+        bw_pages += bw;
+        color_pages += col;
+    }
+
+    finalize_comic_direction_visual(
+        sampled_dims,
+        sampled_webtoon,
+        bw_pages,
+        color_pages,
+        has_comics_label,
+        has_issue_tag,
+    )
 }
 
 pub(crate) fn resolve_zip_relative(base_file: &str, href: &str) -> String {

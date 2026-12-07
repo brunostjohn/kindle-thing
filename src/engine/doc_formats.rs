@@ -480,18 +480,52 @@ pub fn write_normalized_book_as_epub(
     title_override: &str,
     author_override: &str,
 ) -> Result<()> {
-    write_normalized_book_as_epub_inner(book, epub_path, title_override, author_override, true)
+    write_normalized_book_as_epub_inner(
+        book,
+        epub_path,
+        title_override,
+        author_override,
+        true,
+        &mut |_, _| {},
+    )
 }
 
 /// Package a `NormalizedBook` into a fast, uncompressed temporary EPUB 3 archive
 /// intended solely for immediate consumption by `compile_epub_to_kfx_with_overrides`.
+#[allow(dead_code)]
 pub(crate) fn write_normalized_book_as_staged_epub(
     book: &NormalizedBook,
     epub_path: &Path,
     title_override: &str,
     author_override: &str,
 ) -> Result<()> {
-    write_normalized_book_as_epub_inner(book, epub_path, title_override, author_override, false)
+    write_normalized_book_as_staged_epub_with_progress(
+        book,
+        epub_path,
+        title_override,
+        author_override,
+        |_, _| {},
+    )
+}
+
+pub(crate) fn write_normalized_book_as_staged_epub_with_progress<F>(
+    book: &NormalizedBook,
+    epub_path: &Path,
+    title_override: &str,
+    author_override: &str,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(&str, f32),
+{
+    write_normalized_book_as_epub_inner(
+        book,
+        epub_path,
+        title_override,
+        author_override,
+        false,
+        &mut on_progress,
+    )
 }
 
 fn write_normalized_book_as_epub_inner(
@@ -500,6 +534,7 @@ fn write_normalized_book_as_epub_inner(
     title_override: &str,
     author_override: &str,
     compress_text: bool,
+    on_progress: &mut dyn FnMut(&str, f32),
 ) -> Result<()> {
     let file = BufWriter::with_capacity(256 * 1024, File::create(epub_path)?);
     let mut zip = zip::ZipWriter::new(file);
@@ -564,6 +599,8 @@ hr {{ margin-top: 1em; margin-bottom: 1em; }}
         .filter(|h| book.images.iter().any(|i| i.href == *h))
         .map(str::to_owned);
 
+    let img_total = book.images.len();
+    let mut img_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
     for (idx, img) in book.images.iter().enumerate() {
         let props = if effective_cover.as_deref() == Some(img.href.as_str()) {
             " properties=\"cover-image\""
@@ -577,6 +614,13 @@ hr {{ margin-top: 1em; margin-bottom: 1em; }}
         ));
         zip.start_file(format!("OEBPS/{}", img.href), stored)?;
         zip.write_all(&img.bytes)?;
+        let done = idx + 1;
+        if img_total > 1 && img_throttler.should_emit(done, img_total) {
+            on_progress(
+                &format!("Staging embedded media · {done} of {img_total}"),
+                0.5 * (done as f32 / img_total as f32),
+            );
+        }
     }
 
     let first_chapter_href = book
@@ -586,6 +630,8 @@ hr {{ margin-top: 1em; margin-bottom: 1em; }}
         .unwrap_or_else(|| "ch0.xhtml".into());
 
     let dir_attr = if book.rtl { " dir=\"rtl\"" } else { "" };
+    let ch_total = book.chapters.len();
+    let mut ch_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
     for (idx, ch) in book.chapters.iter().enumerate() {
         manifest.push_str(&format!(
             "    <item id=\"ch{idx}\" href=\"{}\" media-type=\"application/xhtml+xml\"/>\n",
@@ -609,6 +655,13 @@ hr {{ margin-top: 1em; margin-bottom: 1em; }}
         );
         zip.start_file(format!("OEBPS/{}", ch.href), deflated)?;
         zip.write_all(xhtml.as_bytes())?;
+        let done = idx + 1;
+        if ch_total > 1 && ch_throttler.should_emit(done, ch_total) {
+            on_progress(
+                &format!("Staging chapters · {done} of {ch_total}"),
+                0.5 + 0.5 * (done as f32 / ch_total as f32),
+            );
+        }
     }
 
     // Dedicated notes chapter for native Kindle popup footnotes ($615:$281 + $183:$455)
@@ -792,10 +845,31 @@ where
 
     let staged_epub = output.with_extension("doc-stage.epub");
     let _guard = TempFileGuard(Some(staged_epub.clone()));
-    progress("Staging rich EPUB 3 for Enhanced Typesetting…", 0.14);
+    let ch_n = book.chapters.len();
+    let img_n = book.images.len();
+    let stage_label = if img_n > 0 {
+        format!(
+            "Staging {ch_n} {} & {img_n} {} for Enhanced Typesetting…",
+            if ch_n == 1 { "chapter" } else { "chapters" },
+            if img_n == 1 { "image" } else { "images" }
+        )
+    } else {
+        format!(
+            "Staging {ch_n} {} for Enhanced Typesetting…",
+            if ch_n == 1 { "chapter" } else { "chapters" }
+        )
+    };
+    progress(&stage_label, 0.11);
     // Stage with Stored entries (skipping redundant Deflate+Inflate on a temp file)
     // and release parsed chapters/images before compiling KFX.
-    write_normalized_book_as_epub_inner(&book, &staged_epub, title, author, false)?;
+    write_normalized_book_as_epub_inner(
+        &book,
+        &staged_epub,
+        title,
+        author,
+        false,
+        &mut |msg, frac| progress(msg, 0.11 + 0.06 * frac.clamp(0.0, 1.0)),
+    )?;
 
     let eff_title = if title.trim().is_empty() {
         std::mem::take(&mut book.title)

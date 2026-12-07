@@ -10,6 +10,7 @@ impl KindleThing {
     ) {
         let mut should_persist = false;
         let mut dispatched = false;
+        let mut should_notify = true;
 
         match event {
             Event::Hello => {
@@ -82,7 +83,7 @@ impl KindleThing {
             } => {
                 if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
                     book.pdf_detected_comic = info.pdf_detected_comic;
-                    if resolved_source_extension(&book.source) == "pdf" || info.pdf_detected_comic {
+                    if book_is_pdf(book) || info.pdf_detected_comic {
                         if book.effective_pdf_mode(&self.settings) == PdfMode::Comic {
                             book.kind = "comic".into();
                             book.direction = if info.direction.is_empty() {
@@ -209,6 +210,7 @@ impl KindleThing {
                 progress,
             } => {
                 let mut status_changed = false;
+                let mut phase_changed = false;
                 if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
                     let next_status = match stage {
                         Stage::Copying => Status::Copying,
@@ -219,13 +221,33 @@ impl KindleThing {
                         book.status = next_status;
                         status_changed = true;
                     }
+                    // Flush repaints immediately when entering a new conversion phase (e.g.
+                    // preparing pages -> rendering popups -> streaming KFX) while still capping
+                    // same-phase counter ticks to ~30 Hz so GPUI never gets saturated.
+                    fn phase_prefix(s: &str) -> &str {
+                        let end = s
+                            .find(|c: char| c.is_ascii_digit() || c == '(')
+                            .unwrap_or(s.len());
+                        s[..end].trim_end_matches(|c: char| c.is_whitespace() || c == '·')
+                    }
+                    phase_changed = phase_prefix(&book.message) != phase_prefix(&message);
                     book.progress = progress;
                     book.message = message;
                 }
                 if status_changed {
                     self.invalidate_book_caches();
                 }
-                self.sync_book_window_for(Some(&id), false, cx);
+                let now = std::time::Instant::now();
+                let is_endpoint = progress <= 0.001 || progress >= 0.999;
+                let elapsed_ok = self
+                    .last_progress_notify
+                    .is_none_or(|prev| now.duration_since(prev).as_millis() >= 30);
+                if status_changed || phase_changed || is_endpoint || elapsed_ok {
+                    self.last_progress_notify = Some(now);
+                    self.sync_book_window_for(Some(&id), false, cx);
+                } else {
+                    should_notify = false;
+                }
             }
             Event::Converted {
                 id,
@@ -498,6 +520,15 @@ impl KindleThing {
                 self.notice = Some(notice);
                 self.import_paths(vec![path], window, cx);
                 dispatched = true;
+            }
+            Event::TaskProgress { message, progress } => {
+                let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                let formatted = if pct > 0 && pct < 100 {
+                    format!("{message} ({pct}%)")
+                } else {
+                    message
+                };
+                self.notice = Some(formatted);
             }
             Event::ComicPreviewReady {
                 book_id,
@@ -798,7 +829,7 @@ impl KindleThing {
         if should_persist && !dispatched {
             self.persist();
         }
-        if !dispatched {
+        if !dispatched && should_notify {
             cx.notify();
         }
     }

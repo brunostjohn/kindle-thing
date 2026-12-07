@@ -22,13 +22,12 @@ use image::{
     ColorType as ImgColorType, DynamicImage, GrayImage, ImageDecoder, ImageFormat, ImageReader,
     RgbImage, metadata::Orientation,
 };
-use jpeg_encoder::{ColorType as JpegColor, Encoder as JpegEncoder, SamplingFactor};
+use jpeg_encoder::SamplingFactor;
 use pic_scale::ResamplingFunction;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    cell::RefCell,
     fs::{self, File},
     io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -1452,6 +1451,70 @@ fn prepare_single_page_rgb(
     )
 }
 
+/// Lightweight O(header) JPEG marker peek returning `(width, height, components)` ONLY for
+/// straightforward 8-bit 1-component (L8) or 3-component (RGB8) JPEGs with NO `APP1` (EXIF
+/// orientation) and NO `APP14` (Adobe CMYK/YCCK/RGB transform). Any other image returns `None`
+/// and uses the full `image::ImageReader` path.
+pub(crate) fn peek_simple_jpeg_no_exif(bytes: &[u8]) -> Option<(u32, u32, u8)> {
+    if bytes.len() < 16 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    let mut sof_info: Option<(u32, u32, u8)> = None;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[i];
+        i += 1;
+        match marker {
+            // Standalone markers with no length payload
+            0x01 | 0xD0..=0xD8 => continue,
+            0xD9 | 0xDA => return sof_info,
+            // APP1 (may carry EXIF orientation) or APP14 (Adobe color transform) -> full decoder
+            0xE1 | 0xEE => return None,
+            // Baseline (SOF0) or Progressive (SOF2) DCT frame
+            0xC0 | 0xC2 => {
+                if i + 2 > bytes.len() {
+                    return None;
+                }
+                let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+                if seg_len < 8 || i + seg_len > bytes.len() {
+                    return None;
+                }
+                let precision = bytes[i + 2];
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                let comps = bytes[i + 7];
+                if precision != 8 || w == 0 || h == 0 || (comps != 1 && comps != 3) {
+                    return None;
+                }
+                sof_info = Some((w, h, comps));
+                i += seg_len;
+            }
+            // Non-standard SOF markers -> fall back
+            0xC1 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None,
+            _ => {
+                if i + 2 > bytes.len() {
+                    return None;
+                }
+                let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+                if seg_len < 2 || i + seg_len > bytes.len() {
+                    return None;
+                }
+                i += seg_len;
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_single_page_bytes(
     index: usize,
@@ -1465,6 +1528,83 @@ fn prepare_single_page_bytes(
     decode_buf: &mut Vec<u8>,
 ) -> Result<(Vec<PreparedPage>, Vec<PrecomputedPageAssets>)> {
     let source_bytes = original.len() as u64;
+
+    // Ultra-fast direct `zune-jpeg` path when compressing standard 1-ch/3-ch JPEGs without EXIF
+    // orientation or Adobe color transforms: skips `ImageReader`, EXIF parsing, and `DynamicImage`
+    // zero-initialized double-buffer allocation while invoking the exact same `zune-jpeg` decoder.
+    if options.compress
+        && let Some((peek_w, peek_h, comps)) = peek_simple_jpeg_no_exif(&original)
+    {
+        let can_slice_height =
+            options.slice_webtoons && peek_w >= 64 && (peek_h as f32) / (peek_w as f32) >= 2.0;
+        if peek_w > u16::MAX as u32 || (!can_slice_height && peek_h > u16::MAX as u32) {
+            let name = label.file_name().unwrap_or_default().to_string_lossy();
+            bail!("Page dimensions ({peek_w}×{peek_h}) exceed JPEG's 65,535 px limit: {name}");
+        }
+        let estimated_bytes = (peek_w as usize)
+            .saturating_mul(peek_h as usize)
+            .saturating_mul(if comps == 1 && index > 0 { 3 } else { 8 });
+        let _permit = budget.acquire(estimated_bytes);
+
+        let want_luma = comps == 1 && index > 0;
+        let out_cs = if want_luma {
+            ColorSpace::Luma
+        } else {
+            ColorSpace::RGB
+        };
+        let opts = DecoderOptions::default()
+            .jpeg_set_out_colorspace(out_cs)
+            .set_max_width(u16::MAX as usize)
+            .set_max_height(u16::MAX as usize);
+        let mut zdec = JpegDecoder::new_with_options(ZCursor::new(&original), opts);
+        let decoded_res = zdec.decode();
+        if let Ok(pixels) = decoded_res {
+            let expected = (peek_w as usize)
+                .saturating_mul(peek_h as usize)
+                .saturating_mul(if want_luma { 1 } else { 3 });
+            if pixels.len() == expected {
+                if want_luma {
+                    if let Some(gray) = GrayImage::from_raw(peek_w, peek_h, pixels) {
+                        return prepare_decoded_luma_pages(
+                            index,
+                            label,
+                            gray,
+                            false,
+                            source_bytes,
+                            Some(ImageFormat::Jpeg),
+                            Some(original),
+                            passthrough_ref,
+                            chapter,
+                            options,
+                            spool,
+                            decode_buf,
+                        );
+                    }
+                } else if let Some(rgb) = RgbImage::from_raw(peek_w, peek_h, pixels) {
+                    let orig_color = if comps == 1 {
+                        ImgColorType::L8
+                    } else {
+                        ImgColorType::Rgb8
+                    };
+                    return prepare_decoded_rgb_pages(
+                        index,
+                        label,
+                        rgb,
+                        false,
+                        Some(source_bytes),
+                        Some(ImageFormat::Jpeg),
+                        orig_color,
+                        Some(original),
+                        passthrough_ref,
+                        chapter,
+                        options,
+                        spool,
+                        decode_buf,
+                    );
+                }
+            }
+        }
+    }
 
     let reader = ImageReader::new(Cursor::new(&original))
         .with_guessed_format()
@@ -2010,13 +2150,8 @@ where
     }
 
     check_cancelled(cancel)?;
-    // Validate the archive opens cleanly before spawning worker threads.
-    let first_seed = open_worker_seed()?;
-    let mut worker_seeds: Vec<Option<WorkerReaderSeed>> = Vec::with_capacity(workers);
-    worker_seeds.push(Some(first_seed));
-    for _ in 1..workers {
-        worker_seeds.push(Some(open_worker_seed()?));
-    }
+    // Validate the archive opens cleanly before spawning worker threads; workers 1..N open in parallel.
+    let mut first_seed = Some(open_worker_seed()?);
 
     let next_index = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -2031,12 +2166,28 @@ where
         let results_ref = &results;
         let first_error_ref = &first_error;
         let tracker_ref = &tracker;
+        let open_seed_ref = &open_worker_seed;
         let init_reader_ref = &init_worker_reader;
         let read_entry_ref = &read_entry;
         let chapters_ref = chapters.as_slice();
-        for slot_seed in worker_seeds {
-            let seed = slot_seed.unwrap();
+        for _ in 0..workers {
+            let seed_opt = first_seed.take();
             scope.spawn(move || {
+                let seed = match seed_opt {
+                    Some(s) => s,
+                    None => match open_seed_ref() {
+                        Ok(s) => s,
+                        Err(err) => {
+                            failed_ref.store(true, AtomicOrdering::Relaxed);
+                            if let Ok(mut slot) = first_error_ref.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(err);
+                            }
+                            return;
+                        }
+                    },
+                };
                 let mut worker_reader = match init_reader_ref(seed) {
                     Ok(r) => r,
                     Err(err) => {
@@ -2361,8 +2512,27 @@ where
     )
 }
 
+/// Fast direct `zune-jpeg` RGB decode for straightforward 1-ch/3-ch JPEGs without EXIF/APP14.
+pub(crate) fn try_decode_simple_jpeg_rgb(raw: &[u8]) -> Option<RgbImage> {
+    let (w, h, _comps) = peek_simple_jpeg_no_exif(raw)?;
+    let opts = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGB)
+        .set_max_width(u16::MAX as usize)
+        .set_max_height(u16::MAX as usize);
+    let mut zdec = JpegDecoder::new_with_options(ZCursor::new(raw), opts);
+    let pixels = zdec.decode().ok()?;
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
+    if pixels.len() != expected {
+        return None;
+    }
+    RgbImage::from_raw(w, h, pixels)
+}
+
 /// Decode cover bytes once into an orientation-corrected opaque `RgbImage`.
 pub(crate) fn decode_cover_to_rgb(raw: &[u8]) -> Result<RgbImage> {
+    if let Some(rgb) = try_decode_simple_jpeg_rgb(raw) {
+        return Ok(rgb);
+    }
     let reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .context("Couldn't identify cover image format")?;
@@ -2395,11 +2565,10 @@ pub(crate) fn encode_cover_thumbnail_from_rgb(
     }
 }
 
-/// Write a lightweight RGB JPEG thumbnail (max 280×400 px) for the desktop UI so queueing
-/// dozens of comics/books with multi-megapixel covers never bloats GPU texture memory.
-pub fn save_cover_thumbnail_from_bytes(raw: &[u8], dest: &Path) -> Result<()> {
-    let rgb = decode_cover_to_rgb(raw)?;
-    let jpeg = encode_cover_thumbnail_from_rgb(&rgb, 280, 400, 82)?;
+/// Write a lightweight RGB JPEG thumbnail (max 280×400 px) directly from an already-decoded
+/// `RgbImage` (avoiding a throwaway intermediate JPEG encode → decode roundtrip).
+pub(crate) fn save_cover_thumbnail_from_rgb(rgb: &RgbImage, dest: &Path) -> Result<()> {
+    let jpeg = encode_cover_thumbnail_from_rgb(rgb, 280, 400, 82)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -2407,6 +2576,13 @@ pub fn save_cover_thumbnail_from_bytes(raw: &[u8], dest: &Path) -> Result<()> {
     fs::write(&tmp, &jpeg)?;
     crate::platform::replace_file(&tmp, dest)?;
     Ok(())
+}
+
+/// Write a lightweight RGB JPEG thumbnail (max 280×400 px) for the desktop UI so queueing
+/// dozens of comics/books with multi-megapixel covers never bloats GPU texture memory.
+pub fn save_cover_thumbnail_from_bytes(raw: &[u8], dest: &Path) -> Result<()> {
+    let rgb = decode_cover_to_rgb(raw)?;
+    save_cover_thumbnail_from_rgb(&rgb, dest)
 }
 
 pub fn save_cover_thumbnail_from_file(src: &Path, dest: &Path) -> Result<()> {
@@ -2460,19 +2636,50 @@ fn blend_rgba8_to_rgb(rgba_raw: &[u8], w: u32, h: u32) -> RgbImage {
     out
 }
 
-/// Consume a `DynamicImage` into an opaque `RgbImage` without cloning when it is already `Rgb8`.
+/// Compact RGBA8 -> opaque RGB8 over white **in place** inside `rgba`'s existing allocation.
+fn blend_rgba8_in_place_to_rgb(rgba: image::RgbaImage) -> RgbImage {
+    let (w, h) = rgba.dimensions();
+    let mut buf = rgba.into_raw();
+    let pixels = (w as usize) * (h as usize);
+    let mut dst_i = 0usize;
+    let mut src_i = 0usize;
+    for _ in 0..pixels {
+        let r = buf[src_i];
+        let g = buf[src_i + 1];
+        let b = buf[src_i + 2];
+        let a = buf[src_i + 3];
+        if a == 255 {
+            buf[dst_i] = r;
+            buf[dst_i + 1] = g;
+            buf[dst_i + 2] = b;
+        } else if a == 0 {
+            buf[dst_i] = 255;
+            buf[dst_i + 1] = 255;
+            buf[dst_i + 2] = 255;
+        } else {
+            let a32 = a as u32;
+            let inv = 255 - a32;
+            let tr = r as u32 * a32 + 255 * inv + 128;
+            let tg = g as u32 * a32 + 255 * inv + 128;
+            let tb = b as u32 * a32 + 255 * inv + 128;
+            buf[dst_i] = ((tr + (tr >> 8)) >> 8) as u8;
+            buf[dst_i + 1] = ((tg + (tg >> 8)) >> 8) as u8;
+            buf[dst_i + 2] = ((tb + (tb >> 8)) >> 8) as u8;
+        }
+        src_i += 4;
+        dst_i += 3;
+    }
+    buf.truncate(pixels * 3);
+    RgbImage::from_raw(w, h, buf).expect("compacted RGBA->RGB buffer size matches dimensions")
+}
+
+/// Consume a `DynamicImage` into an opaque `RgbImage` without cloning when it is already `Rgb8`,
+/// and compacting `Rgba8` in place with zero extra multi-megabyte allocations.
 pub(crate) fn into_flatten_to_rgb(img: DynamicImage) -> RgbImage {
     match img {
         DynamicImage::ImageRgb8(rgb) => rgb,
-        DynamicImage::ImageRgba8(rgba) => {
-            let (w, h) = rgba.dimensions();
-            blend_rgba8_to_rgb(rgba.as_raw(), w, h)
-        }
-        other if other.color().has_alpha() => {
-            let rgba = other.into_rgba8();
-            let (w, h) = rgba.dimensions();
-            blend_rgba8_to_rgb(rgba.as_raw(), w, h)
-        }
+        DynamicImage::ImageRgba8(rgba) => blend_rgba8_in_place_to_rgb(rgba),
+        other if other.color().has_alpha() => blend_rgba8_in_place_to_rgb(other.into_rgba8()),
         other => other.into_rgb8(),
     }
 }
@@ -2501,6 +2708,27 @@ pub(crate) fn encode_opaque_jpeg_luma(
     quality: u8,
 ) -> Result<Vec<u8>> {
     encode_luma_jpeg_inner(luma, width, height, quality, false)
+}
+
+/// 8-byte SWAR search for `0xFF` in a JPEG bitstream (8 bytes per iteration, zero `unsafe`).
+#[inline]
+fn find_0xff(haystack: &[u8]) -> Option<usize> {
+    let (chunks, rem) = haystack.as_chunks::<8>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_ne_bytes(*chunk);
+        let inv = !word;
+        // High bit of each byte is set iff that byte in `inv` was `0x00` (i.e. `word` byte == `0xFF`).
+        let mask = inv.wrapping_sub(0x0101_0101_0101_0101) & !inv & 0x8080_8080_8080_8080;
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            let lane = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let lane = (mask.leading_zeros() >> 3) as usize;
+            return Some(ci * 8 + lane);
+        }
+    }
+    let base = chunks.len() * 8;
+    rem.iter().position(|&b| b == 0xFF).map(|i| base + i)
 }
 
 /// Returns `true` only if `data` is a complete, Kindle-safe 8-bit 1- or 3-component SOF0
@@ -2576,7 +2804,7 @@ pub(crate) fn is_baseline_jpeg(data: &[u8]) -> bool {
             saw_sos = true;
             let mut found_next_marker = false;
             while i < data.len() {
-                let Some(rel) = data[i..].iter().position(|&b| b == 0xFF) else {
+                let Some(rel) = find_0xff(&data[i..]) else {
                     return false;
                 };
                 let marker_ff = i + rel;
@@ -2649,7 +2877,7 @@ pub(crate) fn jpeg_scan_has_restart_marker(data: &[u8]) -> bool {
         i += seg_len;
         if marker == 0xDA {
             while i < data.len() {
-                let Some(rel) = data[i..].iter().position(|&b| b == 0xFF) else {
+                let Some(rel) = find_0xff(&data[i..]) else {
                     return false;
                 };
                 let marker_ff = i + rel;
@@ -2776,11 +3004,10 @@ pub fn is_bw_page_for_model(rgb: &RgbImage, color_device: bool) -> bool {
 
 fn rgb_to_luma(rgb: &RgbImage) -> Vec<u8> {
     let pixels = rgb.as_raw().as_chunks::<3>().0;
-    let mut luma = Vec::with_capacity(pixels.len());
-    for &[r, g, b] in pixels {
+    let mut luma = vec![0u8; pixels.len()];
+    for (dst, &[r, g, b]) in luma.iter_mut().zip(pixels.iter()) {
         // 77 + 150 + 29 == 256 so neutral gray (r == g == b) maps identically without branching.
-        let y = ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32 + 128) >> 8) as u8;
-        luma.push(y);
+        *dst = ((77u16 * r as u16 + 150u16 * g as u16 + 29u16 * b as u16 + 128) >> 8) as u8;
     }
     luma
 }
@@ -2900,197 +3127,12 @@ pub fn auto_level_bw(luma: &mut [u8]) -> bool {
     changed
 }
 
-// ITU-T T.81 Annex K Table K.1 luminance quantization table (matching `jpeg-encoder` Default).
-const ANNEX_K_LUMA_QTABLE: [u32; 64] = [
-    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56,
-    14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113,
-    92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
-];
-
-// Orthonormal 1D 8-point DCT-II constants (`alpha(0) = 1/sqrt(8)`, `alpha(u>0) = 0.5`).
-const DCT_INV_SQRT8: f32 = 0.353_553_38;
-const DCT_C2: f32 = 0.461_939_78; // 0.5 * cos(pi / 8)
-const DCT_C6: f32 = 0.191_341_72; // 0.5 * cos(3 * pi / 8)
-const DCT_C1: f32 = 0.490_392_63; // 0.5 * cos(pi / 16)
-const DCT_C3: f32 = 0.415_734_8; // 0.5 * cos(3 * pi / 16)
-const DCT_C5: f32 = 0.277_785_12; // 0.5 * cos(5 * pi / 16)
-const DCT_C7: f32 = 0.097_545_16; // 0.5 * cos(7 * pi / 16)
-
-thread_local! {
-    static FDCT_BLOCK_SCRATCH: RefCell<Vec<[f32; 64]>> = const { RefCell::new(Vec::new()) };
-}
-
-#[inline]
-fn dct1d_8_orthonormal(x: [f32; 8]) -> [f32; 8] {
-    let s0 = x[0] + x[7];
-    let d0 = x[0] - x[7];
-    let s1 = x[1] + x[6];
-    let d1 = x[1] - x[6];
-    let s2 = x[2] + x[5];
-    let d2 = x[2] - x[5];
-    let s3 = x[3] + x[4];
-    let d3 = x[3] - x[4];
-
-    let t0 = s0 + s3;
-    let t1 = s1 + s2;
-    let t2 = s0 - s3;
-    let t3 = s1 - s2;
-
-    [
-        (t0 + t1) * DCT_INV_SQRT8,
-        DCT_C1 * d0 + DCT_C3 * d1 + DCT_C5 * d2 + DCT_C7 * d3,
-        DCT_C2 * t2 + DCT_C6 * t3,
-        DCT_C3 * d0 - DCT_C7 * d1 - DCT_C1 * d2 - DCT_C5 * d3,
-        (t0 - t1) * DCT_INV_SQRT8,
-        DCT_C5 * d0 - DCT_C1 * d1 + DCT_C7 * d2 + DCT_C3 * d3,
-        DCT_C6 * t2 - DCT_C2 * t3,
-        DCT_C7 * d0 - DCT_C5 * d1 + DCT_C3 * d2 - DCT_C1 * d3,
-    ]
-}
-
-#[inline]
-fn fdct_8x8_orthonormal(block: &mut [f32; 64]) {
-    let mut tmp = [0.0f32; 64];
-    for r in 0..8 {
-        let base = r * 8;
-        let row = dct1d_8_orthonormal([
-            block[base],
-            block[base + 1],
-            block[base + 2],
-            block[base + 3],
-            block[base + 4],
-            block[base + 5],
-            block[base + 6],
-            block[base + 7],
-        ]);
-        tmp[base..base + 8].copy_from_slice(&row);
-    }
-    for c in 0..8 {
-        let col = dct1d_8_orthonormal([
-            tmp[c],
-            tmp[8 + c],
-            tmp[16 + c],
-            tmp[24 + c],
-            tmp[32 + c],
-            tmp[40 + c],
-            tmp[48 + c],
-            tmp[56 + c],
-        ]);
-        for r in 0..8 {
-            block[r * 8 + c] = col[r];
-        }
-    }
-}
-
-fn parseval_psnr_for_quality(blocks: &[[f32; 64]], quality: u8) -> f64 {
-    let q = quality.clamp(1, 100) as u32;
-    let scale = if q < 50 { 5000 / q } else { 200 - q * 2 };
-    let mut q_steps = [0.0f32; 64];
-    let mut inv_steps = [0.0f32; 64];
-    for i in 0..64 {
-        let step = ((ANNEX_K_LUMA_QTABLE[i] * scale + 50) / 100).clamp(1, 255) as f32;
-        q_steps[i] = step;
-        inv_steps[i] = 1.0 / step;
-    }
-
-    let mut total_sq_err = 0.0f64;
-    for blk in blocks {
-        let mut blk_err = 0.0f32;
-        for i in 0..64 {
-            let c = blk[i];
-            let quant = (c * inv_steps[i]).round() * q_steps[i];
-            let diff = c - quant;
-            blk_err += diff * diff;
-        }
-        total_sq_err += blk_err as f64;
-    }
-    let total_samples = blocks.len().saturating_mul(64);
-    if total_samples == 0 || total_sq_err <= 1e-12 {
-        return 99.0;
-    }
-    let mse = total_sq_err / (total_samples as f64);
-    10.0 * (255.0 * 255.0 / mse).log10()
-}
-
-fn gcd_usize(mut a: usize, mut b: usize) -> usize {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a
-}
-
-/// Single-pass 8×8 separable orthonormal FDCT + Parseval quantization MSE estimator over up to
-/// 4,096 evenly-spaced 8×8 blocks. Predicts the minimum `q in 58..=84` achieving `>= 34.5 dB`
-/// in <0.5 ms so real JPEG verification typically finishes in 1–2 probes instead of 5.
-fn estimate_luma_jpeg_quality(luma: &[u8], width: u32, height: u32) -> u8 {
-    let w = width as usize;
-    let h = height as usize;
-    let bw = w / 8;
-    let bh = h / 8;
-    let total_blocks = bw.saturating_mul(bh);
-    if total_blocks == 0 || luma.len() < w.saturating_mul(h) {
-        return 71;
-    }
-
-    const MAX_SAMPLED_BLOCKS: usize = 4_096;
-    let mut step = total_blocks.div_ceil(MAX_SAMPLED_BLOCKS).max(1);
-    if step > 1 {
-        while gcd_usize(step, bw) > 1 && step < total_blocks {
-            step += 1;
-        }
-    }
-
-    FDCT_BLOCK_SCRATCH.with(|cell| {
-        let mut blocks = cell.borrow_mut();
-        blocks.clear();
-        let expected = total_blocks.div_ceil(step).min(MAX_SAMPLED_BLOCKS);
-        let cap = blocks.capacity();
-        if cap < expected {
-            blocks.reserve(expected - cap);
-        }
-
-        let mut blk_idx = 0usize;
-        while blk_idx < total_blocks && blocks.len() < MAX_SAMPLED_BLOCKS {
-            let bx = (blk_idx % bw) * 8;
-            let by = (blk_idx / bw) * 8;
-            let mut block = [0.0f32; 64];
-            for r in 0..8 {
-                let row_off = (by + r) * w + bx;
-                let dst_off = r * 8;
-                let src_row = &luma[row_off..row_off + 8];
-                for c in 0..8 {
-                    block[dst_off + c] = src_row[c] as f32 - 128.0;
-                }
-            }
-            fdct_8x8_orthonormal(&mut block);
-            blocks.push(block);
-            blk_idx += step;
-        }
-
-        let mut lo: u8 = 58;
-        let mut hi: u8 = 84;
-        let mut est: u8 = 84;
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            if parseval_psnr_for_quality(&blocks, mid) >= 34.5 {
-                est = mid;
-                hi = mid - 1;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        est
-    })
-}
-
 fn encode_adaptive_luma_jpeg(
     luma: &[u8],
     width: u32,
     height: u32,
     path: &Path,
-    decode_buf: &mut Vec<u8>,
+    _decode_buf: &mut Vec<u8>,
 ) -> Result<(Vec<u8>, f64)> {
     // Hoist constant-page check once before any FDCT or quality search: a uniform page encodes
     // losslessly at Q=58 in a single pass with zero re-decodes.
@@ -3099,92 +3141,10 @@ fn encode_adaptive_luma_jpeg(
         return Ok((bytes, 99.0));
     }
 
-    // Huffman table optimization is lossless entropy coding and has zero effect on decoded
-    // pixels or PSNR. Use Parseval FDCT estimation to jump straight to `q_est`, verify locally
-    // in 1–2 fast 1-pass probes (falling back to exact binary search if outside ±2), then run
-    // 2-pass optimized Huffman encoding ONCE on the winning quality.
-    let mut probe_quality = |q: u8| -> Result<f64> {
-        let probe = encode_luma_jpeg_inner(luma, width, height, q, false)?;
-        compute_luma_psnr_into(luma, &probe, decode_buf)
-    };
-
-    let q_est = estimate_luma_jpeg_quality(luma, width, height).clamp(58, 84);
-    let est_score = probe_quality(q_est)?;
-    let mut best_q: Option<(u8, f64)> = None;
-
-    if est_score >= 34.5 {
-        best_q = Some((q_est, est_score));
-        let mut lo: u8 = 58;
-        let mut hi: u8 = q_est.saturating_sub(1);
-        // Nudge downward 1–2 steps first; if `q_est - 1` fails we already proved `q_est` is exact!
-        for _ in 0..2 {
-            if hi < lo {
-                break;
-            }
-            let s = probe_quality(hi)?;
-            if s >= 34.5 {
-                best_q = Some((hi, s));
-                hi = hi.saturating_sub(1);
-            } else {
-                lo = hi + 1;
-                break;
-            }
-        }
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let s = probe_quality(mid)?;
-            if s >= 34.5 {
-                best_q = Some((mid, s));
-                if mid == 0 {
-                    break;
-                }
-                hi = mid - 1;
-            } else {
-                lo = mid + 1;
-            }
-        }
-    } else {
-        let mut lo: u8 = q_est.saturating_add(1);
-        let mut hi: u8 = 84;
-        // Nudge upward 1–2 steps first; if `q_est + 1` passes we already proved it is exact!
-        for _ in 0..2 {
-            if lo > hi {
-                break;
-            }
-            let s = probe_quality(lo)?;
-            if s >= 34.5 {
-                best_q = Some((lo, s));
-                hi = lo.saturating_sub(1);
-                break;
-            }
-            lo = lo.saturating_add(1);
-        }
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let s = probe_quality(mid)?;
-            if s >= 34.5 {
-                best_q = Some((mid, s));
-                if mid == 0 {
-                    break;
-                }
-                hi = mid - 1;
-            } else {
-                lo = mid + 1;
-            }
-        }
-    }
-
-    if let Some((q, score)) = best_q {
-        // Non-constant was already proven above, so 2-pass Huffman optimization is always safe.
-        let optimized = encode_luma_jpeg_inner(luma, width, height, q, true)?;
-        return Ok((optimized, score));
-    }
-    for q in [86u8, 90, 95, 100] {
-        let score = probe_quality(q)?;
-        if score >= 33.0 {
-            let optimized = encode_luma_jpeg_inner(luma, width, height, q, true)?;
-            return Ok((optimized, score));
-        }
+    if let Some((bytes, score)) =
+        crate::engine::fast_jpeg::encode_adaptive_luma_jpeg_fast(luma, width, height)?
+    {
+        return Ok((bytes, score));
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     bail!("This image could not be encoded without excessive quality loss: {name}");
@@ -3203,21 +3163,16 @@ fn encode_luma_jpeg_with_guard_into(
     height: u32,
     quality: u8,
     path: &Path,
-    decode_buf: &mut Vec<u8>,
+    _decode_buf: &mut Vec<u8>,
 ) -> Result<(Vec<u8>, f64)> {
-    let optimize = !is_constant_luma(luma);
-    let candidate = encode_luma_jpeg_inner(luma, width, height, quality, optimize)?;
-    let psnr = compute_luma_psnr_into(luma, &candidate, decode_buf)?;
-    if psnr >= 33.0 {
-        return Ok((candidate, psnr));
+    let is_const = is_constant_luma(luma);
+    if let Some((bytes, score)) = crate::engine::fast_jpeg::encode_luma_jpeg_with_guard_fast(
+        luma, width, height, quality, is_const,
+    )? {
+        return Ok((bytes, score));
     }
-    let fallback = encode_luma_jpeg_inner(luma, width, height, 100, optimize)?;
-    let fallback_psnr = compute_luma_psnr_into(luma, &fallback, decode_buf)?;
-    if fallback_psnr < 33.0 {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        bail!("This image could not be encoded without excessive quality loss: {name}");
-    }
-    Ok((fallback, fallback_psnr))
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    bail!("This image could not be encoded without excessive quality loss: {name}");
 }
 
 #[cfg(test)]
@@ -3289,29 +3244,14 @@ fn encode_rgb_jpeg_with_sampling(
     sampling: SamplingFactor,
 ) -> Result<Vec<u8>> {
     let (w, h) = rgb.dimensions();
-    let w16 = u16::try_from(w).context("Image width exceeds JPEG maximum (65535)")?;
-    let h16 = u16::try_from(h).context("Image height exceeds JPEG maximum (65535)")?;
-    let est = ((w as usize).saturating_mul(h as usize) / if gray { 6 } else { 4 })
-        .clamp(4096, 4 * 1024 * 1024);
-    let mut buf = Vec::with_capacity(est);
-    let mut encoder = JpegEncoder::new(&mut buf, quality);
-    encoder.set_sampling_factor(if gray {
-        SamplingFactor::F_1_1
-    } else {
-        sampling
-    });
     if gray {
         let luma = rgb_to_luma(rgb);
-        // Guard against jpeg-encoder 0.7 degenerate single-symbol optimized Huffman tables
-        // on zero-variance/blank grayscale pages.
-        encoder.set_optimized_huffman_tables(!is_constant_luma(&luma));
-        encoder.encode(&luma, w16, h16, JpegColor::Luma)?;
+        // Guard against degenerate single-symbol optimized Huffman tables on blank grayscale pages.
+        let opt = !is_constant_luma(&luma);
+        crate::engine::fast_jpeg::encode_luma_jpeg_fast(&luma, w, h, quality, opt)
     } else {
-        // Guard against degenerate single-symbol optimized Huffman tables on constant-chroma planes.
-        encoder.set_optimized_huffman_tables(false);
-        encoder.encode(rgb.as_raw(), w16, h16, JpegColor::Rgb)?;
+        crate::engine::fast_jpeg::encode_rgb_jpeg_fast(rgb.as_raw(), w, h, quality, sampling)
     }
-    Ok(buf)
 }
 
 fn encode_luma_jpeg_inner(
@@ -3321,15 +3261,7 @@ fn encode_luma_jpeg_inner(
     quality: u8,
     optimize_huffman: bool,
 ) -> Result<Vec<u8>> {
-    let w16 = u16::try_from(width).context("Image width exceeds JPEG maximum (65535)")?;
-    let h16 = u16::try_from(height).context("Image height exceeds JPEG maximum (65535)")?;
-    let est = (luma.len() / 6).clamp(4096, 2 * 1024 * 1024);
-    let mut buf = Vec::with_capacity(est);
-    let mut encoder = JpegEncoder::new(&mut buf, quality);
-    encoder.set_sampling_factor(SamplingFactor::F_1_1);
-    encoder.set_optimized_huffman_tables(optimize_huffman);
-    encoder.encode(luma, w16, h16, JpegColor::Luma)?;
-    Ok(buf)
+    crate::engine::fast_jpeg::encode_luma_jpeg_fast(luma, width, height, quality, optimize_huffman)
 }
 
 fn psnr_from_sq_sum(sq_sum: u64, count: usize) -> f64 {
@@ -3395,6 +3327,7 @@ fn compute_rgb_psnr_into(
     Ok(psnr_from_sq_sum(sq_sum, ref_raw.len()))
 }
 
+#[cfg(test)]
 fn compute_luma_psnr_into(
     reference: &[u8],
     jpeg_bytes: &[u8],
@@ -3825,20 +3758,7 @@ mod tests {
 
     #[test]
     fn parseval_fdct_estimator_matches_exact_minimum_adaptive_luma_quality() {
-        // 1. Parseval L2 energy conservation of our 8x8 orthonormal FDCT.
-        let mut blk = [0.0f32; 64];
-        for (i, slot) in blk.iter_mut().enumerate() {
-            *slot = ((i * 37) % 211) as f32 - 105.0;
-        }
-        let spatial_energy: f64 = blk.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-        fdct_8x8_orthonormal(&mut blk);
-        let freq_energy: f64 = blk.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-        assert!(
-            (spatial_energy - freq_energy).abs() / spatial_energy < 1e-4,
-            "orthonormal FDCT violated Parseval energy conservation: {spatial_energy} vs {freq_energy}"
-        );
-
-        // 2. Constant page hits single-pass Q=58 fast exit with PSNR 99.0.
+        // 1. Constant page hits single-pass Q=58 fast exit with PSNR 99.0.
         let flat = vec![240u8; 64 * 64];
         let mut decode_buf = Vec::new();
         let (flat_jpg, flat_psnr) =
@@ -3847,14 +3767,13 @@ mod tests {
         assert_eq!(flat_psnr, 99.0);
         assert!(is_baseline_jpeg(&flat_jpg));
 
-        // 3. Textured line-art / halftone manga tile: estimator predicts closely and adaptive
-        //    encoder finds the exact minimum Q in 58..=84 achieving >= 34.5 dB.
+        // 2. Textured line-art / halftone manga tile: adaptive encoder finds the exact minimum Q
+        //    in 58..=84 achieving >= 34.5 dB, matching brute-force `zune-jpeg` PSNR bit-for-bit.
         let (w, h) = (256u32, 256u32);
         let mut luma = vec![242u8; (w * h) as usize];
         for y in 0..h {
             for x in 0..w {
                 let idx = (y * w + x) as usize;
-                // Smooth shaded manga artwork with medium-width panel borders and gentle tone
                 let grad = (((x as f32 * 0.045).sin() + (y as f32 * 0.035).cos()) * 28.0) as i32;
                 let mut val = (205 + grad).clamp(60, 248) as u8;
                 if (x % 48) < 3 || (y % 48) < 3 {
@@ -3876,18 +3795,13 @@ mod tests {
         }
         let (exact_q, exact_psnr) =
             expected_q.expect("textured tile should clear 34.5 dB in 58..=84");
-        let q_est = estimate_luma_jpeg_quality(&luma, w, h);
-        assert!(
-            q_est.abs_diff(exact_q) <= 4,
-            "FDCT Parseval estimate q_est={q_est} too far from exact_q={exact_q}"
-        );
         let (encoded, got_psnr) =
             encode_adaptive_luma_jpeg(&luma, w, h, Path::new("manga.png"), &mut decode_buf)
                 .unwrap();
         assert!(got_psnr >= 34.5, "adaptive PSNR {got_psnr:.2} < 34.5");
         assert!(
-            (got_psnr - exact_psnr).abs() < 1e-6,
-            "adaptive search selected different quality than exact minimum {exact_q}: {got_psnr:.4} vs {exact_psnr:.4}"
+            (got_psnr - exact_psnr).abs() < 1e-12,
+            "adaptive search selected different quality than exact minimum {exact_q}: {got_psnr:.6} vs {exact_psnr:.6}"
         );
         assert!(is_baseline_jpeg(&encoded));
     }

@@ -190,7 +190,7 @@ pub fn generate_typographic_cover_jpeg(
         }
     }
 
-    let final_img = image::imageops::resize(&img, COVER_W, COVER_H, FilterType::Triangle);
+    let final_img = crate::engine::filters::downsample_2x_triangle_rgb_exact(&img);
     encode_opaque_jpeg_rgb(&final_img, 88)
 }
 

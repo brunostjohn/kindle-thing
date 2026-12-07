@@ -2755,7 +2755,6 @@ impl KindleThing {
         let on_kindle = self.is_calibre_entry_on_kindle(entry);
         let is_selected = self.selected_calibre_dirs.contains(&entry.book_dir);
         let is_focused = self.focused_row_index == Some(row_ix);
-        let entry_clone = entry.clone();
         let book_dir_check = entry.book_dir.clone();
         let book_dir_click = entry.book_dir.clone();
         let author_text = entry.author_display();
@@ -2961,12 +2960,9 @@ impl KindleThing {
                             .disabled(already)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.import_calibre_entries(
-                                    vec![entry_clone.clone()],
-                                    true,
-                                    window,
-                                    cx,
-                                );
+                                if let Some(entry) = this.calibre_books.get(entry_ix).cloned() {
+                                    this.import_calibre_entries(vec![entry], true, window, cx);
+                                }
                             })),
                     ),
             )

@@ -117,7 +117,9 @@ pub struct KvgDrawing {
 #[derive(Clone, Debug, Default)]
 pub struct PathBundleBuilder {
     pub paths: Vec<KvgPath>,
-    path_dedup: FxHashMap<Vec<u64>, usize>,
+    path_dedup: FxHashMap<Box<[u64]>, usize>,
+    scratch_key: Vec<u64>,
+    math_glyph_cache: FxHashMap<GlyphKey, usize>,
 }
 
 impl PathBundleBuilder {
@@ -127,17 +129,28 @@ impl PathBundleBuilder {
 
     pub fn push_path(&mut self, mut path: KvgPath) -> usize {
         path.canonicalize_axis_aligned_rects();
-        let key: Vec<u64> = path
-            .0
-            .iter()
-            .map(|&v| if v == 0.0 { 0 } else { v.to_bits() })
-            .collect();
-        if let Some(&idx) = self.path_dedup.get(&key) {
+        self.scratch_key.clear();
+        self.scratch_key.extend(
+            path.0
+                .iter()
+                .map(|&v| if v == 0.0 { 0 } else { v.to_bits() }),
+        );
+        if let Some(&idx) = self.path_dedup.get(self.scratch_key.as_slice()) {
             return idx;
         }
         let idx = self.paths.len();
+        let key: Box<[u64]> = self.scratch_key.as_slice().into();
         self.paths.push(path);
         self.path_dedup.insert(key, idx);
+        idx
+    }
+
+    fn push_math_glyph_key(&mut self, key: GlyphKey) -> usize {
+        if let Some(&idx) = self.math_glyph_cache.get(&key) {
+            return idx;
+        }
+        let idx = self.push_path(build_glyph_key_path(key));
+        self.math_glyph_cache.insert(key, idx);
         idx
     }
 
@@ -5860,13 +5873,10 @@ fn build_math_kvg_from_dom(
     };
     let offset_y = MATH_VIEW_PAD + (view_height - raw_h) * 0.5 + root.ascent;
 
-    let mut glyph_cache: FxHashMap<GlyphKey, usize> = FxHashMap::default();
     let mut shapes = Vec::with_capacity(root.items.len());
 
     for item in root.items {
-        let path_index = *glyph_cache
-            .entry(item.key)
-            .or_insert_with(|| bundle.push_path(build_glyph_key_path(item.key)));
+        let path_index = bundle.push_math_glyph_key(item.key);
         let s = item.scale;
         let skew = if item.italic {
             MATH_ITALIC_SKEW * s

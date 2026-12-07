@@ -124,7 +124,21 @@ impl KfxContainer {
     /// Stream this CONT v2 KFX container straight to a `Write + Seek` destination in a single
     /// pass without buffering the full payload or container in RAM, computing `kfxgen_payload_sha1`
     /// on the fly and backpatching the fixed-length header at offset 0.
+    #[allow(dead_code)]
     pub fn write_to_writer<W: Write + Seek>(&mut self, writer: &mut W) -> Result<(u64, String)> {
+        self.write_to_writer_with_progress(writer, |_, _| {})
+    }
+
+    /// Stream this CONT v2 KFX container with throttled byte-level progress callbacks
+    /// `on_progress(written_bytes, estimated_total_bytes)` (100% byte-identical to [`Self::write_to_writer`]).
+    pub fn write_to_writer_with_progress<W: Write + Seek, F>(
+        &mut self,
+        writer: &mut W,
+        mut on_progress: F,
+    ) -> Result<(u64, String)>
+    where
+        F: FnMut(u64, u64),
+    {
         let mut ion_encoder = IonEncoder::with_capacity(4096);
 
         let entity_info = ion_encoder.encode_doc(&IonValue::Struct(vec![
@@ -218,10 +232,32 @@ impl KfxContainer {
         let mut spool_handles: Vec<(PathBuf, File, u64)> = Vec::with_capacity(MAX_SPOOL_HANDLES);
         let mut copy_buf: Vec<u8> = Vec::new();
 
-        for entity in &mut self.entities {
+        // Compute total byte estimate in O(entities) so streaming progress tracks MB accurately.
+        let est_total_bytes: u64 = (header_len as u64)
+            .saturating_add(
+                self.entities
+                    .iter()
+                    .map(|e| {
+                        let body = match &e.payload {
+                            EntityPayload::Ion(_) => 512u64,
+                            EntityPayload::EncodedIon(b) | EntityPayload::Raw(b) => b.len() as u64,
+                            EntityPayload::RawBlob(MediaBlob::Memory(b)) => b.len() as u64,
+                            EntityPayload::RawBlob(MediaBlob::Spool { len, .. }) => *len,
+                        };
+                        (entity_header_len as u64).saturating_add(body)
+                    })
+                    .sum::<u64>(),
+            )
+            .max(1);
+        let mut streamed_bytes: u64 = 0;
+        let mut progress_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
+        let total_entities = self.entities.len();
+
+        for (ent_idx, entity) in self.entities.iter_mut().enumerate() {
             let offset = payload_offset;
             writer.write_all(&enty_prefix)?;
             hasher.update(&enty_prefix);
+            streamed_bytes = streamed_bytes.saturating_add(entity_header_len as u64);
 
             let body_len: u64 = match &mut entity.payload {
                 EntityPayload::Ion(v) => {
@@ -229,6 +265,7 @@ impl KfxContainer {
                     writer.write_all(bytes)?;
                     hasher.update(bytes);
                     let len = bytes.len() as u64;
+                    streamed_bytes = streamed_bytes.saturating_add(len);
                     // Release the Ion AST immediately after encoding so RAM declines as entities stream out.
                     *v = IonValue::Null(0);
                     len
@@ -237,20 +274,26 @@ impl KfxContainer {
                     let bytes = std::mem::take(b);
                     writer.write_all(&bytes)?;
                     hasher.update(&bytes);
-                    bytes.len() as u64
+                    let len = bytes.len() as u64;
+                    streamed_bytes = streamed_bytes.saturating_add(len);
+                    len
                 }
                 EntityPayload::Raw(b) => {
                     let bytes = std::mem::take(b);
                     writer.write_all(&bytes)?;
                     hasher.update(&bytes);
-                    bytes.len() as u64
+                    let len = bytes.len() as u64;
+                    streamed_bytes = streamed_bytes.saturating_add(len);
+                    len
                 }
                 EntityPayload::RawBlob(blob) => match blob {
                     MediaBlob::Memory(b) => {
                         let bytes = std::mem::take(b);
                         writer.write_all(&bytes)?;
                         hasher.update(&bytes);
-                        bytes.len() as u64
+                        let len = bytes.len() as u64;
+                        streamed_bytes = streamed_bytes.saturating_add(len);
+                        len
                     }
                     MediaBlob::Spool {
                         path,
@@ -288,6 +331,10 @@ impl KfxContainer {
                             writer.write_all(&copy_buf[..to_read])?;
                             hasher.update(&copy_buf[..to_read]);
                             remaining -= to_read as u64;
+                            streamed_bytes = streamed_bytes.saturating_add(to_read as u64);
+                            if progress_throttler.should_emit_u64(streamed_bytes, est_total_bytes) {
+                                on_progress(streamed_bytes.min(est_total_bytes), est_total_bytes);
+                            }
                         }
                         *len
                     }
@@ -301,6 +348,12 @@ impl KfxContainer {
             index_table.extend_from_slice(&offset.to_le_bytes());
             index_table.extend_from_slice(&total_len.to_le_bytes());
             payload_offset += total_len;
+
+            if ((ent_idx + 1).is_multiple_of(32) || ent_idx + 1 == total_entities)
+                && progress_throttler.should_emit_u64(streamed_bytes, est_total_bytes)
+            {
+                on_progress(streamed_bytes.min(est_total_bytes), est_total_bytes);
+            }
         }
         drop(spool_handles);
 
@@ -322,14 +375,30 @@ impl KfxContainer {
         writer.write_all(real_trailer.as_bytes())?;
         writer.flush()?;
 
-        Ok((header_len as u64 + payload_offset, payload_sha1))
+        let final_len = header_len as u64 + payload_offset;
+        on_progress(final_len, final_len);
+        Ok((final_len, payload_sha1))
     }
 
+    #[allow(dead_code)]
     pub fn write_to_file(&mut self, output: &Path) -> Result<(u64, String)> {
+        self.write_to_file_with_progress(output, |_, _| {})
+    }
+
+    /// Stream this CONT v2 KFX container to `output` with throttled byte progress callbacks.
+    pub fn write_to_file_with_progress<F>(
+        &mut self,
+        output: &Path,
+        on_progress: F,
+    ) -> Result<(u64, String)>
+    where
+        F: FnMut(u64, u64),
+    {
         let file = File::create(output)
             .with_context(|| format!("Couldn't create KFX output {}", output.display()))?;
         let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-        let (expected_len, payload_sha1) = self.write_to_writer(&mut writer)?;
+        let (expected_len, payload_sha1) =
+            self.write_to_writer_with_progress(&mut writer, on_progress)?;
         writer.flush()?;
         drop(writer);
         if fs::metadata(output)?.len() != expected_len {

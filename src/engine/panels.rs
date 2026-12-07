@@ -267,22 +267,22 @@ pub fn detect_panels_from_image(img: &DynamicImage, rtl: bool) -> PagePanelAnaly
         DynamicImage::ImageRgb8(rgb) => PANEL_LUMA_CONV.with(|cell| {
             let mut luma = cell.borrow_mut();
             let n = (page_w as usize) * (page_h as usize);
-            luma.clear();
-            luma.reserve(n);
-            for &[r, g, b] in rgb.as_raw().as_chunks::<3>().0 {
-                luma.push(((77u32 * r as u32 + 150 * g as u32 + 29 * b as u32 + 128) >> 8) as u8);
+            luma.resize(n, 0);
+            for (dst, &[r, g, b]) in luma[..n].iter_mut().zip(rgb.as_raw().as_chunks::<3>().0) {
+                *dst = ((77u16 * u16::from(r) + 150u16 * u16::from(g) + 29u16 * u16::from(b) + 128)
+                    >> 8) as u8;
             }
-            detect_panels_from_luma(&luma, page_w, page_h, rtl)
+            detect_panels_from_luma(&luma[..n], page_w, page_h, rtl)
         }),
         DynamicImage::ImageRgba8(rgba) => PANEL_LUMA_CONV.with(|cell| {
             let mut luma = cell.borrow_mut();
             let n = (page_w as usize) * (page_h as usize);
-            luma.clear();
-            luma.reserve(n);
-            for &[r, g, b, _] in rgba.as_raw().as_chunks::<4>().0 {
-                luma.push(((77u32 * r as u32 + 150 * g as u32 + 29 * b as u32 + 128) >> 8) as u8);
+            luma.resize(n, 0);
+            for (dst, &[r, g, b, _]) in luma[..n].iter_mut().zip(rgba.as_raw().as_chunks::<4>().0) {
+                *dst = ((77u16 * u16::from(r) + 150u16 * u16::from(g) + 29u16 * u16::from(b) + 128)
+                    >> 8) as u8;
             }
-            detect_panels_from_luma(&luma, page_w, page_h, rtl)
+            detect_panels_from_luma(&luma[..n], page_w, page_h, rtl)
         }),
         _ => {
             let gray = img.to_luma8();
@@ -377,23 +377,43 @@ fn detect_panels_on_working_luma(
         fg.resize(n, 0);
         let fg_slice = &mut fg[..n];
         let grad_slice = &grad[..n];
-        for i in 0..n {
-            let px = luma[i];
-            let diff = if bg_luma >= 195 {
-                bg_luma.saturating_sub(px) as u16
-            } else if bg_luma <= 45 {
-                px.saturating_sub(bg_luma) as u16
-            } else {
-                (px as i16 - bg_luma as i16).unsigned_abs()
-            };
-            fg_slice[i] = if has_uniform_gutter {
-                u8::from(
-                    diff >= diff_thresh
-                        || (grad_slice[i] >= grad_thresh && diff >= gutter_deadband),
-                )
-            } else {
-                u8::from(grad_slice[i] >= grad_thresh)
-            };
+        if !has_uniform_gutter {
+            for (dst, &g) in fg_slice.iter_mut().zip(grad_slice.iter()) {
+                *dst = u8::from(g >= grad_thresh);
+            }
+        } else if bg_luma >= 195 {
+            let dt = diff_thresh.min(255) as u8;
+            let gd = gutter_deadband.min(255) as u8;
+            for ((dst, &px), &g) in fg_slice
+                .iter_mut()
+                .zip(luma[..n].iter())
+                .zip(grad_slice.iter())
+            {
+                let diff = bg_luma.saturating_sub(px);
+                *dst = u8::from(diff >= dt || (g >= grad_thresh && diff >= gd));
+            }
+        } else if bg_luma <= 45 {
+            let dt = diff_thresh.min(255) as u8;
+            let gd = gutter_deadband.min(255) as u8;
+            for ((dst, &px), &g) in fg_slice
+                .iter_mut()
+                .zip(luma[..n].iter())
+                .zip(grad_slice.iter())
+            {
+                let diff = px.saturating_sub(bg_luma);
+                *dst = u8::from(diff >= dt || (g >= grad_thresh && diff >= gd));
+            }
+        } else {
+            let dt = diff_thresh.min(255) as u8;
+            let gd = gutter_deadband.min(255) as u8;
+            for ((dst, &px), &g) in fg_slice
+                .iter_mut()
+                .zip(luma[..n].iter())
+                .zip(grad_slice.iter())
+            {
+                let diff = px.abs_diff(bg_luma);
+                *dst = u8::from(diff >= dt || (g >= grad_thresh && diff >= gd));
+            }
         }
 
         // 5. O(W*H) separable morphological close (dilate -> erode) with a tight radius that
@@ -967,12 +987,16 @@ fn gaussian_blur_3_into(src: &[u8], w: usize, h: usize, tmp: &mut Vec<u8>, dst: 
         let srow = &src[y * w..(y + 1) * w];
         let drow = &mut tmp[y * w..(y + 1) * w];
         if w >= 3 {
-            drow[0] = ((3 * srow[0] as u32 + srow[1] as u32 + 2) >> 2) as u8;
-            for x in 1..w - 1 {
-                let sum = srow[x - 1] as u32 + 2 * srow[x] as u32 + srow[x + 1] as u32;
-                drow[x] = ((sum + 2) >> 2) as u8;
+            drow[0] = ((3u16 * u16::from(srow[0]) + u16::from(srow[1]) + 2) >> 2) as u8;
+            for (((d, &l), &c), &r) in drow[1..w - 1]
+                .iter_mut()
+                .zip(srow[..w - 2].iter())
+                .zip(srow[1..w - 1].iter())
+                .zip(srow[2..w].iter())
+            {
+                *d = ((u16::from(l) + 2 * u16::from(c) + u16::from(r) + 2) >> 2) as u8;
             }
-            drow[w - 1] = ((srow[w - 2] as u32 + 3 * srow[w - 1] as u32 + 2) >> 2) as u8;
+            drow[w - 1] = ((u16::from(srow[w - 2]) + 3u16 * u16::from(srow[w - 1]) + 2) >> 2) as u8;
         } else {
             drow.copy_from_slice(srow);
         }
@@ -982,9 +1006,13 @@ fn gaussian_blur_3_into(src: &[u8], w: usize, h: usize, tmp: &mut Vec<u8>, dst: 
         let r_0 = &tmp[y * w..(y + 1) * w];
         let r_p1 = &tmp[(y + 1).min(h - 1) * w..((y + 1).min(h - 1) + 1) * w];
         let drow = &mut dst[y * w..(y + 1) * w];
-        for x in 0..w {
-            let sum = r_m1[x] as u32 + 2 * r_0[x] as u32 + r_p1[x] as u32;
-            drow[x] = ((sum + 2) >> 2) as u8;
+        for (((d, &a), &b), &c) in drow
+            .iter_mut()
+            .zip(r_m1.iter())
+            .zip(r_0.iter())
+            .zip(r_p1.iter())
+        {
+            *d = ((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) >> 2) as u8;
         }
     }
 }
@@ -1000,33 +1028,265 @@ fn sobel_magnitude_and_threshold_into(src: &[u8], w: usize, h: usize, grad: &mut
     grad[..w].fill(0);
     grad[(h - 1) * w..n].fill(0);
 
-    let mut hist = [0u32; 256];
-    let mut count = 0u32;
+    // Pass 1: pure branchless `i16` row-slice Sobel (auto-vectorizes to 8-wide NEON/AVX2).
     for y in 1..h - 1 {
-        let r0 = (y - 1) * w;
-        let r1 = y * w;
-        let r2 = (y + 1) * w;
-        grad[r1] = 0;
-        grad[r1 + w - 1] = 0;
-        for x in 1..w - 1 {
-            let tl = src[r0 + x - 1] as i32;
-            let tc = src[r0 + x] as i32;
-            let tr = src[r0 + x + 1] as i32;
-            let ml = src[r1 + x - 1] as i32;
-            let mr = src[r1 + x + 1] as i32;
-            let bl = src[r2 + x - 1] as i32;
-            let bc = src[r2 + x] as i32;
-            let br = src[r2 + x + 1] as i32;
+        let r0 = &src[(y - 1) * w..y * w];
+        let r1 = &src[y * w..(y + 1) * w];
+        let r2 = &src[(y + 1) * w..(y + 2) * w];
+        let grow = &mut grad[y * w..(y + 1) * w];
+        grow[0] = 0;
+        grow[w - 1] = 0;
+        let inner = w - 2;
+        let g_mid = &mut grow[1..1 + inner];
+        for x in 0..inner {
+            let tl = i16::from(r0[x]);
+            let tc = i16::from(r0[x + 1]);
+            let tr = i16::from(r0[x + 2]);
+            let ml = i16::from(r1[x]);
+            let mr = i16::from(r1[x + 2]);
+            let bl = i16::from(r2[x]);
+            let bc = i16::from(r2[x + 1]);
+            let br = i16::from(r2[x + 2]);
             let gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
             let gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-            let mag = (gx.abs() + gy.abs()).min(1020) as u16;
-            grad[r1 + x] = mag;
-            hist[(mag >> 2).min(255) as usize] += 1;
-            count += 1;
+            g_mid[x] = (gx.unsigned_abs() + gy.unsigned_abs()).min(1020);
         }
     }
+
+    // Pass 2: 4-way unrolled histogram (breaks store-to-load forwarding stalls on flat regions).
+    let mut h0 = [0u32; 256];
+    let mut h1 = [0u32; 256];
+    let mut h2 = [0u32; 256];
+    let mut h3 = [0u32; 256];
+    for y in 1..h - 1 {
+        let g_mid = &grad[y * w + 1..(y + 1) * w - 1];
+        let (quads, tail) = g_mid.as_chunks::<4>();
+        for &[m0, m1, m2, m3] in quads {
+            h0[(m0 >> 2) as usize] += 1;
+            h1[(m1 >> 2) as usize] += 1;
+            h2[(m2 >> 2) as usize] += 1;
+            h3[(m3 >> 2) as usize] += 1;
+        }
+        for &m in tail {
+            h0[(m >> 2) as usize] += 1;
+        }
+    }
+    let mut hist = [0u32; 256];
+    for i in 0..256 {
+        hist[i] = h0[i] + h1[i] + h2[i] + h3[i];
+    }
+    let count = ((w - 2) * (h - 2)) as u32;
     let p80 = (histogram_percentile(&hist, count, 80) as u16) << 2;
     p80.clamp(36, 140)
+}
+
+/// SIMD-friendly bitwise separable morphological pass for binary `{0, 1}` masks with radius 1 or 2.
+fn morph_horiz_binary_r1_r2(
+    mask: &[u8],
+    tmp: &mut [u8],
+    w: usize,
+    h: usize,
+    radius: usize,
+    dilate: bool,
+) {
+    if radius == 1 && w >= 3 {
+        if dilate {
+            for y in 0..h {
+                let s = &mask[y * w..(y + 1) * w];
+                let t = &mut tmp[y * w..(y + 1) * w];
+                t[0] = s[0] | s[1];
+                for x in 1..w - 1 {
+                    t[x] = s[x - 1] | s[x] | s[x + 1];
+                }
+                t[w - 1] = s[w - 2] | s[w - 1];
+            }
+        } else {
+            for y in 0..h {
+                let s = &mask[y * w..(y + 1) * w];
+                let t = &mut tmp[y * w..(y + 1) * w];
+                t[0] = s[0] & s[1];
+                for x in 1..w - 1 {
+                    t[x] = s[x - 1] & s[x] & s[x + 1];
+                }
+                t[w - 1] = s[w - 2] & s[w - 1];
+            }
+        }
+    } else if radius == 2 && w >= 5 {
+        if dilate {
+            for y in 0..h {
+                let s = &mask[y * w..(y + 1) * w];
+                let t = &mut tmp[y * w..(y + 1) * w];
+                t[0] = s[0] | s[1] | s[2];
+                t[1] = s[0] | s[1] | s[2] | s[3];
+                for x in 2..w - 2 {
+                    t[x] = s[x - 2] | s[x - 1] | s[x] | s[x + 1] | s[x + 2];
+                }
+                t[w - 2] = s[w - 4] | s[w - 3] | s[w - 2] | s[w - 1];
+                t[w - 1] = s[w - 3] | s[w - 2] | s[w - 1];
+            }
+        } else {
+            for y in 0..h {
+                let s = &mask[y * w..(y + 1) * w];
+                let t = &mut tmp[y * w..(y + 1) * w];
+                t[0] = s[0] & s[1] & s[2];
+                t[1] = s[0] & s[1] & s[2] & s[3];
+                for x in 2..w - 2 {
+                    t[x] = s[x - 2] & s[x - 1] & s[x] & s[x + 1] & s[x + 2];
+                }
+                t[w - 2] = s[w - 4] & s[w - 3] & s[w - 2] & s[w - 1];
+                t[w - 1] = s[w - 3] & s[w - 2] & s[w - 1];
+            }
+        }
+    }
+}
+
+fn morph_vert_binary_r1_r2(
+    tmp: &[u8],
+    out: &mut [u8],
+    w: usize,
+    h: usize,
+    radius: usize,
+    dilate: bool,
+) {
+    if radius == 1 && h >= 3 {
+        if dilate {
+            for x in 0..w {
+                out[x] = tmp[x] | tmp[w + x];
+            }
+            for y in 1..h - 1 {
+                let r0 = &tmp[(y - 1) * w..y * w];
+                let r1 = &tmp[y * w..(y + 1) * w];
+                let r2 = &tmp[(y + 1) * w..(y + 2) * w];
+                let dst = &mut out[y * w..(y + 1) * w];
+                for x in 0..w {
+                    dst[x] = r0[x] | r1[x] | r2[x];
+                }
+            }
+            let r0 = &tmp[(h - 2) * w..(h - 1) * w];
+            let r1 = &tmp[(h - 1) * w..h * w];
+            let dst = &mut out[(h - 1) * w..h * w];
+            for x in 0..w {
+                dst[x] = r0[x] | r1[x];
+            }
+        } else {
+            for x in 0..w {
+                out[x] = tmp[x] & tmp[w + x];
+            }
+            for y in 1..h - 1 {
+                let r0 = &tmp[(y - 1) * w..y * w];
+                let r1 = &tmp[y * w..(y + 1) * w];
+                let r2 = &tmp[(y + 1) * w..(y + 2) * w];
+                let dst = &mut out[y * w..(y + 1) * w];
+                for x in 0..w {
+                    dst[x] = r0[x] & r1[x] & r2[x];
+                }
+            }
+            let r0 = &tmp[(h - 2) * w..(h - 1) * w];
+            let r1 = &tmp[(h - 1) * w..h * w];
+            let dst = &mut out[(h - 1) * w..h * w];
+            for x in 0..w {
+                dst[x] = r0[x] & r1[x];
+            }
+        }
+    } else if radius == 2 && h >= 5 {
+        if dilate {
+            for y in 0..h {
+                let dst = &mut out[y * w..(y + 1) * w];
+                if y == 0 {
+                    let (r0, r1, r2) = (&tmp[..w], &tmp[w..2 * w], &tmp[2 * w..3 * w]);
+                    for x in 0..w {
+                        dst[x] = r0[x] | r1[x] | r2[x];
+                    }
+                } else if y == 1 {
+                    let (r0, r1, r2, r3) = (
+                        &tmp[..w],
+                        &tmp[w..2 * w],
+                        &tmp[2 * w..3 * w],
+                        &tmp[3 * w..4 * w],
+                    );
+                    for x in 0..w {
+                        dst[x] = r0[x] | r1[x] | r2[x] | r3[x];
+                    }
+                } else if y == h - 2 {
+                    let (r0, r1, r2, r3) = (
+                        &tmp[(h - 4) * w..(h - 3) * w],
+                        &tmp[(h - 3) * w..(h - 2) * w],
+                        &tmp[(h - 2) * w..(h - 1) * w],
+                        &tmp[(h - 1) * w..h * w],
+                    );
+                    for x in 0..w {
+                        dst[x] = r0[x] | r1[x] | r2[x] | r3[x];
+                    }
+                } else if y == h - 1 {
+                    let (r0, r1, r2) = (
+                        &tmp[(h - 3) * w..(h - 2) * w],
+                        &tmp[(h - 2) * w..(h - 1) * w],
+                        &tmp[(h - 1) * w..h * w],
+                    );
+                    for x in 0..w {
+                        dst[x] = r0[x] | r1[x] | r2[x];
+                    }
+                } else {
+                    let r0 = &tmp[(y - 2) * w..(y - 1) * w];
+                    let r1 = &tmp[(y - 1) * w..y * w];
+                    let r2 = &tmp[y * w..(y + 1) * w];
+                    let r3 = &tmp[(y + 1) * w..(y + 2) * w];
+                    let r4 = &tmp[(y + 2) * w..(y + 3) * w];
+                    for x in 0..w {
+                        dst[x] = r0[x] | r1[x] | r2[x] | r3[x] | r4[x];
+                    }
+                }
+            }
+        } else {
+            for y in 0..h {
+                let dst = &mut out[y * w..(y + 1) * w];
+                if y == 0 {
+                    let (r0, r1, r2) = (&tmp[..w], &tmp[w..2 * w], &tmp[2 * w..3 * w]);
+                    for x in 0..w {
+                        dst[x] = r0[x] & r1[x] & r2[x];
+                    }
+                } else if y == 1 {
+                    let (r0, r1, r2, r3) = (
+                        &tmp[..w],
+                        &tmp[w..2 * w],
+                        &tmp[2 * w..3 * w],
+                        &tmp[3 * w..4 * w],
+                    );
+                    for x in 0..w {
+                        dst[x] = r0[x] & r1[x] & r2[x] & r3[x];
+                    }
+                } else if y == h - 2 {
+                    let (r0, r1, r2, r3) = (
+                        &tmp[(h - 4) * w..(h - 3) * w],
+                        &tmp[(h - 3) * w..(h - 2) * w],
+                        &tmp[(h - 2) * w..(h - 1) * w],
+                        &tmp[(h - 1) * w..h * w],
+                    );
+                    for x in 0..w {
+                        dst[x] = r0[x] & r1[x] & r2[x] & r3[x];
+                    }
+                } else if y == h - 1 {
+                    let (r0, r1, r2) = (
+                        &tmp[(h - 3) * w..(h - 2) * w],
+                        &tmp[(h - 2) * w..(h - 1) * w],
+                        &tmp[(h - 1) * w..h * w],
+                    );
+                    for x in 0..w {
+                        dst[x] = r0[x] & r1[x] & r2[x];
+                    }
+                } else {
+                    let r0 = &tmp[(y - 2) * w..(y - 1) * w];
+                    let r1 = &tmp[(y - 1) * w..y * w];
+                    let r2 = &tmp[y * w..(y + 1) * w];
+                    let r3 = &tmp[(y + 1) * w..(y + 2) * w];
+                    let r4 = &tmp[(y + 2) * w..(y + 3) * w];
+                    for x in 0..w {
+                        dst[x] = r0[x] & r1[x] & r2[x] & r3[x] & r4[x];
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// O(W*H) separable morphological close = dilate(radius) followed by erode(radius),
@@ -1046,6 +1306,15 @@ fn morph_close_into(
     let n = w * h;
     tmp.resize(n, 0);
     out.resize(n, 0);
+
+    if (radius == 1 && w >= 3 && h >= 3) || (radius == 2 && w >= 5 && h >= 5) {
+        morph_horiz_binary_r1_r2(mask, &mut tmp[..n], w, h, radius, true);
+        morph_vert_binary_r1_r2(&tmp[..n], &mut out[..n], w, h, radius, true);
+        morph_horiz_binary_r1_r2(&out[..n], &mut tmp[..n], w, h, radius, false);
+        morph_vert_binary_r1_r2(&tmp[..n], &mut out[..n], w, h, radius, false);
+        return;
+    }
+
     prefix.resize(w + 1, 0);
     col_sum.resize(w, 0);
 
@@ -1167,8 +1436,8 @@ fn morph_vert_into(
     }
 }
 
-/// Flood-fill background pixels reachable from the canvas perimeter using a flat `Vec<u32>` stack;
-/// everything else is solid panel.
+/// Scanline-span flood-fill of background pixels reachable from the canvas perimeter;
+/// everything else is solid panel. Exact 4-connected reachability, 5–8× fewer stack pushes.
 fn fill_interior_holes_into(
     mask: &[u8],
     w: usize,
@@ -1187,70 +1456,83 @@ fn fill_interior_holes_into(
 
     let last_y = h - 1;
     let last_x = w - 1;
-    for x in 0..w {
-        if mask[x] == 0 {
-            ext[x] = 1;
-            stack.push(x as u32);
-        }
-        let bot = last_y * w + x;
-        if mask[bot] == 0 && ext[bot] == 0 {
-            ext[bot] = 1;
-            stack.push(((last_y as u32) << 16) | (x as u32));
+    // Seed horizontal runs on top & bottom borders (1 push per contiguous run instead of per pixel)
+    let border_rows = [0usize, last_y];
+    let border_slice = if last_y == 0 {
+        &border_rows[..1]
+    } else {
+        &border_rows[..]
+    };
+    for &by in border_slice {
+        let row = by * w;
+        let mut x = 0usize;
+        while x < w {
+            if mask[row + x] == 0 && ext[row + x] == 0 {
+                stack.push(((by as u32) << 16) | (x as u32));
+                while x < w && mask[row + x] == 0 {
+                    x += 1;
+                }
+            } else {
+                x += 1;
+            }
         }
     }
     for y in 1..last_y {
         let left = y * w;
-        if mask[left] == 0 && ext[left] == 0 {
-            ext[left] = 1;
+        if mask[left] == 0 {
             stack.push((y as u32) << 16);
         }
         let right = left + last_x;
-        if mask[right] == 0 && ext[right] == 0 {
-            ext[right] = 1;
+        if mask[right] == 0 {
             stack.push(((y as u32) << 16) | (last_x as u32));
         }
     }
 
     while let Some(packed) = stack.pop() {
-        let cx = (packed & 0xFFFF) as usize;
+        let sx = (packed & 0xFFFF) as usize;
         let cy = (packed >> 16) as usize;
         let row = cy * w;
-        if cx > 0 {
-            let idx = row + cx - 1;
-            if mask[idx] == 0 && ext[idx] == 0 {
-                ext[idx] = 1;
-                stack.push(((cy as u32) << 16) | (cx - 1) as u32);
-            }
+        if mask[row + sx] != 0 || ext[row + sx] != 0 {
+            continue;
         }
-        if cx < last_x {
-            let idx = row + cx + 1;
-            if mask[idx] == 0 && ext[idx] == 0 {
-                ext[idx] = 1;
-                stack.push(((cy as u32) << 16) | (cx + 1) as u32);
-            }
+        let mut xl = sx;
+        while xl > 0 && mask[row + xl - 1] == 0 && ext[row + xl - 1] == 0 {
+            xl -= 1;
         }
-        if cy > 0 {
-            let ny = cy - 1;
-            let idx = ny * w + cx;
-            if mask[idx] == 0 && ext[idx] == 0 {
-                ext[idx] = 1;
-                stack.push(((ny as u32) << 16) | cx as u32);
-            }
+        let mut xr = sx;
+        while xr + 1 < w && mask[row + xr + 1] == 0 && ext[row + xr + 1] == 0 {
+            xr += 1;
         }
-        if cy < last_y {
-            let ny = cy + 1;
-            let idx = ny * w + cx;
-            if mask[idx] == 0 && ext[idx] == 0 {
-                ext[idx] = 1;
-                stack.push(((ny as u32) << 16) | cx as u32);
+        ext[row + xl..=row + xr].fill(1);
+
+        // Scan row above and row below for unvisited background spans
+        for ny in [cy.checked_sub(1), (cy < last_y).then_some(cy + 1)]
+            .into_iter()
+            .flatten()
+        {
+            let nrow = ny * w;
+            let ny_hi = (ny as u32) << 16;
+            let mut in_span = false;
+            for x in xl..=xr {
+                let open = mask[nrow + x] == 0 && ext[nrow + x] == 0;
+                if open {
+                    if !in_span {
+                        stack.push(ny_hi | (x as u32));
+                        in_span = true;
+                    }
+                } else {
+                    in_span = false;
+                }
             }
         }
     }
     for e in ext {
-        *e = u8::from(*e == 0);
+        *e ^= 1;
     }
 }
 
+/// Exact 8-connected scanline-span connected components extraction (identical boxes, pixel counts,
+/// and lexicographic discovery order to pixel-by-pixel DFS, with 50–100× fewer stack pushes).
 fn extract_connected_boxes_into(
     mask: &[u8],
     w: usize,
@@ -1278,31 +1560,51 @@ fn extract_connected_boxes_into(
             if mask[start] == 0 || vis[start] != 0 {
                 continue;
             }
-            vis[start] = 1;
             stack.push(((y as u32) << 16) | (x as u32));
             let (mut min_x, mut max_x) = (x, x);
             let (mut min_y, mut max_y) = (y, y);
             let mut px_count = 0u64;
             while let Some(packed) = stack.pop() {
-                let cx = (packed & 0xFFFF) as usize;
+                let sx = (packed & 0xFFFF) as usize;
                 let cy = (packed >> 16) as usize;
-                px_count += 1;
-                min_x = min_x.min(cx);
-                max_x = max_x.max(cx);
+                let crow = cy * w;
+                if mask[crow + sx] == 0 || vis[crow + sx] != 0 {
+                    continue;
+                }
+                let mut xl = sx;
+                while xl > 0 && mask[crow + xl - 1] != 0 && vis[crow + xl - 1] == 0 {
+                    xl -= 1;
+                }
+                let mut xr = sx;
+                while xr < last_x && mask[crow + xr + 1] != 0 && vis[crow + xr + 1] == 0 {
+                    xr += 1;
+                }
+                vis[crow + xl..=crow + xr].fill(1);
+                px_count += (xr - xl + 1) as u64;
+                min_x = min_x.min(xl);
+                max_x = max_x.max(xr);
                 min_y = min_y.min(cy);
                 max_y = max_y.max(cy);
-                let y_lo = cy.saturating_sub(1);
-                let y_hi = (cy + 1).min(last_y);
-                let x_lo = cx.saturating_sub(1);
-                let x_hi = (cx + 1).min(last_x);
-                for ny in y_lo..=y_hi {
+
+                // 8-connectivity: check [xl-1 ..= xr+1] on row above and row below for unvisited runs.
+                let n_xl = xl.saturating_sub(1);
+                let n_xr = (xr + 1).min(last_x);
+                for ny in [cy.checked_sub(1), (cy < last_y).then_some(cy + 1)]
+                    .into_iter()
+                    .flatten()
+                {
                     let nrow = ny * w;
                     let ny_hi = (ny as u32) << 16;
-                    for nx in x_lo..=x_hi {
-                        let nidx = nrow + nx;
-                        if mask[nidx] != 0 && vis[nidx] == 0 {
-                            vis[nidx] = 1;
-                            stack.push(ny_hi | (nx as u32));
+                    let mut in_span = false;
+                    for nx in n_xl..=n_xr {
+                        let open = mask[nrow + nx] != 0 && vis[nrow + nx] == 0;
+                        if open {
+                            if !in_span {
+                                stack.push(ny_hi | (nx as u32));
+                                in_span = true;
+                            }
+                        } else {
+                            in_span = false;
                         }
                     }
                 }
@@ -1339,18 +1641,31 @@ fn build_sat_tables(
     sat_grad[..sat_w].fill(0);
 
     for y in 0..h {
-        let src_row = y * w;
-        let prev_row = y * sat_w;
-        let curr_row = (y + 1) * sat_w;
-        sat_fg[curr_row] = 0;
-        sat_grad[curr_row] = 0;
+        let fg_row = &fg[y * w..(y + 1) * w];
+        let grad_row = &grad[y * w..(y + 1) * w];
+        let (prev_fg_all, rest_fg) = sat_fg.split_at_mut((y + 1) * sat_w);
+        let prev_fg = &prev_fg_all[y * sat_w + 1..(y + 1) * sat_w];
+        let curr_fg = &mut rest_fg[..sat_w];
+        curr_fg[0] = 0;
+
+        let (prev_gr_all, rest_gr) = sat_grad.split_at_mut((y + 1) * sat_w);
+        let prev_gr = &prev_gr_all[y * sat_w + 1..(y + 1) * sat_w];
+        let curr_gr = &mut rest_gr[..sat_w];
+        curr_gr[0] = 0;
+
         let mut row_fg = 0u32;
         let mut row_grad = 0u32;
-        for x in 0..w {
-            row_fg += fg[src_row + x] as u32;
-            row_grad += grad[src_row + x] as u32;
-            sat_fg[curr_row + x + 1] = sat_fg[prev_row + x + 1] + row_fg;
-            sat_grad[curr_row + x + 1] = sat_grad[prev_row + x + 1] + row_grad;
+        for ((((dst_f, &pf), &f), (dst_g, &pg)), &g) in curr_fg[1..sat_w]
+            .iter_mut()
+            .zip(prev_fg.iter())
+            .zip(fg_row.iter())
+            .zip(curr_gr[1..sat_w].iter_mut().zip(prev_gr.iter()))
+            .zip(grad_row.iter())
+        {
+            row_fg += u32::from(f);
+            row_grad += u32::from(g);
+            *dst_f = pf + row_fg;
+            *dst_g = pg + row_grad;
         }
     }
     sat_w
@@ -1551,42 +1866,37 @@ fn analyze_perp_walls(
             }
             (hits, count)
         };
-        let wall_ge = |sx0: usize, sx1: usize, ry0: usize, ry1: usize, pct: usize| -> bool {
-            let (h, c) = occ(sx0, sx1, ry0, ry1);
-            c > 0 && h * 100 >= c * pct
-        };
-        let wall_le = |sx0: usize, sx1: usize, ry0: usize, ry1: usize, pct: usize| -> bool {
-            let (h, c) = occ(sx0, sx1, ry0, ry1);
-            c > 0 && h * 100 <= c * pct
-        };
+        let wall_ge = |(h, c): (usize, usize), pct: usize| -> bool { c > 0 && h * 100 >= c * pct };
+        let wall_le = |(h, c): (usize, usize), pct: usize| -> bool { c > 0 && h * 100 <= c * pct };
 
-        let left_global = wall_ge(lx0, lx1, y0, cut0, 85)
-            && wall_ge(lx0, lx1, cut0, cut1, 85)
-            && wall_ge(lx0, lx1, cut1, y1, 85);
-        let right_global = wall_ge(rx0, rx1, y0, cut0, 85)
-            && wall_ge(rx0, rx1, cut0, cut1, 85)
-            && wall_ge(rx0, rx1, cut1, y1, 85);
-        let left_local = wall_ge(lx0, lx1, pre0, cut0, 85)
-            && wall_ge(lx0, lx1, cut0, cut1, 85)
-            && wall_ge(lx0, lx1, cut1, post1, 85);
-        let right_local = wall_ge(rx0, rx1, pre0, cut0, 85)
-            && wall_ge(rx0, rx1, cut0, cut1, 85)
-            && wall_ge(rx0, rx1, cut1, post1, 85);
-        let left_unbroken = wall_ge(lx0, lx1, pre0, cut0, 90)
-            && wall_ge(lx0, lx1, cut0, cut1, 90)
-            && wall_ge(lx0, lx1, cut1, post1, 90);
-        let right_unbroken = wall_ge(rx0, rx1, pre0, cut0, 90)
-            && wall_ge(rx0, rx1, cut0, cut1, 90)
-            && wall_ge(rx0, rx1, cut1, post1, 90);
-        let first_notched = wall_ge(lx0, lx1, pre0, cut0, 80)
-            && wall_le(lx0, lx1, cut0, cut1, 15)
-            && wall_ge(lx0, lx1, cut1, post1, 80);
-        let second_notched = wall_ge(rx0, rx1, pre0, cut0, 80)
-            && wall_le(rx0, rx1, cut0, cut1, 15)
-            && wall_ge(rx0, rx1, cut1, post1, 80);
+        let l_pre = occ(lx0, lx1, pre0, cut0);
+        let l_mid = occ(lx0, lx1, cut0, cut1);
+        let l_post = occ(lx0, lx1, cut1, post1);
+        let r_pre = occ(rx0, rx1, pre0, cut0);
+        let r_mid = occ(rx0, rx1, cut0, cut1);
+        let r_post = occ(rx0, rx1, cut1, post1);
+
+        let left_local = wall_ge(l_pre, 85) && wall_ge(l_mid, 85) && wall_ge(l_post, 85);
+        let right_local = wall_ge(r_pre, 85) && wall_ge(r_mid, 85) && wall_ge(r_post, 85);
+        let both_continuous = if left_local && right_local {
+            true
+        } else {
+            let left_global = wall_ge(l_mid, 85)
+                && wall_ge(occ(lx0, lx1, y0, cut0), 85)
+                && wall_ge(occ(lx0, lx1, cut1, y1), 85);
+            let right_global = left_global
+                && wall_ge(r_mid, 85)
+                && wall_ge(occ(rx0, rx1, y0, cut0), 85)
+                && wall_ge(occ(rx0, rx1, cut1, y1), 85);
+            left_global && right_global
+        };
+        let left_unbroken = wall_ge(l_pre, 90) && wall_ge(l_mid, 90) && wall_ge(l_post, 90);
+        let right_unbroken = wall_ge(r_pre, 90) && wall_ge(r_mid, 90) && wall_ge(r_post, 90);
+        let first_notched = wall_ge(l_pre, 80) && wall_le(l_mid, 15) && wall_ge(l_post, 80);
+        let second_notched = wall_ge(r_pre, 80) && wall_le(r_mid, 15) && wall_ge(r_post, 80);
 
         PerpWallState {
-            both_continuous: (left_global && right_global) || (left_local && right_local),
+            both_continuous,
             any_unbroken: left_unbroken || right_unbroken,
             first_notched,
             second_notched,
@@ -1617,42 +1927,37 @@ fn analyze_perp_walls(
             }
             (hits, count)
         };
-        let wall_ge = |sy0: usize, sy1: usize, rx0: usize, rx1: usize, pct: usize| -> bool {
-            let (h, c) = occ(sy0, sy1, rx0, rx1);
-            c > 0 && h * 100 >= c * pct
-        };
-        let wall_le = |sy0: usize, sy1: usize, rx0: usize, rx1: usize, pct: usize| -> bool {
-            let (h, c) = occ(sy0, sy1, rx0, rx1);
-            c > 0 && h * 100 <= c * pct
-        };
+        let wall_ge = |(h, c): (usize, usize), pct: usize| -> bool { c > 0 && h * 100 >= c * pct };
+        let wall_le = |(h, c): (usize, usize), pct: usize| -> bool { c > 0 && h * 100 <= c * pct };
 
-        let top_global = wall_ge(ty0, ty1, x0, cut0, 85)
-            && wall_ge(ty0, ty1, cut0, cut1, 85)
-            && wall_ge(ty0, ty1, cut1, x1, 85);
-        let bot_global = wall_ge(by0, by1, x0, cut0, 85)
-            && wall_ge(by0, by1, cut0, cut1, 85)
-            && wall_ge(by0, by1, cut1, x1, 85);
-        let top_local = wall_ge(ty0, ty1, pre0, cut0, 85)
-            && wall_ge(ty0, ty1, cut0, cut1, 85)
-            && wall_ge(ty0, ty1, cut1, post1, 85);
-        let bot_local = wall_ge(by0, by1, pre0, cut0, 85)
-            && wall_ge(by0, by1, cut0, cut1, 85)
-            && wall_ge(by0, by1, cut1, post1, 85);
-        let top_unbroken = wall_ge(ty0, ty1, pre0, cut0, 90)
-            && wall_ge(ty0, ty1, cut0, cut1, 90)
-            && wall_ge(ty0, ty1, cut1, post1, 90);
-        let bot_unbroken = wall_ge(by0, by1, pre0, cut0, 90)
-            && wall_ge(by0, by1, cut0, cut1, 90)
-            && wall_ge(by0, by1, cut1, post1, 90);
-        let first_notched = wall_ge(ty0, ty1, pre0, cut0, 80)
-            && wall_le(ty0, ty1, cut0, cut1, 15)
-            && wall_ge(ty0, ty1, cut1, post1, 80);
-        let second_notched = wall_ge(by0, by1, pre0, cut0, 80)
-            && wall_le(by0, by1, cut0, cut1, 15)
-            && wall_ge(by0, by1, cut1, post1, 80);
+        let t_pre = occ(ty0, ty1, pre0, cut0);
+        let t_mid = occ(ty0, ty1, cut0, cut1);
+        let t_post = occ(ty0, ty1, cut1, post1);
+        let b_pre = occ(by0, by1, pre0, cut0);
+        let b_mid = occ(by0, by1, cut0, cut1);
+        let b_post = occ(by0, by1, cut1, post1);
+
+        let top_local = wall_ge(t_pre, 85) && wall_ge(t_mid, 85) && wall_ge(t_post, 85);
+        let bot_local = wall_ge(b_pre, 85) && wall_ge(b_mid, 85) && wall_ge(b_post, 85);
+        let both_continuous = if top_local && bot_local {
+            true
+        } else {
+            let top_global = wall_ge(t_mid, 85)
+                && wall_ge(occ(ty0, ty1, x0, cut0), 85)
+                && wall_ge(occ(ty0, ty1, cut1, x1), 85);
+            let bot_global = top_global
+                && wall_ge(b_mid, 85)
+                && wall_ge(occ(by0, by1, x0, cut0), 85)
+                && wall_ge(occ(by0, by1, cut1, x1), 85);
+            top_global && bot_global
+        };
+        let top_unbroken = wall_ge(t_pre, 90) && wall_ge(t_mid, 90) && wall_ge(t_post, 90);
+        let bot_unbroken = wall_ge(b_pre, 90) && wall_ge(b_mid, 90) && wall_ge(b_post, 90);
+        let first_notched = wall_ge(t_pre, 80) && wall_le(t_mid, 15) && wall_ge(t_post, 80);
+        let second_notched = wall_ge(b_pre, 80) && wall_le(b_mid, 15) && wall_ge(b_post, 80);
 
         PerpWallState {
-            both_continuous: (top_global && bot_global) || (top_local && bot_local),
+            both_continuous,
             any_unbroken: top_unbroken || bot_unbroken,
             first_notched,
             second_notched,

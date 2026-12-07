@@ -411,8 +411,7 @@ pub fn detect_language(code: &str) -> SyntaxLang {
     add_if(&mut scores, IDX_JAVA, "implements ", 4);
     add_if(&mut scores, IDX_JAVA, "extends ", 3);
 
-    // SQL signals (case-insensitive)
-    let upper = code.to_ascii_uppercase();
+    // SQL signals (zero-alloc ASCII case-insensitive search)
     for (kw, w) in [
         ("SELECT ", 5),
         ("FROM ", 4),
@@ -426,7 +425,7 @@ pub fn detect_language(code: &str) -> SyntaxLang {
         ("PRIMARY KEY", 6),
         ("VARCHAR", 5),
     ] {
-        if upper.contains(kw) {
+        if crate::engine::epub_rich::contains_ascii_ignore_case(code, kw) {
             scores[IDX_SQL] += w;
         }
     }

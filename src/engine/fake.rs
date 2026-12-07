@@ -185,6 +185,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             asin_edited: false,
             isbn_pending_lookup: false,
             manual_lookup: false,
+            cached_source_ext: None,
         },
         Book {
             id: Uuid::new_v4().to_string(),
@@ -231,6 +232,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             asin_edited: false,
             isbn_pending_lookup: false,
             manual_lookup: false,
+            cached_source_ext: None,
         },
         Book {
             id: ready_id,
@@ -277,6 +279,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             asin_edited: false,
             isbn_pending_lookup: false,
             manual_lookup: false,
+            cached_source_ext: None,
         },
         Book {
             id: Uuid::new_v4().to_string(),
@@ -321,6 +324,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             asin_edited: false,
             isbn_pending_lookup: false,
             manual_lookup: false,
+            cached_source_ext: None,
         },
         Book {
             id: done_id,
@@ -367,6 +371,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             asin_edited: false,
             isbn_pending_lookup: false,
             manual_lookup: false,
+            cached_source_ext: None,
         },
     ];
 

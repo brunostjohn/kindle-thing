@@ -88,12 +88,16 @@ fn extract_pdf_page_bytes<'a>(
     }
 }
 
-fn write_pdf_chapter_into_cbz(
+fn write_pdf_chapter_into_cbz<F>(
     doc: &PdfComicDocument,
     ch_dir: &str,
     zip: &mut zip::ZipWriter<BufWriter<File>>,
     stored: zip::write::SimpleFileOptions,
-) -> Result<usize> {
+    mut on_page: F,
+) -> Result<usize>
+where
+    F: FnMut(usize, usize),
+{
     let count = doc.page_count();
     if count == 0 {
         return Ok(0);
@@ -111,11 +115,16 @@ fn write_pdf_chapter_into_cbz(
             Ok(())
         };
 
+    let mut page_throttler = crate::engine::progress::ProgressThrottler::default_cadence();
     if count < 4 {
         let mut session = doc.new_worker_session()?;
         for p_idx in 0..count {
             let bytes = extract_pdf_page_bytes(doc, p_idx, &mut session)?;
             write_one(p_idx, &bytes, zip)?;
+            let done = p_idx + 1;
+            if page_throttler.should_emit(done, count) {
+                on_page(done, count);
+            }
         }
         return Ok(count);
     }
@@ -208,6 +217,9 @@ fn write_pdf_chapter_into_cbz(
                     break;
                 }
                 next_write += 1;
+                if page_throttler.should_emit(next_write, count) {
+                    on_page(next_write, count);
+                }
                 {
                     let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
                     st.next_write = next_write;
@@ -226,6 +238,9 @@ fn write_pdf_chapter_into_cbz(
                             break;
                         }
                         next_write += 1;
+                        if page_throttler.should_emit(next_write, count) {
+                            on_page(next_write, count);
+                        }
                         {
                             let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
                             st.next_write = next_write;
@@ -358,14 +373,25 @@ where
                     .unwrap_or("Chapter"),
             );
             let ch_dir = format!("{:03} - {ch_label}", ch_idx + 1);
+            let ch_num = ch_idx + 1;
+            let ch_base = 0.96 * (ch_idx as f32 / total_inputs.max(1) as f32);
+            let ch_span = 0.96 / total_inputs.max(1) as f32;
             progress(
-                &format!("Merging chapter {} of {total_inputs}…", ch_idx + 1),
-                ch_idx as f32 / total_inputs.max(1) as f32,
+                &format!("Merging chapter {ch_num} of {total_inputs}…"),
+                ch_base,
             );
 
             if is_pdf_path(src) {
                 let doc = PdfComicDocument::open_lazy(src)?;
-                total_pages += write_pdf_chapter_into_cbz(&doc, &ch_dir, &mut zip, stored)?;
+                total_pages +=
+                    write_pdf_chapter_into_cbz(&doc, &ch_dir, &mut zip, stored, |done, tot| {
+                        progress(
+                            &format!(
+                                "Merging chapter {ch_num} of {total_inputs} · page {done} of {tot}"
+                            ),
+                            ch_base + ch_span * (done as f32 / tot.max(1) as f32),
+                        );
+                    })?;
                 continue;
             }
 
@@ -398,6 +424,9 @@ where
                     }
                     entries.sort_by(|a, b| natural_cmp_path(&a.0, &b.0));
 
+                    let n_pages = entries.len();
+                    let mut page_throttler =
+                        crate::engine::progress::ProgressThrottler::default_cadence();
                     for (p_idx, (name, zip_idx)) in entries.iter().enumerate() {
                         let ext = page_ext(name);
                         let dst_name = format!("{ch_dir}/{:04}.{ext}", p_idx + 1);
@@ -414,12 +443,24 @@ where
                             copy_with_buf(&mut entry, &mut zip, &mut copy_buf)?;
                         }
                         total_pages += 1;
+                        let done = p_idx + 1;
+                        if page_throttler.should_emit(done, n_pages) {
+                            progress(
+                                &format!(
+                                    "Merging chapter {ch_num} of {total_inputs} · page {done} of {n_pages}"
+                                ),
+                                ch_base + ch_span * (done as f32 / n_pages as f32),
+                            );
+                        }
                     }
                 }
                 Some(ComicArchiveKind::Cbt) => {
                     let index = CbtArchiveIndex::open(src)?;
                     let entries = index.image_entries()?;
                     let mut src_file = File::open(src)?;
+                    let n_pages = entries.len().max(1);
+                    let mut page_throttler =
+                        crate::engine::progress::ProgressThrottler::default_cadence();
                     for (p_idx, name) in entries.iter().enumerate() {
                         let Some((offset, size)) = index.entry_span(name) else {
                             bail!("Entry {name} not found in CBT archive.");
@@ -436,13 +477,37 @@ where
                             bail!("Unexpected EOF while reading {name} from CBT archive.");
                         }
                         total_pages += 1;
+                        let done = p_idx + 1;
+                        if page_throttler.should_emit(done, n_pages) {
+                            progress(
+                                &format!(
+                                    "Merging chapter {ch_num} of {total_inputs} · page {done} of {n_pages}"
+                                ),
+                                ch_base + ch_span * (done as f32 / n_pages as f32),
+                            );
+                        }
                     }
                 }
                 Some(ComicArchiveKind::Cbr | ComicArchiveKind::Cb7) => {
                     let tmp = std::env::temp_dir().join(format!("kt-merge-{}", Uuid::new_v4()));
                     let _guard = TempDirGuard(Some(tmp.clone()));
-                    extract_cbr_or_cb7_to_dir_with_progress(src, &tmp, |_, _| {})?;
+                    let mut unpack_throttler =
+                        crate::engine::progress::ProgressThrottler::default_cadence();
+                    extract_cbr_or_cb7_to_dir_with_progress(src, &tmp, |done, tot| {
+                        if unpack_throttler.should_emit(done, tot.max(1)) {
+                            progress(
+                                &format!(
+                                    "Unpacking chapter {ch_num} of {total_inputs} · file {done} of {}",
+                                    tot.max(done)
+                                ),
+                                ch_base + ch_span * 0.5 * (done as f32 / tot.max(1) as f32),
+                            );
+                        }
+                    })?;
                     let paths = image_paths(&tmp)?;
+                    let n_pages = paths.len().max(1);
+                    let mut page_throttler =
+                        crate::engine::progress::ProgressThrottler::default_cadence();
                     for (p_idx, p) in paths.iter().enumerate() {
                         let ext = p
                             .extension()
@@ -453,10 +518,22 @@ where
                         let mut src_file = File::open(p)?;
                         copy_with_buf(&mut src_file, &mut zip, &mut copy_buf)?;
                         total_pages += 1;
+                        let done = p_idx + 1;
+                        if page_throttler.should_emit(done, n_pages) {
+                            progress(
+                                &format!(
+                                    "Merging chapter {ch_num} of {total_inputs} · page {done} of {n_pages}"
+                                ),
+                                ch_base + ch_span * (0.5 + 0.5 * (done as f32 / n_pages as f32)),
+                            );
+                        }
                     }
                 }
                 None => {
                     let paths = image_paths(src)?;
+                    let n_pages = paths.len().max(1);
+                    let mut page_throttler =
+                        crate::engine::progress::ProgressThrottler::default_cadence();
                     for (p_idx, p) in paths.iter().enumerate() {
                         let ext = p
                             .extension()
@@ -467,6 +544,15 @@ where
                         let mut src_file = File::open(p)?;
                         copy_with_buf(&mut src_file, &mut zip, &mut copy_buf)?;
                         total_pages += 1;
+                        let done = p_idx + 1;
+                        if page_throttler.should_emit(done, n_pages) {
+                            progress(
+                                &format!(
+                                    "Merging chapter {ch_num} of {total_inputs} · page {done} of {n_pages}"
+                                ),
+                                ch_base + ch_span * (done as f32 / n_pages as f32),
+                            );
+                        }
                     }
                 }
             }
@@ -475,6 +561,7 @@ where
         if total_pages == 0 {
             bail!("No comic pages were found across the selected chapters.");
         }
+        progress("Finalizing merged CBZ archive…", 0.97);
         zip.finish()?;
         total_pages
     };
@@ -950,6 +1037,7 @@ hr {{ margin-top: 1em; margin-bottom: 1em; }}
         zip.start_file("OEBPS/nav.xhtml", deflated)?;
         zip.write_all(nav.as_bytes())?;
 
+        progress("Writing anthology manifest & finishing EPUB…", 0.95);
         zip.finish()?;
         chapter_count
     };
