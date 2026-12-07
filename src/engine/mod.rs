@@ -5014,6 +5014,12 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
                   page-break-inside: avoid;
                   hyphens: auto;
                 }
+                .sidebar {
+                  background-color: #f1f5f9;
+                  border: 1pt solid #64748b;
+                  border-radius: 5pt;
+                  padding: 6pt 8pt;
+                }
                 .fancy { font-variant: small-caps; letter-spacing: 0.08em; text-decoration: overline; white-space: nowrap; word-break: break-all; }
                 .float-fig { float: left; }
                 "#,
@@ -5363,12 +5369,19 @@ pre  line 2</pre><p><img src="cover.jpg" alt="pic"/></p></body></html>"#).unwrap
             styles.iter().any(|s| ion_has_field_sym(s, 674, 676)),
             "missing $674:$676 bidi isolate style"
         );
-        // Illustrated Layout full-bleed `$141` page template (`$156: $324`, `$645`, child `$639..$642: 100`)
+        // Illustrated Layout full-bleed `$141` page template (`$56: 100%`, `$57: 100%`, `$156: $324`,
+        // `$645`, child `$157: s_il_body` with `$639..$642: 100`)
         assert!(
             sections
                 .iter()
-                .any(|s| ion_has_field(s, 645) && ion_has_field(s, 639)),
+                .any(|s| ion_has_field(s, 645) && ion_has_field(s, 56) && ion_has_field(s, 57)),
             "missing Amazon full-bleed Illustrated Layout page template in $260 section"
+        );
+        assert!(
+            styles
+                .iter()
+                .any(|s| s.field(639) == Some(&IonValue::dec_int(100)) && ion_has_field(s, 52)),
+            "missing s_il_body $157 style with +100% user margins and top clearance"
         );
 
         // Verify generated sidecars (lockscreen cover thumbnail + X-Ray .asc + Word Wise .kll)

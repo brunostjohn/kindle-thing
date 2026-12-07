@@ -653,65 +653,6 @@ pub fn rasterize_gradient_jpeg(grad: &CssGradient, width: u32, height: u32) -> O
     crate::engine::images::encode_opaque_jpeg_rgb(&rgb, 90).ok()
 }
 
-/// Smoothly rasterize a CSS gradient into an RGBA8 PNG (`$284`) with anti-aliased transparent
-/// rounded corners (`[tl, tr, br, bl]` in pixels) so inner `$479` gradient containers never
-/// bleed past an outer container's native `$459..$462` border-radius on Kindle hardware.
-pub fn rasterize_gradient_png_rounded(
-    grad: &CssGradient,
-    width: u32,
-    height: u32,
-    corner_radii_px: [f32; 4],
-) -> Option<Vec<u8>> {
-    use image::ImageEncoder as _;
-    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-
-    let rgb = render_gradient_rgb_image(grad, width, height)?;
-    let max_r = (width.min(height) as f32) * 0.45;
-    let [r_tl, r_tr, r_br, r_bl] = corner_radii_px.map(|r| r.clamp(0.0, max_r));
-    let wf = width as f32;
-    let hf = height as f32;
-
-    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-    let src = rgb.as_raw();
-    for y in 0..height {
-        let py = y as f32 + 0.5;
-        let row_src = (y as usize) * (width as usize) * 3;
-        let row_dst = (y as usize) * (width as usize) * 4;
-        for x in 0..width {
-            let px = x as f32 + 0.5;
-            let alpha_f = if px < r_tl && py < r_tl {
-                let d = (r_tl - px).hypot(r_tl - py) - r_tl;
-                (0.5 - d).clamp(0.0, 1.0)
-            } else if px > wf - r_tr && py < r_tr {
-                let d = (px - (wf - r_tr)).hypot(r_tr - py) - r_tr;
-                (0.5 - d).clamp(0.0, 1.0)
-            } else if px > wf - r_br && py > hf - r_br {
-                let d = (px - (wf - r_br)).hypot(py - (hf - r_br)) - r_br;
-                (0.5 - d).clamp(0.0, 1.0)
-            } else if px < r_bl && py > hf - r_bl {
-                let d = (r_bl - px).hypot(py - (hf - r_bl)) - r_bl;
-                (0.5 - d).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let a = (alpha_f * 255.0).round() as u8;
-            let si = row_src + (x as usize) * 3;
-            let di = row_dst + (x as usize) * 4;
-            rgba[di] = src[si];
-            rgba[di + 1] = src[si + 1];
-            rgba[di + 2] = src[si + 2];
-            rgba[di + 3] = a;
-        }
-    }
-
-    let mut out = Vec::new();
-    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
-    encoder
-        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
-        .ok()?;
-    Some(out)
-}
-
 #[allow(dead_code)]
 pub fn gradient_to_ion(grad: &CssGradient) -> IonValue {
     let mut fields = vec![(
@@ -802,6 +743,29 @@ pub fn build_illustrated_template_style(style_sid: u32, res_sid: u32) -> IonValu
     ])
 }
 
+/// Build a top-level `$157` style (`s_il_body`) for the inner `$269` storyline container inside
+/// an Amazon Illustrated Layout full-bleed `$141` page template (matching `com.amazon.adapter.common.b.a.k.a()`):
+/// - `$639..$642` (`yj.user_margin_*_percentage`) set to bare `Decimal(100)` inside a proper `$157`
+///   style entity so Kindle KRF4 restores all 4 reader user margins on EVERY page.
+/// - `$52 padding_top: 3%` adds clean breathing room below decorative full-bleed backdrop top
+///   banners so continuation-page lists and figures never collide with the header band.
+pub fn build_illustrated_body_style(style_sid: u32) -> IonValue {
+    let pct = |v: i128| {
+        IonValue::Struct(vec![
+            (307, IonValue::dec_int(v)),
+            (306, IonValue::Symbol(314)), // percent
+        ])
+    };
+    IonValue::Struct(vec![
+        (173, IonValue::Symbol(style_sid)),
+        (52, pct(3)),
+        (639, IonValue::dec_int(100)),
+        (640, IonValue::dec_int(100)),
+        (641, IonValue::dec_int(100)),
+        (642, IonValue::dec_int(100)),
+    ])
+}
+
 /// Build an Amazon `$298` (`<`) range condition S-Exp for `$171`: `($298 $183 ($266 anchor_sid))`
 /// (verified from `com.amazon.adapter.common.b.a.j` `LESS_THAN` and `kfxlib/yj_position_location.py:422`).
 pub fn build_illustrated_range_condition(anchor_sid: u32) -> IonValue {
@@ -813,14 +777,17 @@ pub fn build_illustrated_range_condition(anchor_sid: u32) -> IonValue {
 }
 
 /// Build an authentic Amazon Illustrated Layout full-bleed `$141` page template
-/// (`com.amazon.adapter.common.b.a.j` lines 144-225):
-/// - Outer `$270` container (`$156: $324 fixed`, `$157: style_sid`, `$645 yj.max_crop: {0%, 0%, 100%, 100%}`)
-/// - Child `$269` storyline container (`$176: story_sid`, `$639..$642: Decimal(100)` restoring
-///   the reader's normal text margins inside the full-bleed backdrop on EVERY page).
+/// (`com.amazon.adapter.common.b.a.k.b()` + `b.a.j`):
+/// - Outer `$270` container (`$156: $324 fixed`, `$56 width: 100%`, `$57 height: 100%`,
+///   `$157: style_sid`, `$645 yj.max_crop: {0%, 0%, 100%, 100%}`) so even short/partial pages
+///   span 100% of screen height edge-to-edge and keep Kindle's progress footer pinned to the bottom.
+/// - Child `$269` storyline container (`$176: story_sid`, `$157: body_style_sid` with
+///   `$639..$642 = Decimal(100)` + `$52 padding_top: 3%`).
 pub fn build_illustrated_full_bleed_template(
     outer_eid: i64,
     inner_eid: i64,
     style_sid: u32,
+    body_style_sid: u32,
     story_sid: u32,
     condition: Option<IonValue>,
 ) -> IonValue {
@@ -834,6 +801,8 @@ pub fn build_illustrated_full_bleed_template(
     if let Some(cond) = condition {
         fields.push((171, cond));
     }
+    fields.push((56, pct(100))); // width: 100%
+    fields.push((57, pct(100))); // height: 100%
     fields.push((156, IonValue::Symbol(324))); // layout: fixed
     fields.push((157, IonValue::Symbol(style_sid)));
     fields.push((159, IonValue::Symbol(270))); // container
@@ -850,12 +819,9 @@ pub fn build_illustrated_full_bleed_template(
         146,
         IonValue::List(vec![IonValue::Struct(vec![
             (155, IonValue::Int(inner_eid as i128)),
+            (157, IonValue::Symbol(body_style_sid)),
             (159, IonValue::Symbol(269)), // storyline text
             (176, IonValue::Symbol(story_sid)),
-            (639, IonValue::dec_int(100)),
-            (640, IonValue::dec_int(100)),
-            (641, IonValue::dec_int(100)),
-            (642, IonValue::dec_int(100)),
         ])]),
     ));
     IonValue::Struct(fields)
@@ -1028,31 +994,6 @@ mod tests {
             "radial center {center:?} should be much brighter yellow than corner {corner:?}"
         );
 
-        // Verify rounded-corner RGBA PNG gradient rasterizer produces transparent outer corners
-        // and opaque interior pixels.
-        let png = rasterize_gradient_png_rounded(&linear3, 128, 64, [16.0, 16.0, 16.0, 16.0])
-            .expect("rasterized rounded PNG");
-        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG header");
-        let rgba = image::load_from_memory(&png)
-            .expect("valid PNG decode")
-            .to_rgba8();
-        assert_eq!(rgba.dimensions(), (128, 64));
-        assert_eq!(
-            rgba.get_pixel(0, 0).0[3],
-            0,
-            "top-left outer corner must be transparent"
-        );
-        assert_eq!(
-            rgba.get_pixel(127, 63).0[3],
-            0,
-            "bottom-right outer corner must be transparent"
-        );
-        assert_eq!(
-            rgba.get_pixel(64, 32).0[3],
-            255,
-            "interior center must be fully opaque"
-        );
-
         let mut tf = TextFlowExtras::default();
         parse_text_flow_css("text-decoration", "overline", &mut tf);
         parse_text_flow_css("white-space", "nowrap", &mut tf);
@@ -1091,11 +1032,27 @@ mod tests {
             );
         }
 
+        let body_style = build_illustrated_body_style(801);
+        assert_eq!(
+            body_style.field(173).and_then(IonValue::as_symbol),
+            Some(801)
+        );
+        assert!(body_style.field(52).is_some());
+        for margin_sid in [639u32, 640, 641, 642] {
+            assert_eq!(
+                body_style.field(margin_sid),
+                Some(&IonValue::dec_int(100)),
+                "inner illustrated body style must restore +100% margin on ${margin_sid}"
+            );
+        }
+
         let cond = build_illustrated_range_condition(910);
         assert!(matches!(cond, IonValue::SExp(ref v) if v.len() == 3));
-        let tpl = build_illustrated_full_bleed_template(1001, 1002, 800, 900, Some(cond));
+        let tpl = build_illustrated_full_bleed_template(1001, 1002, 800, 801, 900, Some(cond));
         assert!(tpl.field(171).is_some());
         assert_eq!(tpl.field(155).and_then(IonValue::as_i64), Some(1001));
+        assert!(tpl.field(56).is_some());
+        assert!(tpl.field(57).is_some());
         assert_eq!(tpl.field(156).and_then(IonValue::as_symbol), Some(324));
         assert_eq!(tpl.field(157).and_then(IonValue::as_symbol), Some(800));
         assert_eq!(tpl.field(159).and_then(IonValue::as_symbol), Some(270));
@@ -1107,6 +1064,10 @@ mod tests {
             Some(1002)
         );
         assert_eq!(
+            children[0].field(157).and_then(IonValue::as_symbol),
+            Some(801)
+        );
+        assert_eq!(
             children[0].field(159).and_then(IonValue::as_symbol),
             Some(269)
         );
@@ -1115,10 +1076,9 @@ mod tests {
             Some(900)
         );
         for margin_sid in [639u32, 640, 641, 642] {
-            assert_eq!(
-                children[0].field(margin_sid),
-                Some(&IonValue::dec_int(100)),
-                "inner storyline child must restore +100% margin on ${margin_sid}"
+            assert!(
+                children[0].field(margin_sid).is_none(),
+                "user margins must live on $157 body_style, not inline on $269"
             );
         }
 

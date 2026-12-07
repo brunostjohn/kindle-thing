@@ -801,17 +801,18 @@ mod tests {
             .filter_map(|f| f.field(492).and_then(|v| v.as_str()).map(str::to_owned))
             .collect();
         // Fixed-layout EPUBs with text popups run in Amazon `TEXT_POPUP_EXPERIENCE`
-        // (`yj_has_text_popups` v1.0, `continuous_popup_progression = 1`, live `$269` text inside
-        // `$439` via `content_1`, without conflicting `yj_publisher_panels` or `$665`).
+        // (`yj_has_text_popups` v1.0, `continuous_popup_progression = 1`, rasterized `e_popup_0`
+        // inside a 3-level `$439 -> [$270 backdrop, $270 clip -> $271]` tree required by KRF4's
+        // `OrdinalPageStateSet::parseRegion`, without conflicting `yj_publisher_panels` or `$665`).
         assert!(feats.contains(&"yj_has_text_popups".to_owned()));
         assert!(!feats.contains(&"yj_publisher_panels".to_owned()));
         assert!(
-            kfx.symtab.lookup("content_1").is_some(),
-            "fixed-layout EPUB text popup must emit $145 content_1 live text fragment"
+            kfx.symtab.lookup("e_popup_0").is_some(),
+            "fixed-layout EPUB text popup must emit rasterized e_popup_0 card resource"
         );
         assert!(
-            kfx.symtab.lookup("s_popup_txt_0").is_some(),
-            "fixed-layout EPUB text popup must emit $157 s_popup_txt_0 text style"
+            kfx.symtab.lookup("s_backdrop_0").is_some(),
+            "fixed-layout EPUB 3-level $439 must emit s_backdrop_0 backdrop style"
         );
         // Regular PDOC/EBOK fixed-layout EPUBs must emit a single `$351` reading order containing
         // the illustrated plates (never `$701`/`$702` magazine dual reading orders).
@@ -1003,8 +1004,8 @@ mod tests {
         assert!(feats.contains(&"yj_has_text_popups".to_owned()));
         assert!(!feats.contains(&"yj_publisher_panels".to_owned()));
         assert!(kfx.root_ion(538).unwrap().field(665).is_none());
-        assert!(kfx.symtab.lookup("content_1").is_some());
-        assert!(kfx.symtab.lookup("s_backdrop_0").is_none());
+        assert!(kfx.symtab.lookup("e_popup_0").is_some());
+        assert!(kfx.symtab.lookup("s_backdrop_0").is_some());
 
         let _ = std::fs::remove_dir_all(dir);
     }

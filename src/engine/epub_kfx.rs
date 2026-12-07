@@ -24,11 +24,11 @@ use crate::engine::{
     kfx_comic::ComicKfxOptions,
     kfx_extras::{
         CssGradient, IllustratedTrigger, ListStyleKind, TableMetrics, append_text_flow_ion,
-        build_illustrated_full_bleed_template, build_illustrated_range_condition,
-        build_illustrated_template_style, build_plain_storyline_template,
-        conditional_structure_feature_entry, gradient_fallback_argb,
-        illustrated_layout_feature_entry, list_style_from_html_type, list_style_kfx_symbol,
-        rasterize_gradient_jpeg, rasterize_gradient_png_rounded,
+        build_illustrated_body_style, build_illustrated_full_bleed_template,
+        build_illustrated_range_condition, build_illustrated_template_style,
+        build_plain_storyline_template, conditional_structure_feature_entry,
+        gradient_fallback_argb, illustrated_layout_feature_entry, list_style_from_html_type,
+        list_style_kfx_symbol, rasterize_gradient_jpeg,
     },
     kvg::{
         KvgDrawing, MathMlBlock, PathBundleBuilder, compile_mathml_dom, compile_svg_dom,
@@ -329,7 +329,12 @@ impl StyleKey {
                     }
                 }
             }
-            if let Some(rad) = r.border_radius_pt_x10
+            let has_bg_image = !self.is_inline
+                && r.bg_image_res
+                    .as_ref()
+                    .is_some_and(|bg_res| res_sid_map.contains_key(bg_res));
+            if !has_bg_image
+                && let Some(rad) = r.border_radius_pt_x10
                 && rad > 0
             {
                 for sid in [459u32, 460, 461, 462] {
@@ -2201,7 +2206,7 @@ struct EpubBuilder<'a> {
     sections: Vec<ChapterSection>,
     images: Vec<ImageAsset>,
     image_by_path: FxHashMap<String, (String, u32, u32)>,
-    gradient_by_key: FxHashMap<(CssGradient, [u16; 4]), String>,
+    gradient_by_key: FxHashMap<CssGradient, String>,
     targets: TargetMap,
     headings: Vec<HeadingEntry>,
     path_bundle: PathBundleBuilder,
@@ -2375,31 +2380,16 @@ impl<'a> EpubBuilder<'a> {
         Some(self.register_prepared_image(key, w, h, has_rst_marker, blob))
     }
 
-    fn register_gradient_image(
-        &mut self,
-        grad: &CssGradient,
-        inner_corner_radii_pt_x10: [u16; 4],
-    ) -> Option<String> {
-        let key = (grad.clone(), inner_corner_radii_pt_x10);
-        if let Some(existing) = self.gradient_by_key.get(&key) {
+    fn register_gradient_image(&mut self, grad: &CssGradient) -> Option<String> {
+        if let Some(existing) = self.gradient_by_key.get(grad) {
             return Some(existing.clone());
         }
-        let has_rounded_corners = inner_corner_radii_pt_x10.iter().any(|&r| r > 0);
-        let (grad_w, grad_h, format_sid, bytes) = if has_rounded_corners {
-            // Render rounded-corner gradients as RGBA8 PNG ($284) with anti-aliased transparent
-            // corners matching the outer container's border-radius (inset by adjacent borders) so
-            // inner `$479` boxes never bleed sharp corners outside rounded borders on Kindle.
-            const PNG_W: u32 = 512;
-            const PNG_H: u32 = 192;
-            let radii_px = inner_corner_radii_pt_x10.map(|r| (r as f32 / 10.0) * 1.6);
-            let bytes = rasterize_gradient_png_rounded(grad, PNG_W, PNG_H, radii_px)?;
-            (PNG_W, PNG_H, 284u32, bytes)
-        } else {
-            const JPG_W: u32 = 256;
-            const JPG_H: u32 = 128;
-            let bytes = rasterize_gradient_jpeg(grad, JPG_W, JPG_H)?;
-            (JPG_W, JPG_H, 285u32, bytes)
-        };
+        // Always emit 100% opaque baseline RGB JPEGs ($285) for `$479 background_image`:
+        // Kindle KRF4 premultiplies RGBA8 PNG ($284) transparency over black (0,0,0) on `$479`
+        // and blits opaquely, turning transparent corner cutouts into solid black triangles.
+        const GRAD_W: u32 = 384;
+        const GRAD_H: u32 = 160;
+        let bytes = rasterize_gradient_jpeg(grad, GRAD_W, GRAD_H)?;
         let blob = self.spool.store(bytes).ok()?;
         let grad_idx = self.gradient_by_key.len();
         let res_name = format!("e_grad_{grad_idx}");
@@ -2407,13 +2397,13 @@ impl<'a> EpubBuilder<'a> {
         self.images.push(ImageAsset {
             res_name: res_name.clone(),
             raw_name,
-            format_sid,
-            width: grad_w,
-            height: grad_h,
+            format_sid: 285,
+            width: GRAD_W,
+            height: GRAD_H,
             has_rst_marker: false,
             blob,
         });
-        self.gradient_by_key.insert(key, res_name.clone());
+        self.gradient_by_key.insert(grad.clone(), res_name.clone());
         Some(res_name)
     }
 }
@@ -2709,32 +2699,11 @@ struct FinalizeState<'a, 'b> {
     pending_ids: Vec<String>,
 }
 
-fn inner_corner_radii_pt_x10(r: &RichCssProps) -> [u16; 4] {
-    let Some(rad) = r.border_radius_pt_x10.filter(|&v| v > 0) else {
-        return [0; 4];
-    };
-    let bt = r.border_top.or(r.border_all).map_or(0, |b| b.width_pt_x10);
-    let br = r
-        .border_right
-        .or(r.border_all)
-        .map_or(0, |b| b.width_pt_x10);
-    let bb = r
-        .border_bottom
-        .or(r.border_all)
-        .map_or(0, |b| b.width_pt_x10);
-    let bl = r.border_left.or(r.border_all).map_or(0, |b| b.width_pt_x10);
-    [
-        rad.saturating_sub(bt.max(bl)),
-        rad.saturating_sub(bt.max(br)),
-        rad.saturating_sub(bb.max(br)),
-        rad.saturating_sub(bb.max(bl)),
-    ]
-}
-
 /// On Kindle KRF4 hardware, placing `$479 background_image` on the same `$270` container as
-/// borders (`$83..$97`), `border-radius` (`$459..$462`), or `box-shadow` (`$496`) causes the
-/// renderer to suppress all three frame decorations. Splitting into Outer (frame) -> Inner (`$479`)
-/// lets Kindle draw crisp native borders, rounded corners, and drop shadows around the background.
+/// borders (`$83..$97`) or `box-shadow` (`$496`) causes the renderer to suppress those frame
+/// decorations, and `$479` does not clip to `$459..$462` border-radius. Splitting into Outer
+/// (flush square borders/shadow) -> Inner (`$479` opaque JPEG) keeps borders and drop shadows
+/// cleanly framed around the gradient with zero corner overhang or black PNG artifacts.
 fn needs_bg_image_frame_split(style: &StyleKey) -> bool {
     if style.is_inline {
         return false;
@@ -2746,7 +2715,6 @@ fn needs_bg_image_frame_split(style: &StyleKey) -> bool {
                 || r.border_left.is_some()
                 || r.border_bottom.is_some()
                 || r.border_right.is_some()
-                || r.border_radius_pt_x10.is_some_and(|rad| rad > 0)
                 || r.box_shadow.is_some())
     })
 }
@@ -2769,13 +2737,16 @@ fn split_bg_frame_style(mut inner: StyleKey) -> (StyleKey, StyleKey) {
     inner.keep_with_next = false;
 
     if let Some(ir) = inner.rich.as_deref_mut() {
+        // KRF4 `$479 background_image` renders as an unclipped rectangle; omit border-radius on
+        // both inner `$479` and its immediate outer frame so borders/shadows stay flush with the
+        // image corners instead of curving away from a square JPEG.
+        ir.border_radius_pt_x10 = None;
         let mut or = RichCssProps {
             border_all: ir.border_all.take(),
             border_top: ir.border_top.take(),
             border_left: ir.border_left.take(),
             border_bottom: ir.border_bottom.take(),
             border_right: ir.border_right.take(),
-            border_radius_pt_x10: ir.border_radius_pt_x10.take(),
             box_shadow: ir.box_shadow.take(),
             break_before: ir.break_before.take(),
             break_after: ir.break_after.take(),
@@ -2789,7 +2760,7 @@ fn split_bg_frame_style(mut inner: StyleKey) -> (StyleKey, StyleKey) {
         };
         if or.box_shadow.is_some() {
             // Give shadowed outer wrappers a faint 3% alpha fill matching the gradient/background
-            // tone so Kindle KRF4 always paints the rounded outer geometry and casts `$496`.
+            // tone so Kindle KRF4 always paints the outer geometry and casts `$496`.
             let fallback = ir
                 .bg_gradient
                 .as_ref()
@@ -2814,8 +2785,7 @@ impl<'a, 'b> FinalizeState<'a, 'b> {
             return;
         };
         if let Some(ref grad) = r.bg_gradient {
-            let inner_radii = inner_corner_radii_pt_x10(r);
-            if let Some(res_name) = self.builder.register_gradient_image(grad, inner_radii) {
+            if let Some(res_name) = self.builder.register_gradient_image(grad) {
                 self.used_resources.insert(res_name.clone());
                 r.bg_image_res = Some(res_name);
             }
@@ -7038,6 +7008,7 @@ fn build_reflowable_container(
     let mut illustrated_anchor_defs: Vec<(u32, IonValue)> = Vec::new();
     let mut illustrated_style_defs: Vec<(u32, IonValue)> = Vec::new();
     let mut illustrated_style_by_res: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut illustrated_body_style_sid: Option<u32> = None;
     let mut has_conditional_illustrated = false;
     let mut cur_pid: i64 = 0;
     let mut max_section_pid_count: i64 = 0;
@@ -7086,11 +7057,16 @@ fn build_reflowable_container(
                     None,
                 )]
             } else {
+                let il_body_style_sid = *illustrated_body_style_sid.get_or_insert_with(|| {
+                    let sid = symtab.intern("s_il_body");
+                    illustrated_style_defs.push((sid, build_illustrated_body_style(sid)));
+                    sid
+                });
                 let mut intern_il_style = |res_sid: u32, symtab: &mut SymbolTable| -> u32 {
                     if let Some(&sid) = illustrated_style_by_res.get(&res_sid) {
                         return sid;
                     }
-                    let idx = illustrated_style_defs.len();
+                    let idx = illustrated_style_by_res.len();
                     let sid = symtab.intern(&format!("s_il_{idx}"));
                     illustrated_style_defs
                         .push((sid, build_illustrated_template_style(sid, res_sid)));
@@ -7102,8 +7078,8 @@ fn build_reflowable_container(
 
                 if valid_trigs.len() == 1 && starts_at_first {
                     // Whole-section full-bleed backdrop: single unconditional `$141` template so
-                    // every page (first, continuation, partial final) gets full edge-to-edge coverage
-                    // with clean +100% restored user text margins.
+                    // every page (first, continuation, partial final) spans 100% height edge-to-edge
+                    // with a proper `$157` body style (`s_il_body`) restoring user margins + top clearance.
                     let il_style_sid = intern_il_style(valid_trigs[0].1, &mut symtab);
                     let story_tpl_eid = alloc_extra_eid();
                     initial_tpl_eids.push(section.template_eid);
@@ -7112,6 +7088,7 @@ fn build_reflowable_container(
                         section.template_eid,
                         story_tpl_eid,
                         il_style_sid,
+                        il_body_style_sid,
                         story_sid,
                         None,
                     )]
@@ -7166,6 +7143,7 @@ fn build_reflowable_container(
                             outer_eid,
                             inner_eid,
                             il_style_sid,
+                            il_body_style_sid,
                             story_sid,
                             cond,
                         ));
@@ -9360,14 +9338,35 @@ mod tests {
         // Template 0: plain `$269` storyline while `position < anc_0` (`$298`)
         assert_eq!(tpls[0].field(159).and_then(IonValue::as_symbol), Some(269));
         let pre_tpl_eid = tpls[0].field(155).and_then(IonValue::as_i64).unwrap();
-        // Templates 1 & 2: Amazon full-bleed `$270 ($156: $324, $645) -> $146: [$269 with $639..$642: 100]`
+        // Templates 1 & 2: Amazon full-bleed `$270 ($56: 100%, $57: 100%, $156: $324, $645) -> $146: [$269 with $157: s_il_body]`
+        let il_body_sid = container
+            .symtab
+            .lookup("s_il_body")
+            .expect("expected s_il_body style");
+        let il_body_ion = container
+            .entities
+            .iter()
+            .find(|e| e.ftype == 157 && e.fid == Some(il_body_sid))
+            .and_then(|e| match &e.payload {
+                EntityPayload::Ion(ion) => Some(ion),
+                _ => None,
+            })
+            .expect("expected $157 entity for s_il_body");
+        assert_eq!(il_body_ion.field(639), Some(&IonValue::dec_int(100)));
+        assert!(il_body_ion.field(52).is_some());
         for tpl in &tpls[1..] {
             assert_eq!(tpl.field(159).and_then(IonValue::as_symbol), Some(270));
             assert_eq!(tpl.field(156).and_then(IonValue::as_symbol), Some(324));
+            assert!(tpl.field(56).is_some());
+            assert!(tpl.field(57).is_some());
             assert!(tpl.field(645).is_some());
             let inner = &tpl.field(146).and_then(IonValue::as_list).unwrap()[0];
             assert_eq!(inner.field(159).and_then(IonValue::as_symbol), Some(269));
-            assert_eq!(inner.field(639), Some(&IonValue::dec_int(100)));
+            assert_eq!(
+                inner.field(157).and_then(IonValue::as_symbol),
+                Some(il_body_sid)
+            );
+            assert!(inner.field(639).is_none());
         }
         assert!(
             tpls[2].field(171).is_none(),
@@ -9901,9 +9900,27 @@ mod tests {
             .collect();
 
         // Zero $71 fill_gradient on $157 styles; never mix `$70` or borders/radius/shadow on a `$479`
-        // style (gradient boxes split into Outer frame `$270` -> Inner `$479` rounded PNG `$270`),
-        // `<section data-kindle-bg>` lives on the `$141` full-bleed page template (`s_il_0` with
-        // `$639..$642: -100`), and plain `.bg-url` uses `100% auto` (no `$483`).
+        // style (gradient boxes with borders/shadows split into Outer frame `$270` -> Inner `$479`
+        // opaque JPEG `$270`), `<section data-kindle-bg>` lives on the `$141` full-bleed page
+        // template (`s_il_0` with `$639..$642: -100` + `s_il_body` with `$639..$642: 100`), and
+        // plain `.bg-url` uses `100% auto` (no `$483`).
+        assert!(container.symtab.lookup("s_il_body").is_some());
+        for i in 0..4 {
+            let gsid = container.symtab.lookup(&format!("e_grad_{i}")).unwrap();
+            let res = container
+                .entities
+                .iter()
+                .find(|e| e.ftype == 164 && e.fid == Some(gsid))
+                .expect("missing $164 for gradient");
+            let EntityPayload::Ion(ion) = &res.payload else {
+                panic!("$164 must be Ion");
+            };
+            assert_eq!(
+                ion.field(161).and_then(IonValue::as_symbol),
+                Some(285),
+                "gradient $164 must be opaque baseline JPEG ($285), not PNG ($284)"
+            );
+        }
         assert!(
             styles.values().all(|s| s.field(71).is_none()),
             "must NOT emit $71 on $157"
@@ -10470,9 +10487,10 @@ mod tests {
                 Some(1)
             );
             // Book 32 uses whole-section backdrops -> unconditional full-bleed `$141` templates
-            // (no conditional `$171` needed) and split outer/inner `$270` gradient frames.
+            // (with `$56: 100%`, `$57: 100%`, `s_il_0`, `s_il_body`) and opaque JPEG `$479` gradients.
             assert!(c.symtab.lookup("e_grad_0").is_some());
             assert!(c.symtab.lookup("s_il_0").is_some());
+            assert!(c.symtab.lookup("s_il_body").is_some());
             for e in &c.entities {
                 if e.ftype == 157
                     && let EntityPayload::Ion(ion) = &e.payload
