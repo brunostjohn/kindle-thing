@@ -55,6 +55,7 @@ pub enum PaletteAction {
     OpenBookDetails(String),
     MatchBookMetadata(String),
     PreviewComicBook(String),
+    PreviewBook(String),
     EditPreset(String),
 }
 
@@ -70,9 +71,19 @@ pub struct PaletteItem {
 pub type PaletteCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type PaletteExecuteCallback = Rc<dyn Fn(PaletteAction, &mut Window, &mut App)>;
 
+pub const PALETTE_ENTER_DURATION_MS: u64 = 220;
+pub const PALETTE_EXIT_DURATION_MS: u64 = 165;
+pub const PALETTE_EXIT_UNMOUNT_MS: u64 = 175;
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
 pub struct CommandPaletteState {
     pub open: bool,
-    pub open_generation: u64,
+    pub closing: bool,
+    pub anim_generation: u64,
     pub selected_index: usize,
     pub search_input: Entity<InputState>,
     pub scroll_handle: ScrollHandle,
@@ -84,16 +95,22 @@ impl CommandPaletteState {
             .new(|cx| InputState::new(window, cx).placeholder("Type a command or jump to a book…"));
         Self {
             open: false,
-            open_generation: 0,
+            closing: false,
+            anim_generation: 0,
             selected_index: 0,
             search_input,
             scroll_handle: ScrollHandle::new(),
         }
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.open || self.closing
+    }
+
     pub fn open_and_focus(&mut self, window: &mut Window, cx: &mut App) {
         self.open = true;
-        self.open_generation = self.open_generation.wrapping_add(1);
+        self.closing = false;
+        self.anim_generation = self.anim_generation.wrapping_add(1);
         self.selected_index = 0;
         scroll_handle_to_top(&self.scroll_handle);
         self.search_input.update(cx, |input, cx| {
@@ -102,8 +119,41 @@ impl CommandPaletteState {
         });
     }
 
-    pub fn close(&mut self) {
+    /// Begin closing the palette. Returns `Some(generation)` when an exit
+    /// animation should play before unmounting, or `None` if already closed or
+    /// reduced motion is enabled.
+    pub fn begin_close(&mut self, reduce_motion: bool) -> Option<u64> {
+        if !self.open {
+            return None;
+        }
         self.open = false;
+        self.selected_index = 0;
+        scroll_handle_to_top(&self.scroll_handle);
+        if reduce_motion {
+            self.closing = false;
+            None
+        } else {
+            self.closing = true;
+            self.anim_generation = self.anim_generation.wrapping_add(1);
+            Some(self.anim_generation)
+        }
+    }
+
+    /// Finish a pending exit animation if its generation still matches.
+    pub fn finish_close(&mut self, generation: u64) -> bool {
+        if !self.open && self.closing && self.anim_generation == generation {
+            self.closing = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Immediately close without playing an exit animation (e.g. when another
+    /// modal is taking over the overlay layer or resetting state for tests).
+    pub fn close_immediate(&mut self) {
+        self.open = false;
+        self.closing = false;
         self.selected_index = 0;
         scroll_handle_to_top(&self.scroll_handle);
     }
@@ -351,6 +401,15 @@ pub fn build_palette_items(
                 shortcut: None,
                 action: PaletteAction::PreviewComicBook(book.id.clone()),
             });
+        } else {
+            items.push(PaletteItem {
+                title: format!("Preview book: {display_title}"),
+                subtitle: "Inspect pages with your reading preset and conversion settings"
+                    .to_owned(),
+                category: "Book",
+                shortcut: None,
+                action: PaletteAction::PreviewBook(book.id.clone()),
+            });
         }
     }
 
@@ -444,7 +503,8 @@ pub fn render_command_palette(
     let selected = state.clamped_selection(items.len());
     let on_close_backdrop = on_close.clone();
     let on_close_esc = on_close;
-    let open_gen = state.open_generation;
+    let anim_gen = state.anim_generation;
+    let closing = state.closing;
 
     let list_scroll: AnyElement = if items.is_empty() {
         div()
@@ -503,7 +563,11 @@ pub fn render_command_palette(
                             .items_center()
                             .justify_between()
                             .gap_3()
-                            .on_click(move |_, window, cx| on_exec(action.clone(), window, cx))
+                            .when(!closing, |el| {
+                                el.on_click(move |_, window, cx| {
+                                    on_exec(action.clone(), window, cx)
+                                })
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -601,7 +665,9 @@ pub fn render_command_palette(
         .overflow_hidden()
         .flex()
         .flex_col()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(!closing, |el| {
+            el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        })
         .child(
             div()
                 .p_3()
@@ -641,17 +707,47 @@ pub fn render_command_palette(
                                 .bg(colors.secondary_hover)
                                 .text_color(colors.foreground)
                         })
-                        .on_click(move |_, window, cx| on_close_esc(window, cx))
+                        .when(!closing, |el| {
+                            el.on_click(move |_, window, cx| on_close_esc(window, cx))
+                        })
                         .child("Esc"),
                 ),
         )
         .child(list_scroll)
         .with_animation(
-            ("command-palette-card-anim", open_gen),
-            Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-            |el, delta| {
+            ("command-palette-card-anim", anim_gen),
+            Animation::new(Duration::from_millis(if closing {
+                PALETTE_EXIT_DURATION_MS
+            } else {
+                PALETTE_ENTER_DURATION_MS
+            }))
+            .with_easing(ease_out_cubic),
+            move |el, delta| {
                 let t = delta.clamp(0.0, 1.0);
-                el.mt(px(-14.0 * (1.0 - t))).opacity(t)
+                if closing {
+                    el.mt(px(-20.0 * t)).opacity(1.0 - t)
+                } else {
+                    el.mt(px(-28.0 * (1.0 - t))).opacity(t)
+                }
+            },
+        );
+
+    let backdrop_dim = div()
+        .id("command-palette-backdrop-dim")
+        .absolute()
+        .inset_0()
+        .with_animation(
+            ("command-palette-backdrop-anim", anim_gen),
+            Animation::new(Duration::from_millis(if closing {
+                PALETTE_EXIT_DURATION_MS
+            } else {
+                PALETTE_ENTER_DURATION_MS.saturating_sub(20)
+            }))
+            .with_easing(ease_out_cubic),
+            move |el, delta| {
+                let t = delta.clamp(0.0, 1.0);
+                let alpha = if closing { 0.45 * (1.0 - t) } else { 0.45 * t };
+                el.bg(hsla(0., 0., 0., alpha))
             },
         );
 
@@ -659,21 +755,24 @@ pub fn render_command_palette(
         .id("command-palette-backdrop")
         .absolute()
         .inset_0()
-        .occlude()
-        .px_4()
-        .pt(px(56.))
-        .pb_6()
-        .flex()
-        .flex_col()
-        .items_center()
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            on_close_backdrop(window, cx);
+        .when(!closing, |el| {
+            el.occlude()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    on_close_backdrop(window, cx);
+                })
         })
-        .child(card)
-        .with_animation(
-            ("command-palette-backdrop-anim", open_gen),
-            Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-            |el, delta| el.bg(hsla(0., 0., 0., 0.45 * delta.clamp(0.0, 1.0))),
+        .child(backdrop_dim)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .px_4()
+                .pt(px(56.))
+                .pb_6()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(card),
         )
         .into_any_element()
 }
@@ -751,9 +850,11 @@ mod tests {
         assert!(actions.contains(&&PaletteAction::EditPreset(preset_id)));
         assert!(actions.contains(&&PaletteAction::OpenBookDetails("b1".into())));
         assert!(actions.contains(&&PaletteAction::MatchBookMetadata("b1".into())));
+        assert!(actions.contains(&&PaletteAction::PreviewBook("b1".into())));
         assert!(actions.contains(&&PaletteAction::PreviewComicBook("c1".into())));
         // Completed books are not editable, so no MatchBookMetadata action is emitted for done1
         assert!(actions.contains(&&PaletteAction::OpenBookDetails("done1".into())));
+        assert!(actions.contains(&&PaletteAction::PreviewBook("done1".into())));
         assert!(!actions.contains(&&PaletteAction::MatchBookMetadata("done1".into())));
 
         // When device is offline, active job running, and nothing selected:
@@ -821,5 +922,17 @@ mod tests {
         assert_eq!(multi[0].title, "Dune");
 
         assert!(filter_palette_items(&items, "dune settings").is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn ease_out_cubic_is_bounded_and_monotonic() {
+        assert_eq!(ease_out_cubic(-0.5), 0.0);
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert_eq!(ease_out_cubic(1.5), 1.0);
+        let q1 = ease_out_cubic(0.25);
+        let q2 = ease_out_cubic(0.50);
+        let q3 = ease_out_cubic(0.75);
+        assert!(q1 > 0.25 && q1 < q2 && q2 < q3 && q3 < 1.0);
     }
 }

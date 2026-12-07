@@ -582,6 +582,44 @@ impl KindleThing {
                     }
                 }
             }
+            Event::BookPreviewReady {
+                book_id,
+                request_id,
+                output,
+            } => {
+                if let Some((win_handle, ref view)) = self.book_preview_window {
+                    let view = view.clone();
+                    if win_handle
+                        .update(cx, |_, window, cx| {
+                            view.update(cx, |win, cx| {
+                                win.apply_preview_ready(&book_id, request_id, output, window, cx);
+                            });
+                        })
+                        .is_err()
+                    {
+                        self.book_preview_window = None;
+                    }
+                }
+            }
+            Event::BookPreviewError {
+                book_id,
+                request_id,
+                message,
+            } => {
+                if let Some((win_handle, ref view)) = self.book_preview_window {
+                    let view = view.clone();
+                    if win_handle
+                        .update(cx, |_, _, cx| {
+                            view.update(cx, |win, cx| {
+                                win.apply_preview_error(&book_id, request_id, message, cx);
+                            });
+                        })
+                        .is_err()
+                    {
+                        self.book_preview_window = None;
+                    }
+                }
+            }
             Event::DeviceBooksBatch {
                 mut books,
                 free_bytes,
@@ -802,6 +840,17 @@ impl KindleThing {
                         .is_err()
                     {
                         self.preview_window = None;
+                    }
+                }
+                if let Some((win_handle, ref view)) = self.book_preview_window {
+                    let view = view.clone();
+                    if win_handle
+                        .update(cx, |_, _, cx| {
+                            view.update(cx, |win, cx| win.set_loading_failed(cx));
+                        })
+                        .is_err()
+                    {
+                        self.book_preview_window = None;
                     }
                 }
                 self.running = false;

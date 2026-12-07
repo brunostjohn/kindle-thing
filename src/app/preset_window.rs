@@ -1037,7 +1037,6 @@ impl Render for PresetEditorWindow {
                                                             .max_w_full()
                                                             .child(
                                                                 Select::new(&self.template_select)
-                                                                    .small()
                                                                     .menu_width(px(300.))
                                                                     .accessibility_label(
                                                                         "Starting template",

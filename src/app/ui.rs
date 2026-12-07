@@ -13,6 +13,7 @@ use gpui_kit::{
     },
 };
 use std::hash::{Hash, Hasher};
+use std::time::Duration;
 
 const CONTENT_MAX_W: f32 = 860.0;
 
@@ -157,7 +158,7 @@ impl Render for KindleThing {
                 this.open_book_details_window(action.id.clone(), cx);
             }))
             .on_action(cx.listener(|this, action: &PreviewBookAction, _, cx| {
-                this.open_comic_preview_window_for(&action.id, cx);
+                this.open_preview_window_for(&action.id, cx);
             }))
             .on_action(cx.listener(|this, action: &AssignBookPresetAction, _, cx| {
                 this.assign_book_typography_preset(&action.book_id, action.preset_id.clone(), cx);
@@ -236,7 +237,7 @@ impl Render for KindleThing {
                     .cached(CachedTitleBarView::cache_style()),
             )
             .child(body)
-            .when(self.command_palette.open, |root| {
+            .when(self.command_palette.is_visible(), |root| {
                 root.child(self.command_palette_overlay(cx))
             })
             .when(self.metadata_modal.is_some(), |root| {
@@ -263,6 +264,64 @@ impl Render for KindleThing {
 }
 
 impl KindleThing {
+    fn wrap_page_with_bottom_selection_bar(
+        &self,
+        page: impl IntoElement,
+        bar: Option<AnyElement>,
+        bar_id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(page)
+            .when_some(bar, |root, bar_content| {
+                root.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_4()
+                        .px_6()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id(bar_id)
+                                .w_full()
+                                .max_w(px(CONTENT_MAX_W))
+                                .occlude()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(colors.ring)
+                                .bg(colors.secondary)
+                                .shadow_lg()
+                                .px_3()
+                                .py_2()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(bar_content)
+                                .with_animation(
+                                    (bar_id, 1u64),
+                                    Animation::new(Duration::from_millis(180)).with_easing(|t| {
+                                        let inv = 1.0 - t.clamp(0.0, 1.0);
+                                        1.0 - inv * inv * inv
+                                    }),
+                                    |el, delta| {
+                                        let t = delta.clamp(0.0, 1.0);
+                                        el.mb(px(-12.0 * (1.0 - t))).opacity(t)
+                                    },
+                                ),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
     fn top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let queued = self.queued_count;
@@ -724,7 +783,6 @@ impl KindleThing {
                             model_subtitle,
                             div().w(px(230.)).child(
                                 Select::new(&self.kindle_model_select)
-                                    .small()
                                     .menu_width(px(300.))
                                     .disabled(busy)
                                     .accessibility_label("Target Kindle model"),
@@ -1182,14 +1240,14 @@ impl KindleThing {
             Box::new(OpenBookDetailsAction { id: id.clone() }),
         );
 
-        if comic {
-            menu = menu.menu_with_icon_disabled(
-                "Preview pages…",
-                Icon::new(I::Eye),
-                !self.engine_ready(),
-                Box::new(PreviewBookAction { id: id.clone() }),
-            );
-        } else if editable {
+        menu = menu.menu_with_icon_disabled(
+            "Preview pages…",
+            Icon::new(I::Eye),
+            !self.engine_ready(),
+            Box::new(PreviewBookAction { id: id.clone() }),
+        );
+
+        if !comic && editable {
             let mut preset_menu = NativeMenu::new().menu_with_check(
                 "None (Publisher defaults)",
                 book.typography_preset_id.is_none(),
@@ -1758,7 +1816,7 @@ impl KindleThing {
         .max_width(px(CONTENT_MAX_W))
         .pad_x(px(24.))
         .pad_top(px(24.))
-        .pad_bottom(px(24.))
+        .pad_bottom(px(84.))
         .before_blocks(
             cx.entity().clone(),
             before_layout_key,
@@ -1776,79 +1834,22 @@ impl KindleThing {
                     .pt_2()
                     .pb_2p5()
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_2()
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.device_search_input)
-                                        .prefix(icon(I::Search).text_color(colors.muted_foreground))
-                                        .cleanable(true),
-                                ),
-                            )
-                            .when(filtering, |bar| {
-                                bar.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(colors.muted_foreground)
-                                        .flex_shrink_0()
-                                        .child(format!("{matched_count} of {total_books}")),
-                                )
-                            }),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.device_search_input)
+                                .prefix(icon(I::Search).text_color(colors.muted_foreground))
+                                .cleanable(true),
+                        ),
                     )
-                    .when(selected_count > 0, |col| {
-                        col.child(
+                    .when(filtering, |bar| {
+                        bar.child(
                             div()
-                                .w_full()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(colors.ring)
-                                .bg(colors.secondary)
-                                .px_3()
-                                .py_2()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(colors.foreground)
-                                                .child(format!("{selected_count} selected")),
-                                        )
-                                        .child(
-                                            Button::new("device-bulk-clear")
-                                                .ghost()
-                                                .small()
-                                                .label("Clear")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.clear_current_selection(cx);
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("device-bulk-delete")
-                                        .outline()
-                                        .small()
-                                        .icon(I::Trash)
-                                        .label("Delete selected")
-                                        .disabled(busy)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.bulk_delete_selected_device_books(cx);
-                                        })),
-                                ),
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .flex_shrink_0()
+                                .child(format!("{matched_count} of {total_books}")),
                         )
                     }),
             )
@@ -1872,12 +1873,51 @@ impl KindleThing {
             page
         };
 
-        div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(page)
-            .into_any_element()
+        let selection_bar = (selected_count > 0).then(|| {
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.foreground)
+                                .child(format!("{selected_count} selected")),
+                        )
+                        .child(
+                            Button::new("device-bulk-clear")
+                                .ghost()
+                                .small()
+                                .label("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_current_selection(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    Button::new("device-bulk-delete")
+                        .outline()
+                        .small()
+                        .icon(I::Trash)
+                        .label("Delete selected")
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bulk_delete_selected_device_books(cx);
+                        })),
+                )
+                .into_any_element()
+        });
+
+        self.wrap_page_with_bottom_selection_bar(page, selection_bar, "device-selection-bar", cx)
     }
 
     fn device_before_block(&self, block_ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2543,85 +2583,72 @@ impl KindleThing {
             .pt_2()
             .pb_2p5()
             .flex()
-            .flex_col()
+            .items_center()
             .gap_2()
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.calibre_search_input)
-                                .prefix(icon(I::Search).text_color(colors.muted_foreground))
-                                .cleanable(true),
-                        ),
-                    )
-                    .child(
-                        Button::new("calibre-import-all")
-                            .primary()
-                            .label(if unqueued_count > 0 {
-                                format!("Import {unqueued_count}")
-                            } else {
-                                "All queued".into()
-                            })
-                            .disabled(self.calibre_loading || unqueued_count == 0)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.import_filtered_calibre_entries(window, cx);
-                            })),
-                    ),
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.calibre_search_input)
+                        .prefix(icon(I::Search).text_color(colors.muted_foreground))
+                        .cleanable(true),
+                ),
             )
-            .when(selected_count > 0, |col| {
-                col.child(
+            .child(
+                Button::new("calibre-import-all")
+                    .primary()
+                    .label(if unqueued_count > 0 {
+                        format!("Import {unqueued_count}")
+                    } else {
+                        "All queued".into()
+                    })
+                    .disabled(self.calibre_loading || unqueued_count == 0)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.import_filtered_calibre_entries(window, cx);
+                    })),
+            );
+
+        let selection_bar = (selected_count > 0).then(|| {
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
                     div()
-                        .w_full()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(colors.ring)
-                        .bg(colors.secondary)
-                        .px_3()
-                        .py_2()
                         .flex()
-                        .flex_wrap()
                         .items_center()
-                        .justify_between()
                         .gap_2()
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.foreground)
-                                        .child(format!("{selected_count} selected")),
-                                )
-                                .child(
-                                    Button::new("calibre-bulk-clear")
-                                        .ghost()
-                                        .small()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.clear_current_selection(cx);
-                                        })),
-                                ),
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.foreground)
+                                .child(format!("{selected_count} selected")),
                         )
                         .child(
-                            Button::new("calibre-import-selected")
-                                .primary()
+                            Button::new("calibre-bulk-clear")
+                                .ghost()
                                 .small()
-                                .icon(I::Plus)
-                                .label("Import selected")
-                                .disabled(self.calibre_loading)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.import_selected_calibre_entries(window, cx);
+                                .label("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_current_selection(cx);
                                 })),
                         ),
                 )
-            });
+                .child(
+                    Button::new("calibre-import-selected")
+                        .primary()
+                        .small()
+                        .icon(I::Plus)
+                        .label("Import selected")
+                        .disabled(self.calibre_loading)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.import_selected_calibre_entries(window, cx);
+                        })),
+                )
+                .into_any_element()
+        });
 
         let page = sticky_virtual_page(
             cx.entity().clone(),
@@ -2651,7 +2678,7 @@ impl KindleThing {
         .max_width(px(CONTENT_MAX_W))
         .pad_x(px(24.))
         .pad_top(px(24.))
-        .pad_bottom(px(24.))
+        .pad_bottom(px(84.))
         .before_blocks(
             cx.entity().clone(),
             0,
@@ -2699,12 +2726,7 @@ impl KindleThing {
             page
         };
 
-        div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(page)
-            .into_any_element()
+        self.wrap_page_with_bottom_selection_bar(page, selection_bar, "calibre-selection-bar", cx)
     }
 
     fn calibre_book_row(
@@ -3362,12 +3384,6 @@ impl KindleThing {
             Some(
                 div()
                     .w_full()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(colors.ring)
-                    .bg(colors.secondary)
-                    .px_3()
-                    .py_2()
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -3408,32 +3424,24 @@ impl KindleThing {
             .pt_2()
             .pb_2p5()
             .flex()
-            .flex_col()
+            .items_center()
             .gap_2()
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(search_input)
-                                .prefix(icon(I::Search).text_color(colors.muted_foreground))
-                                .cleanable(true),
-                        ),
-                    )
-                    .when(filtering, |bar| {
-                        bar.child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .flex_shrink_0()
-                                .child(format!("{matched} of {total}")),
-                        )
-                    }),
+                div().flex_1().min_w_0().child(
+                    Input::new(search_input)
+                        .prefix(icon(I::Search).text_color(colors.muted_foreground))
+                        .cleanable(true),
+                ),
             )
-            .when_some(bulk_bar, |col, bar| col.child(bar));
+            .when(filtering, |bar| {
+                bar.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .flex_shrink_0()
+                        .child(format!("{matched} of {total}")),
+                )
+            });
 
         let mut page = sticky_virtual_page(
             cx.entity().clone(),
@@ -3460,7 +3468,7 @@ impl KindleThing {
         } else {
             px(20.)
         })
-        .pad_bottom(px(20.))
+        .pad_bottom(px(84.))
         .sticky(sticky_search)
         .sticky_fade(colors.background, px(24.), px(-1.));
 
@@ -3489,12 +3497,12 @@ impl KindleThing {
             )));
         }
 
-        div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(page)
-            .into_any_element()
+        let bar_id = if self.completed_view {
+            "completed-selection-bar"
+        } else {
+            "queue-selection-bar"
+        };
+        self.wrap_page_with_bottom_selection_bar(page, bulk_bar, bar_id, cx)
     }
 
     fn drop_zone(&self, large: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -4259,7 +4267,7 @@ impl KindleThing {
         let weak_exec = cx.entity().downgrade();
         let on_close: command_palette::PaletteCloseCallback = Rc::new(move |window, cx| {
             let _ = weak_close.update(cx, |this, cx| {
-                this.command_palette.close();
+                this.close_command_palette(cx);
                 this.focus.focus(window, cx);
                 cx.notify();
             });

@@ -836,7 +836,7 @@ impl Render for CachedTitleBarView {
     }
 }
 
-fn rgb_to_hsla(c: image::Rgb<u8>) -> Hsla {
+pub(super) fn rgb_to_hsla(c: image::Rgb<u8>) -> Hsla {
     rgba(
         ((u32::from(c.0[0])) << 24)
             | ((u32::from(c.0[1])) << 16)
@@ -846,7 +846,7 @@ fn rgb_to_hsla(c: image::Rgb<u8>) -> Hsla {
     .into()
 }
 
-fn preview_serif_family() -> SharedString {
+pub(super) fn preview_serif_family() -> SharedString {
     #[cfg(target_os = "macos")]
     {
         SharedString::from("Charter")
@@ -866,7 +866,7 @@ struct PreviewWrappedLine {
     is_last: bool,
 }
 
-fn measure_text_px(text: &str, font: &Font, font_size: Pixels, window: &Window) -> f32 {
+pub(super) fn measure_text_px(text: &str, font: &Font, font_size: Pixels, window: &Window) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
@@ -886,7 +886,7 @@ fn measure_text_px(text: &str, font: &Font, font_size: Pixels, window: &Window) 
     )
 }
 
-fn measure_tracked_word_px(
+pub(super) fn measure_tracked_word_px(
     word: &str,
     font: &Font,
     font_size: Pixels,

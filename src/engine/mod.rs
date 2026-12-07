@@ -1,4 +1,5 @@
 pub mod archives;
+pub mod book_preview;
 pub mod books;
 pub mod calibre;
 pub mod clippings;
@@ -213,6 +214,12 @@ pub enum Request {
         source: PathBuf,
         request: preview::ComicPreviewRequest,
     },
+    PreviewBookPage {
+        book_id: String,
+        request_id: u64,
+        source: PathBuf,
+        request: book_preview::BookPreviewRequest,
+    },
     ListDeviceBooks,
     DeleteDeviceBook {
         filename: String,
@@ -355,6 +362,16 @@ pub enum Event {
         preview_jpeg: Vec<u8>,
     },
     ComicPreviewError {
+        book_id: String,
+        request_id: u64,
+        message: String,
+    },
+    BookPreviewReady {
+        book_id: String,
+        request_id: u64,
+        output: book_preview::BookPreviewOutput,
+    },
+    BookPreviewError {
         book_id: String,
         request_id: u64,
         message: String,
@@ -552,7 +569,21 @@ impl Engine {
                     source,
                     request,
                 } => {
-                    lane.preview.submit(PreviewJob {
+                    lane.preview.submit(PreviewJob::Comic {
+                        book_id,
+                        request_id,
+                        source,
+                        request,
+                    });
+                    return Ok(());
+                }
+                Request::PreviewBookPage {
+                    book_id,
+                    request_id,
+                    source,
+                    request,
+                } => {
+                    lane.preview.submit(PreviewJob::Book {
                         book_id,
                         request_id,
                         source,
@@ -1118,19 +1149,50 @@ fn spawn_fetch_open_library_cover(root: &Path, events: &Sender<Event>, id: Strin
 }
 
 #[cfg_attr(feature = "fake-ui", allow(dead_code))]
-struct PreviewJob {
-    book_id: String,
-    request_id: u64,
-    source: PathBuf,
-    request: preview::ComicPreviewRequest,
+enum PreviewJob {
+    Comic {
+        book_id: String,
+        request_id: u64,
+        source: PathBuf,
+        request: preview::ComicPreviewRequest,
+    },
+    Book {
+        book_id: String,
+        request_id: u64,
+        source: PathBuf,
+        request: book_preview::BookPreviewRequest,
+    },
 }
 
-/// Single lazily-spawned live preview worker fed by a 1-slot coalescing "latest request wins"
-/// mailbox (`Arc<(Mutex<Option<PreviewJob>>, Condvar)>`), eliminating unbounded per-tick thread
-/// spawning while preserving per-book generation/staleness filtering.
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+impl PreviewJob {
+    fn key(&self) -> String {
+        match self {
+            Self::Comic { book_id, .. } => format!("comic:{book_id}"),
+            Self::Book { book_id, .. } => format!("book:{book_id}"),
+        }
+    }
+
+    fn request_id(&self) -> u64 {
+        match self {
+            Self::Comic { request_id, .. } | Self::Book { request_id, .. } => *request_id,
+        }
+    }
+}
+
+#[cfg_attr(feature = "fake-ui", allow(dead_code))]
+#[derive(Default)]
+struct PreviewSlots {
+    comic: Option<PreviewJob>,
+    book: Option<PreviewJob>,
+}
+
+/// Single lazily-spawned live preview worker fed by a coalescing "latest request wins"
+/// mailbox with independent slots for comic and book previews, eliminating unbounded
+/// per-tick thread spawning while preserving per-book generation/staleness filtering.
 #[cfg_attr(feature = "fake-ui", allow(dead_code))]
 struct PreviewMailbox {
-    slot: Arc<(Mutex<Option<PreviewJob>>, Condvar)>,
+    slot: Arc<(Mutex<PreviewSlots>, Condvar)>,
     closed: Arc<AtomicBool>,
     spawned: Mutex<bool>,
     latest: PreviewGenMap,
@@ -1141,7 +1203,7 @@ struct PreviewMailbox {
 impl PreviewMailbox {
     fn new(events: Sender<Event>) -> Self {
         Self {
-            slot: Arc::new((Mutex::new(None), Condvar::new())),
+            slot: Arc::new((Mutex::new(PreviewSlots::default()), Condvar::new())),
             closed: Arc::new(AtomicBool::new(false)),
             spawned: Mutex::new(false),
             latest: Arc::new(Mutex::new(HashMap::new())),
@@ -1171,7 +1233,7 @@ impl PreviewMailbox {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         loop {
-                            if let Some(job) = guard.take() {
+                            if let Some(job) = guard.book.take().or_else(|| guard.comic.take()) {
                                 break job;
                             }
                             if closed.load(Ordering::Acquire) {
@@ -1183,45 +1245,87 @@ impl PreviewMailbox {
                         }
                     };
 
+                    let job_key = job.key();
+                    let job_req_id = job.request_id();
                     let is_stale = || {
                         latest
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get(&job.book_id)
-                            .is_some_and(|&newest| job.request_id < newest)
+                            .get(&job_key)
+                            .is_some_and(|&newest| job_req_id < newest)
                     };
                     if is_stale() {
                         continue;
                     }
-                    match preview::render_comic_page_preview(&job.source, &job.request) {
-                        Ok(out) => {
-                            if is_stale() {
-                                continue;
+                    match job {
+                        PreviewJob::Comic {
+                            book_id,
+                            request_id,
+                            source,
+                            request,
+                        } => match preview::render_comic_page_preview(&source, &request) {
+                            Ok(out) => {
+                                if is_stale() {
+                                    continue;
+                                }
+                                emit(
+                                    &events,
+                                    Event::ComicPreviewReady {
+                                        book_id,
+                                        request_id,
+                                        page_index: out.page_index,
+                                        total_pages: out.total_pages,
+                                        preview_jpeg: out.preview_jpeg,
+                                    },
+                                );
                             }
-                            emit(
-                                &events,
-                                Event::ComicPreviewReady {
-                                    book_id: job.book_id,
-                                    request_id: job.request_id,
-                                    page_index: out.page_index,
-                                    total_pages: out.total_pages,
-                                    preview_jpeg: out.preview_jpeg,
-                                },
-                            );
-                        }
-                        Err(err) => {
-                            if is_stale() {
-                                continue;
+                            Err(err) => {
+                                if is_stale() {
+                                    continue;
+                                }
+                                emit(
+                                    &events,
+                                    Event::ComicPreviewError {
+                                        book_id,
+                                        request_id,
+                                        message: err.to_string(),
+                                    },
+                                );
                             }
-                            emit(
-                                &events,
-                                Event::ComicPreviewError {
-                                    book_id: job.book_id,
-                                    request_id: job.request_id,
-                                    message: err.to_string(),
-                                },
-                            );
-                        }
+                        },
+                        PreviewJob::Book {
+                            book_id,
+                            request_id,
+                            source,
+                            request,
+                        } => match book_preview::render_book_section_preview(&source, &request) {
+                            Ok(output) => {
+                                if is_stale() {
+                                    continue;
+                                }
+                                emit(
+                                    &events,
+                                    Event::BookPreviewReady {
+                                        book_id,
+                                        request_id,
+                                        output,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                if is_stale() {
+                                    continue;
+                                }
+                                emit(
+                                    &events,
+                                    Event::BookPreviewError {
+                                        book_id,
+                                        request_id,
+                                        message: err.to_string(),
+                                    },
+                                );
+                            }
+                        },
                     }
                 }
             })
@@ -1235,15 +1339,17 @@ impl PreviewMailbox {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
+        let job_key = job.key();
+        let job_req_id = job.request_id();
         {
             let mut latest = self
                 .latest
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = latest.entry(job.book_id.clone()).or_insert(0);
-            if job.request_id > *entry {
-                *entry = job.request_id;
-            } else if job.request_id < *entry {
+            let entry = latest.entry(job_key).or_insert(0);
+            if job_req_id > *entry {
+                *entry = job_req_id;
+            } else if job_req_id < *entry {
                 return;
             }
         }
@@ -1255,8 +1361,10 @@ impl PreviewMailbox {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        // Latest request overwrites any unstarted stale frame in the 1-slot mailbox.
-        *guard = Some(job);
+        match job {
+            PreviewJob::Comic { .. } => guard.comic = Some(job),
+            PreviewJob::Book { .. } => guard.book = Some(job),
+        }
         cv.notify_one();
     }
 
@@ -1266,7 +1374,8 @@ impl PreviewMailbox {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.closed.store(true, Ordering::Release);
-        *guard = None;
+        guard.comic = None;
+        guard.book = None;
         drop(guard);
         cv.notify_all();
     }
@@ -2234,6 +2343,7 @@ fn run_worker(ctx: WorkerContext) {
                 Request::PreviewComicPage { .. } => {
                     ("preview_comic_page", None, ErrorScope::General)
                 }
+                Request::PreviewBookPage { .. } => ("preview_book_page", None, ErrorScope::General),
                 Request::ListDeviceBooks => ("list_device_books", None, ErrorScope::Device),
                 Request::DeleteDeviceBook { .. } => {
                     ("delete_device_book", None, ErrorScope::Device)
@@ -2724,7 +2834,21 @@ fn run_worker(ctx: WorkerContext) {
                 source,
                 request,
             } => {
-                preview.submit(PreviewJob {
+                preview.submit(PreviewJob::Comic {
+                    book_id,
+                    request_id,
+                    source,
+                    request,
+                });
+                Ok(())
+            }
+            Request::PreviewBookPage {
+                book_id,
+                request_id,
+                source,
+                request,
+            } => {
+                preview.submit(PreviewJob::Book {
                     book_id,
                     request_id,
                     source,

@@ -1557,15 +1557,15 @@ impl LivePalette {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LiveTextAlign {
+pub enum LiveTextAlign {
     Left,
     Right,
     Center,
     Justify,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum CssLength {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CssLength {
     Em(f32),
     Px(f32),
     Pct(f32),
@@ -1581,8 +1581,8 @@ impl CssLength {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct CustomCssOverrides {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CustomCssOverrides {
     pub(crate) line_height: Option<f32>,
     pub(crate) text_indent: Option<CssLength>,
     pub(crate) margin_bottom: Option<CssLength>,
@@ -1600,6 +1600,30 @@ pub(crate) struct CustomCssOverrides {
     pub(crate) code_font_size_mult: Option<f32>,
     pub(crate) code_bg: Option<Rgb<u8>>,
     pub(crate) code_color: Option<Rgb<u8>>,
+}
+
+impl CustomCssOverrides {
+    pub(crate) fn merged_with(&self, overlay: &Self) -> Self {
+        Self {
+            line_height: overlay.line_height.or(self.line_height),
+            text_indent: overlay.text_indent.or(self.text_indent),
+            margin_bottom: overlay.margin_bottom.or(self.margin_bottom),
+            text_align: overlay.text_align.or(self.text_align),
+            letter_spacing_em: overlay.letter_spacing_em.or(self.letter_spacing_em),
+            font_size_mult: overlay.font_size_mult.or(self.font_size_mult),
+            body_color: overlay.body_color.or(self.body_color),
+            para_color: overlay.para_color.or(self.para_color),
+            body_bg: overlay.body_bg.or(self.body_bg),
+            para_bg: overlay.para_bg.or(self.para_bg),
+            margin_left: overlay.margin_left.or(self.margin_left),
+            margin_right: overlay.margin_right.or(self.margin_right),
+            heading_align: overlay.heading_align.or(self.heading_align),
+            heading_color: overlay.heading_color.or(self.heading_color),
+            code_font_size_mult: overlay.code_font_size_mult.or(self.code_font_size_mult),
+            code_bg: overlay.code_bg.or(self.code_bg),
+            code_color: overlay.code_color.or(self.code_color),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]

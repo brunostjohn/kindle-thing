@@ -1641,7 +1641,6 @@ impl BookDetailsWindow {
                                                     .child(field_label("Language"))
                                                     .child(if editable {
                                                         Select::new(&self.language_select)
-                                                            .small()
                                                             .cleanable(true)
                                                             .placeholder("Select language…")
                                                             .search_placeholder("Search language…")
@@ -1965,13 +1964,13 @@ impl BookDetailsWindow {
                                         .outline()
                                         .small()
                                         .icon(I::Eye)
-                                        .label("Live Preview")
-                                        .tooltip("Preview this book in a live Kindle viewport")
+                                        .label("Preview")
+                                        .tooltip("Preview this book page-by-page with your conversion settings applied")
                                         .disabled(!engine_ready)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let id = id_preview.clone();
                                             let _ = this.parent.update(cx, |app, cx| {
-                                                app.open_live_typography_preview_for_book(&id, cx);
+                                                app.open_book_preview_window_for(&id, cx);
                                             });
                                         })),
                                 ),
@@ -2005,13 +2004,13 @@ impl BookDetailsWindow {
                                     .outline()
                                     .small()
                                     .icon(I::Eye)
-                                    .label("Live Preview")
-                                    .tooltip("Preview this book in a live Kindle viewport")
+                                    .label("Preview")
+                                    .tooltip("Preview this book page-by-page with your conversion settings applied")
                                     .disabled(!engine_ready)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let id = id_preview_ro.clone();
                                         let _ = this.parent.update(cx, |app, cx| {
-                                            app.open_live_typography_preview_for_book(&id, cx);
+                                            app.open_book_preview_window_for(&id, cx);
                                         });
                                     })),
                             ),
@@ -2701,7 +2700,6 @@ impl BookDetailsWindow {
                         model_subtitle,
                         div().w(px(220.)).child(
                             Select::new(&self.override_model_select)
-                                .small()
                                 .menu_width(px(290.))
                                 .disabled(!editable)
                                 .accessibility_label("Target Kindle model"),
