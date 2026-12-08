@@ -373,8 +373,10 @@ fn parse_krds_record_payload(slice: &[u8]) -> KrdsRecordData {
                             break;
                         }
                         let utf16: Vec<u16> = slice[pos + 4..end]
-                            .chunks_exact(2)
-                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&c| u16::from_be_bytes(c))
                             .collect();
                         out.strings.push(String::from_utf16_lossy(&utf16));
                         pos = end;

@@ -5285,14 +5285,73 @@ impl KindleThing {
                     div()
                         .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Drop books, PDFs, comics, or folders."),
+                        .child("Drop books, comics, or folders"),
                 )
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .text_center()
-                        .child("EPUB, FB2, DOCX, ODT, MD, HTML, RTF, TXT, TEX, ORG, ADOC, PDF, MOBI/AZW3, KFX, or comic folders/CBZ/CBR/CB7/CBT"),
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(colors.muted_foreground)
+                                .child("EPUB, PDF, CBZ/CBR, MOBI, DOCX"),
+                        )
+                        .child(
+                            div()
+                                .id("dropzone-more-formats")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(colors.background)
+                                .border_1()
+                                .border_color(colors.border)
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .hover(move |s| s.text_color(colors.foreground))
+                                .tooltip(|window, cx| {
+                                    tooltip::Tooltip::element(|_, cx| {
+                                        let colors = cx.theme().colors;
+                                        let row = |label: &'static str, formats: &'static str| {
+                                            div()
+                                                .flex()
+                                                .items_baseline()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(colors.foreground)
+                                                        .child(label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(colors.muted_foreground)
+                                                        .child(formats),
+                                                )
+                                        };
+                                        div()
+                                            .py_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(row("Books:", "EPUB, MOBI, AZW3, KFX, FB2"))
+                                            .child(row(
+                                                "Comics:",
+                                                "CBZ, CBR, CB7, CBT, image folders",
+                                            ))
+                                            .child(row(
+                                                "Docs:",
+                                                "PDF, DOCX, ODT, MD, HTML, RTF, TXT, TEX, ORG, ADOC",
+                                            ))
+                                    })
+                                    .build(window, cx)
+                                })
+                                .child("+13 more"),
+                        ),
                 )
                 .child(
                     div()
@@ -5376,7 +5435,7 @@ impl KindleThing {
                                     .text_sm()
                                     .text_color(colors.muted_foreground)
                                     .truncate()
-                                    .child("Drop books, PDFs, comics, or folders."),
+                                    .child("Drop books, comics, or folders"),
                             ),
                     )
                     .child(

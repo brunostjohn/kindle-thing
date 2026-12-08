@@ -769,6 +769,7 @@ impl BookDetailsWindow {
         }
 
         let prev_is_ebok = self.snapshot.book.is_ebok();
+        let prev_asin_invalid = !self.snapshot.book.asin.trim().is_empty() && !prev_is_ebok;
         let prev_can_autofill = !self.snapshot.book.title.trim().is_empty()
             || !self.snapshot.book.author.trim().is_empty();
 
@@ -805,6 +806,7 @@ impl BookDetailsWindow {
         self.snapshot.book.author_sort = author_sort;
 
         let next_is_ebok = self.snapshot.book.is_ebok();
+        let next_asin_invalid = !self.snapshot.book.asin.trim().is_empty() && !next_is_ebok;
         let next_can_autofill = !self.snapshot.book.title.trim().is_empty()
             || !self.snapshot.book.author.trim().is_empty();
 
@@ -840,7 +842,10 @@ impl BookDetailsWindow {
             .detach();
             // Only re-render BookDetailsWindow itself when derived controls change;
             // InputState / EditorState already paint typed characters on their own entities.
-            if prev_is_ebok != next_is_ebok || prev_can_autofill != next_can_autofill {
+            if prev_is_ebok != next_is_ebok
+                || prev_asin_invalid != next_asin_invalid
+                || prev_can_autofill != next_can_autofill
+            {
                 cx.notify();
             }
         }
@@ -1130,6 +1135,7 @@ impl BookDetailsWindow {
         let engine_ready = snap.engine_ready;
         let book_id = book.id.clone();
         let is_ebok = book.is_ebok();
+        let invalid_asin = !book.asin.trim().is_empty() && !is_ebok;
         let lookup_pending = book.lookup_pending;
         let has_custom = book.custom_cover.is_some();
         let has_cover = book.cover.is_some();
@@ -1432,8 +1438,12 @@ impl BookDetailsWindow {
                                                 .child(
                                                     div()
                                                         .text_xs()
-                                                        .text_color(if is_ebok && !lookup_pending {
+                                                        .text_color(if lookup_pending {
+                                                            colors.muted_foreground
+                                                        } else if is_ebok {
                                                             colors.success
+                                                        } else if invalid_asin {
+                                                            colors.warning
                                                         } else {
                                                             colors.muted_foreground
                                                         })
@@ -1441,6 +1451,8 @@ impl BookDetailsWindow {
                                                             "Looking up…"
                                                         } else if is_ebok {
                                                             "Book · EBOK"
+                                                        } else if invalid_asin {
+                                                            "Need Kindle B… ASIN"
                                                         } else {
                                                             "Doc · PDOC"
                                                         }),

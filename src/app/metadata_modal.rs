@@ -1090,7 +1090,7 @@ pub fn render_metadata_match_modal(
                     .items_center()
                     .justify_center()
                     .child(MutedText::new(
-                        "Searching Open Library, Google Books, AniList, and MangaDex for covers…",
+                        "Searching Apple Books, Open Library, Google Books, AniList, and MangaDex for covers…",
                     ))
                     .into_any_element()
             } else if state.cover_candidates.is_empty() {
@@ -2500,7 +2500,10 @@ pub fn render_device_metadata_modal(
                                                                 series_format_pills,
                                                             )
                                                             .wrap(),
-                                                        ),
+                                                        )
+                                                        .child(MutedText::new(
+                                                            state.series_title_format.description(),
+                                                        )),
                                                 )
                                             },
                                         ),
@@ -2763,7 +2766,8 @@ pub fn render_auto_group_modal(
                                     .text_color(colors.muted_foreground)
                                     .child("Kindle library grouping format"),
                             )
-                            .child(SegmentedGroup::new(series_format_pills).wrap()),
+                            .child(SegmentedGroup::new(series_format_pills).wrap())
+                            .child(MutedText::new(state.format.description())),
                     )
                     .children(state.plan.proposals.iter().enumerate().map(|(ix, prop)| {
                         let cb = callbacks.on_toggle_group.clone();

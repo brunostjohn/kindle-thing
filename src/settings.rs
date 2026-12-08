@@ -462,13 +462,13 @@ impl SeriesTitleFormat {
     pub const fn description(self) -> &'static str {
         match self {
             Self::SortOnly => {
-                "Stock Kindles only stack store-bought series natively. Keeps titles clean (\"The Way of Kings\") and sets KFX sort keys so Sort by Title groups sideloaded series in order."
+                "Stock Kindles only stack Amazon Store series visually. Keeps titles clean and sets KFX sort keys so Kindle's Sort by Title groups series in order (use Series 01 - Title to see order under Sort by Recent)."
             }
             Self::PrefixSeries => {
-                "Stock Kindles only stack store-bought series natively. Shows \"Stormlight Archive 01 - The Way of Kings\" and sorts the series contiguously in Kindle Library."
+                "Stock Kindles only stack Amazon Store series visually. Shows \"Stormlight Archive 01 - The Way of Kings\" so series stay clearly ordered under any Kindle sort."
             }
             Self::SuffixSeries => {
-                "Stock Kindles only stack store-bought series natively. Shows \"The Way of Kings (Stormlight Archive #1)\" and sorts the series contiguously in Kindle Library."
+                "Stock Kindles only stack Amazon Store series visually. Shows \"The Way of Kings (Stormlight Archive #1)\" and groups them together under Kindle's Sort by Title."
             }
             Self::Off => {
                 "Leaves KFX titles and sort keys untouched. Folders under documents/Kindle Thing/ still follow your layout below."

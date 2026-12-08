@@ -76,10 +76,13 @@ pub fn extract_asin_from_url(raw: &str) -> Option<String> {
     }
     for marker in [
         "/dp/",
+        "/ebook/dp/",
         "/gp/product/",
         "/gp/aw/d/",
         "/exec/obidos/asin/",
         "/o/asin/",
+        "/product/",
+        "/d/",
         "asin=",
     ] {
         if let Some(idx) = lower.find(marker) {
@@ -487,7 +490,7 @@ fn pick_best_search_doc<'a>(
     query_title: &str,
     query_author: &str,
 ) -> Option<&'a OlSearchDoc> {
-    let primary_author = query_author.split(';').next().unwrap_or("").trim();
+    let primary_author = normalize_author_for_search(query_author);
     let mut best: Option<(f32, &'a OlSearchDoc)> = None;
 
     for doc in docs {
@@ -504,7 +507,11 @@ fn pick_best_search_doc<'a>(
             let best_author = doc
                 .author_name
                 .iter()
-                .map(|a| token_overlap_score(primary_author, a))
+                .map(|a| {
+                    let norm_a = normalize_author_for_search(a);
+                    token_overlap_score(&primary_author, a)
+                        .max(token_overlap_score(&primary_author, &norm_a))
+                })
                 .fold(0.0f32, f32::max);
             if best_author < 0.45 {
                 continue;
@@ -797,7 +804,18 @@ fn resolve_work_editions(
 /// `"First Last"` for higher-precision Open Library queries and token matching.
 pub(crate) fn normalize_author_for_search(raw: &str) -> String {
     let first = raw.split(';').next().unwrap_or("").trim();
-    if first.is_empty() {
+    if first.is_empty()
+        || matches!(
+            first.to_ascii_lowercase().as_str(),
+            "unknown"
+                | "unknown author"
+                | "anonymous"
+                | "n/a"
+                | "none"
+                | "various"
+                | "various authors"
+        )
+    {
         return String::new();
     }
     if let Some((last, rest)) = first.split_once(',') {
@@ -808,6 +826,61 @@ pub(crate) fn normalize_author_for_search(raw: &str) -> String {
         }
     }
     first.to_owned()
+}
+
+/// Build an ordered, deduplicated list of progressively cleaner search title variants:
+/// 1. Core book title extracted by `parse_filename_metadata` (e.g. `"Stormlight Archive 01 - The Way of Kings"` -> `"The Way of Kings"`),
+/// 2. Parenthetical/bracket-cleaned title (`clean_search_title`),
+/// 3. Subtitle-stripped title (before `:` or ` - ` when leading part is at least 3 chars).
+fn build_search_title_variants(raw_title: &str) -> Vec<String> {
+    let mut variants: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, s: &str| {
+        let trimmed = s.trim();
+        if trimmed.len() >= 2
+            && !list
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            list.push(trimmed.to_owned());
+        }
+    };
+
+    let clean = clean_search_title(raw_title);
+    let parsed = parse_filename_metadata(raw_title);
+    // Prefer the parsed core title first when the raw string looks like a series-prefixed
+    // or "Author - Title" filename/plugboard title (e.g. "Stormlight Archive 01 - The Way of Kings").
+    if !parsed.title.is_empty()
+        && (!parsed.series.is_empty() || !parsed.author.is_empty())
+        && !parsed.title.eq_ignore_ascii_case(&clean)
+    {
+        push_unique(&mut variants, &parsed.title);
+    }
+    push_unique(&mut variants, &clean);
+    if !parsed.title.is_empty() {
+        push_unique(&mut variants, &parsed.title);
+    }
+
+    // Add subtitle-stripped fallback (e.g. "Dune: Book One" -> "Dune")
+    let seed: Vec<String> = variants.clone();
+    for v in &seed {
+        if let Some((head, _)) = v.split_once(':') {
+            let head = head.trim();
+            if head.len() >= 3 {
+                push_unique(&mut variants, head);
+            }
+        }
+    }
+    if parsed.series.is_empty()
+        && parsed.author.is_empty()
+        && let Some((head, _)) = clean.split_once(" - ")
+    {
+        let head = head.trim();
+        if head.len() >= 3 {
+            push_unique(&mut variants, head);
+        }
+    }
+
+    variants
 }
 
 /// Structured evidence returned by [`lookup_kindle_asin_match`] so callers (like the PDOC → EBOK
@@ -1127,28 +1200,30 @@ fn lookup_open_library_with_base(
 
     // 2. Fallback to title + author search when ISBN wasn't present or didn't match
     if matched_doc.is_none() {
-        let clean_title = clean_search_title(title);
-        if clean_title.len() >= 2
-            && let Ok(mut url) = url::Url::parse(&format!("{base}/search.json"))
-        {
-            let primary_author = author.split(';').next().unwrap_or("").trim();
-            {
-                let mut pairs = url.query_pairs_mut();
-                pairs.append_pair("title", &clean_title);
-                if !primary_author.is_empty() {
-                    pairs.append_pair("author", primary_author);
+        let variants = build_search_title_variants(title);
+        let primary_author = normalize_author_for_search(author);
+        for candidate_title in &variants {
+            if let Ok(mut url) = url::Url::parse(&format!("{base}/search.json")) {
+                {
+                    let mut pairs = url.query_pairs_mut();
+                    pairs.append_pair("title", candidate_title);
+                    if !primary_author.is_empty() {
+                        pairs.append_pair("author", &primary_author);
+                    }
+                    pairs
+                        .append_pair(
+                            "fields",
+                            "key,title,alternative_title,author_name,isbn,id_amazon",
+                        )
+                        .append_pair("limit", "6");
                 }
-                pairs
-                    .append_pair(
-                        "fields",
-                        "key,title,alternative_title,author_name,isbn,id_amazon",
-                    )
-                    .append_pair("limit", "6");
-            }
-            if let Some(resp) = fetch_json::<OlSearchResponse>(&agent, url.as_str())
-                && let Some(best) = pick_best_search_doc(&resp.docs, &clean_title, primary_author)
-            {
-                matched_doc = Some(best.clone());
+                if let Some(resp) = fetch_json::<OlSearchResponse>(&agent, url.as_str())
+                    && let Some(best) =
+                        pick_best_search_doc(&resp.docs, candidate_title, &primary_author)
+                {
+                    matched_doc = Some(best.clone());
+                    break;
+                }
             }
         }
     }
@@ -2159,6 +2234,7 @@ pub fn parse_filename_metadata(raw_stem: &str) -> ParsedFilenameMetadata {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetadataSource {
     OpenLibrary,
+    AppleBooks,
     GoogleBooks,
     AniList,
     MangaDex,
@@ -2168,6 +2244,7 @@ impl MetadataSource {
     pub const fn label(self) -> &'static str {
         match self {
             Self::OpenLibrary => "Open Library",
+            Self::AppleBooks => "Apple Books",
             Self::GoogleBooks => "Google Books",
             Self::AniList => "AniList",
             Self::MangaDex => "MangaDex",
@@ -2213,6 +2290,7 @@ pub struct MetadataCandidate {
 
 struct SearchEndpoints<'a> {
     open_library_base: &'a str,
+    apple_books_base: &'a str,
     google_books_url: &'a str,
     anilist_url: &'a str,
     mangadex_base: &'a str,
@@ -2220,6 +2298,7 @@ struct SearchEndpoints<'a> {
 
 const PROD_SEARCH_ENDPOINTS: SearchEndpoints<'static> = SearchEndpoints {
     open_library_base: "https://openlibrary.org",
+    apple_books_base: "https://itunes.apple.com",
     google_books_url: "https://www.googleapis.com/books/v1/volumes",
     anilist_url: "https://graphql.anilist.co",
     mangadex_base: "https://api.mangadex.org",
@@ -2277,6 +2356,40 @@ struct OlRichSearchDoc {
     cover_i: Option<u64>,
     #[serde(default)]
     edition_count: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct AppleBooksResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    results: Vec<AppleBooksItem>,
+}
+
+#[derive(Deserialize)]
+struct AppleBooksItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    kind: String,
+    #[serde(
+        rename = "trackName",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    track_name: String,
+    #[serde(
+        rename = "artistName",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    artist_name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(rename = "releaseDate", default)]
+    release_date: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    genres: Vec<String>,
+    #[serde(rename = "artworkUrl100", default)]
+    artwork_url_100: Option<String>,
+    #[serde(rename = "artworkUrl60", default)]
+    artwork_url_60: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2720,44 +2833,93 @@ where
 fn query_open_library_candidates(
     agent: &ureq::Agent,
     base_url: &str,
-    title: &str,
+    title_variants: &[String],
     author: &str,
     isbn: Option<&str>,
 ) -> Vec<MetadataCandidate> {
     let base = base_url.trim_end_matches('/');
     const FIELDS: &str = "key,title,subtitle,author_name,publisher,first_publish_year,language,subject,isbn,id_amazon,cover_i,edition_count";
+    let norm_author = normalize_author_for_search(author);
+    let primary_title = title_variants.first().map(String::as_str).unwrap_or("");
 
     let mut docs = Vec::new();
-    if let Some(clean_isbn) = isbn
-        && let Ok(mut url) = Url::parse(&format!("{base}/search.json"))
-    {
-        url.query_pairs_mut()
-            .append_pair("isbn", clean_isbn)
-            .append_pair("fields", FIELDS)
-            .append_pair("limit", "5");
-        if let Some(resp) = fetch_json::<OlRichSearchResponse>(agent, url.as_str()) {
-            docs = resp.docs;
+    let mut http_ok = true;
+
+    let run_query = |pairs: &[(&str, &str)]| -> Option<Vec<OlRichSearchDoc>> {
+        let mut url = Url::parse(&format!("{base}/search.json")).ok()?;
+        {
+            let mut q = url.query_pairs_mut();
+            for &(k, v) in pairs {
+                q.append_pair(k, v);
+            }
+            q.append_pair("fields", FIELDS).append_pair("limit", "8");
+        }
+        fetch_json::<OlRichSearchResponse>(agent, url.as_str()).map(|r| r.docs)
+    };
+
+    if let Some(clean_isbn) = isbn {
+        match run_query(&[("isbn", clean_isbn)]) {
+            Some(found) => docs = found,
+            None => http_ok = false,
         }
     }
 
-    if docs.is_empty()
-        && (!title.is_empty() || !author.is_empty())
-        && let Ok(mut url) = Url::parse(&format!("{base}/search.json"))
-    {
-        {
-            let mut pairs = url.query_pairs_mut();
-            if !title.is_empty() {
-                pairs.append_pair("title", title);
+    // 1. Structured title + author across progressively cleaner title variants
+    if http_ok && docs.is_empty() && (!title_variants.is_empty() || !norm_author.is_empty()) {
+        if title_variants.is_empty() {
+            if let Some(found) = run_query(&[("author", &norm_author)]) {
+                docs = found;
+            } else {
+                http_ok = false;
             }
-            if !author.is_empty() {
-                pairs.append_pair("author", author);
+        } else {
+            for variant in title_variants.iter().take(3) {
+                let res = if norm_author.is_empty() {
+                    run_query(&[("title", variant.as_str())])
+                } else {
+                    run_query(&[("title", variant.as_str()), ("author", &norm_author)])
+                };
+                match res {
+                    Some(found) if !found.is_empty() => {
+                        docs = found;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => {
+                        http_ok = false;
+                        break;
+                    }
+                }
             }
-            pairs
-                .append_pair("fields", FIELDS)
-                .append_pair("limit", "6");
         }
-        if let Some(resp) = fetch_json::<OlRichSearchResponse>(agent, url.as_str()) {
-            docs = resp.docs;
+    }
+
+    // 2. Broad full-text `q=` fallback (handles typos, volume numbers, translated titles)
+    if http_ok && docs.is_empty() && !primary_title.is_empty() {
+        let (vol_title, _) = normalize_volume_lookup_query(primary_title);
+        let broad = if norm_author.is_empty() {
+            vol_title
+        } else {
+            format!("{vol_title} {norm_author}")
+        };
+        match run_query(&[("q", &broad)]) {
+            Some(found) => docs = found,
+            None => http_ok = false,
+        }
+    }
+
+    // 3. Title-only retry when author metadata on the file was misspelled/mismatched
+    if http_ok && docs.is_empty() && !primary_title.is_empty() && !norm_author.is_empty() {
+        if let Some(found) = run_query(&[("title", primary_title)]) {
+            docs = found;
+        } else {
+            http_ok = false;
+        }
+        if http_ok
+            && docs.is_empty()
+            && let Some(found) = run_query(&[("q", primary_title)])
+        {
+            docs = found;
         }
     }
 
@@ -2843,6 +3005,166 @@ fn query_open_library_candidates(
         .collect()
 }
 
+fn upgrade_apple_books_cover_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upgraded = if let Some((prefix, _)) = trimmed.rsplit_once('/')
+        && (trimmed.ends_with("100x100bb.jpg")
+            || trimmed.ends_with("60x60bb.jpg")
+            || trimmed.ends_with("100x100bb.png")
+            || trimmed.ends_with("60x60bb.png"))
+    {
+        format!("{prefix}/1000x1000bb.jpg")
+    } else {
+        trimmed.to_owned()
+    };
+    validate_public_https_url(&upgraded).ok().map(String::from)
+}
+
+fn extract_isbn_from_apple_artwork_url(url: &str) -> String {
+    for seg in url.split('/') {
+        let stem = seg.split('.').next().unwrap_or(seg);
+        if stem.len() == 13
+            && (stem.starts_with("978") || stem.starts_with("979"))
+            && let Some(isbn) = normalize_isbn(stem)
+        {
+            return isbn;
+        }
+    }
+    String::new()
+}
+
+fn query_apple_books_candidates(
+    agent: &ureq::Agent,
+    base_url: &str,
+    title_variants: &[String],
+    author: &str,
+    isbn: Option<&str>,
+) -> Vec<MetadataCandidate> {
+    let base = base_url.trim_end_matches('/');
+    let norm_author = normalize_author_for_search(author);
+    let primary_title = title_variants.first().map(String::as_str).unwrap_or("");
+
+    let mut items = Vec::new();
+    let mut http_ok = true;
+
+    if let Some(clean_isbn) = isbn
+        && let Ok(mut url) = Url::parse(&format!("{base}/lookup"))
+    {
+        url.query_pairs_mut().append_pair("isbn", clean_isbn);
+        match fetch_json::<AppleBooksResponse>(agent, url.as_str()) {
+            Some(resp) => items = resp.results,
+            None => http_ok = false,
+        }
+    }
+
+    let run_search = |term: &str| -> Option<Vec<AppleBooksItem>> {
+        let mut url = Url::parse(&format!("{base}/search")).ok()?;
+        url.query_pairs_mut()
+            .append_pair("term", term)
+            .append_pair("media", "ebook")
+            .append_pair("entity", "ebook")
+            .append_pair("limit", "8");
+        fetch_json::<AppleBooksResponse>(agent, url.as_str()).map(|r| r.results)
+    };
+
+    if http_ok && items.is_empty() && (!primary_title.is_empty() || !norm_author.is_empty()) {
+        let term = match (primary_title.is_empty(), norm_author.is_empty()) {
+            (false, false) => format!("{primary_title} {norm_author}"),
+            (false, true) => primary_title.to_owned(),
+            (true, false) => norm_author.clone(),
+            (true, true) => String::new(),
+        };
+        if !term.is_empty() {
+            match run_search(&term) {
+                Some(found) => items = found,
+                None => http_ok = false,
+            }
+        }
+        // Title-only fallback if author string was misspelled or mismatched
+        if http_ok && items.is_empty() && !primary_title.is_empty() && !norm_author.is_empty() {
+            match run_search(primary_title) {
+                Some(found) => items = found,
+                None => http_ok = false,
+            }
+        }
+        // Fallback to shorter subtitle-stripped variant if available
+        if http_ok
+            && items.is_empty()
+            && let Some(alt) = title_variants.get(1)
+            && let Some(found) = run_search(alt)
+        {
+            items = found;
+        }
+    }
+
+    items
+        .into_iter()
+        .filter(|it| it.kind.is_empty() || it.kind.eq_ignore_ascii_case("ebook"))
+        .filter_map(|it| {
+            let title = it.track_name.trim().to_owned();
+            if title.is_empty() {
+                return None;
+            }
+            let author_str = it.artist_name.trim().to_owned();
+            let description = it
+                .description
+                .as_deref()
+                .map(strip_html_and_collapse)
+                .unwrap_or_default();
+            let pub_date = it
+                .release_date
+                .as_deref()
+                .and_then(|raw| raw.split('T').next())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            let tags = collect_unique_tags(
+                it.genres
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|g| !g.eq_ignore_ascii_case("Books")),
+                8,
+            );
+            let raw_art = it
+                .artwork_url_100
+                .as_deref()
+                .or(it.artwork_url_60.as_deref())
+                .unwrap_or("");
+            let cover_url = upgrade_apple_books_cover_url(raw_art);
+            let extracted_isbn = extract_isbn_from_apple_artwork_url(raw_art);
+            let best_isbn = if !extracted_isbn.is_empty() {
+                extracted_isbn
+            } else {
+                isbn.unwrap_or("").to_owned()
+            };
+            let (series, series_index) = extract_series_from_text(&title).unwrap_or_default();
+
+            Some(MetadataCandidate {
+                source: MetadataSource::AppleBooks.label().to_owned(),
+                title,
+                author: author_str,
+                series,
+                series_index,
+                description,
+                publisher: String::new(),
+                pub_date,
+                language: String::new(),
+                tags,
+                isbn: best_isbn,
+                asin: String::new(),
+                sort_title: String::new(),
+                author_sort: String::new(),
+                edition_note: "eBook".to_owned(),
+                cover_url,
+                score: 0,
+            })
+        })
+        .collect()
+}
+
 fn query_google_books_candidates(
     agent: &ureq::Agent,
     endpoint: &str,
@@ -2850,23 +3172,26 @@ fn query_google_books_candidates(
     author: &str,
     isbn: Option<&str>,
 ) -> Vec<MetadataCandidate> {
+    let norm_author = normalize_author_for_search(author);
     let mut items = Vec::new();
+    let mut http_ok = true;
     if let Some(clean_isbn) = isbn
         && let Ok(mut url) = Url::parse(endpoint)
     {
         url.query_pairs_mut()
             .append_pair("q", &format!("isbn:{clean_isbn}"))
             .append_pair("maxResults", "6");
-        if let Some(resp) = fetch_json::<GbSearchResponse>(agent, url.as_str()) {
-            items = resp.items;
+        match fetch_json::<GbSearchResponse>(agent, url.as_str()) {
+            Some(resp) => items = resp.items,
+            None => http_ok = false,
         }
     }
 
-    if items.is_empty() {
-        let q = match (title.is_empty(), author.is_empty()) {
-            (false, false) => format!("{title} {author}"),
+    if http_ok && items.is_empty() {
+        let q = match (title.is_empty(), norm_author.is_empty()) {
+            (false, false) => format!("{title} {norm_author}"),
             (false, true) => title.to_owned(),
-            (true, false) => format!("inauthor:{author}"),
+            (true, false) => format!("inauthor:{norm_author}"),
             (true, true) => String::new(),
         };
         if !q.is_empty()
@@ -3252,14 +3577,22 @@ fn canonical_dedupe_key(s: &str) -> String {
     normalize_tokens(s).join(" ")
 }
 
+struct CandidateRelevance {
+    score: u32,
+    title_sim: f32,
+    author_sim: f32,
+    isbn_matched: bool,
+    is_comic_source: bool,
+}
+
 fn score_candidate(
     cand: &MetadataCandidate,
     query: &MetadataSearchQuery,
-    clean_title: &str,
+    title_variants: &[String],
     alt_title: &str,
     primary_author: &str,
     clean_isbn: Option<&str>,
-) -> u32 {
+) -> CandidateRelevance {
     let mut score: u32 = 0;
 
     let isbn_matched = clean_isbn
@@ -3269,13 +3602,30 @@ fn score_candidate(
     }
 
     let mut title_sim = 0.0f32;
-    for q_t in [clean_title, alt_title] {
+    let mut exact_title = false;
+    for q_t in title_variants
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(alt_title))
+    {
         if q_t.is_empty() {
             continue;
         }
         title_sim = title_sim.max(token_overlap_score(q_t, &cand.title));
+        if let Some((head, _)) = cand.title.split_once(':') {
+            let head = head.trim();
+            if head.len() >= 3 {
+                title_sim = title_sim.max(token_overlap_score(q_t, head));
+                if head.eq_ignore_ascii_case(q_t) {
+                    exact_title = true;
+                }
+            }
+        }
         if !cand.series.is_empty() {
             title_sim = title_sim.max(token_overlap_score(q_t, &cand.series));
+        }
+        if cand.title.eq_ignore_ascii_case(q_t) {
+            exact_title = true;
         }
     }
     let title_weight = if primary_author.is_empty() && !isbn_matched {
@@ -3285,21 +3635,24 @@ fn score_candidate(
     };
     score += (title_sim * title_weight).round() as u32;
 
-    if (!clean_title.is_empty() && cand.title.eq_ignore_ascii_case(clean_title))
-        || (!alt_title.is_empty() && cand.title.eq_ignore_ascii_case(alt_title))
-    {
+    if exact_title {
         score += 8;
     }
 
+    let mut author_sim = 0.0f32;
     if !primary_author.is_empty() && !cand.author.is_empty() {
-        let best_author = cand
+        author_sim = cand
             .author
             .split(';')
             .map(str::trim)
             .filter(|a| !a.is_empty())
-            .map(|a| token_overlap_score(primary_author, a))
+            .map(|a| {
+                let norm_a = normalize_author_for_search(a);
+                token_overlap_score(primary_author, a)
+                    .max(token_overlap_score(primary_author, &norm_a))
+            })
             .fold(0.0f32, f32::max);
-        score += (best_author * 22.0).round() as u32;
+        score += (author_sim * 22.0).round() as u32;
     }
 
     let is_comic_source = cand.source == MetadataSource::AniList.label()
@@ -3323,7 +3676,13 @@ fn score_candidate(
         score += 2;
     }
 
-    score.min(100)
+    CandidateRelevance {
+        score: score.min(100),
+        title_sim,
+        author_sim,
+        isbn_matched,
+        is_comic_source,
+    }
 }
 
 fn backfill_candidate_fields(dst: &mut MetadataCandidate, src: MetadataCandidate) {
@@ -3367,43 +3726,59 @@ fn backfill_candidate_fields(dst: &mut MetadataCandidate, src: MetadataCandidate
 }
 
 fn finalize_and_rank_candidates(
-    mut raw: Vec<MetadataCandidate>,
+    raw: Vec<MetadataCandidate>,
     query: &MetadataSearchQuery,
-    clean_title: &str,
+    title_variants: &[String],
     alt_title: &str,
     primary_author: &str,
     clean_isbn: Option<&str>,
 ) -> Vec<MetadataCandidate> {
-    for cand in &mut raw {
+    let has_title_query = !title_variants.is_empty() || !alt_title.is_empty();
+    let mut scored: Vec<MetadataCandidate> = Vec::with_capacity(raw.len());
+    for mut cand in raw {
         cand.title = cand.title.trim().to_owned();
         cand.author = cand.author.trim().to_owned();
+        if cand.title.is_empty() {
+            continue;
+        }
         cand.sort_title = compute_sort_title(&cand.title);
         cand.author_sort = compute_author_sort(&cand.author);
-        cand.score = score_candidate(
-            cand,
+        let rel = score_candidate(
+            &cand,
             query,
-            clean_title,
+            title_variants,
             alt_title,
             primary_author,
             clean_isbn,
         );
+        // Drop clearly unrelated noise when a title was searched and ISBN didn't match.
+        if has_title_query && !rel.isbn_matched && rel.title_sim < 0.20 {
+            continue;
+        }
+        // Prevent AniList/MangaDex from hijacking regular non-comic novel searches unless
+        // the match genuinely agrees on title (and author when provided).
+        if !query.is_comic && rel.is_comic_source {
+            let author_ok = primary_author.is_empty() || rel.author_sim >= 0.45;
+            if rel.title_sim < 0.70 || !author_ok {
+                continue;
+            }
+        }
+        cand.score = rel.score;
+        scored.push(cand);
     }
 
-    raw.sort_by(|a, b| {
+    scored.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
             .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.source.cmp(&b.source))
     });
 
-    let mut deduped: Vec<MetadataCandidate> = Vec::with_capacity(raw.len().min(12));
+    let mut deduped: Vec<MetadataCandidate> = Vec::with_capacity(scored.len().min(12));
     let mut by_source_title: HashMap<(String, String, String), usize> = HashMap::new();
     let mut by_source_isbn: HashMap<(String, String), usize> = HashMap::new();
 
-    for cand in raw {
-        if cand.title.is_empty() {
-            continue;
-        }
+    for cand in scored {
         let src_key = cand.source.to_ascii_lowercase();
         let title_key = canonical_dedupe_key(&cand.title);
         let author_key = canonical_dedupe_key(cand.author.split(';').next().unwrap_or(""));
@@ -3444,35 +3819,44 @@ fn search_metadata_candidates_with_endpoints(
     query: &MetadataSearchQuery,
     endpoints: &SearchEndpoints<'_>,
 ) -> Vec<MetadataCandidate> {
-    let clean_title = clean_search_title(&query.title);
+    let title_variants = build_search_title_variants(&query.title);
+    let primary_title = title_variants.first().cloned().unwrap_or_default();
     let parsed_title = parse_filename_metadata(&query.title);
-    let manga_title = if !parsed_title.series.is_empty() {
+    let manga_title = if query.is_comic && !parsed_title.series.is_empty() {
         parsed_title.series
+    } else if !primary_title.is_empty() {
+        primary_title.clone()
     } else if !parsed_title.title.is_empty() {
         parsed_title.title
     } else {
-        clean_title.clone()
+        clean_search_title(&query.title)
     };
-    let primary_author = query
-        .author
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_owned();
+    let primary_author = normalize_author_for_search(&query.author);
     let clean_isbn = normalize_isbn(&query.isbn);
 
-    if clean_title.is_empty() && primary_author.is_empty() && clean_isbn.is_none() {
+    if title_variants.is_empty() && primary_author.is_empty() && clean_isbn.is_none() {
         return Vec::new();
     }
 
+    let query_comic_sources =
+        !manga_title.is_empty() && (query.is_comic || !primary_title.is_empty());
+
     let agent = build_search_agent();
-    let (ol, gb, al, md) = std::thread::scope(|scope| {
+    let (ol, ab, gb, al, md) = std::thread::scope(|scope| {
         let ol_handle = scope.spawn(|| {
             query_open_library_candidates(
                 &agent,
                 endpoints.open_library_base,
-                &clean_title,
+                &title_variants,
+                &primary_author,
+                clean_isbn.as_deref(),
+            )
+        });
+        let ab_handle = scope.spawn(|| {
+            query_apple_books_candidates(
+                &agent,
+                endpoints.apple_books_base,
+                &title_variants,
                 &primary_author,
                 clean_isbn.as_deref(),
             )
@@ -3481,20 +3865,20 @@ fn search_metadata_candidates_with_endpoints(
             query_google_books_candidates(
                 &agent,
                 endpoints.google_books_url,
-                &clean_title,
+                &primary_title,
                 &primary_author,
                 clean_isbn.as_deref(),
             )
         });
         let al_handle = scope.spawn(|| {
-            if manga_title.is_empty() {
+            if !query_comic_sources {
                 Vec::new()
             } else {
                 query_anilist_candidates(&agent, endpoints.anilist_url, &manga_title)
             }
         });
         let md_handle = scope.spawn(|| {
-            if manga_title.is_empty() {
+            if !query_comic_sources {
                 Vec::new()
             } else {
                 query_mangadex_candidates(&agent, endpoints.mangadex_base, &manga_title)
@@ -3503,14 +3887,16 @@ fn search_metadata_candidates_with_endpoints(
 
         (
             ol_handle.join().unwrap_or_default(),
+            ab_handle.join().unwrap_or_default(),
             gb_handle.join().unwrap_or_default(),
             al_handle.join().unwrap_or_default(),
             md_handle.join().unwrap_or_default(),
         )
     });
 
-    let mut all = Vec::with_capacity(ol.len() + gb.len() + al.len() + md.len());
+    let mut all = Vec::with_capacity(ol.len() + ab.len() + gb.len() + al.len() + md.len());
     all.extend(ol);
+    all.extend(ab);
     all.extend(gb);
     all.extend(al);
     all.extend(md);
@@ -3518,14 +3904,14 @@ fn search_metadata_candidates_with_endpoints(
     finalize_and_rank_candidates(
         all,
         query,
-        &clean_title,
+        &title_variants,
         &manga_title,
         &primary_author,
         clean_isbn.as_deref(),
     )
 }
 
-/// Query Open Library, Google Books, AniList, and MangaDex in parallel, deduplicate,
+/// Query Open Library, Apple Books, Google Books, AniList, and MangaDex in parallel, deduplicate,
 /// score relevance (`0..=100`), and return up to 12 ranked metadata candidates.
 /// Always non-panicking; provider timeouts or network failures simply omit that provider.
 pub fn search_metadata_candidates(query: &MetadataSearchQuery) -> Vec<MetadataCandidate> {
@@ -4567,11 +4953,12 @@ mod tests {
     }
 
     #[test]
-    fn searches_all_four_providers_in_parallel_dedupes_and_scores_by_comic_mode() {
+    fn searches_all_five_providers_in_parallel_dedupes_and_scores_by_comic_mode() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
         assert_eq!(MetadataSource::OpenLibrary.label(), "Open Library");
+        assert_eq!(MetadataSource::AppleBooks.label(), "Apple Books");
         assert_eq!(MetadataSource::GoogleBooks.label(), "Google Books");
         assert_eq!(MetadataSource::AniList.label(), "AniList");
         assert_eq!(MetadataSource::MangaDex.label(), "MangaDex");
@@ -4583,7 +4970,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..10 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let mut raw_req = Vec::new();
@@ -4618,6 +5005,8 @@ mod tests {
 
                 let body = if path.starts_with("/search.json") {
                     r#"{"docs":[{"title":"Berserk","author_name":["Kentaro Miura"],"publisher":["Dark Horse"],"first_publish_year":1990,"language":["eng"],"subject":["Dark Fantasy","Action"],"isbn":["9781593070205"],"id_amazon":["B073ZJV2VG"],"cover_i":98765,"edition_count":14}]}"#
+                } else if path.starts_with("/search?") {
+                    r#"{"resultCount":1,"results":[{"kind":"ebook","trackName":"Berserk","artistName":"Kentaro Miura","description":"<b>Guts</b> fights apostles.","releaseDate":"2003-11-04T08:00:00Z","genres":["Books","Manga","Dark Fantasy"],"artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Publication/9781593070205.jpg/100x100bb.jpg"}]}"#
                 } else if path.starts_with("/volumes") {
                     r#"{"items":[{"volumeInfo":{"title":"Berserk","authors":["Kentaro Miura"],"publisher":"Dark Horse","publishedDate":"2003-10-22","description":"<p>Guts seeks vengeance.</p>","categories":["Comics & Graphic Novels / Manga"],"language":"en","industryIdentifiers":[{"type":"ISBN_13","identifier":"9781593070205"}],"imageLinks":{"thumbnail":"http://books.google.com/books/content?id=abc&printsec=frontcover&img=1&zoom=1&edge=curl"}}},{"volumeInfo":{"title":"Berserk","authors":["Kentaro Miura"],"publisher":"Dark Horse","publishedDate":"2003-10-22","industryIdentifiers":[{"type":"ISBN_13","identifier":"9781593070205"}]}}]}"#
                 } else if path.starts_with("/graphql")
@@ -4640,17 +5029,19 @@ mod tests {
         });
 
         let ol_base = format!("http://{addr}");
+        let ab_base = format!("http://{addr}");
         let gb_url = format!("http://{addr}/volumes");
         let al_url = format!("http://{addr}/graphql");
         let md_base = format!("http://{addr}");
         let endpoints = SearchEndpoints {
             open_library_base: &ol_base,
+            apple_books_base: &ab_base,
             google_books_url: &gb_url,
             anilist_url: &al_url,
             mangadex_base: &md_base,
         };
 
-        // 1. Book mode: boosts Google Books / Open Library, deduplicates Google Books duplicate
+        // 1. Book mode: boosts Apple Books / Google Books / Open Library, deduplicates Google Books duplicate
         let book_results = search_metadata_candidates_with_endpoints(
             &MetadataSearchQuery {
                 title: "Berserk".into(),
@@ -4660,11 +5051,27 @@ mod tests {
             },
             &endpoints,
         );
-        assert_eq!(book_results.len(), 4);
+        assert_eq!(book_results.len(), 5);
         assert!(book_results.iter().all(|c| c.score <= 100));
-        assert!(
-            book_results[0].source == "Google Books" || book_results[0].source == "Open Library"
+        assert!(matches!(
+            book_results[0].source.as_str(),
+            "Apple Books" | "Google Books" | "Open Library"
+        ));
+        let ab = book_results
+            .iter()
+            .find(|c| c.source == "Apple Books")
+            .unwrap();
+        assert_eq!(ab.isbn, "9781593070205");
+        assert_eq!(ab.description, "Guts fights apostles.");
+        assert_eq!(ab.pub_date, "2003-11-04");
+        assert_eq!(ab.tags, vec!["Manga", "Dark Fantasy"]);
+        assert_eq!(
+            ab.cover_url.as_deref(),
+            Some(
+                "https://is1-ssl.mzstatic.com/image/thumb/Publication/9781593070205.jpg/1000x1000bb.jpg"
+            )
         );
+
         let gb = book_results
             .iter()
             .find(|c| c.source == "Google Books")
@@ -4707,11 +5114,154 @@ mod tests {
             },
             &endpoints,
         );
-        assert_eq!(comic_results.len(), 4);
+        assert_eq!(comic_results.len(), 5);
         assert!(comic_results[0].source == "AniList" || comic_results[0].source == "MangaDex");
         assert!(comic_results[1].source == "AniList" || comic_results[1].source == "MangaDex");
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn meta_search_recovers_from_google_429_messy_titles_and_filters_unrelated_manga() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+
+        let server = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !done_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut raw_req = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw_req.extend_from_slice(&tmp[..n]);
+                    if let Some(hdr_end) = raw_req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers_str = String::from_utf8_lossy(&raw_req[..hdr_end]);
+                        let content_len: usize = headers_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw_req.len() >= hdr_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw_req);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (status, body) = if path.starts_with("/volumes") {
+                    (
+                        "429 Too Many Requests",
+                        r#"{"error":{"code":429,"message":"Quota exceeded"}}"#,
+                    )
+                } else if path.starts_with("/search.json") {
+                    // Simulate Open Library matching cleaned core title + normalized "Brandon Sanderson"
+                    if path.contains("title=The+Way+of+Kings")
+                        && path.contains("author=Brandon+Sanderson")
+                    {
+                        (
+                            "200 OK",
+                            r#"{"docs":[{"title":"The Way of Kings","author_name":["Brandon Sanderson"],"publisher":["Tor Books"],"first_publish_year":2010,"isbn":["9780765326355"],"id_amazon":["B003P2WO5E"],"cover_i":123456}]}"#,
+                        )
+                    } else {
+                        ("200 OK", r#"{"docs":[]}"#)
+                    }
+                } else if path.starts_with("/search?") {
+                    (
+                        "200 OK",
+                        r#"{"resultCount":1,"results":[{"kind":"ebook","trackName":"The Way of Kings","artistName":"Brandon Sanderson","description":"Epic fantasy on Roshar.","releaseDate":"2010-08-31T07:00:00Z","genres":["Books","Epic Fantasy"],"artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Publication/9781429992800.jpg/100x100bb.jpg"}]}"#,
+                    )
+                } else if path.starts_with("/graphql") {
+                    // Unrelated manga that previously polluted book searches!
+                    (
+                        "200 OK",
+                        r#"{"data":{"Page":{"media":[{"title":{"romaji":"Ou no Michi","english":"Road of the King"},"description":"Unrelated manga.","genres":["Action"],"staff":{"edges":[{"role":"Story","node":{"name":{"full":"Taro Yamada"}}}]},"format":"MANGA"}]}}}"#,
+                    )
+                } else if path.starts_with("/manga") {
+                    (
+                        "200 OK",
+                        r#"{"data":[{"id":"1111","attributes":{"title":{"en":"Way of the Househusband"},"description":{"en":"Comedy manga."},"tags":[]},"relationships":[{"type":"author","attributes":{"name":"Kousuke Oono"}}]}]}"#,
+                    )
+                } else {
+                    ("200 OK", "{}")
+                };
+
+                let body_len = body.len();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n{body}"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let gb_url = format!("http://{addr}/volumes");
+        let al_url = format!("http://{addr}/graphql");
+        let endpoints = SearchEndpoints {
+            open_library_base: &base,
+            apple_books_base: &base,
+            google_books_url: &gb_url,
+            anilist_url: &al_url,
+            mangadex_base: &base,
+        };
+
+        let results = search_metadata_candidates_with_endpoints(
+            &MetadataSearchQuery {
+                title: "The Stormlight Archive 01 - The Way of Kings".into(),
+                author: "Sanderson, Brandon".into(),
+                isbn: String::new(),
+                is_comic: false,
+            },
+            &endpoints,
+        );
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        assert_eq!(results.len(), 2, "got: {results:?}");
+        assert!(
+            results
+                .iter()
+                .any(|c| c.source == "Apple Books" && c.title == "The Way of Kings")
+        );
+        assert!(
+            results
+                .iter()
+                .any(|c| c.source == "Open Library" && c.asin == "B003P2WO5E")
+        );
+        // Neither unrelated manga from AniList nor MangaDex should pollute novel search results!
+        assert!(
+            results
+                .iter()
+                .all(|c| c.source != "AniList" && c.source != "MangaDex"),
+            "unrelated comic sources leaked into book search: {results:?}"
+        );
     }
 
     #[test]

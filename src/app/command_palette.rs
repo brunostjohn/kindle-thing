@@ -384,10 +384,10 @@ pub fn build_palette_items(
 
         if book.editable() {
             let meta_sub = if book.author.trim().is_empty() {
-                "Search Open Library, Google Books, AniList, and MangaDex".to_owned()
+                "Search Apple Books, Open Library, Google Books, AniList, and MangaDex".to_owned()
             } else {
                 format!(
-                    "Search Open Library, Google Books, AniList, MangaDex · {}",
+                    "Search Apple Books, Open Library, Google Books, AniList, MangaDex · {}",
                     book.author.trim()
                 )
             };

@@ -57,10 +57,7 @@ pub fn pages_have_compatible_spread_geometry(w1: u32, h1: u32, w2: u32, h2: u32)
     }
     let max_w = w1.max(w2) as f32;
     let min_w = w1.min(w2) as f32;
-    if (max_w - min_w) / max_w > 0.15 {
-        return false;
-    }
-    true
+    (max_w - min_w) / max_w <= 0.15
 }
 
 #[inline]
