@@ -10164,7 +10164,8 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
             in_use: Arc<AtomicBool>,
             next_handle: u64,
             files: HashMap<u64, (String, u64)>,
-            copy_delay: Duration,
+            first_copy_gate: Arc<(Mutex<bool>, Condvar)>,
+            first_copy_waited: bool,
         }
 
         impl SlowMockSession {
@@ -10241,7 +10242,15 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     bail!("Transfer cancelled.");
                 }
-                std::thread::sleep(self.copy_delay);
+                if !self.first_copy_waited && filename.ends_with(".kfx") {
+                    self.first_copy_waited = true;
+                    let (lock, cv) = &*self.first_copy_gate;
+                    let guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ =
+                        cv.wait_timeout_while(guard, Duration::from_secs(10), |&mut done| !done);
+                }
                 on_progress(size, size);
                 self.next_handle += 1;
                 let h = self.next_handle;
@@ -10259,11 +10268,13 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
         }
 
         let root = temp_dir("engine-pipeline");
+        let first_copy_gate = Arc::new((Mutex::new(false), Condvar::new()));
         let mock = SlowMockSession {
             in_use: Arc::new(AtomicBool::new(false)),
             next_handle: 10,
             files: HashMap::new(),
-            copy_delay: Duration::from_millis(120),
+            first_copy_gate: Arc::clone(&first_copy_gate),
+            first_copy_waited: false,
         };
         let device = KindleDevice::with_session(Box::new(mock), "Mock Kindle");
         let (engine, events) = Engine::start_with_device(&root, device).unwrap();
@@ -10300,7 +10311,16 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
         while !(finished_order.len() == 3 && listed_done) {
             match events.recv_blocking().expect("engine channel closed") {
                 Event::Converted { id, .. } => {
-                    converted_at.insert(id, Instant::now());
+                    let now = Instant::now();
+                    if id == ids[1] {
+                        let (lock, cv) = &*first_copy_gate;
+                        let mut released = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *released = true;
+                        cv.notify_all();
+                    }
+                    converted_at.insert(id, now);
                 }
                 Event::Finished { id, copied } => {
                     assert!(copied);
