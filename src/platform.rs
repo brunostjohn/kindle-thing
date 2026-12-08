@@ -269,6 +269,32 @@ pub fn clean_path(path: PathBuf) -> PathBuf {
     path
 }
 
+/// Ask the platform allocator to return freed heap arenas back to the OS after heavy bursts
+/// (e.g. comic conversions, closing preview modals, or leaving online search) so idle RSS stays low.
+pub fn release_unused_heap_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing NULL requests pressure relief across all default malloc zones; goal = 0
+        // asks the allocator to purge as much free/reclaimable space as possible safely.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: Standard glibc hint to release free top-of-heap memory back to the OS.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
 /// Normalize a relative path to forward slashes so natural ordering and cache fingerprints
 /// are identical across macOS, Windows, and Linux.
 pub fn normalize_rel_path(path: &Path) -> String {
@@ -863,13 +889,10 @@ pub fn folder_contains_supported_books(path: &Path, allowed_suffixes: &[&str]) -
     let Ok(entries) = fs::read_dir(path) else {
         return false;
     };
-    entries
-        .flatten()
-        .take(512)
-        .any(|entry| {
-            let p = entry.path();
-            p.is_file() && path_matches_allowed_suffixes(&p, allowed_suffixes)
-        })
+    entries.flatten().take(512).any(|entry| {
+        let p = entry.path();
+        p.is_file() && path_matches_allowed_suffixes(&p, allowed_suffixes)
+    })
 }
 
 #[cfg(target_os = "macos")]

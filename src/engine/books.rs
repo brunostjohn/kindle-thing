@@ -151,6 +151,8 @@ pub struct ConvertJob {
     #[serde(default = "default_true")]
     pub clean_scans: bool,
     #[serde(default)]
+    pub one_bit_bw: bool,
+    #[serde(default)]
     pub panel_mode: ComicPanelMode,
     #[serde(default)]
     pub facing_pages: bool,
@@ -180,6 +182,8 @@ pub struct ConvertJob {
     pub auto_generate_covers: bool,
     #[serde(default)]
     pub typography: TypographyConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_documents_path: Option<String>,
 }
 
 impl Default for ConvertJob {
@@ -209,6 +213,7 @@ impl Default for ConvertJob {
             slice_webtoons: false,
             rainbow_eraser: false,
             clean_scans: true,
+            one_bit_bw: false,
             panel_mode: ComicPanelMode::default(),
             facing_pages: false,
             webtoon_scroll: false,
@@ -224,6 +229,7 @@ impl Default for ConvertJob {
             pdf_comic: false,
             auto_generate_covers: false,
             typography: TypographyConfig::default(),
+            replace_documents_path: None,
         }
     }
 }
@@ -1092,6 +1098,7 @@ where
         "hdv_tiles": job.hdv_tiles,
         "kindle_model": job.kindle_model.as_str(),
         "language": job.language,
+        "one_bit_bw": job.one_bit_bw,
         "panel_mode": job.panel_mode.as_str(),
         "pdf_comic": job.pdf_comic,
         "pdf_reflow": job.pdf_reflow,
@@ -1285,6 +1292,7 @@ where
             slice_webtoons: job.slice_webtoons || job.webtoon_scroll,
             rainbow_eraser: job.rainbow_eraser,
             clean_scans: job.clean_scans,
+            one_bit_bw: job.one_bit_bw,
             comic_sharpen: job.comic_sharpen,
             comic_gamma_pct: if job.comic_gamma_pct == 0 {
                 100

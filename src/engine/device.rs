@@ -348,16 +348,42 @@ pub struct RemoteBookEntry {
     pub size: u64,
     #[serde(default)]
     pub relative_path: String,
+    /// Full path relative to the Kindle `documents/` folder (e.g. `"Kindle Thing/Dune.kfx"` or `"Downloads/Manga.kfx"`).
+    #[serde(default)]
+    pub documents_path: String,
+    /// True when stored under `documents/Kindle Thing/`; false for books elsewhere in `documents/`.
+    #[serde(default)]
+    pub in_kindle_thing: bool,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub author: String,
+    #[serde(default)]
+    pub series: String,
+    #[serde(default)]
+    pub series_index: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub pub_date: String,
+    #[serde(default)]
+    pub language: String,
     #[serde(default)]
     pub format: String,
     #[serde(default)]
     pub asin: Option<String>,
     #[serde(default)]
     pub hash_prefix: Option<String>,
+    #[serde(default)]
+    pub is_comic: bool,
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default)]
+    pub is_drm_protected: bool,
     #[serde(skip)]
     #[allow(dead_code)]
     pub cover_jpeg: Option<Vec<u8>>,
@@ -367,8 +393,41 @@ pub struct RemoteBookEntry {
 pub struct RemoteBookMeta {
     pub title: Option<String>,
     pub author: Option<String>,
+    pub series: Option<String>,
+    pub series_index: Option<String>,
+    pub tags: Vec<String>,
+    pub publisher: Option<String>,
+    pub description: Option<String>,
+    pub pub_date: Option<String>,
+    pub language: Option<String>,
     pub asin: Option<String>,
+    pub is_comic: bool,
+    pub direction: String,
+    pub is_drm_protected: bool,
     pub cover_jpeg: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeviceMetadataUpdateOptions {
+    pub targets: Vec<String>,
+    pub patch: crate::engine::kfx::KfxMetadataPatch,
+    pub auto_number_series: bool,
+    pub start_index: u32,
+    pub organize_folder_layout: Option<DeviceFolderLayout>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeviceMetadataUpdateReport {
+    pub updated: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PulledDeviceBook {
+    pub local_path: PathBuf,
+    pub origin_documents_path: String,
+    pub meta: RemoteBookEntry,
 }
 
 #[allow(dead_code)]
@@ -378,6 +437,9 @@ pub struct CopyOptions<'a> {
     pub author: &'a str,
     pub series: &'a str,
     pub cancel: Option<&'a AtomicBool>,
+    /// When set (e.g. after reprocessing an on-device book), replace the original file at this
+    /// `documents/`-relative path in-place so its sibling `.sdr` reading progress is preserved.
+    pub replace_documents_path: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -443,6 +505,10 @@ pub trait DeviceSession: Send {
         None
     }
     fn ensure_kindle_thing_folder(&mut self) -> Result<u64>;
+    /// Return the handle for the Kindle `documents/` folder when full-device scanning is supported.
+    fn documents_folder(&mut self) -> Result<Option<u64>> {
+        Ok(None)
+    }
     fn ensure_subfolder(&mut self, _parent: u64, _name: &str) -> Result<Option<u64>> {
         Ok(None)
     }
@@ -465,8 +531,18 @@ pub trait DeviceSession: Send {
     /// Called once after `KindleDevice::list_books` finishes (even on error) to release
     /// any per-listing caches.
     fn end_book_listing(&mut self) {}
-    fn inspect_remote_book(&mut self, _handle: u64, _filename: &str) -> Option<RemoteBookMeta> {
+    fn inspect_remote_book(
+        &mut self,
+        _handle: u64,
+        _filename: &str,
+        _size: u64,
+    ) -> Option<RemoteBookMeta> {
         None
+    }
+    /// Read a bounded byte range from an object on the Kindle without downloading the whole file.
+    #[allow(dead_code)]
+    fn read_object_range(&mut self, _handle: u64, _offset: u64, _len: usize) -> Result<Vec<u8>> {
+        bail!("Range read not supported by this session.")
     }
     /// Returns `true` if `filename` already exists in `system/thumbnails` (allowing MTP
     /// sessions to cache the existing thumbnail set across batch transfers).
@@ -1107,6 +1183,10 @@ impl DeviceSession for UsbMtpSession {
         res
     }
 
+    fn documents_folder(&mut self) -> Result<Option<u64>> {
+        Ok(Some(self.documents.0))
+    }
+
     fn list_folder_entries(&mut self, folder: u64) -> Result<Vec<(u64, String, u64, bool)>> {
         let res: Result<Vec<(u64, String, u64, bool)>> = smol::block_on(async {
             let children = self
@@ -1130,6 +1210,48 @@ impl DeviceSession for UsbMtpSession {
             self.invalidate_caches();
         }
         res
+    }
+
+    fn read_object_range(&mut self, handle: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let len_u32 = u32::try_from(len).context("MTP range read length overflow")?;
+        smol::block_on(async {
+            let bytes = self
+                .storage
+                .read_range(ObjectHandle(handle), offset, len_u32)
+                .await?;
+            Ok(bytes)
+        })
+    }
+
+    fn inspect_remote_book(
+        &mut self,
+        handle: u64,
+        filename: &str,
+        size: u64,
+    ) -> Option<RemoteBookMeta> {
+        if size == 0 {
+            return None;
+        }
+        let ext = Path::new(filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match ext.as_str() {
+            "kfx" => {
+                let res = crate::engine::kfx::KfxContainer::inspect_from_range(
+                    size,
+                    &mut |offset, len| self.read_object_range(handle, offset, len),
+                )
+                .ok()?;
+                Some(remote_meta_from_kfx_inspect(res))
+            }
+            "mobi" | "azw3" | "azw" | "prc" => inspect_mobi_from_range(size, &mut |offset, len| {
+                self.read_object_range(handle, offset, len)
+            })
+            .ok(),
+            _ => None,
+        }
     }
 
     fn delete_object(&mut self, handle: u64) -> Result<()> {
@@ -1705,6 +1827,16 @@ impl DeviceSession for UsbMassStorageSession {
         Ok(self.handle_for(folder))
     }
 
+    fn documents_folder(&mut self) -> Result<Option<u64>> {
+        let Some(docs) = Self::resolve_child_case_insensitive(&self.root, "documents") else {
+            return Ok(None);
+        };
+        if !docs.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(self.handle_for(docs)))
+    }
+
     fn ensure_subfolder(&mut self, parent: u64, name: &str) -> Result<Option<u64>> {
         if !is_safe_single_component(name) {
             bail!("Invalid Kindle folder name '{name}'.");
@@ -1762,7 +1894,22 @@ impl DeviceSession for UsbMassStorageSession {
         Ok(out)
     }
 
-    fn inspect_remote_book(&mut self, handle: u64, filename: &str) -> Option<RemoteBookMeta> {
+    fn read_object_range(&mut self, handle: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+        use std::io::{Seek as _, SeekFrom};
+        let path = self.path_for(handle)?.clone();
+        let mut file = File::open(&path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn inspect_remote_book(
+        &mut self,
+        handle: u64,
+        filename: &str,
+        size: u64,
+    ) -> Option<RemoteBookMeta> {
         let path = self.path_for(handle).ok()?.clone();
         let ext = Path::new(filename)
             .extension()
@@ -1772,20 +1919,20 @@ impl DeviceSession for UsbMassStorageSession {
 
         let mut meta = match ext.as_str() {
             "kfx" => {
-                let (kfx_meta, cover) =
-                    crate::engine::kfx::KfxContainer::inspect_file(&path).ok()?;
-                let title =
-                    (!kfx_meta.title.trim().is_empty()).then(|| kfx_meta.title.trim().to_owned());
-                let author = (!kfx_meta.authors.is_empty()).then(|| kfx_meta.authors.join(", "));
-                let asin =
-                    (!kfx_meta.asin.trim().is_empty()).then(|| kfx_meta.asin.trim().to_owned());
-                let cover_jpeg = cover.and_then(|(_, bytes)| normalize_cover_jpeg(bytes));
-                RemoteBookMeta {
-                    title,
-                    author,
-                    asin,
-                    cover_jpeg,
-                }
+                let res = crate::engine::kfx::KfxContainer::inspect_file_with_drm(&path).ok()?;
+                remote_meta_from_kfx_inspect(res)
+            }
+            "mobi" | "azw3" | "azw" | "prc" => {
+                let file_len = size.max(fs::metadata(&path).ok().map(|m| m.len()).unwrap_or(0));
+                let mut file = File::open(&path).ok()?;
+                inspect_mobi_from_range(file_len, &mut |offset, len| {
+                    use std::io::{Seek as _, SeekFrom};
+                    file.seek(SeekFrom::Start(offset))?;
+                    let mut buf = vec![0u8; len];
+                    file.read_exact(&mut buf)?;
+                    Ok(buf)
+                })
+                .ok()?
             }
             "epub" => inspect_epub_quick(&path)?,
             _ => return None,
@@ -1801,6 +1948,7 @@ impl DeviceSession for UsbMassStorageSession {
             && meta.author.is_none()
             && meta.asin.is_none()
             && meta.cover_jpeg.is_none()
+            && !meta.is_drm_protected
         {
             None
         } else {
@@ -2099,17 +2247,216 @@ impl DeviceSession for UsbMassStorageSession {
     }
 }
 
+fn remote_meta_from_kfx_inspect(res: crate::engine::kfx::KfxInspectResult) -> RemoteBookMeta {
+    let kfx_meta = res.meta;
+    let title = (!kfx_meta.title.trim().is_empty()).then(|| kfx_meta.title.trim().to_owned());
+    let author = (!kfx_meta.authors.is_empty()).then(|| kfx_meta.authors.join("; "));
+    let series = (!kfx_meta.series.trim().is_empty()).then(|| kfx_meta.series.trim().to_owned());
+    let series_index =
+        (!kfx_meta.series_index.trim().is_empty()).then(|| kfx_meta.series_index.trim().to_owned());
+    let publisher =
+        (!kfx_meta.publisher.trim().is_empty()).then(|| kfx_meta.publisher.trim().to_owned());
+    let description =
+        (!kfx_meta.description.trim().is_empty()).then(|| kfx_meta.description.trim().to_owned());
+    let pub_date =
+        (!kfx_meta.pub_date.trim().is_empty()).then(|| kfx_meta.pub_date.trim().to_owned());
+    let language =
+        (!kfx_meta.language.trim().is_empty()).then(|| kfx_meta.language.trim().to_owned());
+    let asin = (!kfx_meta.asin.trim().is_empty()).then(|| kfx_meta.asin.trim().to_owned());
+    let cover_jpeg = res.cover.and_then(|(_, bytes)| normalize_cover_jpeg(bytes));
+    RemoteBookMeta {
+        title,
+        author,
+        series,
+        series_index,
+        tags: kfx_meta.tags,
+        publisher,
+        description,
+        pub_date,
+        language,
+        asin,
+        is_comic: kfx_meta.is_comic,
+        direction: kfx_meta.direction,
+        is_drm_protected: res.is_drm_protected,
+        cover_jpeg,
+    }
+}
+
+/// Fast O(1)-RAM PalmDB + MOBI + EXTH header reader backed by byte-range reads (only ~8 KB over MTP!).
+fn inspect_mobi_from_range<F>(file_len: u64, read_range: &mut F) -> Result<RemoteBookMeta>
+where
+    F: FnMut(u64, usize) -> Result<Vec<u8>>,
+{
+    if file_len < 78 {
+        bail!("File too short to be MOBI/AZW3");
+    }
+    let header = read_range(0, 78)?;
+    if header.len() < 78 {
+        bail!("Short read on PalmDB header");
+    }
+    let pdb_name = header[0..32]
+        .split(|&b| b == 0)
+        .next()
+        .map(|s| String::from_utf8_lossy(s).trim().to_owned())
+        .unwrap_or_default();
+    let num_records = u16::from_be_bytes([header[76], header[77]]) as usize;
+    if num_records == 0 || 78 + (num_records as u64) * 8 > file_len {
+        bail!("Invalid PalmDB record table");
+    }
+    // Only need record 0 and record 1 offsets to determine record 0's exact range!
+    let needed_table_bytes = num_records.min(2) * 8;
+    let table = read_range(78, needed_table_bytes)?;
+    if table.len() < needed_table_bytes {
+        bail!("Short read on PalmDB record table");
+    }
+    let rec0_start = u32::from_be_bytes(table[0..4].try_into().unwrap()) as u64;
+    let rec0_end = if num_records > 1 {
+        u32::from_be_bytes(table[8..12].try_into().unwrap()) as u64
+    } else {
+        file_len
+    };
+    let rec0_len = rec0_end.saturating_sub(rec0_start);
+    if !(32..=2 * 1024 * 1024).contains(&rec0_len) || rec0_end > file_len {
+        bail!("Invalid MOBI record 0 bounds");
+    }
+    let rec0 = read_range(rec0_start, rec0_len as usize)?;
+    if rec0.len() < 32 || &rec0[16..20] != b"MOBI" {
+        bail!("Missing MOBI header signature");
+    }
+    let encryption = u16::from_be_bytes([rec0[12], rec0[13]]);
+    let is_drm_protected = encryption != 0;
+
+    let mut title = String::new();
+    let mut authors = Vec::new();
+    let mut publisher = String::new();
+    let mut description = String::new();
+    let mut pub_date = String::new();
+    let mut language = String::new();
+    let mut tags: Vec<String> = Vec::new();
+    let mut asin = String::new();
+
+    if rec0.len() >= 92 {
+        let fn_off = u32::from_be_bytes(rec0[84..88].try_into().unwrap()) as usize;
+        let fn_len = u32::from_be_bytes(rec0[88..92].try_into().unwrap()) as usize;
+        if fn_len > 0 && fn_off.saturating_add(fn_len) <= rec0.len() {
+            title = String::from_utf8_lossy(&rec0[fn_off..fn_off + fn_len])
+                .trim()
+                .to_owned();
+        }
+    }
+
+    let mobi_hdr_len = u32::from_be_bytes(rec0[20..24].try_into().unwrap()) as usize;
+    let exth_flags = if rec0.len() >= 132 {
+        u32::from_be_bytes(rec0[128..132].try_into().unwrap())
+    } else {
+        0
+    };
+    let exth_start = 16usize.saturating_add(mobi_hdr_len);
+    if exth_flags & 0x40 != 0
+        && exth_start.saturating_add(12) <= rec0.len()
+        && &rec0[exth_start..exth_start + 4] == b"EXTH"
+    {
+        let count =
+            u32::from_be_bytes(rec0[exth_start + 8..exth_start + 12].try_into().unwrap()) as usize;
+        let mut pos = exth_start + 12;
+        for _ in 0..count.min(256) {
+            if pos + 8 > rec0.len() {
+                break;
+            }
+            let rtype = u32::from_be_bytes(rec0[pos..pos + 4].try_into().unwrap());
+            let rlen = u32::from_be_bytes(rec0[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            if rlen < 8 || pos.saturating_add(rlen) > rec0.len() {
+                break;
+            }
+            let payload = &rec0[pos + 8..pos + rlen];
+            match rtype {
+                100 => {
+                    let a = String::from_utf8_lossy(payload).trim().to_owned();
+                    if !a.is_empty() && !authors.iter().any(|e| e == &a) {
+                        authors.push(a);
+                    }
+                }
+                101 if publisher.is_empty() => {
+                    publisher = String::from_utf8_lossy(payload).trim().to_owned();
+                }
+                103 if description.is_empty() => {
+                    description = String::from_utf8_lossy(payload).trim().to_owned();
+                }
+                105 => {
+                    for part in String::from_utf8_lossy(payload).split([';', ',']) {
+                        let t = part.trim();
+                        if !t.is_empty() && !tags.iter().any(|e| e.eq_ignore_ascii_case(t)) {
+                            tags.push(t.to_owned());
+                        }
+                    }
+                }
+                106 if pub_date.is_empty() => {
+                    pub_date = String::from_utf8_lossy(payload).trim().to_owned();
+                }
+                113 | 504 if asin.is_empty() => {
+                    let raw = String::from_utf8_lossy(payload).trim().to_owned();
+                    if let Some(norm) = crate::engine::metadata::normalize_asin(&raw) {
+                        asin = norm;
+                    }
+                }
+                503 => {
+                    let updated = String::from_utf8_lossy(payload).trim().to_owned();
+                    if !updated.is_empty() {
+                        title = updated;
+                    }
+                }
+                524 if language.is_empty() => {
+                    language = String::from_utf8_lossy(payload).trim().to_owned();
+                }
+                _ => {}
+            }
+            pos += rlen;
+        }
+    }
+
+    if title.is_empty() && !pdb_name.is_empty() {
+        title = pdb_name.replace('_', " ");
+    }
+
+    Ok(RemoteBookMeta {
+        title: (!title.is_empty()).then_some(title),
+        author: (!authors.is_empty()).then(|| authors.join("; ")),
+        publisher: (!publisher.is_empty()).then_some(publisher),
+        description: (!description.is_empty()).then_some(description),
+        pub_date: (!pub_date.is_empty()).then_some(pub_date),
+        language: (!language.is_empty()).then_some(language),
+        asin: (!asin.is_empty()).then_some(asin),
+        tags,
+        is_drm_protected,
+        ..Default::default()
+    })
+}
+
+fn is_ignored_documents_subdir(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with('.')
+        || lower.ends_with(".sdr")
+        || lower == "dictionaries"
+        || lower == "my clippings"
+        || lower == "userguides"
+}
+
 struct RemoteBookLocation {
     parent_folder: u64,
     handle: u64,
     filename: String,
+    size: u64,
     relative_path: String,
+    documents_path: String,
+    in_kindle_thing: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_books_recursive(
     session: &mut dyn DeviceSession,
     folder: u64,
-    rel_prefix: &str,
+    docs_prefix: &str,
+    kt_prefix: Option<&str>,
     depth: usize,
     out: &mut Vec<RemoteBookEntry>,
 ) -> Result<()> {
@@ -2119,48 +2466,129 @@ fn collect_books_recursive(
             continue;
         }
         if is_dir {
-            if name.to_ascii_lowercase().ends_with(".sdr") {
+            if is_ignored_documents_subdir(&name) {
                 continue;
             }
             if depth < MAX_BOOK_TRAVERSAL_DEPTH {
-                let next_prefix = if rel_prefix.is_empty() {
-                    name
+                let next_docs = if docs_prefix.is_empty() {
+                    name.clone()
                 } else {
-                    format!("{rel_prefix}/{name}")
+                    format!("{docs_prefix}/{name}")
                 };
-                collect_books_recursive(session, handle, &next_prefix, depth + 1, out)?;
+                let next_kt_owned: Option<String> = match kt_prefix {
+                    Some(prefix) => Some(if prefix.is_empty() {
+                        name
+                    } else {
+                        format!("{prefix}/{name}")
+                    }),
+                    None if docs_prefix.is_empty()
+                        && name.eq_ignore_ascii_case(REMOTE_SUBFOLDER) =>
+                    {
+                        Some(String::new())
+                    }
+                    None => None,
+                };
+                collect_books_recursive(
+                    session,
+                    handle,
+                    &next_docs,
+                    next_kt_owned.as_deref(),
+                    depth + 1,
+                    out,
+                )?;
             }
         } else {
-            let relative_path = if rel_prefix.is_empty() {
+            if name.eq_ignore_ascii_case("My Clippings.txt") || !is_kindle_book_filename(&name) {
+                continue;
+            }
+            let documents_path = if docs_prefix.is_empty() {
                 name.clone()
             } else {
-                format!("{rel_prefix}/{name}")
+                format!("{docs_prefix}/{name}")
+            };
+            let in_kindle_thing = kt_prefix.is_some();
+            let relative_path = match kt_prefix {
+                Some("") => name.clone(),
+                Some(prefix) => format!("{prefix}/{name}"),
+                None => documents_path.clone(),
             };
             let hash_prefix = parse_hash_prefix_from_filename(&name);
             let format = format_from_filename(&name);
             let fallback_title = clean_title_from_filename(&name);
-            let inspected = session.inspect_remote_book(handle, &name);
-            let (title, author, asin, cover_jpeg) = match inspected {
+            let inspected = session.inspect_remote_book(handle, &name, size);
+            let (
+                title,
+                author,
+                series,
+                series_index,
+                tags,
+                publisher,
+                description,
+                pub_date,
+                language,
+                asin,
+                is_comic,
+                direction,
+                is_drm_protected,
+                cover_jpeg,
+            ) = match inspected {
                 Some(meta) => (
                     meta.title
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(fallback_title),
                     meta.author.unwrap_or_default(),
+                    meta.series.unwrap_or_default(),
+                    meta.series_index.unwrap_or_default(),
+                    meta.tags,
+                    meta.publisher.unwrap_or_default(),
+                    meta.description.unwrap_or_default(),
+                    meta.pub_date.unwrap_or_default(),
+                    meta.language.unwrap_or_default(),
                     meta.asin.filter(|s| !s.trim().is_empty()),
+                    meta.is_comic,
+                    meta.direction,
+                    meta.is_drm_protected,
                     meta.cover_jpeg,
                 ),
-                None => (fallback_title, String::new(), None, None),
+                None => (
+                    fallback_title,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    false,
+                    String::new(),
+                    false,
+                    None,
+                ),
             };
             out.push(RemoteBookEntry {
                 handle,
                 filename: name,
                 size,
                 relative_path,
+                documents_path,
+                in_kindle_thing,
                 title,
                 author,
+                series,
+                series_index,
+                tags,
+                publisher,
+                description,
+                pub_date,
+                language,
                 format,
                 asin,
                 hash_prefix,
+                is_comic,
+                direction,
+                is_drm_protected,
                 cover_jpeg,
             });
         }
@@ -2168,51 +2596,79 @@ fn collect_books_recursive(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_book_locations_recursive(
     session: &mut dyn DeviceSession,
     folder: u64,
-    rel_prefix: &str,
+    docs_prefix: &str,
+    kt_prefix: Option<&str>,
     depth: usize,
     out: &mut Vec<RemoteBookLocation>,
     siblings_by_folder: &mut FxHashMap<u64, Vec<(u64, String, bool)>>,
 ) -> Result<()> {
     let entries = session.list_folder_entries(folder)?;
     let mut siblings = Vec::with_capacity(entries.len());
-    for (handle, name, _, is_dir) in entries {
+    for (handle, name, size, is_dir) in entries {
         if name.starts_with('.') {
             continue;
         }
         siblings.push((handle, name.clone(), is_dir));
         if is_dir {
-            if name.to_ascii_lowercase().ends_with(".sdr") {
+            if is_ignored_documents_subdir(&name) {
                 continue;
             }
             if depth < MAX_BOOK_TRAVERSAL_DEPTH {
-                let next_prefix = if rel_prefix.is_empty() {
-                    name
+                let next_docs = if docs_prefix.is_empty() {
+                    name.clone()
                 } else {
-                    format!("{rel_prefix}/{name}")
+                    format!("{docs_prefix}/{name}")
+                };
+                let next_kt_owned: Option<String> = match kt_prefix {
+                    Some(prefix) => Some(if prefix.is_empty() {
+                        name
+                    } else {
+                        format!("{prefix}/{name}")
+                    }),
+                    None if docs_prefix.is_empty()
+                        && name.eq_ignore_ascii_case(REMOTE_SUBFOLDER) =>
+                    {
+                        Some(String::new())
+                    }
+                    None => None,
                 };
                 collect_book_locations_recursive(
                     session,
                     handle,
-                    &next_prefix,
+                    &next_docs,
+                    next_kt_owned.as_deref(),
                     depth + 1,
                     out,
                     siblings_by_folder,
                 )?;
             }
         } else {
-            let relative_path = if rel_prefix.is_empty() {
+            if name.eq_ignore_ascii_case("My Clippings.txt") || !is_kindle_book_filename(&name) {
+                continue;
+            }
+            let documents_path = if docs_prefix.is_empty() {
                 name.clone()
             } else {
-                format!("{rel_prefix}/{name}")
+                format!("{docs_prefix}/{name}")
+            };
+            let in_kindle_thing = kt_prefix.is_some();
+            let relative_path = match kt_prefix {
+                Some("") => name.clone(),
+                Some(prefix) => format!("{prefix}/{name}"),
+                None => documents_path.clone(),
             };
             out.push(RemoteBookLocation {
                 parent_folder: folder,
                 handle,
                 filename: name,
+                size,
                 relative_path,
+                documents_path,
+                in_kindle_thing,
             });
         }
     }
@@ -2233,6 +2689,29 @@ fn is_kindle_book_filename(name: &str) -> bool {
                 "kfx" | "azw3" | "azw" | "azw4" | "mobi" | "prc" | "pdf" | "epub" | "txt"
             )
         })
+}
+
+fn copy_folder_recursive(
+    session: &mut dyn DeviceSession,
+    src_folder: u64,
+    dst_folder: u64,
+    depth: usize,
+) -> Result<()> {
+    if depth > 6 {
+        return Ok(());
+    }
+    let children = session.list_folder_entries(src_folder)?;
+    for (handle, name, _, is_dir) in children {
+        if is_dir {
+            if let Some(next_dst) = session.ensure_subfolder(dst_folder, &name)? {
+                copy_folder_recursive(session, handle, next_dst, depth + 1)?;
+            }
+        } else {
+            let bytes = session.download_object(handle)?;
+            session.replace_bytes(dst_folder, &name, &bytes)?;
+        }
+    }
+    Ok(())
 }
 
 fn delete_folder_recursive(session: &mut dyn DeviceSession, folder_handle: u64, depth: usize) {
@@ -2418,7 +2897,8 @@ impl KindleDevice {
         Ok(st)
     }
 
-    /// List books currently stored in `documents/Kindle Thing/` (and nested subfolders) on the connected Kindle.
+    /// List all books stored across `documents/` (both inside `Kindle Thing/` and elsewhere on
+    /// the Kindle), skipping system dictionaries, `.sdr` sidecars, and `My Clippings.txt`.
     pub fn list_books(&mut self) -> Result<Vec<RemoteBookEntry>> {
         self.connect()?;
         let res = (|| -> Result<Vec<RemoteBookEntry>> {
@@ -2428,10 +2908,25 @@ impl KindleDevice {
                 .ok_or_else(|| anyhow::anyhow!("Kindle session is not connected."))?;
             session.begin_book_listing();
             let list_res = (|| -> Result<Vec<RemoteBookEntry>> {
-                let folder = session.ensure_kindle_thing_folder()?;
                 let mut books = Vec::new();
-                collect_books_recursive(session, folder, "", 0, &mut books)?;
-                books.sort_by(|a, b| cmp_str_ci(&a.relative_path, &b.relative_path));
+                if let Some(docs_folder) = session.documents_folder()? {
+                    collect_books_recursive(session, docs_folder, "", None, 0, &mut books)?;
+                } else {
+                    let folder = session.ensure_kindle_thing_folder()?;
+                    collect_books_recursive(
+                        session,
+                        folder,
+                        REMOTE_SUBFOLDER,
+                        Some(""),
+                        0,
+                        &mut books,
+                    )?;
+                }
+                books.sort_by(|a, b| {
+                    b.in_kindle_thing
+                        .cmp(&a.in_kindle_thing)
+                        .then_with(|| cmp_str_ci(&a.relative_path, &b.relative_path))
+                });
                 Ok(books)
             })();
             session.end_book_listing();
@@ -2443,8 +2938,8 @@ impl KindleDevice {
         res
     }
 
-    /// Delete one or more book files from `documents/Kindle Thing/` (matching either `relative_path`
-    /// or `filename` in nested subfolders) along with any unshared sibling `.sdr` folder.
+    /// Delete one or more book files from `documents/` (matching `documents_path`, `relative_path`,
+    /// or `filename`) along with any unshared sibling `.sdr` folder.
     pub fn delete_books(&mut self, targets: &[String]) -> Result<usize> {
         if targets.is_empty() {
             return Ok(0);
@@ -2455,18 +2950,31 @@ impl KindleDevice {
                 .session
                 .as_deref_mut()
                 .ok_or_else(|| anyhow::anyhow!("Kindle session is not connected."))?;
-            let root_folder = session.ensure_kindle_thing_folder()?;
             let mut locations = Vec::new();
             let mut siblings_by_folder: FxHashMap<u64, Vec<(u64, String, bool)>> =
                 FxHashMap::default();
-            collect_book_locations_recursive(
-                session,
-                root_folder,
-                "",
-                0,
-                &mut locations,
-                &mut siblings_by_folder,
-            )?;
+            if let Some(docs_folder) = session.documents_folder()? {
+                collect_book_locations_recursive(
+                    session,
+                    docs_folder,
+                    "",
+                    None,
+                    0,
+                    &mut locations,
+                    &mut siblings_by_folder,
+                )?;
+            } else {
+                let root_folder = session.ensure_kindle_thing_folder()?;
+                collect_book_locations_recursive(
+                    session,
+                    root_folder,
+                    REMOTE_SUBFOLDER,
+                    Some(""),
+                    0,
+                    &mut locations,
+                    &mut siblings_by_folder,
+                )?;
+            }
 
             let mut deleted_handles: FxHashSet<u64> = FxHashSet::default();
             let mut deleted_count = 0usize;
@@ -2477,7 +2985,13 @@ impl KindleDevice {
                     .iter()
                     .find(|loc| {
                         !deleted_handles.contains(&loc.handle)
-                            && loc.relative_path.eq_ignore_ascii_case(target_trimmed)
+                            && loc.documents_path.eq_ignore_ascii_case(target_trimmed)
+                    })
+                    .or_else(|| {
+                        locations.iter().find(|loc| {
+                            !deleted_handles.contains(&loc.handle)
+                                && loc.relative_path.eq_ignore_ascii_case(target_trimmed)
+                        })
                     })
                     .or_else(|| {
                         locations.iter().find(|loc| {
@@ -2487,7 +3001,7 @@ impl KindleDevice {
                     });
                 let Some(matched) = matched else {
                     if targets.len() == 1 {
-                        bail!("Couldn't find '{target}' in Kindle Thing on your Kindle.");
+                        bail!("Couldn't find '{target}' on your Kindle.");
                     }
                     continue;
                 };
@@ -2544,11 +3058,510 @@ impl KindleDevice {
         res
     }
 
-    /// Delete a book file from `documents/Kindle Thing/` (matching either `relative_path` or
-    /// `filename` in nested subfolders) along with its sibling `.sdr` folder.
+    /// Delete a book file from `documents/` (matching `documents_path`, `relative_path`, or
+    /// `filename`) along with its unshared sibling `.sdr` folder.
     pub fn delete_book(&mut self, target: &str) -> Result<()> {
         self.delete_books(&[target.to_owned()])?;
         Ok(())
+    }
+
+    /// Update metadata (title, author, series, series #, tags, publisher, language, ASIN)
+    /// directly in-place inside DRM-free `.kfx` files on the connected Kindle, preserving `.sdr`
+    /// reading progress and optionally organizing books into `DeviceFolderLayout` subfolders.
+    pub fn update_books_metadata_in_place<F>(
+        &mut self,
+        opts: &DeviceMetadataUpdateOptions,
+        mut on_progress: F,
+    ) -> Result<DeviceMetadataUpdateReport>
+    where
+        F: FnMut(usize, usize, &str),
+    {
+        if opts.targets.is_empty() {
+            return Ok(DeviceMetadataUpdateReport::default());
+        }
+        self.connect()?;
+        let res = (|| -> Result<DeviceMetadataUpdateReport> {
+            let session = self
+                .session
+                .as_deref_mut()
+                .ok_or_else(|| anyhow::anyhow!("Kindle session is not connected."))?;
+
+            let mut locations = Vec::new();
+            let mut siblings_by_folder: FxHashMap<u64, Vec<(u64, String, bool)>> =
+                FxHashMap::default();
+            if let Some(docs_folder) = session.documents_folder()? {
+                collect_book_locations_recursive(
+                    session,
+                    docs_folder,
+                    "",
+                    None,
+                    0,
+                    &mut locations,
+                    &mut siblings_by_folder,
+                )?;
+            } else {
+                let root_folder = session.ensure_kindle_thing_folder()?;
+                collect_book_locations_recursive(
+                    session,
+                    root_folder,
+                    REMOTE_SUBFOLDER,
+                    Some(""),
+                    0,
+                    &mut locations,
+                    &mut siblings_by_folder,
+                )?;
+            }
+
+            let mut report = DeviceMetadataUpdateReport::default();
+            let total = opts.targets.len();
+            let mut processed_handles: FxHashSet<u64> = FxHashSet::default();
+            let mut seq_num: u32 = opts.start_index.max(1);
+
+            for (idx, target) in opts.targets.iter().enumerate() {
+                let target_norm = target.replace('\\', "/");
+                let target_trimmed = target_norm.trim_matches('/');
+                let matched = locations
+                    .iter()
+                    .find(|loc| {
+                        !processed_handles.contains(&loc.handle)
+                            && loc.documents_path.eq_ignore_ascii_case(target_trimmed)
+                    })
+                    .or_else(|| {
+                        locations.iter().find(|loc| {
+                            !processed_handles.contains(&loc.handle)
+                                && loc.relative_path.eq_ignore_ascii_case(target_trimmed)
+                        })
+                    })
+                    .or_else(|| {
+                        locations.iter().find(|loc| {
+                            !processed_handles.contains(&loc.handle)
+                                && loc.filename.eq_ignore_ascii_case(target_trimmed)
+                        })
+                    });
+                let Some(matched) = matched else {
+                    report.skipped += 1;
+                    report
+                        .errors
+                        .push(format!("Couldn't find '{target}' on Kindle."));
+                    continue;
+                };
+                processed_handles.insert(matched.handle);
+                on_progress(idx + 1, total, &matched.filename);
+
+                let is_kfx = Path::new(&matched.filename)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("kfx"));
+                if !is_kfx {
+                    report.skipped += 1;
+                    report.errors.push(format!(
+                        "{}: in-place editing supports KFX files (use Reprocess to convert to KFX first).",
+                        matched.filename
+                    ));
+                    continue;
+                }
+
+                let raw_bytes = match session.download_object(matched.handle) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        report.skipped += 1;
+                        report.errors.push(format!(
+                            "{}: couldn't read from Kindle ({err}).",
+                            matched.filename
+                        ));
+                        continue;
+                    }
+                };
+
+                let mut per_patch = opts.patch.clone();
+                if opts.auto_number_series {
+                    per_patch.series_index = Some(seq_num.to_string());
+                    seq_num = seq_num.saturating_add(1);
+                }
+
+                let patched = match crate::engine::kfx::patch_kfx_metadata(&raw_bytes, &per_patch) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        report.skipped += 1;
+                        report.errors.push(format!("{}: {err}", matched.filename));
+                        continue;
+                    }
+                };
+
+                // Determine target destination folder (same parent folder unless organizing layout).
+                let mut target_folder = matched.parent_folder;
+                let mut moved_folder = false;
+                if let Some(layout) = opts.organize_folder_layout
+                    && let Ok(kt_root) = session.ensure_kindle_thing_folder()
+                {
+                    let author_joined = patched.meta.authors.join("; ");
+                    let sub_segs = layout.subfolders(&author_joined, &patched.meta.series);
+                    let mut dest = kt_root;
+                    let mut ok = true;
+                    for seg in sub_segs {
+                        match session.ensure_subfolder(dest, &seg) {
+                            Ok(Some(sub)) => dest = sub,
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && dest != matched.parent_folder {
+                        target_folder = dest;
+                        moved_folder = true;
+                    }
+                }
+
+                if moved_folder {
+                    // Check free space before writing into the new folder, then remove old copy
+                    // and safely copy+remove any unshared sibling `.sdr` folder!
+                    if let Ok(Some(st)) = session.storage_info()
+                        && st.free_bytes < (patched.bytes.len() as u64).saturating_add(64 * 1024)
+                    {
+                        report.skipped += 1;
+                        report.errors.push(format!(
+                            "{}: not enough free space on Kindle to reorganize folder.",
+                            matched.filename
+                        ));
+                        continue;
+                    }
+                    if let Err(err) =
+                        session.replace_bytes(target_folder, &matched.filename, &patched.bytes)
+                    {
+                        report.skipped += 1;
+                        report.errors.push(format!(
+                            "{}: couldn't write updated file ({err}).",
+                            matched.filename
+                        ));
+                        continue;
+                    }
+                    let _ = session.delete_object(matched.handle);
+
+                    // Move sibling `.sdr` folder alongside the book so reading progress follows it!
+                    let stem = Path::new(&matched.filename)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&matched.filename);
+                    let sdr_name = format!("{stem}.sdr");
+                    if let Some(siblings) = siblings_by_folder.get(&matched.parent_folder)
+                        && let Some((sdr_handle, _, _)) =
+                            siblings.iter().find(|(_, name, is_dir)| {
+                                *is_dir && name.eq_ignore_ascii_case(&sdr_name)
+                            })
+                        && let Ok(Some(dest_sdr)) =
+                            session.ensure_subfolder(target_folder, &sdr_name)
+                        && copy_folder_recursive(session, *sdr_handle, dest_sdr, 0).is_ok()
+                    {
+                        delete_folder_recursive(session, *sdr_handle, 0);
+                    }
+                } else if let Err(err) =
+                    session.replace_bytes(matched.parent_folder, &matched.filename, &patched.bytes)
+                {
+                    report.skipped += 1;
+                    report.errors.push(format!(
+                        "{}: couldn't save to Kindle ({err}).",
+                        matched.filename
+                    ));
+                    continue;
+                }
+
+                // Best-effort refresh lockscreen thumbnail if ASIN changed and book has an embedded cover
+                if per_patch.asin.is_some()
+                    && !patched.meta.asin.trim().is_empty()
+                    && let Ok(container) =
+                        crate::engine::kfx::KfxContainer::deserialize(&patched.bytes)
+                    && let Some((_, cov_bytes)) = container.extract_cover_bytes()
+                    && let Some(norm_jpg) = normalize_cover_jpeg(cov_bytes)
+                    && let Ok(Some(thumbs_folder)) = session.ensure_system_thumbnails_folder()
+                {
+                    let cde = if patched.meta.cde_content_type.eq_ignore_ascii_case("EBOK") {
+                        "EBOK"
+                    } else {
+                        "PDOC"
+                    };
+                    let thumb_name = format!(
+                        "thumbnail_{}_{}_portrait.jpg",
+                        patched.meta.asin.trim(),
+                        cde
+                    );
+                    let _ = session.replace_bytes(thumbs_folder, &thumb_name, &norm_jpg);
+                }
+
+                report.updated += 1;
+            }
+
+            let _ = session.flush_writes();
+            self.storage = session.storage_info().ok().flatten();
+            Ok(report)
+        })();
+        if res.is_err() {
+            let _ = self.disconnect();
+        }
+        res
+    }
+
+    /// Download one or more books from the connected Kindle into `dest_dir` for reprocessing in
+    /// Kindle Thing. DRM-free fixed-layout comic `.kfx` files are extracted losslessly into `.cbz`
+    /// archives (reconstructing HDV tiles if present); `.epub`, `.pdf`, `.azw3`, `.mobi`, `.txt`
+    /// are saved directly.
+    pub fn download_books_for_reprocess<F>(
+        &mut self,
+        targets: &[String],
+        dest_dir: &Path,
+        mut on_progress: F,
+    ) -> Result<(Vec<PulledDeviceBook>, Vec<String>)>
+    where
+        F: FnMut(usize, usize, &str),
+    {
+        if targets.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        fs::create_dir_all(dest_dir)?;
+        self.connect()?;
+        let res = (|| -> Result<(Vec<PulledDeviceBook>, Vec<String>)> {
+            let session = self
+                .session
+                .as_deref_mut()
+                .ok_or_else(|| anyhow::anyhow!("Kindle session is not connected."))?;
+            session.begin_book_listing();
+            let pull_res = (|| -> Result<(Vec<PulledDeviceBook>, Vec<String>)> {
+                let mut locations = Vec::new();
+                let mut siblings_by_folder: FxHashMap<u64, Vec<(u64, String, bool)>> =
+                    FxHashMap::default();
+                if let Some(docs_folder) = session.documents_folder()? {
+                    collect_book_locations_recursive(
+                        session,
+                        docs_folder,
+                        "",
+                        None,
+                        0,
+                        &mut locations,
+                        &mut siblings_by_folder,
+                    )?;
+                } else {
+                    let root_folder = session.ensure_kindle_thing_folder()?;
+                    collect_book_locations_recursive(
+                        session,
+                        root_folder,
+                        REMOTE_SUBFOLDER,
+                        Some(""),
+                        0,
+                        &mut locations,
+                        &mut siblings_by_folder,
+                    )?;
+                }
+
+                let mut pulled = Vec::new();
+                let mut errors = Vec::new();
+                let mut seen: FxHashSet<u64> = FxHashSet::default();
+                let total = targets.len();
+
+                for (idx, target) in targets.iter().enumerate() {
+                    let target_norm = target.replace('\\', "/");
+                    let target_trimmed = target_norm.trim_matches('/');
+                    let matched = locations
+                        .iter()
+                        .find(|loc| {
+                            !seen.contains(&loc.handle)
+                                && loc.documents_path.eq_ignore_ascii_case(target_trimmed)
+                        })
+                        .or_else(|| {
+                            locations.iter().find(|loc| {
+                                !seen.contains(&loc.handle)
+                                    && loc.relative_path.eq_ignore_ascii_case(target_trimmed)
+                            })
+                        })
+                        .or_else(|| {
+                            locations.iter().find(|loc| {
+                                !seen.contains(&loc.handle)
+                                    && loc.filename.eq_ignore_ascii_case(target_trimmed)
+                            })
+                        });
+                    let Some(matched) = matched else {
+                        errors.push(format!("Couldn't find '{target}' on Kindle."));
+                        continue;
+                    };
+                    seen.insert(matched.handle);
+                    on_progress(idx + 1, total, &matched.filename);
+
+                    let inspected = session.inspect_remote_book(
+                        matched.handle,
+                        &matched.filename,
+                        matched.size,
+                    );
+                    if inspected.as_ref().is_some_and(|m| m.is_drm_protected) {
+                        errors.push(format!(
+                            "{}: DRM-protected Amazon store books cannot be reprocessed.",
+                            matched.filename
+                        ));
+                        continue;
+                    }
+
+                    let ext = Path::new(&matched.filename)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_default();
+                    let bytes = match session.download_object(matched.handle) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            errors.push(format!(
+                                "{}: couldn't download from Kindle ({err}).",
+                                matched.filename
+                            ));
+                            continue;
+                        }
+                    };
+
+                    let clean_stem = sanitize_slug(&clean_title_from_filename(&matched.filename));
+                    let unique = &uuid::Uuid::new_v4().simple().to_string()[..8];
+
+                    let (local_path, mut entry_meta) = if ext == "kfx" {
+                        let cbz_path = dest_dir.join(format!("{clean_stem}-{unique}.cbz"));
+                        match crate::engine::kfx::extract_kfx_comic_to_cbz(&bytes, &cbz_path) {
+                            Ok(extracted) => {
+                                let kfx_m = extracted.meta;
+                                let meta = RemoteBookEntry {
+                                    handle: matched.handle,
+                                    filename: matched.filename.clone(),
+                                    size: matched.size,
+                                    relative_path: matched.relative_path.clone(),
+                                    documents_path: matched.documents_path.clone(),
+                                    in_kindle_thing: matched.in_kindle_thing,
+                                    title: if kfx_m.title.trim().is_empty() {
+                                        clean_title_from_filename(&matched.filename)
+                                    } else {
+                                        kfx_m.title
+                                    },
+                                    author: kfx_m.authors.join("; "),
+                                    series: kfx_m.series,
+                                    series_index: kfx_m.series_index,
+                                    tags: kfx_m.tags,
+                                    publisher: kfx_m.publisher,
+                                    description: kfx_m.description,
+                                    pub_date: kfx_m.pub_date,
+                                    language: kfx_m.language,
+                                    format: "KFX".into(),
+                                    asin: (!kfx_m.asin.trim().is_empty()).then_some(kfx_m.asin),
+                                    hash_prefix: parse_hash_prefix_from_filename(&matched.filename),
+                                    is_comic: true,
+                                    direction: if kfx_m.direction.is_empty() {
+                                        "ltr".into()
+                                    } else {
+                                        kfx_m.direction
+                                    },
+                                    is_drm_protected: false,
+                                    cover_jpeg: None,
+                                };
+                                (cbz_path, meta)
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                if msg.contains("reflowable") {
+                                    errors.push(format!(
+                                        "{}: reflowable KFX metadata can be edited in-place; full reprocessing is available for KFX comics, EPUB, PDF, AZW3, and MOBI.",
+                                        matched.filename
+                                    ));
+                                } else {
+                                    errors.push(format!("{}: {msg}", matched.filename));
+                                }
+                                continue;
+                            }
+                        }
+                    } else if matches!(
+                        ext.as_str(),
+                        "epub" | "pdf" | "azw3" | "mobi" | "azw" | "prc" | "txt"
+                    ) {
+                        let out_path = dest_dir.join(format!("{clean_stem}-{unique}.{ext}"));
+                        if let Err(err) = fs::write(&out_path, &bytes) {
+                            errors.push(format!(
+                                "{}: couldn't save locally ({err}).",
+                                matched.filename
+                            ));
+                            continue;
+                        }
+                        let meta = RemoteBookEntry {
+                            handle: matched.handle,
+                            filename: matched.filename.clone(),
+                            size: matched.size,
+                            relative_path: matched.relative_path.clone(),
+                            documents_path: matched.documents_path.clone(),
+                            in_kindle_thing: matched.in_kindle_thing,
+                            title: inspected
+                                .as_ref()
+                                .and_then(|m| m.title.clone())
+                                .unwrap_or_else(|| clean_title_from_filename(&matched.filename)),
+                            author: inspected
+                                .as_ref()
+                                .and_then(|m| m.author.clone())
+                                .unwrap_or_default(),
+                            series: inspected
+                                .as_ref()
+                                .and_then(|m| m.series.clone())
+                                .unwrap_or_default(),
+                            series_index: inspected
+                                .as_ref()
+                                .and_then(|m| m.series_index.clone())
+                                .unwrap_or_default(),
+                            tags: inspected
+                                .as_ref()
+                                .map(|m| m.tags.clone())
+                                .unwrap_or_default(),
+                            publisher: inspected
+                                .as_ref()
+                                .and_then(|m| m.publisher.clone())
+                                .unwrap_or_default(),
+                            description: inspected
+                                .as_ref()
+                                .and_then(|m| m.description.clone())
+                                .unwrap_or_default(),
+                            pub_date: inspected
+                                .as_ref()
+                                .and_then(|m| m.pub_date.clone())
+                                .unwrap_or_default(),
+                            language: inspected
+                                .as_ref()
+                                .and_then(|m| m.language.clone())
+                                .unwrap_or_default(),
+                            format: ext.to_ascii_uppercase(),
+                            asin: inspected.as_ref().and_then(|m| m.asin.clone()),
+                            hash_prefix: parse_hash_prefix_from_filename(&matched.filename),
+                            is_comic: false,
+                            direction: "ltr".into(),
+                            is_drm_protected: false,
+                            cover_jpeg: None,
+                        };
+                        (out_path, meta)
+                    } else {
+                        errors.push(format!(
+                            "{}: unsupported format for reprocessing.",
+                            matched.filename
+                        ));
+                        continue;
+                    };
+
+                    if let Some(ref insp) = inspected
+                        && entry_meta.cover_jpeg.is_none()
+                    {
+                        entry_meta.cover_jpeg = insp.cover_jpeg.clone();
+                    }
+                    pulled.push(PulledDeviceBook {
+                        local_path,
+                        origin_documents_path: matched.documents_path.clone(),
+                        meta: entry_meta,
+                    });
+                }
+
+                Ok((pulled, errors))
+            })();
+            session.end_book_listing();
+            pull_res
+        })();
+        if res.is_err() {
+            let _ = self.disconnect();
+        }
+        res
     }
 
     /// Install custom `.ttf` or `.otf` reading fonts into the Kindle's root `fonts/` folder.
@@ -2752,33 +3765,118 @@ impl KindleDevice {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Kindle session is not connected."))?;
         progress("copying", "Checking Kindle Documents folder…", 0.05);
-        let mut folder = session.ensure_kindle_thing_folder()?;
-        let subfolders = options
-            .folder_layout
-            .subfolders(options.author, options.series);
-        let mut created_subfolders = Vec::with_capacity(subfolders.len());
-        for seg in subfolders {
-            if is_cancelled(options.cancel) {
-                bail!("Transfer cancelled.");
-            }
-            if let Some(sub_handle) = session.ensure_subfolder(folder, &seg)? {
-                folder = sub_handle;
-                created_subfolders.push(seg);
-            } else {
-                break;
-            }
-        }
 
         let ext = output
             .extension()
             .and_then(|e| e.to_str())
             .filter(|e| !e.is_empty())
             .unwrap_or("kfx");
-        let slug = sanitize_slug(title);
-        let short_hash = &content_hash[..content_hash.len().min(16)];
-        let filename = format!("{slug}-{short_hash}.{ext}");
 
-        if let Some(remote_handle) = session.find_file(folder, &filename)? {
+        let mut replace_old_handle: Option<u64> = None;
+        let mut replace_in_place = false;
+        let (folder, filename, mut path_segments) = if let Some(orig_docs_path) = options
+            .replace_documents_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(docs_root) = session.documents_folder()?
+        {
+            let norm = orig_docs_path.replace('\\', "/");
+            let parts: Vec<&str> = norm
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .collect();
+            if let Some((&orig_fname, dir_parts)) = parts.split_last() {
+                let mut cur = docs_root;
+                let mut resolved_dirs = Vec::with_capacity(dir_parts.len());
+                let mut ok = true;
+                for &seg in dir_parts {
+                    if let Ok(Some(sub)) = session.ensure_subfolder(cur, seg) {
+                        cur = sub;
+                        resolved_dirs.push(seg.to_owned());
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let orig_stem = Path::new(orig_fname)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(orig_fname);
+                    let target_fname = format!("{orig_stem}.{ext}");
+                    replace_old_handle = session.find_file(cur, orig_fname).ok().flatten();
+                    replace_in_place = true;
+                    let mut segs = Vec::with_capacity(2 + resolved_dirs.len());
+                    segs.push("documents".into());
+                    segs.extend(resolved_dirs);
+                    segs.push(target_fname.clone());
+                    (cur, target_fname, segs)
+                } else {
+                    let f = session.ensure_kindle_thing_folder()?;
+                    let slug = sanitize_slug(title);
+                    let short_hash = &content_hash[..content_hash.len().min(16)];
+                    let fname = format!("{slug}-{short_hash}.{ext}");
+                    (
+                        f,
+                        fname.clone(),
+                        vec!["documents".into(), REMOTE_SUBFOLDER.into(), fname],
+                    )
+                }
+            } else {
+                let f = session.ensure_kindle_thing_folder()?;
+                let slug = sanitize_slug(title);
+                let short_hash = &content_hash[..content_hash.len().min(16)];
+                let fname = format!("{slug}-{short_hash}.{ext}");
+                (
+                    f,
+                    fname.clone(),
+                    vec!["documents".into(), REMOTE_SUBFOLDER.into(), fname],
+                )
+            }
+        } else {
+            let mut folder = session.ensure_kindle_thing_folder()?;
+            let subfolders = options
+                .folder_layout
+                .subfolders(options.author, options.series);
+            let mut created_subfolders = Vec::with_capacity(subfolders.len());
+            for seg in subfolders {
+                if is_cancelled(options.cancel) {
+                    bail!("Transfer cancelled.");
+                }
+                if let Some(sub_handle) = session.ensure_subfolder(folder, &seg)? {
+                    folder = sub_handle;
+                    created_subfolders.push(seg);
+                } else {
+                    break;
+                }
+            }
+            let slug = sanitize_slug(title);
+            let short_hash = &content_hash[..content_hash.len().min(16)];
+            let filename = format!("{slug}-{short_hash}.{ext}");
+            let mut segs = Vec::with_capacity(3 + created_subfolders.len());
+            segs.push("documents".into());
+            segs.push(REMOTE_SUBFOLDER.into());
+            segs.extend(created_subfolders);
+            segs.push(filename.clone());
+            (folder, filename, segs)
+        };
+
+        let existing_handle = session.find_file(folder, &filename)?;
+        let need_upload = if replace_in_place {
+            if let Some(old_same) = existing_handle {
+                if let Ok(Some(st)) = session.storage_info()
+                    && st.free_bytes < expected_size.saturating_add(64 * 1024)
+                {
+                    bail!("Not enough free space on your Kindle to replace '{filename}'.");
+                }
+                session.delete_object(old_same)?;
+                if replace_old_handle == Some(old_same) {
+                    replace_old_handle = None;
+                }
+            }
+            true
+        } else if let Some(remote_handle) = existing_handle {
             progress("copying", "Already on Kindle", 0.90);
             let remote_size = session.get_file_size(remote_handle)?;
             if remote_size != expected_size {
@@ -2786,7 +3884,12 @@ impl KindleDevice {
                     "A different file already uses this name on the Kindle. Nothing was overwritten."
                 );
             }
+            false
         } else {
+            true
+        };
+
+        if need_upload {
             if is_cancelled(options.cancel) {
                 bail!("Transfer cancelled.");
             }
@@ -2812,6 +3915,11 @@ impl KindleDevice {
                 bail!(
                     "The Kindle file size did not match ({remote_size} vs {expected_size} bytes). The book has not been marked complete."
                 );
+            }
+            // If we reprocessed e.g. `.azw3` / `.epub` -> `.kfx`, remove the old source file now
+            // that the new `.kfx` is verified on the Kindle (leaving its `.sdr` intact!).
+            if let Some(old_diff_handle) = replace_old_handle {
+                let _ = session.delete_object(old_diff_handle);
             }
         }
 
@@ -2863,7 +3971,11 @@ impl KindleDevice {
             }
 
             if !sdr_files.is_empty() && !is_cancelled(options.cancel) {
-                let sdr_name = format!("{slug}-{short_hash}.sdr");
+                let target_stem = Path::new(&filename)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&filename);
+                let sdr_name = format!("{target_stem}.sdr");
                 if let Ok(Some(sdr_folder)) = session.ensure_subfolder(folder, &sdr_name) {
                     progress("copying", "Copying X-Ray & Word Wise sidecars…", 0.97);
                     for (fname, path) in sdr_files {
@@ -2893,11 +4005,7 @@ impl KindleDevice {
         }
 
         progress("copying", "Copied to Kindle", 1.0);
-        let mut path_segments = Vec::with_capacity(3 + created_subfolders.len());
-        path_segments.push("documents".into());
-        path_segments.push(REMOTE_SUBFOLDER.into());
-        path_segments.extend(created_subfolders);
-        path_segments.push(filename);
+        let _ = &mut path_segments;
         Ok(TransferReceipt {
             path: path_segments,
             sha256: content_hash.to_owned(),
@@ -3132,6 +4240,7 @@ fn inspect_epub_quick(path: &Path) -> Option<RemoteBookMeta> {
         author,
         asin,
         cover_jpeg,
+        ..Default::default()
     })
 }
 
@@ -3350,6 +4459,7 @@ mod tests {
                     author: "Frank Herbert",
                     series: "Dune Chronicles",
                     cancel: None,
+                    replace_documents_path: None,
                 },
                 |_, _, _| {},
             )
@@ -3380,6 +4490,7 @@ mod tests {
                     author: "Katsuhiro Otomo",
                     series: "",
                     cancel: None,
+                    replace_documents_path: None,
                 },
                 |_, _, _| {},
             )
@@ -3871,6 +4982,242 @@ mod tests {
             let cache = VOLUME_STORAGE_CACHE.get().unwrap().lock().unwrap();
             assert!(!cache.contains_key(&vol));
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn full_documents_detection_in_place_kfx_metadata_update_and_comic_reprocess() {
+        use crate::engine::{
+            images::{MediaBlob, PreparedPage},
+            kfx::{KfxContainer, KfxMetadataPatch, extract_kfx_comic_to_cbz},
+            kfx_comic::{ComicKfxOptions, write_comic_kfx_with_options},
+        };
+
+        let vol = make_mock_kindle_vol("in-place-meta", "Kindle Scribe Colorsoft 5.20.3\n");
+        let root = vol.parent().unwrap().to_path_buf();
+        let docs = vol.join("documents");
+        let downloads = docs.join("Downloads");
+        let dicts = docs.join("dictionaries");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&dicts).unwrap();
+        fs::write(docs.join("My Clippings.txt"), b"clippings").unwrap();
+        fs::write(dicts.join("Oxford.kfx"), b"ignored-dict").unwrap();
+
+        // Build two real DRM-free comic KFX files OUTSIDE `Kindle Thing/` (one with HDV tiles!)
+        let make_page = |w: u32, h: u32, rgb: [u8; 3], idx: usize| -> PreparedPage {
+            let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+            let jpg = crate::engine::images::encode_opaque_jpeg_rgb(&img, 88).unwrap();
+            let len = jpg.len() as u64;
+            PreparedPage {
+                blob: MediaBlob::Memory(jpg),
+                width: w,
+                height: h,
+                source_bytes: len,
+                bytes: len,
+                color: true,
+                format: "jpg".into(),
+                psnr: 99.0,
+                chapter: None,
+                source_page_index: idx,
+                was_split: false,
+                was_webtoon_sliced: false,
+                has_rst_marker: false,
+            }
+        };
+
+        let kfx1_path = downloads.join("Berserk A.kfx");
+        let mut pages1 = vec![
+            make_page(400, 600, [200, 40, 40], 0),
+            make_page(2000, 1200, [240, 240, 240], 1), // >1920px => triggers HDV tiling!
+        ];
+        let opts_hdv = ComicKfxOptions {
+            panel_mode: crate::settings::ComicPanelMode::Off,
+            facing_pages: false,
+            hdv_tiles: true,
+            thumbnails: true,
+            ..Default::default()
+        };
+        write_comic_kfx_with_options(
+            &mut pages1,
+            &kfx1_path,
+            "The Black Swordsman",
+            "Unknown",
+            "rtl",
+            "11111111111111111111111111111111",
+            None,
+            &opts_hdv,
+            |_, _| {},
+        )
+        .unwrap();
+
+        let kfx2_path = docs.join("Berserk B.kfx");
+        let mut pages2 = vec![
+            make_page(400, 600, [40, 40, 200], 0),
+            make_page(400, 600, [230, 230, 230], 1),
+        ];
+        write_comic_kfx_with_options(
+            &mut pages2,
+            &kfx2_path,
+            "Brand of Sacrifice",
+            "Unknown",
+            "rtl",
+            "22222222222222222222222222222222",
+            None,
+            &ComicKfxOptions {
+                panel_mode: crate::settings::ComicPanelMode::Off,
+                facing_pages: false,
+                hdv_tiles: false,
+                thumbnails: false,
+                ..Default::default()
+            },
+            |_, _| {},
+        )
+        .unwrap();
+
+        // Add sibling .sdr reading progress to Berserk A so we verify it survives untouched!
+        let sdr1 = downloads.join("Berserk A.sdr");
+        fs::create_dir_all(&sdr1).unwrap();
+        fs::write(sdr1.join("progress.kfx-yjr"), b"page-42-bookmark").unwrap();
+
+        let session = UsbMassStorageSession::open(vol.clone()).unwrap();
+        let mut dev = KindleDevice::with_session(Box::new(session), "Kindle Scribe");
+
+        // 1. Full documents/ scan sees BOTH books outside `Kindle Thing/` and ignores dictionaries & clippings
+        let books = dev.list_books().unwrap();
+        assert_eq!(books.len(), 2);
+        assert!(books.iter().all(|b| !b.in_kindle_thing));
+        assert!(books.iter().all(|b| b.is_comic && b.direction == "rtl"));
+        assert!(
+            books
+                .iter()
+                .any(|b| b.documents_path == "Downloads/Berserk A.kfx")
+        );
+        assert!(books.iter().any(|b| b.documents_path == "Berserk B.kfx"));
+
+        // 2. Bulk in-place metadata + series + auto-number + tags update (preserving .sdr!)
+        let update_opts = DeviceMetadataUpdateOptions {
+            targets: vec!["Downloads/Berserk A.kfx".into(), "Berserk B.kfx".into()],
+            patch: KfxMetadataPatch {
+                author: Some("Kentaro Miura".into()),
+                series: Some("Berserk".into()),
+                series_title_format: Some(crate::settings::SeriesTitleFormat::PrefixSeries),
+                tags: Some(vec!["Manga".into(), "Dark Fantasy".into()]),
+                publisher: Some("Dark Horse".into()),
+                language: Some("en".into()),
+                ..Default::default()
+            },
+            auto_number_series: true,
+            start_index: 1,
+            organize_folder_layout: None,
+        };
+        let report = dev
+            .update_books_metadata_in_place(&update_opts, |_, _, _| {})
+            .unwrap();
+        assert_eq!(report.updated, 2);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        // Verify .sdr reading progress survived completely untouched in place!
+        assert_eq!(
+            fs::read(sdr1.join("progress.kfx-yjr")).unwrap(),
+            b"page-42-bookmark"
+        );
+
+        // Verify re-listing reads back updated title, author, series, series_index, tags, publisher!
+        let after = dev.list_books().unwrap();
+        let b1 = after
+            .iter()
+            .find(|b| b.documents_path == "Downloads/Berserk A.kfx")
+            .unwrap();
+        assert_eq!(b1.title, "Berserk 01 - The Black Swordsman");
+        assert_eq!(b1.author, "Kentaro Miura");
+        assert_eq!(b1.series, "Berserk");
+        assert_eq!(b1.series_index, "1");
+        assert_eq!(b1.tags, vec!["Manga", "Dark Fantasy"]);
+        assert_eq!(b1.publisher, "Dark Horse");
+
+        let b2 = after
+            .iter()
+            .find(|b| b.documents_path == "Berserk B.kfx")
+            .unwrap();
+        assert_eq!(b2.title, "Berserk 02 - Brand of Sacrifice");
+        assert_eq!(b2.series, "Berserk");
+        assert_eq!(b2.series_index, "2");
+
+        // Verify M7 compliance: kindle_title_metadata has ZERO forbidden non-standard keys!
+        let kfx1_bytes = fs::read(&kfx1_path).unwrap();
+        let parsed1 = KfxContainer::deserialize(&kfx1_bytes).unwrap();
+        let md1 = parsed1.root_ion(490).unwrap();
+        let cats = md1.field(491).and_then(|v| v.as_list()).unwrap();
+        let title_cat = cats
+            .iter()
+            .find(|c| c.field(495).and_then(|v| v.as_str()) == Some("kindle_title_metadata"))
+            .unwrap();
+        for entry in title_cat.field(258).and_then(|v| v.as_list()).unwrap() {
+            let k = entry.field(492).and_then(|v| v.as_str()).unwrap_or("");
+            assert!(
+                !matches!(
+                    k,
+                    "series_name" | "series_position" | "title_sort" | "author_sort" | "subject"
+                ),
+                "M7 violation in patched KFX: forbidden key {k}"
+            );
+        }
+
+        // 3. Pull HDV-tiled KFX comic for reprocessing -> extracts lossless CBZ reconstructing 2000x1200 page!
+        let pull_dir = root.join("pulled");
+        let (pulled, errs) = dev
+            .download_books_for_reprocess(
+                &["Downloads/Berserk A.kfx".into()],
+                &pull_dir,
+                |_, _, _| {},
+            )
+            .unwrap();
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].origin_documents_path, "Downloads/Berserk A.kfx");
+        assert_eq!(pulled[0].meta.series, "Berserk");
+        assert_eq!(pulled[0].meta.tags, vec!["Manga", "Dark Fantasy"]);
+
+        // Verify extracted CBZ has BOTH pages with exact reconstructed 2000x1200 dimensions + ComicInfo.xml!
+        let extracted = extract_kfx_comic_to_cbz(&kfx1_bytes, &pull_dir.join("check.cbz")).unwrap();
+        assert_eq!(extracted.pages, 2);
+        let cbz_file = File::open(&pulled[0].local_path).unwrap();
+        let mut zip = zip::ZipArchive::new(cbz_file).unwrap();
+        assert_eq!(zip.len(), 3); // 0001.jpg, 0002.jpg, ComicInfo.xml
+        let mut p2_bytes = Vec::new();
+        zip.by_name("0002.jpg")
+            .unwrap()
+            .read_to_end(&mut p2_bytes)
+            .unwrap();
+        let p2_img = image::load_from_memory(&p2_bytes).unwrap();
+        assert_eq!((p2_img.width(), p2_img.height()), (2000, 1200));
+
+        // 4. Copying reprocessed book back with `replace_documents_path` replaces in-place & keeps .sdr!
+        let replacement_src = root.join("reprocessed.kfx");
+        fs::write(&replacement_src, &kfx1_bytes).unwrap();
+        let receipt = dev
+            .copy_with_options(
+                &replacement_src,
+                "aaaaaaaaaaaaaaaa",
+                kfx1_bytes.len() as u64,
+                "Berserk 01",
+                CopyOptions {
+                    replace_documents_path: Some("Downloads/Berserk A.kfx"),
+                    ..CopyOptions::default()
+                },
+                |_, _, _| {},
+            )
+            .unwrap();
+        assert_eq!(
+            receipt.path,
+            vec!["documents", "Downloads", "Berserk A.kfx"]
+        );
+        assert_eq!(
+            fs::read(sdr1.join("progress.kfx-yjr")).unwrap(),
+            b"page-42-bookmark"
+        );
+
         let _ = fs::remove_dir_all(root);
     }
 }

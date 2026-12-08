@@ -95,11 +95,19 @@ fn dynamic_image_to_downscaled_render_image(
 
 /// Decode and downscale an image file on disk into a bounded-resolution BGRA `RenderImage`
 /// so covers never upload multi-megapixel textures for small UI frames.
+/// Uses the SIMD `zune-jpeg` + `pic-scale` fast path for standard JPEGs.
 pub fn decode_downscaled_render_image(
     path: &Path,
     max_w: u32,
     max_h: u32,
 ) -> Option<Arc<RenderImage>> {
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > 0
+        && meta.len() <= 24 * 1024 * 1024
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        return decode_downscaled_render_image_bytes(&bytes, max_w, max_h);
+    }
     let mut reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -113,11 +121,28 @@ pub fn decode_downscaled_render_image(
 
 /// Decode and downscale in-memory image bytes into a bounded-resolution BGRA `RenderImage`
 /// so embedded or remote covers never upload oversized textures for small UI frames.
+/// Uses the SIMD `zune-jpeg` + `pic-scale` fast path for JPEGs.
 pub fn decode_downscaled_render_image_bytes(
     bytes: &[u8],
     max_w: u32,
     max_h: u32,
 ) -> Option<Arc<RenderImage>> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        && let Some(rgb) = crate::engine::images::try_decode_simple_jpeg_rgb(bytes)
+    {
+        let (w, h) = rgb.dimensions();
+        if w > max_w || h > max_h {
+            let (tw, th) = crate::engine::images::fit_dimensions(w, h, max_w, max_h);
+            let resized = crate::engine::filters::resize_rgb_fast(
+                &rgb,
+                tw,
+                th,
+                pic_scale::ResamplingFunction::Bilinear,
+            );
+            return Some(rgb_to_render_image(&resized));
+        }
+        return Some(rgb_to_render_image(&rgb));
+    }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -126,6 +151,48 @@ pub fn decode_downscaled_render_image_bytes(
     Some(dynamic_image_to_downscaled_render_image(
         decoded, max_w, max_h,
     ))
+}
+
+/// Decode and downscale remote cover bytes into a BGRA `RenderImage` AND a compact baseline JPEG
+/// suitable for persistent on-disk thumbnail caching (single SIMD decode + resize pass).
+pub fn decode_and_encode_thumb_jpeg(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Option<(Arc<RenderImage>, Option<Vec<u8>>)> {
+    let rgb = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        if let Some(fast) = crate::engine::images::try_decode_simple_jpeg_rgb(bytes) {
+            fast
+        } else {
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?;
+            reader.limits(ui_image_limits());
+            crate::engine::images::into_flatten_to_rgb(reader.decode().ok()?)
+        }
+    } else {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        reader.limits(ui_image_limits());
+        crate::engine::images::into_flatten_to_rgb(reader.decode().ok()?)
+    };
+
+    let (w, h) = rgb.dimensions();
+    let final_rgb = if w > max_w || h > max_h {
+        let (tw, th) = crate::engine::images::fit_dimensions(w, h, max_w, max_h);
+        crate::engine::filters::resize_rgb_fast(
+            &rgb,
+            tw,
+            th,
+            pic_scale::ResamplingFunction::Bilinear,
+        )
+    } else {
+        rgb
+    };
+    let render_img = rgb_to_render_image(&final_rgb);
+    let cached_jpeg = crate::engine::images::encode_opaque_jpeg_rgb(&final_rgb, 82).ok();
+    Some((render_img, cached_jpeg))
 }
 
 /// Stateless `RenderOnce` muted caption text.
@@ -671,10 +738,9 @@ pub fn canonical_language_code(raw: &str) -> String {
         "ca" | "cat" => "ca".to_owned(),
         "la" | "lat" => "la".to_owned(),
         _ => {
-            if let Some((code, _, _)) = BUILTIN_LANGUAGES
-                .iter()
-                .find(|(c, _, _)| c.eq_ignore_ascii_case(&normalized))
-            {
+            if let Some((code, _, _)) = BUILTIN_LANGUAGES.iter().find(|(c, _, name)| {
+                c.eq_ignore_ascii_case(&normalized) || name.eq_ignore_ascii_case(&normalized)
+            }) {
                 (*code).to_owned()
             } else {
                 normalized

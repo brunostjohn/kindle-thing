@@ -230,6 +230,12 @@ pub enum Request {
     DeleteDeviceBooks {
         filenames: Vec<String>,
     },
+    UpdateDeviceBooksMetadata {
+        options: device::DeviceMetadataUpdateOptions,
+    },
+    PullDeviceBooksForReprocess {
+        targets: Vec<String>,
+    },
     InstallDeviceFonts {
         paths: Vec<PathBuf>,
     },
@@ -448,6 +454,13 @@ pub enum Event {
     DeviceActionDone {
         message: String,
     },
+    DeviceMetadataUpdated {
+        report: device::DeviceMetadataUpdateReport,
+    },
+    DeviceBooksPulledForReprocess {
+        books: Vec<device::PulledDeviceBook>,
+        errors: Vec<String>,
+    },
     ClippingsExported {
         count: usize,
         book_count: usize,
@@ -496,7 +509,6 @@ pub enum Event {
     OnlineDownloadCompleted {
         path: PathBuf,
         prefill: Option<downloads::DownloadedBookPrefill>,
-        notice: String,
     },
     OnlineNotice {
         message: String,
@@ -535,8 +547,6 @@ impl Engine {
 
     #[cfg_attr(feature = "fake-ui", allow(dead_code))]
     fn start_with_device(root: &Path, device: KindleDevice) -> Result<(Self, Receiver<Event>)> {
-        #[cfg(not(test))]
-        gpu::prewarm_async();
         let root = root.to_path_buf();
         fs::create_dir_all(&root)?;
         fs::create_dir_all(root.join("books"))?;
@@ -934,6 +944,7 @@ impl Drop for Engine {
     fn drop(&mut self) {
         if let Some(lane) = self.fast_lane.take() {
             lane.preview.close();
+            lane.online.shutdown();
         }
         let _ = self.input.send(Request::Shutdown);
     }
@@ -1229,8 +1240,8 @@ fn spawn_inspect_pool(
     let workers = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(2)
-        .clamp(2, 4);
-    let max_large = if workers >= 4 { 2 } else { 1 };
+        .clamp(1, 2);
+    let max_large = 1;
     let large_sem = Arc::new(LightweightSemaphore::new(max_large));
 
     for worker_idx in 0..workers {
@@ -2020,6 +2031,7 @@ struct UsbCopyJob {
     author: String,
     series: String,
     folder_layout: crate::settings::DeviceFolderLayout,
+    replace_documents_path: Option<String>,
     cancel_flag: Arc<AtomicBool>,
     _cancel_guard: CancelFlagGuard,
 }
@@ -2031,12 +2043,28 @@ enum UsbCommand {
     Disconnect,
     LoadClippingsAndVocab,
     BackupDeviceSdrs,
-    RestoreDeviceSdrs { backup_dir: PathBuf },
+    RestoreDeviceSdrs {
+        backup_dir: PathBuf,
+    },
     ListDeviceBooks,
-    DeleteDeviceBook { filename: String },
-    DeleteDeviceBooks { filenames: Vec<String> },
-    InstallDeviceFonts { paths: Vec<PathBuf> },
-    ExtractDeviceClippings { dest_dir: PathBuf },
+    DeleteDeviceBook {
+        filename: String,
+    },
+    DeleteDeviceBooks {
+        filenames: Vec<String>,
+    },
+    UpdateDeviceBooksMetadata {
+        options: Box<device::DeviceMetadataUpdateOptions>,
+    },
+    PullDeviceBooksForReprocess {
+        targets: Vec<String>,
+    },
+    InstallDeviceFonts {
+        paths: Vec<PathBuf>,
+    },
+    ExtractDeviceClippings {
+        dest_dir: PathBuf,
+    },
     Copy(Box<UsbCopyJob>),
 }
 
@@ -2093,6 +2121,12 @@ fn spawn_usb_worker(
                         }
                         UsbCommand::DeleteDeviceBooks { .. } => {
                             ("delete_device_books", None, ErrorScope::Device)
+                        }
+                        UsbCommand::UpdateDeviceBooksMetadata { .. } => {
+                            ("update_device_books_metadata", None, ErrorScope::Device)
+                        }
+                        UsbCommand::PullDeviceBooksForReprocess { .. } => {
+                            ("pull_device_books_for_reprocess", None, ErrorScope::Device)
                         }
                         UsbCommand::InstallDeviceFonts { .. } => {
                             ("install_device_fonts", None, ErrorScope::Device)
@@ -2263,6 +2297,53 @@ fn spawn_usb_worker(
                         );
                         Ok(())
                     }
+                    UsbCommand::UpdateDeviceBooksMetadata { options } => {
+                        let events_cb = events.clone();
+                        let report =
+                            device.update_books_metadata_in_place(&options, move |done, total, name| {
+                                emit(
+                                    &events_cb,
+                                    Event::TaskProgress {
+                                        message: format!(
+                                            "Updating metadata on Kindle ({done} of {total}): {name}"
+                                        ),
+                                        progress: done as f32 / total.max(1) as f32,
+                                    },
+                                );
+                            })?;
+                        let books = device.list_books()?;
+                        let info = device.info();
+                        let (free_bytes, total_bytes) = (info.free_bytes, info.total_bytes);
+                        emit_connected_device(&events, info);
+                        emit_device_books_batched(&events, books, free_bytes, total_bytes);
+                        emit(&events, Event::DeviceMetadataUpdated { report });
+                        Ok(())
+                    }
+                    UsbCommand::PullDeviceBooksForReprocess { targets } => {
+                        let dest_dir = root.join("device-reprocess");
+                        let events_cb = events.clone();
+                        let (books, errors) = device.download_books_for_reprocess(
+                            &targets,
+                            &dest_dir,
+                            move |done, total, name| {
+                                emit(
+                                    &events_cb,
+                                    Event::TaskProgress {
+                                        message: format!(
+                                            "Downloading from Kindle ({done} of {total}): {name}"
+                                        ),
+                                        progress: done as f32 / total.max(1) as f32,
+                                    },
+                                );
+                            },
+                        )?;
+                        emit_connected_device(&events, device.info());
+                        emit(
+                            &events,
+                            Event::DeviceBooksPulledForReprocess { books, errors },
+                        );
+                        Ok(())
+                    }
                     UsbCommand::InstallDeviceFonts { paths } => {
                         let count = device.install_fonts(&paths)?;
                         emit_connected_device(&events, device.info());
@@ -2316,6 +2397,7 @@ fn spawn_usb_worker(
                             author,
                             series,
                             folder_layout,
+                            replace_documents_path,
                             cancel_flag,
                             _cancel_guard,
                         } = *job;
@@ -2353,6 +2435,7 @@ fn spawn_usb_worker(
                             author: &author,
                             series: &series,
                             cancel: Some(cancel_flag.as_ref()),
+                            replace_documents_path: replace_documents_path.as_deref(),
                         };
                         let receipt = {
                             let events_cb = events.clone();
@@ -2560,6 +2643,12 @@ fn run_worker(ctx: WorkerContext) {
                 }
                 Request::DeleteDeviceBooks { .. } => {
                     ("delete_device_books", None, ErrorScope::Device)
+                }
+                Request::UpdateDeviceBooksMetadata { .. } => {
+                    ("update_device_books_metadata", None, ErrorScope::Device)
+                }
+                Request::PullDeviceBooksForReprocess { .. } => {
+                    ("pull_device_books_for_reprocess", None, ErrorScope::Device)
                 }
                 Request::InstallDeviceFonts { .. } => {
                     ("install_device_fonts", None, ErrorScope::Device)
@@ -3090,6 +3179,14 @@ fn run_worker(ctx: WorkerContext) {
             Request::DeleteDeviceBooks { filenames } => {
                 send_usb(UsbCommand::DeleteDeviceBooks { filenames })
             }
+            Request::UpdateDeviceBooksMetadata { options } => {
+                send_usb(UsbCommand::UpdateDeviceBooksMetadata {
+                    options: Box::new(options),
+                })
+            }
+            Request::PullDeviceBooksForReprocess { targets } => {
+                send_usb(UsbCommand::PullDeviceBooksForReprocess { targets })
+            }
             Request::InstallDeviceFonts { paths } => {
                 send_usb(UsbCommand::InstallDeviceFonts { paths })
             }
@@ -3219,12 +3316,18 @@ fn run_worker(ctx: WorkerContext) {
                         author: job.author,
                         series: job.series,
                         folder_layout,
+                        replace_documents_path: job.replace_documents_path,
                         cancel_flag,
                         _cancel_guard: cancel_guard,
                     })))?;
                 } else {
                     drop(cancel_guard);
                     emit(&events, Event::Finished { id, copied: false });
+                }
+                #[cfg(not(test))]
+                {
+                    gpu::release_idle_buffers();
+                    crate::platform::release_unused_heap_memory();
                 }
                 Ok(())
             }
@@ -7149,7 +7252,7 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
         seen_fps.insert(first.fingerprint.clone());
 
         type JobMutator = fn(&mut ConvertJob);
-        let variants: [(&str, JobMutator); 8] = [
+        let variants: [(&str, JobMutator); 9] = [
             ("panel_mode=GuidedView", |j| {
                 j.panel_mode = ComicPanelMode::GuidedView
             }),
@@ -7160,6 +7263,7 @@ trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n";
             ("thumbnails=true", |j| j.thumbnails = true),
             ("auto_contrast=true", |j| j.auto_contrast = true),
             ("clean_scans=false", |j| j.clean_scans = false),
+            ("one_bit_bw=true", |j| j.one_bit_bw = true),
         ];
 
         for (label, mutate) in variants {

@@ -187,6 +187,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             isbn_pending_lookup: false,
             manual_lookup: false,
             cached_source_ext: None,
+            device_origin_path: None,
         },
         Book {
             id: Uuid::new_v4().to_string(),
@@ -234,6 +235,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             isbn_pending_lookup: false,
             manual_lookup: false,
             cached_source_ext: None,
+            device_origin_path: None,
         },
         Book {
             id: ready_id,
@@ -281,6 +283,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             isbn_pending_lookup: false,
             manual_lookup: false,
             cached_source_ext: None,
+            device_origin_path: None,
         },
         Book {
             id: Uuid::new_v4().to_string(),
@@ -326,6 +329,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             isbn_pending_lookup: false,
             manual_lookup: false,
             cached_source_ext: None,
+            device_origin_path: None,
         },
         Book {
             id: done_id,
@@ -373,6 +377,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             isbn_pending_lookup: false,
             manual_lookup: false,
             cached_source_ext: None,
+            device_origin_path: None,
         },
         Book {
             id: Uuid::new_v4().to_string(),
@@ -420,6 +425,7 @@ pub fn seed_sample_books(root: &Path) -> Vec<Book> {
             isbn_pending_lookup: false,
             manual_lookup: false,
             cached_source_ext: Some("pdf".into()),
+            device_origin_path: None,
         },
     ];
 
@@ -1394,36 +1400,56 @@ fn seed_fake_device_books() -> Vec<RemoteBookEntry> {
             filename: "Project Hail Mary-9a8b7c6d01234567.kfx".into(),
             size: 2_333_955,
             relative_path: "Project Hail Mary-9a8b7c6d01234567.kfx".into(),
+            documents_path: "Kindle Thing/Project Hail Mary-9a8b7c6d01234567.kfx".into(),
+            in_kindle_thing: true,
             title: "Project Hail Mary".into(),
             author: "Andy Weir".into(),
+            tags: vec!["Sci-Fi".into()],
             format: "KFX".into(),
             asin: Some("B08FHBV4ZX".into()),
             hash_prefix: Some("9a8b7c6d01234567".into()),
             cover_jpeg: generate_fake_cover_jpeg(5),
+            ..Default::default()
         },
         RemoteBookEntry {
             handle: 102,
             filename: "Akira Vol. 1-4f3e2d1c89abcdef.kfx".into(),
             size: 72_351_744,
             relative_path: "Katsuhiro Otomo/Akira/Akira Vol. 1-4f3e2d1c89abcdef.kfx".into(),
+            documents_path: "Kindle Thing/Katsuhiro Otomo/Akira/Akira Vol. 1-4f3e2d1c89abcdef.kfx"
+                .into(),
+            in_kindle_thing: true,
             title: "Akira Vol. 1".into(),
             author: "Katsuhiro Otomo".into(),
+            series: "Akira".into(),
+            series_index: "1".into(),
+            tags: vec!["Manga".into(), "Cyberpunk".into()],
             format: "KFX".into(),
             asin: None,
             hash_prefix: Some("4f3e2d1c89abcdef".into()),
+            is_comic: true,
+            direction: "rtl".into(),
             cover_jpeg: generate_fake_cover_jpeg(0),
+            ..Default::default()
         },
         RemoteBookEntry {
             handle: 103,
             filename: "Dune-1a2b3c4d5e6f7081.kfx".into(),
             size: 4_128_768,
             relative_path: "Frank Herbert/Dune Chronicles/Dune-1a2b3c4d5e6f7081.kfx".into(),
+            documents_path: "Kindle Thing/Frank Herbert/Dune Chronicles/Dune-1a2b3c4d5e6f7081.kfx"
+                .into(),
+            in_kindle_thing: true,
             title: "Dune".into(),
             author: "Frank Herbert".into(),
+            series: "Dune Chronicles".into(),
+            series_index: "1".into(),
+            tags: vec!["Sci-Fi".into(), "Classic".into()],
             format: "KFX".into(),
             asin: Some("B00B7NPRY8".into()),
             hash_prefix: Some("1a2b3c4d5e6f7081".into()),
             cover_jpeg: generate_fake_cover_jpeg(4),
+            ..Default::default()
         },
         RemoteBookEntry {
             handle: 104,
@@ -1431,12 +1457,32 @@ fn seed_fake_device_books() -> Vec<RemoteBookEntry> {
             size: 1_945_600,
             relative_path: "Ursula K. Le Guin/The Left Hand of Darkness-778899aabbccddee.kfx"
                 .into(),
+            documents_path:
+                "Kindle Thing/Ursula K. Le Guin/The Left Hand of Darkness-778899aabbccddee.kfx"
+                    .into(),
+            in_kindle_thing: true,
             title: "The Left Hand of Darkness".into(),
             author: "Ursula K. Le Guin".into(),
             format: "KFX".into(),
             asin: Some("B00YBA7PGW".into()),
             hash_prefix: Some("778899aabbccddee".into()),
             cover_jpeg: generate_fake_cover_jpeg(1),
+            ..Default::default()
+        },
+        RemoteBookEntry {
+            handle: 105,
+            filename: "Berserk Vol 01.kfx".into(),
+            size: 84_920_320,
+            relative_path: "Downloads/Berserk Vol 01.kfx".into(),
+            documents_path: "Downloads/Berserk Vol 01.kfx".into(),
+            in_kindle_thing: false,
+            title: "Berserk Vol 01".into(),
+            author: "Kentaro Miura".into(),
+            format: "KFX".into(),
+            is_comic: true,
+            direction: "rtl".into(),
+            cover_jpeg: generate_fake_cover_jpeg(2),
+            ..Default::default()
         },
     ]
 }
@@ -2385,9 +2431,11 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                 }
                 let before = state.device_books.len();
                 state.device_books.retain(|b| {
-                    !filenames
-                        .iter()
-                        .any(|f| b.relative_path == *f || b.filename == *f)
+                    !filenames.iter().any(|f| {
+                        b.documents_path.eq_ignore_ascii_case(f)
+                            || b.relative_path.eq_ignore_ascii_case(f)
+                            || b.filename.eq_ignore_ascii_case(f)
+                    })
                 });
                 let removed = before.saturating_sub(state.device_books.len());
                 emit(
@@ -2408,6 +2456,109 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                         } else {
                             format!("Removed {removed} books from Kindle (Fake).")
                         },
+                    },
+                );
+            }
+            Request::UpdateDeviceBooksMetadata { options } => {
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Device,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                let mut report = super::device::DeviceMetadataUpdateReport::default();
+                let mut seq = options.start_index.max(1);
+                for target in &options.targets {
+                    if let Some(book) = state.device_books.iter_mut().find(|b| {
+                        b.documents_path.eq_ignore_ascii_case(target)
+                            || b.relative_path.eq_ignore_ascii_case(target)
+                            || b.filename.eq_ignore_ascii_case(target)
+                    }) {
+                        if let Some(ref t) = options.patch.title {
+                            book.title = t.trim().to_owned();
+                        }
+                        if let Some(ref a) = options.patch.author {
+                            book.author = a.trim().to_owned();
+                        }
+                        if let Some(ref s) = options.patch.series {
+                            book.series = s.trim().to_owned();
+                        }
+                        if options.auto_number_series {
+                            book.series_index = seq.to_string();
+                            seq += 1;
+                        } else if let Some(ref idx) = options.patch.series_index {
+                            book.series_index = idx.trim().to_owned();
+                        }
+                        if let Some(ref tags) = options.patch.tags {
+                            book.tags = tags.clone();
+                        }
+                        if let Some(ref p) = options.patch.publisher {
+                            book.publisher = p.trim().to_owned();
+                        }
+                        if let Some(ref l) = options.patch.language {
+                            book.language = l.trim().to_owned();
+                        }
+                        if let Some(ref asin) = options.patch.asin {
+                            book.asin = normalize_asin(asin);
+                        }
+                        report.updated += 1;
+                    } else {
+                        report.skipped += 1;
+                    }
+                }
+                emit(
+                    &events,
+                    Event::DeviceBooksBatch {
+                        books: state.device_books.clone(),
+                        free_bytes: Some(11_470_000_000),
+                        total_bytes: Some(14_500_000_000),
+                        reset: true,
+                        done: true,
+                    },
+                );
+                emit(&events, Event::DeviceMetadataUpdated { report });
+            }
+            Request::PullDeviceBooksForReprocess { targets } => {
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Device,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                let dest_dir = root.join("device-reprocess");
+                let _ = fs::create_dir_all(&dest_dir);
+                let mut pulled = Vec::new();
+                for target in &targets {
+                    if let Some(entry) = state.device_books.iter().find(|b| {
+                        b.documents_path.eq_ignore_ascii_case(target)
+                            || b.relative_path.eq_ignore_ascii_case(target)
+                            || b.filename.eq_ignore_ascii_case(target)
+                    }) {
+                        let ext = if entry.is_comic { "cbz" } else { "epub" };
+                        let local_path = dest_dir.join(format!("{}.{ext}", entry.handle));
+                        let _ = fs::write(&local_path, b"fake");
+                        pulled.push(super::device::PulledDeviceBook {
+                            local_path,
+                            origin_documents_path: entry.documents_path.clone(),
+                            meta: entry.clone(),
+                        });
+                    }
+                }
+                emit(
+                    &events,
+                    Event::DeviceBooksPulledForReprocess {
+                        books: pulled,
+                        errors: Vec::new(),
                     },
                 );
             }
@@ -2629,12 +2780,36 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     },
                 );
             }
-            Request::ZlibConfigure { .. }
-            | Request::ZlibRefreshProfile
-            | Request::CancelOnlineDownload { .. }
+            Request::ZlibConfigure { .. } => {}
+            Request::ZlibRefreshProfile => {
+                emit(
+                    &events,
+                    Event::ZlibSessionUpdated {
+                        session: super::zlibrary::ZlibSession {
+                            domain: "https://z-lib.by".into(),
+                            email: "reader@example.com".into(),
+                            name: "Fake Reader".into(),
+                            user_id: "fake-123".into(),
+                            user_key: "fake-key".into(),
+                            daily_used: Some(2),
+                            daily_limit: Some(10),
+                            personal_domains: Vec::new(),
+                        },
+                        notice: Some("2/10 daily downloads used (Fake UI)".into()),
+                    },
+                );
+            }
+            Request::CancelOnlineDownload { .. }
             | Request::CancelAllOnlineDownloads
             | Request::RetryOnlineDownload { .. }
-            | Request::ClearFinishedOnlineDownloads => {}
+            | Request::ClearFinishedOnlineDownloads => {
+                emit(
+                    &events,
+                    Event::DownloadQueueUpdated {
+                        snapshot: super::downloads::DownloadQueueSnapshot::default(),
+                    },
+                );
+            }
             Request::ZlibLogin { email, domain, .. } => {
                 emit(
                     &events,
@@ -2705,27 +2880,25 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                 );
             }
             Request::OnlineSearch { search_id, query } => {
-                let sample_books = vec![
-                    super::zlibrary::ZlibBook {
-                        id: "1001".into(),
-                        hash: "a1b2c3".into(),
-                        title: format!("{query} (Sample Book)"),
-                        author: "Frank Herbert".into(),
-                        series: "Dune Saga".into(),
-                        volume: "1".into(),
-                        year: "1965".into(),
-                        publisher: "Ace Books".into(),
-                        language: "English".into(),
-                        extension: "epub".into(),
-                        filesize_bytes: 1_900_000,
-                        filesize_label: "1.8 MB".into(),
-                        description: "Sample Z-Library search result in Fake UI mode.".into(),
-                        categories: vec!["Science Fiction".into()],
-                        rating: "5.0".into(),
-                        quality: "5.0".into(),
-                        ..Default::default()
-                    },
-                ];
+                let sample_books = vec![super::zlibrary::ZlibBook {
+                    id: "1001".into(),
+                    hash: "a1b2c3".into(),
+                    title: format!("{query} (Sample Book)"),
+                    author: "Frank Herbert".into(),
+                    series: "Dune Saga".into(),
+                    volume: "1".into(),
+                    year: "1965".into(),
+                    publisher: "Ace Books".into(),
+                    language: "English".into(),
+                    extension: "epub".into(),
+                    filesize_bytes: 1_900_000,
+                    filesize_label: "1.8 MB".into(),
+                    description: "Sample Z-Library search result in Fake UI mode.".into(),
+                    categories: vec!["Science Fiction".into()],
+                    rating: "5.0".into(),
+                    quality: "5.0".into(),
+                    ..Default::default()
+                }];
                 let book_series = super::zlibrary::extract_book_series_groups(&sample_books);
                 let comics = vec![super::comics_online::ComicSeriesResult {
                     id: "comic:fake:1".into(),
@@ -2751,18 +2924,41 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             comics,
                             zlib_notice: None,
                             zlib_domain: Some("https://z-lib.by".into()),
+                            done: true,
+                            completed_sources: 10,
+                            total_sources: 10,
+                            status_text: String::new(),
                         },
                     },
                 );
             }
             Request::LoadComicSeriesDetails { request_id, series } => {
+                let chapters: Vec<super::comics_online::ComicChapter> = (1..=10)
+                    .map(|n| super::comics_online::ComicChapter {
+                        provider: super::comics_online::HiddenComicProvider::MangaDex,
+                        chapter_id: format!("fake-ch-{n}"),
+                        chapter_url: format!("https://example.test/ch/{n}"),
+                        raw_title: format!("Chapter {n}"),
+                        display_title: format!("Chapter {n}"),
+                        key: super::comics_online::ChapterKey {
+                            major: n,
+                            minor_milli: 0,
+                            sub_part: 0,
+                            is_extra: false,
+                        },
+                        explicit_volume: Some("1".into()),
+                        language: "en".into(),
+                        page_count_hint: 20,
+                        fallback_sources: Vec::new(),
+                    })
+                    .collect();
                 let volumes = vec![super::comics_online::ComicVolume {
                     volume_number: "1".into(),
                     title: format!("{} Vol. 1", series.title),
-                    chapter_range_label: "Ch. 1–10 · 11 chapters · incl. 1 extra".into(),
+                    chapter_range_label: "Ch. 1–10 · 10 chapters".into(),
                     is_estimated: false,
                     cover_url: None,
-                    chapters: Vec::new(),
+                    chapters,
                 }];
                 emit(
                     &events,
@@ -2771,7 +2967,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                         details: super::comics_online::ComicSeriesDetails {
                             series,
                             volumes,
-                            total_chapters: 11,
+                            total_chapters: 10,
                         },
                     },
                 );
@@ -2799,34 +2995,178 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                 );
             }
             Request::DownloadBook { book } => {
+                let task = super::downloads::DownloadTaskSnapshot {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    dedupe_key: format!("book:{}", book.dedupe_key()),
+                    kind: super::downloads::DownloadItemKind::Book,
+                    title: book.title.clone(),
+                    subtitle: format!("{} · {}", book.author, book.display_extension()),
+                    series_title: book.series.clone(),
+                    cover_url: book.cover_url.clone(),
+                    fallback_isbn: (!book.isbn.trim().is_empty()).then(|| book.isbn.clone()),
+                    status: super::downloads::DownloadTaskStatus::Completed,
+                    progress: 1.0,
+                    detail: "Added to queue (Fake UI)".into(),
+                    output_path: None,
+                    rate_limited: false,
+                    auth_required: false,
+                    bytes_downloaded: book.filesize_bytes,
+                    bytes_total: Some(book.filesize_bytes),
+                    speed_bps: 0,
+                    eta_secs: None,
+                    pages_done: 0,
+                    pages_total: 0,
+                };
                 emit(
                     &events,
-                    Event::OnlineNotice {
-                        message: format!("Queued \"{}\" (Fake UI)", book.title),
+                    Event::DownloadQueueUpdated {
+                        snapshot: super::downloads::DownloadQueueSnapshot {
+                            tasks: vec![task],
+                            max_parallel: 2,
+                            completed_count: 1,
+                            aggregate_progress: 1.0,
+                            batch_completed: 1,
+                            batch_total: 1,
+                            ..Default::default()
+                        },
                     },
                 );
             }
-            Request::DownloadBookSeries { series_name, .. } => {
+            Request::DownloadBookSeries {
+                series_name,
+                seed_books,
+                ..
+            } => {
+                let tasks: Vec<super::downloads::DownloadTaskSnapshot> = seed_books
+                    .into_iter()
+                    .map(|book| super::downloads::DownloadTaskSnapshot {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        dedupe_key: format!("book:{}", book.dedupe_key()),
+                        kind: super::downloads::DownloadItemKind::Book,
+                        title: book.title.clone(),
+                        subtitle: format!("{} · {}", book.author, book.display_extension()),
+                        series_title: series_name.clone(),
+                        cover_url: book.cover_url.clone(),
+                        fallback_isbn: (!book.isbn.trim().is_empty()).then(|| book.isbn.clone()),
+                        status: super::downloads::DownloadTaskStatus::Completed,
+                        progress: 1.0,
+                        detail: "Added to queue (Fake UI)".into(),
+                        output_path: None,
+                        rate_limited: false,
+                        auth_required: false,
+                        bytes_downloaded: book.filesize_bytes,
+                        bytes_total: Some(book.filesize_bytes),
+                        speed_bps: 0,
+                        eta_secs: None,
+                        pages_done: 0,
+                        pages_total: 0,
+                    })
+                    .collect();
+                let count = tasks.len();
                 emit(
                     &events,
-                    Event::OnlineNotice {
-                        message: format!("Queued book series \"{series_name}\" (Fake UI)"),
+                    Event::DownloadQueueUpdated {
+                        snapshot: super::downloads::DownloadQueueSnapshot {
+                            tasks,
+                            max_parallel: 2,
+                            completed_count: count,
+                            aggregate_progress: if count > 0 { 1.0 } else { 0.0 },
+                            batch_completed: count,
+                            batch_total: count,
+                            ..Default::default()
+                        },
                     },
                 );
             }
-            Request::DownloadComicVolume { volume, .. } => {
+            Request::DownloadComicVolume { series, volume } => {
+                let task = super::downloads::DownloadTaskSnapshot {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    dedupe_key: format!("comic:{}:vol:{}", series.id, volume.volume_number),
+                    kind: super::downloads::DownloadItemKind::ComicVolume,
+                    title: volume.title.clone(),
+                    subtitle: volume.chapter_range_label.clone(),
+                    series_title: series.title.clone(),
+                    cover_url: volume.cover_url.clone().or(series.cover_url.clone()),
+                    fallback_isbn: None,
+                    status: super::downloads::DownloadTaskStatus::Completed,
+                    progress: 1.0,
+                    detail: "Added to queue (Fake UI)".into(),
+                    output_path: None,
+                    rate_limited: false,
+                    auth_required: false,
+                    bytes_downloaded: 0,
+                    bytes_total: None,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    pages_done: 0,
+                    pages_total: 0,
+                };
                 emit(
                     &events,
-                    Event::OnlineNotice {
-                        message: format!("Queued \"{}\" (Fake UI)", volume.title),
+                    Event::DownloadQueueUpdated {
+                        snapshot: super::downloads::DownloadQueueSnapshot {
+                            tasks: vec![task],
+                            max_parallel: 2,
+                            completed_count: 1,
+                            aggregate_progress: 1.0,
+                            batch_completed: 1,
+                            batch_total: 1,
+                            ..Default::default()
+                        },
                     },
                 );
             }
-            Request::DownloadComicSeries { series, .. } => {
+            Request::DownloadComicSeries {
+                series, volumes, ..
+            } => {
+                let tasks: Vec<super::downloads::DownloadTaskSnapshot> = volumes
+                    .unwrap_or_else(|| {
+                        vec![super::comics_online::ComicVolume {
+                            volume_number: "1".into(),
+                            title: format!("{} Vol. 1", series.title),
+                            cover_url: series.cover_url.clone(),
+                            chapters: Vec::new(),
+                            chapter_range_label: "Ch. 1–6".into(),
+                            is_estimated: true,
+                        }]
+                    })
+                    .into_iter()
+                    .map(|volume| super::downloads::DownloadTaskSnapshot {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        dedupe_key: format!("comic:{}:vol:{}", series.id, volume.volume_number),
+                        kind: super::downloads::DownloadItemKind::ComicVolume,
+                        title: volume.title.clone(),
+                        subtitle: volume.chapter_range_label.clone(),
+                        series_title: series.title.clone(),
+                        cover_url: volume.cover_url.clone().or(series.cover_url.clone()),
+                        fallback_isbn: None,
+                        status: super::downloads::DownloadTaskStatus::Completed,
+                        progress: 1.0,
+                        detail: "Added to queue (Fake UI)".into(),
+                        output_path: None,
+                        rate_limited: false,
+                        auth_required: false,
+                        bytes_downloaded: 0,
+                        bytes_total: None,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        pages_done: 0,
+                        pages_total: 0,
+                    })
+                    .collect();
+                let count = tasks.len();
                 emit(
                     &events,
-                    Event::OnlineNotice {
-                        message: format!("Queued comic series \"{}\" (Fake UI)", series.title),
+                    Event::DownloadQueueUpdated {
+                        snapshot: super::downloads::DownloadQueueSnapshot {
+                            tasks,
+                            max_parallel: 2,
+                            completed_count: count,
+                            aggregate_progress: if count > 0 { 1.0 } else { 0.0 },
+                            batch_completed: count,
+                            batch_total: count,
+                            ..Default::default()
+                        },
                     },
                 );
             }
@@ -3083,12 +3423,22 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     filename,
                     size: fake_bytes,
                     relative_path: relative_path.clone(),
+                    documents_path: format!("Kindle Thing/{relative_path}"),
+                    in_kindle_thing: true,
                     title: effective_title,
                     author: job.author.clone(),
+                    series: job.series.clone(),
+                    series_index: job.series_index.clone(),
+                    tags: job.tags.clone(),
+                    publisher: job.publisher.clone(),
+                    description: job.description.clone(),
+                    pub_date: job.pub_date.clone(),
+                    language: job.language.clone(),
                     format: "KFX".into(),
                     asin: normalize_asin(&job.asin),
                     hash_prefix: Some(hash_prefix),
                     cover_jpeg,
+                    ..Default::default()
                 };
                 state.next_device_handle += 1;
                 if let Some(existing) = state

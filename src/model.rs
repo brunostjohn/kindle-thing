@@ -45,6 +45,8 @@ pub struct BookOverrides {
     pub rainbow_eraser: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_scans: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_bit_bw: Option<bool>,
     #[serde(default)]
     pub facing_pages: Option<bool>,
     #[serde(default)]
@@ -74,6 +76,7 @@ impl BookOverrides {
             && self.slice_webtoons.is_none()
             && self.rainbow_eraser.is_none()
             && self.clean_scans.is_none()
+            && self.one_bit_bw.is_none()
             && self.facing_pages.is_none()
             && self.webtoon_scroll.is_none()
             && self.hdv_tiles.is_none()
@@ -92,6 +95,7 @@ impl BookOverrides {
             + usize::from(self.slice_webtoons.is_some())
             + usize::from(self.rainbow_eraser.is_some())
             + usize::from(self.clean_scans.is_some())
+            + usize::from(self.one_bit_bw.is_some())
             + usize::from(self.facing_pages.is_some())
             + usize::from(self.webtoon_scroll.is_some())
             + usize::from(self.hdv_tiles.is_some())
@@ -158,6 +162,10 @@ pub struct Book {
     pub cover: Option<PathBuf>,
     #[serde(default)]
     pub custom_cover: Option<PathBuf>,
+    /// When pulled from the connected Kindle for reprocessing, records the original
+    /// `documents/`-relative path so sending back replaces it in-place and preserves `.sdr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_origin_path: Option<String>,
     pub status: Status,
     pub progress: f32,
     pub message: String,
@@ -218,6 +226,7 @@ impl Book {
             output: None,
             cover: None,
             custom_cover: None,
+            device_origin_path: None,
             status: Status::Inspecting,
             progress: 0.0,
             message: "Reading book details".into(),
@@ -316,6 +325,7 @@ impl Book {
                 .rainbow_eraser
                 .unwrap_or(settings.rainbow_eraser),
             clean_scans: self.overrides.clean_scans.unwrap_or(settings.clean_scans),
+            one_bit_bw: self.overrides.one_bit_bw.unwrap_or(settings.one_bit_bw),
             panel_mode: self.panel_mode.unwrap_or(settings.panel_mode),
             facing_pages: self.overrides.facing_pages.unwrap_or(settings.facing_pages),
             webtoon_scroll: self
@@ -347,6 +357,7 @@ impl Book {
             pdf_comic: pdf_mode == crate::settings::PdfMode::Comic,
             auto_generate_covers: settings.auto_generate_covers,
             typography: settings.typography_for_preset(self.typography_preset_id.as_deref()),
+            replace_documents_path: self.device_origin_path.clone(),
         }
     }
 }

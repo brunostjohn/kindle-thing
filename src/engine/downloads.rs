@@ -1,31 +1,46 @@
 use crate::engine::{
     Event,
     comics_online::{
-        ComicSeriesDetails, ComicSeriesResult, ComicVolume, download_comic_volume_to_cbz,
-        load_comic_series_details, search_comics,
+        ALL_HIDDEN_COMIC_PROVIDERS, ComicSeriesDetails, ComicSeriesResult, ComicVolume,
+        download_comic_volume_to_cbz, load_comic_series_details, mangadex_thumb_256_url,
+        referer_for_image_url, search_comics_progressive, sniff_image_ext,
+        user_agent_for_image_url, warm_tcbscans_cache,
     },
     zlibrary::{
         BookSeriesGroup, KNOWN_ZLIB_DOMAINS, ZlibBook, ZlibDomainProbe, ZlibError, ZlibSession,
-        build_http_client, download_book, extract_book_series_groups, fetch_profile,
-        find_healthy_domain, login_with_password, login_with_session_keys, normalize_domain,
-        probe_domain, resolve_book_series, sanitize_filename, search_books,
+        build_http_client, download_book, extract_book_series_groups, fetch_book_details,
+        fetch_profile, find_healthy_domain, login_with_password, login_with_session_keys,
+        normalize_domain, probe_domain, resolve_book_series, sanitize_filename, search_books,
     },
 };
 use async_channel::Sender;
-use reqwest::Client;
+use reqwest::{
+    Client,
+    header::{ACCEPT, CONTENT_TYPE, REFERER, USER_AGENT},
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
+use url::Url;
 use uuid::Uuid;
+
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(300);
+const SEARCH_CACHE_MAX_ENTRIES: usize = 12;
+const DETAIL_CACHE_TTL: Duration = Duration::from_secs(600);
+const DETAIL_CACHE_MAX_ENTRIES: usize = 16;
+const PROGRESS_SNAPSHOT_THROTTLE: Duration = Duration::from_millis(120);
+const DISK_THUMB_CACHE_MAX_FILES: usize = 1200;
+const MAX_REMOTE_THUMB_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UnifiedSearchResults {
@@ -36,6 +51,14 @@ pub struct UnifiedSearchResults {
     pub comics: Vec<ComicSeriesResult>,
     pub zlib_notice: Option<String>,
     pub zlib_domain: Option<String>,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub completed_sources: usize,
+    #[serde(default)]
+    pub total_sources: usize,
+    #[serde(default)]
+    pub status_text: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -90,12 +113,26 @@ pub struct DownloadTaskSnapshot {
     pub subtitle: String,
     pub series_title: String,
     pub cover_url: Option<String>,
+    #[serde(default)]
+    pub fallback_isbn: Option<String>,
     pub status: DownloadTaskStatus,
     pub progress: f32,
     pub detail: String,
     pub output_path: Option<PathBuf>,
     pub rate_limited: bool,
     pub auth_required: bool,
+    #[serde(default)]
+    pub bytes_downloaded: u64,
+    #[serde(default)]
+    pub bytes_total: Option<u64>,
+    #[serde(default)]
+    pub speed_bps: u64,
+    #[serde(default)]
+    pub eta_secs: Option<u64>,
+    #[serde(default)]
+    pub pages_done: usize,
+    #[serde(default)]
+    pub pages_total: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -106,6 +143,131 @@ pub struct DownloadQueueSnapshot {
     pub queued_count: usize,
     pub completed_count: usize,
     pub failed_count: usize,
+    #[serde(default)]
+    pub aggregate_progress: f32,
+    #[serde(default)]
+    pub aggregate_speed_bps: u64,
+    #[serde(default)]
+    pub aggregate_eta_secs: Option<u64>,
+    #[serde(default)]
+    pub batch_completed: usize,
+    #[serde(default)]
+    pub batch_total: usize,
+}
+
+/// Rolling-window throughput & ETA estimator for an active download task.
+#[derive(Default)]
+struct SpeedTracker {
+    started_at: Option<Instant>,
+    completed_at: Option<Instant>,
+    byte_samples: VecDeque<(Instant, u64)>,
+    page_samples: VecDeque<(Instant, usize)>,
+    finished_duration_secs: Option<f32>,
+}
+
+impl SpeedTracker {
+    fn start(&mut self) {
+        let now = Instant::now();
+        self.started_at = Some(now);
+        self.completed_at = None;
+        self.byte_samples.clear();
+        self.page_samples.clear();
+        self.byte_samples.push_back((now, 0));
+        self.page_samples.push_back((now, 0));
+        self.finished_duration_secs = None;
+    }
+
+    fn record(
+        &mut self,
+        total_bytes: u64,
+        bytes_expected: Option<u64>,
+        pages_done: usize,
+        pages_total: usize,
+        progress: f32,
+    ) -> (u64, Option<u64>) {
+        let now = Instant::now();
+        let started = *self.started_at.get_or_insert(now);
+
+        self.byte_samples.push_back((now, total_bytes));
+        while self.byte_samples.len() > 2
+            && now.duration_since(self.byte_samples.front().unwrap().0) > Duration::from_secs(4)
+        {
+            self.byte_samples.pop_front();
+        }
+
+        if pages_total > 0 {
+            self.page_samples.push_back((now, pages_done));
+            while self.page_samples.len() > 2
+                && now.duration_since(self.page_samples.front().unwrap().0) > Duration::from_secs(6)
+            {
+                self.page_samples.pop_front();
+            }
+        }
+
+        let speed_bps = {
+            let (oldest_t, oldest_b) = self.byte_samples.front().copied().unwrap_or((started, 0));
+            let dt = now.duration_since(oldest_t).as_secs_f64();
+            let delta = total_bytes.saturating_sub(oldest_b);
+            if dt >= 0.25 && delta > 0 {
+                (delta as f64 / dt).round() as u64
+            } else if dt >= 2.0 && delta == 0 {
+                // Transfer has stalled for >= 2s; report 0 B/s instead of stale lifetime average.
+                0
+            } else {
+                let total_dt = now.duration_since(started).as_secs_f64();
+                if total_dt >= 0.2 && total_bytes > 0 {
+                    (total_bytes as f64 / total_dt).round() as u64
+                } else {
+                    0
+                }
+            }
+        };
+
+        let total_elapsed = now.duration_since(started).as_secs_f64();
+
+        // Compute per-item ETA:
+        // 1. Exact bytes remaining when total file size is known.
+        // 2. Page-rate ETA for comic volumes once at least 2 pages finished.
+        // 3. Fraction-based fallback once progress >= 5%.
+        let eta_secs = if let Some(expected) = bytes_expected
+            && expected > total_bytes
+            && speed_bps > 0
+        {
+            let rem = expected - total_bytes;
+            Some(((rem as f64 / speed_bps as f64).ceil() as u64).max(1))
+        } else if pages_total > pages_done && pages_done >= 2 {
+            let (oldest_t, oldest_p) = self.page_samples.front().copied().unwrap_or((started, 0));
+            let dt = now.duration_since(oldest_t).as_secs_f64();
+            let dp = pages_done.saturating_sub(oldest_p);
+            let pps = if dt >= 0.5 && dp >= 2 {
+                dp as f64 / dt
+            } else if total_elapsed >= 0.3 {
+                pages_done as f64 / total_elapsed
+            } else {
+                0.0
+            };
+            if pps > 0.01 {
+                let rem_pages = (pages_total - pages_done) as f64;
+                Some(((rem_pages / pps).ceil() as u64).max(1))
+            } else {
+                None
+            }
+        } else if (0.05..0.995).contains(&progress) && total_elapsed >= 0.6 {
+            let est_rem = total_elapsed * ((1.0 - progress as f64) / progress as f64);
+            Some((est_rem.ceil() as u64).max(1))
+        } else {
+            None
+        };
+
+        (speed_bps, eta_secs)
+    }
+
+    fn finish(&mut self) {
+        self.completed_at = Some(Instant::now());
+        if let Some(started) = self.started_at {
+            self.finished_duration_secs = Some(started.elapsed().as_secs_f32().max(0.5));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -121,11 +283,13 @@ struct InternalDownloadTask {
     snapshot: DownloadTaskSnapshot,
     payload: DownloadPayload,
     cancel: Arc<AtomicBool>,
+    tracker: SpeedTracker,
 }
 
 struct QueueState {
     tasks: Vec<InternalDownloadTask>,
     active_count: usize,
+    batch_started_at: Option<Instant>,
 }
 
 impl QueueState {
@@ -134,20 +298,101 @@ impl QueueState {
         let mut queued_count = 0usize;
         let mut completed_count = 0usize;
         let mut failed_count = 0usize;
+        let mut aggregate_speed_bps = 0u64;
+
+        let mut progress_sum = 0.0f32;
+        let mut batch_total = 0usize;
+        let mut batch_completed = 0usize;
+
+        let mut active_eta_sum = 0.0f64;
+        let mut active_eta_max = 0u64;
+        let mut active_eta_known = 0usize;
+        let mut estimated_total_dur_sum = 0.0f64;
+        let mut estimated_total_dur_count = 0usize;
+        let mut completed_dur_sum = 0.0f64;
+        let mut completed_dur_count = 0usize;
+
+        let batch_cutoff = self.batch_started_at;
+
         let tasks: Vec<DownloadTaskSnapshot> = self
             .tasks
             .iter()
             .map(|t| {
                 match t.snapshot.status {
-                    DownloadTaskStatus::Downloading => active_count += 1,
-                    DownloadTaskStatus::Queued => queued_count += 1,
-                    DownloadTaskStatus::Completed => completed_count += 1,
+                    DownloadTaskStatus::Downloading => {
+                        active_count += 1;
+                        batch_total += 1;
+                        progress_sum += t.snapshot.progress.clamp(0.0, 1.0);
+                        aggregate_speed_bps =
+                            aggregate_speed_bps.saturating_add(t.snapshot.speed_bps);
+                        if let Some(eta) = t.snapshot.eta_secs {
+                            active_eta_sum += eta as f64;
+                            active_eta_max = active_eta_max.max(eta);
+                            active_eta_known += 1;
+                            let rem_frac = (1.0 - t.snapshot.progress as f64).max(0.05);
+                            estimated_total_dur_sum += (eta as f64 / rem_frac).clamp(2.0, 1800.0);
+                            estimated_total_dur_count += 1;
+                        }
+                    }
+                    DownloadTaskStatus::Queued => {
+                        queued_count += 1;
+                        batch_total += 1;
+                    }
+                    DownloadTaskStatus::Completed => {
+                        completed_count += 1;
+                        let in_current_batch = match (batch_cutoff, t.tracker.completed_at) {
+                            (Some(cutoff), Some(done_at)) => done_at >= cutoff,
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        };
+                        if in_current_batch {
+                            batch_completed += 1;
+                            batch_total += 1;
+                            progress_sum += 1.0;
+                            if let Some(d) = t.tracker.finished_duration_secs {
+                                completed_dur_sum += d as f64;
+                                completed_dur_count += 1;
+                            }
+                        }
+                    }
                     DownloadTaskStatus::Failed => failed_count += 1,
                     DownloadTaskStatus::Cancelled => {}
                 }
                 t.snapshot.clone()
             })
             .collect();
+
+        let aggregate_progress = if batch_total == 0 {
+            0.0
+        } else {
+            (progress_sum / batch_total as f32).clamp(0.0, 1.0)
+        };
+
+        let aggregate_eta_secs = if active_count + queued_count == 0 {
+            None
+        } else {
+            let avg_item_secs = if completed_dur_count > 0 {
+                Some(completed_dur_sum / completed_dur_count as f64)
+            } else if estimated_total_dur_count > 0 {
+                Some(estimated_total_dur_sum / estimated_total_dur_count as f64)
+            } else {
+                None
+            };
+            if active_eta_known > 0 || (queued_count > 0 && avg_item_secs.is_some()) {
+                let unknown_active = active_count.saturating_sub(active_eta_known);
+                let mut total_remaining_work = active_eta_sum;
+                if let Some(avg) = avg_item_secs {
+                    total_remaining_work += (unknown_active as f64) * avg * 0.5;
+                    total_remaining_work += (queued_count as f64) * avg;
+                }
+                let eff_parallel = max_parallel.min(active_count + queued_count).max(1) as f64;
+                let parallel_eta = (total_remaining_work / eff_parallel).ceil() as u64;
+                Some(parallel_eta.max(active_eta_max).max(1))
+            } else {
+                None
+            }
+        };
+
         DownloadQueueSnapshot {
             tasks,
             max_parallel,
@@ -155,7 +400,85 @@ impl QueueState {
             queued_count,
             completed_count,
             failed_count,
+            aggregate_progress,
+            aggregate_speed_bps,
+            aggregate_eta_secs,
+            batch_completed,
+            batch_total,
         }
+    }
+}
+
+pub fn format_speed_bps(bps: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bps as f64;
+    if b >= MB {
+        format!("{:.1} MB/s", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB/s", b / KB)
+    } else if bps > 0 {
+        format!("{bps} B/s")
+    } else {
+        String::new()
+    }
+}
+
+pub fn format_eta_secs(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m {s:02}s")
+        }
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        format!("{h}h {m:02}m")
+    }
+}
+
+type SearchCache = Mutex<HashMap<String, (Instant, UnifiedSearchResults)>>;
+type ComicDetailsCache = Mutex<HashMap<String, (Instant, ComicSeriesDetails)>>;
+type BookSeriesCache = Mutex<HashMap<(String, String, String), (Instant, BookSeriesGroup)>>;
+
+fn cache_get<K: Eq + std::hash::Hash, V: Clone>(
+    cache: &Mutex<HashMap<K, (Instant, V)>>,
+    key: &K,
+    ttl: Duration,
+) -> Option<V> {
+    let mut guard = cache.lock().ok()?;
+    if let Some((stored_at, val)) = guard.get(key) {
+        if stored_at.elapsed() < ttl {
+            return Some(val.clone());
+        }
+        guard.remove(key);
+    }
+    None
+}
+
+fn cache_put<K: Eq + std::hash::Hash + Clone, V>(
+    cache: &Mutex<HashMap<K, (Instant, V)>>,
+    key: K,
+    val: V,
+    max_entries: usize,
+) {
+    if let Ok(mut guard) = cache.lock() {
+        while guard.len() >= max_entries {
+            let oldest = guard
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone());
+            let Some(evict) = oldest else {
+                break;
+            };
+            guard.remove(&evict);
+        }
+        guard.insert(key, (Instant::now(), val));
     }
 }
 
@@ -170,6 +493,12 @@ pub struct OnlineManager {
     max_parallel: Arc<AtomicUsize>,
     queue: Arc<Mutex<QueueState>>,
     notify: Arc<Notify>,
+    shutdown: Arc<AtomicBool>,
+    active_search: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    last_progress_emit: Arc<Mutex<Instant>>,
+    search_cache: Arc<SearchCache>,
+    comic_details_cache: Arc<ComicDetailsCache>,
+    book_series_cache: Arc<BookSeriesCache>,
 }
 
 impl OnlineManager {
@@ -179,17 +508,21 @@ impl OnlineManager {
         max_parallel_downloads: usize,
         events: Sender<Event>,
     ) -> anyhow::Result<Arc<Self>> {
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
+                .worker_threads(workers)
+                .max_blocking_threads(8)
+                .thread_keep_alive(Duration::from_secs(10))
+                .thread_stack_size(1024 * 1024)
                 .enable_all()
                 .thread_name("kindle-thing-online")
                 .build()?,
         );
         let client = build_http_client(30)?;
         let initial_session = ZlibSession::load(&root);
-        let initial_cached = (!initial_session.domain.is_empty())
-            .then(|| initial_session.domain.clone());
+        let initial_cached =
+            (!initial_session.domain.is_empty()).then(|| initial_session.domain.clone());
         let clamped_parallel = max_parallel_downloads.clamp(
             crate::settings::MIN_PARALLEL_DOWNLOADS,
             crate::settings::MAX_PARALLEL_DOWNLOADS,
@@ -207,17 +540,58 @@ impl OnlineManager {
             queue: Arc::new(Mutex::new(QueueState {
                 tasks: Vec::new(),
                 active_count: 0,
+                batch_started_at: None,
             })),
             notify: Arc::new(Notify::new()),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            active_search: Arc::new(Mutex::new(None)),
+            last_progress_emit: Arc::new(Mutex::new(Instant::now() - PROGRESS_SNAPSHOT_THROTTLE)),
+            search_cache: Arc::new(Mutex::new(HashMap::new())),
+            comic_details_cache: Arc::new(Mutex::new(HashMap::new())),
+            book_series_cache: Arc::new(Mutex::new(HashMap::new())),
         });
 
-        // Launch the bounded-parallelism download queue scheduler.
-        let sched_mgr = Arc::clone(&mgr);
+        // Launch the bounded-parallelism download queue scheduler using a Weak reference so
+        // OnlineManager + its Tokio runtime never form a reference cycle on Engine shutdown.
+        let sched_weak = Arc::downgrade(&mgr);
         mgr.runtime.spawn(async move {
-            sched_mgr.run_scheduler().await;
+            Self::run_scheduler(sched_weak).await;
+        });
+
+        // Background startup pre-warm: resolve the fastest healthy Z-Library EAPI domain and
+        // warm the TCBScans catalog so the user's very first search has zero cold-start penalty.
+        let warm_weak = Arc::downgrade(&mgr);
+        mgr.runtime.spawn(async move {
+            let Some(warm_mgr) = warm_weak.upgrade() else {
+                return;
+            };
+            let domain_warm = async {
+                let _ = warm_mgr.resolve_active_domain().await;
+            };
+            let tcb_warm = warm_tcbscans_cache(&warm_mgr.client);
+            tokio::join!(domain_warm, tcb_warm);
         });
 
         Ok(mgr)
+    }
+
+    /// Gracefully stop the background scheduler, cancel active downloads, and abort in-flight
+    /// searches so the Tokio runtime tears down cleanly when `Engine` drops.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.active_search.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+        if let Ok(mut q) = self.queue.lock() {
+            for task in &mut q.tasks {
+                if task.snapshot.status.is_active_or_queued() {
+                    task.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        self.notify.notify_waiters();
     }
 
     pub fn set_preferred_domain(&self, domain: String) {
@@ -226,6 +600,12 @@ impl OnlineManager {
         }
         if let Ok(mut cached) = self.cached_domain.write() {
             *cached = None;
+        }
+        if let Ok(mut sc) = self.search_cache.lock() {
+            sc.clear();
+        }
+        if let Ok(mut bc) = self.book_series_cache.lock() {
+            bc.clear();
         }
     }
 
@@ -249,12 +629,7 @@ impl OnlineManager {
         if let Some(explicit) = normalize_domain(&pref) {
             return Ok(explicit);
         }
-        if let Some(cached) = self
-            .cached_domain
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-        {
+        if let Some(cached) = self.cached_domain.read().ok().and_then(|g| g.clone()) {
             return Ok(cached);
         }
         let personal = self
@@ -271,18 +646,20 @@ impl OnlineManager {
     }
 
     fn current_session(&self) -> ZlibSession {
-        self.session
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.session.read().map(|g| g.clone()).unwrap_or_default()
     }
 
-    fn save_session(&self, session: ZlibSession, notice: Option<String>) {
-        if session.is_authenticated() {
-            let _ = session.save(&self.root);
-        } else {
-            ZlibSession::clear_file(&self.root);
-        }
+    async fn save_session_async(&self, session: ZlibSession, notice: Option<String>) {
+        let root = self.root.clone();
+        let disk_session = session.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if disk_session.is_authenticated() {
+                let _ = disk_session.save(&root);
+            } else {
+                ZlibSession::clear_file(&root);
+            }
+        })
+        .await;
         if let Ok(mut g) = self.session.write() {
             *g = session.clone();
         }
@@ -290,6 +667,12 @@ impl OnlineManager {
             && let Ok(mut cached) = self.cached_domain.write()
         {
             *cached = Some(session.domain.clone());
+        }
+        if let Ok(mut sc) = self.search_cache.lock() {
+            sc.clear();
+        }
+        if let Ok(mut bc) = self.book_series_cache.lock() {
+            bc.clear();
         }
         let _ = self
             .events
@@ -329,7 +712,7 @@ impl OnlineManager {
                         .map(|q| format!(" · {q}"))
                         .unwrap_or_default();
                     let notice = format!("Signed in to Z-Library ({target_domain}){quota}");
-                    this.save_session(sess, Some(notice));
+                    this.save_session_async(sess, Some(notice)).await;
                 }
                 Err(err) => {
                     let _ = this.events.send_blocking(Event::ZlibAuthError {
@@ -373,7 +756,7 @@ impl OnlineManager {
                         .map(|q| format!(" · {q}"))
                         .unwrap_or_default();
                     let notice = format!("Connected Z-Library session ({target_domain}){quota}");
-                    this.save_session(sess, Some(notice));
+                    this.save_session_async(sess, Some(notice)).await;
                 }
                 Err(err) => {
                     let _ = this.events.send_blocking(Event::ZlibAuthError {
@@ -403,7 +786,7 @@ impl OnlineManager {
             match fetch_profile(&this.client, &domain, &sess).await {
                 Ok(updated) => {
                     let notice = updated.quota_summary();
-                    this.save_session(updated, notice);
+                    this.save_session_async(updated, notice).await;
                 }
                 Err(err) => {
                     let _ = this.events.send_blocking(Event::ZlibAuthError {
@@ -414,11 +797,18 @@ impl OnlineManager {
         });
     }
 
-    pub fn logout(&self) {
-        self.save_session(
-            ZlibSession::default(),
-            Some("Signed out of Z-Library. Search still works in unauthenticated mode.".to_owned()),
-        );
+    pub fn logout(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        self.runtime.spawn(async move {
+            this.save_session_async(
+                ZlibSession::default(),
+                Some(
+                    "Signed out of Z-Library. Search still works in unauthenticated mode."
+                        .to_owned(),
+                ),
+            )
+            .await;
+        });
     }
 
     pub fn probe_domains(self: &Arc<Self>, custom_domain: String) {
@@ -446,77 +836,241 @@ impl OnlineManager {
         });
     }
 
-    /// Unified search across Z-Library books AND hidden HakuNeko comic/manga sources concurrently!
+    /// Progressive streaming search across Z-Library books AND all hidden HakuNeko comic/manga
+    /// sources in parallel — results stream into the UI immediately as each source finishes, and
+    /// recently searched queries resolve instantaneously from the bounded TTL cache.
     pub fn search_unified(self: &Arc<Self>, search_id: u64, query: String) {
         let this = Arc::clone(self);
-        self.runtime.spawn(async move {
+        let handle = self.runtime.spawn(async move {
             let trimmed = query.trim().to_owned();
             if trimmed.is_empty() {
                 let _ = this.events.send_blocking(Event::OnlineSearchReady {
                     results: UnifiedSearchResults {
                         search_id,
                         query: trimmed,
+                        done: true,
+                        completed_sources: 0,
+                        total_sources: 0,
+                        status_text: String::new(),
                         ..Default::default()
                     },
                 });
                 return;
             }
 
-            let session = this.current_session();
-            let sess_opt = session.is_authenticated().then_some(&session);
+            let cache_key = trimmed.to_ascii_lowercase();
+            if let Some(mut cached) = cache_get(&this.search_cache, &cache_key, SEARCH_CACHE_TTL) {
+                cached.search_id = search_id;
+                cached.done = true;
+                cached.status_text.clear();
+                let _ = this
+                    .events
+                    .send_blocking(Event::OnlineSearchReady { results: cached });
+                return;
+            }
 
-            let zlib_fut = async {
-                let domain = match this.resolve_active_domain().await {
-                    Ok(d) => d,
-                    Err(err) => return Err(err),
-                };
-                match search_books(&this.client, &domain, sess_opt, &trimmed, 1, 24, &[], &[]).await
-                {
-                    Ok(res) => Ok(res),
-                    Err(ZlibError::BotProtection { .. } | ZlibError::Network(_)) => {
-                        // Automatically retry on another healthy EAPI mirror if the cached/preferred one failed.
-                        let personal = session.personal_domains.clone();
-                        let fallback = find_healthy_domain(&this.client, None, &personal).await?;
-                        if let Ok(mut cached) = this.cached_domain.write() {
-                            *cached = Some(fallback.clone());
-                        }
-                        search_books(&this.client, &fallback, sess_opt, &trimmed, 1, 24, &[], &[])
-                            .await
+            let total_comic_sources = ALL_HIDDEN_COMIC_PROVIDERS.len();
+            let total_sources = 1 + total_comic_sources;
+
+            let shared = Arc::new(Mutex::new(UnifiedSearchResults {
+                search_id,
+                query: trimmed.clone(),
+                books: Vec::new(),
+                book_series: Vec::new(),
+                comics: Vec::new(),
+                zlib_notice: None,
+                zlib_domain: None,
+                done: false,
+                completed_sources: 0,
+                total_sources,
+                status_text: format!("Searching books & comics… (0/{total_sources})"),
+            }));
+
+            // Emit initial live status immediately so the progress bar appears right away.
+            let initial_snap = shared.lock().ok().map(|s| s.clone());
+            if let Some(snap) = initial_snap {
+                let _ = this
+                    .events
+                    .send_blocking(Event::OnlineSearchReady { results: snap });
+            }
+
+            let zlib_done = Arc::new(AtomicBool::new(false));
+            let comics_completed = Arc::new(AtomicUsize::new(0));
+
+            let emit_progress = {
+                let events = this.events.clone();
+                let shared = Arc::clone(&shared);
+                let zlib_done = Arc::clone(&zlib_done);
+                let comics_completed = Arc::clone(&comics_completed);
+                move || {
+                    let z_done = zlib_done.load(Ordering::Relaxed);
+                    let c_done = comics_completed.load(Ordering::Relaxed);
+                    let completed = usize::from(z_done) + c_done;
+                    let is_done = completed >= total_sources;
+                    let snap = if let Ok(mut guard) = shared.lock() {
+                        guard.completed_sources = completed.min(total_sources);
+                        guard.done = is_done;
+                        guard.status_text = if is_done {
+                            String::new()
+                        } else if !z_done && c_done < total_comic_sources {
+                            format!(
+                                "Searching books & comics… ({}/{total_sources})",
+                                guard.completed_sources
+                            )
+                        } else if !z_done {
+                            format!(
+                                "Finishing book search… ({}/{total_sources})",
+                                guard.completed_sources
+                            )
+                        } else {
+                            format!(
+                                "Checking remaining comic catalogs… ({}/{total_sources})",
+                                guard.completed_sources
+                            )
+                        };
+                        Some(guard.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(results) = snap {
+                        let _ = events.send_blocking(Event::OnlineSearchReady { results });
                     }
-                    Err(other) => Err(other),
                 }
             };
 
-            let comics_fut = search_comics(&this.client, &trimmed);
-            let (zlib_res, comics) = tokio::join!(zlib_fut, comics_fut);
+            let zlib_fut = {
+                let this = Arc::clone(&this);
+                let trimmed = trimmed.clone();
+                let shared = Arc::clone(&shared);
+                let zlib_done = Arc::clone(&zlib_done);
+                let emit_progress = emit_progress.clone();
+                async move {
+                    let session = this.current_session();
+                    let sess_opt = session.is_authenticated().then_some(&session);
+                    let zlib_res = async {
+                        let domain = match this.resolve_active_domain().await {
+                            Ok(d) => d,
+                            Err(err) => return Err(err),
+                        };
+                        match search_books(
+                            &this.client,
+                            &domain,
+                            sess_opt,
+                            &trimmed,
+                            1,
+                            24,
+                            &[],
+                            &[],
+                        )
+                        .await
+                        {
+                            Ok(res) => Ok(res),
+                            Err(ZlibError::BotProtection { .. } | ZlibError::Network(_)) => {
+                                let personal = session.personal_domains.clone();
+                                let fallback =
+                                    find_healthy_domain(&this.client, None, &personal).await?;
+                                if let Ok(mut cached) = this.cached_domain.write() {
+                                    *cached = Some(fallback.clone());
+                                }
+                                search_books(
+                                    &this.client,
+                                    &fallback,
+                                    sess_opt,
+                                    &trimmed,
+                                    1,
+                                    24,
+                                    &[],
+                                    &[],
+                                )
+                                .await
+                            }
+                            Err(other) => Err(other),
+                        }
+                    }
+                    .await;
 
-            let (books, book_series, zlib_notice, zlib_domain) = match zlib_res {
-                Ok(res) => {
-                    let series = extract_book_series_groups(&res.books);
-                    (res.books, series, None, Some(res.domain_used))
+                    if let Ok(mut guard) = shared.lock() {
+                        match zlib_res {
+                            Ok(res) => {
+                                guard.book_series = extract_book_series_groups(&res.books);
+                                guard.books = res.books;
+                                guard.zlib_notice = None;
+                                guard.zlib_domain = Some(res.domain_used);
+                            }
+                            Err(err) => {
+                                guard.zlib_notice = Some(err.to_string());
+                            }
+                        }
+                    }
+                    zlib_done.store(true, Ordering::Relaxed);
+                    emit_progress();
                 }
-                Err(err) => (Vec::new(), Vec::new(), Some(err.to_string()), None),
             };
 
-            let _ = this.events.send_blocking(Event::OnlineSearchReady {
-                results: UnifiedSearchResults {
-                    search_id,
-                    query: trimmed,
-                    books,
-                    book_series,
-                    comics,
-                    zlib_notice,
-                    zlib_domain,
-                },
-            });
+            let comics_fut = {
+                let client = this.client.clone();
+                let trimmed = trimmed.clone();
+                let shared = Arc::clone(&shared);
+                let comics_completed = Arc::clone(&comics_completed);
+                let emit_progress = emit_progress.clone();
+                async move {
+                    search_comics_progressive(&client, &trimmed, |done_cnt, _tot, ranked| {
+                        comics_completed.store(done_cnt, Ordering::Relaxed);
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.comics = ranked;
+                        }
+                        emit_progress();
+                    })
+                    .await;
+                }
+            };
+
+            tokio::join!(zlib_fut, comics_fut);
+
+            // Guarantee final `done = true` emission even if all providers returned empty.
+            zlib_done.store(true, Ordering::Relaxed);
+            comics_completed.store(total_comic_sources, Ordering::Relaxed);
+            emit_progress();
+
+            // Only cache clean searches (never cache transient Z-Library outages!).
+            if let Ok(final_snap) = shared.lock()
+                && final_snap.zlib_notice.is_none()
+                && (!final_snap.books.is_empty() || !final_snap.comics.is_empty())
+            {
+                cache_put(
+                    &this.search_cache,
+                    cache_key,
+                    final_snap.clone(),
+                    SEARCH_CACHE_MAX_ENTRIES,
+                );
+            }
         });
+        if let Ok(mut slot) = self.active_search.lock()
+            && let Some(prev) = slot.replace(handle)
+        {
+            prev.abort();
+        }
     }
 
     pub fn load_comic_details(self: &Arc<Self>, request_id: u64, series: ComicSeriesResult) {
         let this = Arc::clone(self);
         self.runtime.spawn(async move {
+            if let Some(cached) = cache_get(&this.comic_details_cache, &series.id, DETAIL_CACHE_TTL)
+            {
+                let _ = this.events.send_blocking(Event::ComicSeriesDetailsReady {
+                    request_id,
+                    details: cached,
+                });
+                return;
+            }
             match load_comic_series_details(&this.client, &series).await {
                 Ok(details) => {
+                    cache_put(
+                        &this.comic_details_cache,
+                        series.id.clone(),
+                        details.clone(),
+                        DETAIL_CACHE_MAX_ENTRIES,
+                    );
                     let _ = this.events.send_blocking(Event::ComicSeriesDetailsReady {
                         request_id,
                         details,
@@ -542,6 +1096,18 @@ impl OnlineManager {
     ) {
         let this = Arc::clone(self);
         self.runtime.spawn(async move {
+            let cache_key = (
+                series_name.to_ascii_lowercase(),
+                author.to_ascii_lowercase(),
+                language.to_ascii_lowercase(),
+            );
+            if let Some(cached) = cache_get(&this.book_series_cache, &cache_key, DETAIL_CACHE_TTL) {
+                let _ = this.events.send_blocking(Event::BookSeriesDetailsReady {
+                    request_id,
+                    series: cached,
+                });
+                return;
+            }
             let session = this.current_session();
             let sess_opt = session.is_authenticated().then_some(&session);
             let domain = match this.resolve_active_domain().await {
@@ -575,6 +1141,14 @@ impl OnlineManager {
                         sample_count: books.len(),
                         books,
                     };
+                    if !group.books.is_empty() {
+                        cache_put(
+                            &this.book_series_cache,
+                            cache_key,
+                            group.clone(),
+                            DETAIL_CACHE_MAX_ENTRIES,
+                        );
+                    }
                     let _ = this.events.send_blocking(Event::BookSeriesDetailsReady {
                         request_id,
                         series: group,
@@ -590,7 +1164,7 @@ impl OnlineManager {
         });
     }
 
-    pub fn enqueue_book(self: &Arc<Self>, book: ZlibBook) {
+    fn build_book_task(book: ZlibBook) -> InternalDownloadTask {
         let dedupe_key = format!("book:{}", book.dedupe_key());
         let mut sub_parts = Vec::new();
         if !book.author.is_empty() {
@@ -600,7 +1174,8 @@ impl OnlineManager {
         if !book.filesize_label.is_empty() {
             sub_parts.push(book.filesize_label.clone());
         }
-        let task = InternalDownloadTask {
+        let fallback_isbn = (!book.isbn.trim().is_empty()).then(|| book.isbn.trim().to_owned());
+        InternalDownloadTask {
             snapshot: DownloadTaskSnapshot {
                 id: Uuid::new_v4().to_string(),
                 dedupe_key,
@@ -609,17 +1184,28 @@ impl OnlineManager {
                 subtitle: sub_parts.join(" · "),
                 series_title: book.series.clone(),
                 cover_url: book.cover_url.clone(),
+                fallback_isbn,
                 status: DownloadTaskStatus::Queued,
                 progress: 0.0,
                 detail: "Queued".to_owned(),
                 output_path: None,
                 rate_limited: false,
                 auth_required: false,
+                bytes_downloaded: 0,
+                bytes_total: (book.filesize_bytes > 0).then_some(book.filesize_bytes),
+                speed_bps: 0,
+                eta_secs: None,
+                pages_done: 0,
+                pages_total: 0,
             },
             payload: DownloadPayload::ZlibBook(book),
             cancel: Arc::new(AtomicBool::new(false)),
-        };
-        self.push_tasks(vec![task]);
+            tracker: SpeedTracker::default(),
+        }
+    }
+
+    pub fn enqueue_book(self: &Arc<Self>, book: ZlibBook) {
+        self.push_tasks(vec![Self::build_book_task(book)]);
     }
 
     pub fn enqueue_book_series(
@@ -631,39 +1217,58 @@ impl OnlineManager {
     ) {
         let this = Arc::clone(self);
         self.runtime.spawn(async move {
-            let session = this.current_session();
-            let sess_opt = session.is_authenticated().then_some(&session);
-            let domain = match this.resolve_active_domain().await {
-                Ok(d) => d,
-                Err(err) => {
-                    let _ = this.events.send_blocking(Event::OnlineNotice {
-                        message: err.to_string(),
-                    });
-                    return;
+            let cache_key = (
+                series_name.to_ascii_lowercase(),
+                author.to_ascii_lowercase(),
+                language.to_ascii_lowercase(),
+            );
+            let books_res = if let Some(cached) =
+                cache_get(&this.book_series_cache, &cache_key, DETAIL_CACHE_TTL)
+            {
+                Ok(cached.books)
+            } else {
+                let session = this.current_session();
+                let sess_opt = session.is_authenticated().then_some(&session);
+                match this.resolve_active_domain().await {
+                    Ok(domain) => {
+                        let res = resolve_book_series(
+                            &this.client,
+                            &domain,
+                            sess_opt,
+                            &series_name,
+                            &author,
+                            &language,
+                            &seed_books,
+                        )
+                        .await;
+                        if let Ok(ref books) = res
+                            && !books.is_empty()
+                        {
+                            let cover_url = books.iter().find_map(|b| b.cover_url.clone());
+                            cache_put(
+                                &this.book_series_cache,
+                                cache_key,
+                                BookSeriesGroup {
+                                    series_name: series_name.clone(),
+                                    author: author.clone(),
+                                    cover_url,
+                                    language: language.clone(),
+                                    sample_count: books.len(),
+                                    books: books.clone(),
+                                },
+                                DETAIL_CACHE_MAX_ENTRIES,
+                            );
+                        }
+                        res
+                    }
+                    Err(err) => Err(err),
                 }
             };
-            match resolve_book_series(
-                &this.client,
-                &domain,
-                sess_opt,
-                &series_name,
-                &author,
-                &language,
-                &seed_books,
-            )
-            .await
-            {
+            match books_res {
                 Ok(books) if !books.is_empty() => {
-                    let count = books.len();
-                    for book in books {
-                        this.enqueue_book(book);
-                    }
-                    let _ = this.events.send_blocking(Event::OnlineNotice {
-                        message: format!(
-                            "Queued {count} {} from \"{series_name}\".",
-                            if count == 1 { "book" } else { "books" }
-                        ),
-                    });
+                    let tasks: Vec<InternalDownloadTask> =
+                        books.into_iter().map(Self::build_book_task).collect();
+                    this.push_tasks(tasks);
                 }
                 Ok(_) => {
                     let _ = this.events.send_blocking(Event::OnlineNotice {
@@ -679,11 +1284,7 @@ impl OnlineManager {
         });
     }
 
-    pub fn enqueue_comic_volume(
-        self: &Arc<Self>,
-        series: ComicSeriesResult,
-        volume: ComicVolume,
-    ) {
+    pub fn enqueue_comic_volume(self: &Arc<Self>, series: ComicSeriesResult, volume: ComicVolume) {
         let dedupe_key = format!("comic:{}:vol:{}", series.id, volume.volume_number);
         let task = InternalDownloadTask {
             snapshot: DownloadTaskSnapshot {
@@ -693,32 +1294,45 @@ impl OnlineManager {
                 title: volume.title.clone(),
                 subtitle: volume.chapter_range_label.clone(),
                 series_title: series.title.clone(),
-                cover_url: volume.cover_url.clone().or_else(|| series.cover_url.clone()),
+                cover_url: volume
+                    .cover_url
+                    .clone()
+                    .or_else(|| series.cover_url.clone()),
+                fallback_isbn: None,
                 status: DownloadTaskStatus::Queued,
                 progress: 0.0,
                 detail: "Queued".to_owned(),
                 output_path: None,
                 rate_limited: false,
                 auth_required: false,
+                bytes_downloaded: 0,
+                bytes_total: None,
+                speed_bps: 0,
+                eta_secs: None,
+                pages_done: 0,
+                pages_total: 0,
             },
             payload: DownloadPayload::ComicVolume { series, volume },
             cancel: Arc::new(AtomicBool::new(false)),
+            tracker: SpeedTracker::default(),
         };
         self.push_tasks(vec![task]);
     }
 
     /// One-click download an entire comic/manga series! If volumes aren't already resolved,
-    /// fetches chapters & reintegrates volumes in the background first, then enqueues all volumes.
+    /// checks the in-memory details cache first (0ms hit) or fetches chapters & reintegrates
+    /// volumes in the background, then enqueues all volumes in a single batch.
     pub fn enqueue_comic_series(
         self: &Arc<Self>,
         series: ComicSeriesResult,
         preloaded_volumes: Option<Vec<ComicVolume>>,
     ) {
-        if let Some(volumes) = preloaded_volumes
+        let volumes_to_enqueue = preloaded_volumes.or_else(|| {
+            cache_get(&self.comic_details_cache, &series.id, DETAIL_CACHE_TTL).map(|d| d.volumes)
+        });
+        if let Some(volumes) = volumes_to_enqueue
             && !volumes.is_empty()
         {
-            let count = volumes.len();
-            let title = series.title.clone();
             let tasks: Vec<InternalDownloadTask> = volumes
                 .into_iter()
                 .map(|volume| {
@@ -735,44 +1349,50 @@ impl OnlineManager {
                                 .cover_url
                                 .clone()
                                 .or_else(|| series.cover_url.clone()),
+                            fallback_isbn: None,
                             status: DownloadTaskStatus::Queued,
                             progress: 0.0,
                             detail: "Queued".to_owned(),
                             output_path: None,
                             rate_limited: false,
                             auth_required: false,
+                            bytes_downloaded: 0,
+                            bytes_total: None,
+                            speed_bps: 0,
+                            eta_secs: None,
+                            pages_done: 0,
+                            pages_total: 0,
                         },
                         payload: DownloadPayload::ComicVolume {
                             series: series.clone(),
                             volume,
                         },
                         cancel: Arc::new(AtomicBool::new(false)),
+                        tracker: SpeedTracker::default(),
                     }
                 })
                 .collect();
             self.push_tasks(tasks);
-            let _ = self.events.send_blocking(Event::OnlineNotice {
-                message: format!(
-                    "Queued all {count} {} of \"{title}\".",
-                    if count == 1 { "volume" } else { "volumes" }
-                ),
-            });
             return;
         }
 
         let this = Arc::clone(self);
         let series_title = series.title.clone();
-        let _ = this.events.send_blocking(Event::OnlineNotice {
-            message: format!("Finding chapters & volumes for \"{series_title}\"…"),
-        });
         self.runtime.spawn(async move {
             match load_comic_series_details(&this.client, &series).await {
-                Ok(ComicSeriesDetails {
-                    series: enriched,
-                    volumes,
-                    ..
-                }) => {
-                    this.enqueue_comic_series(enriched, Some(volumes));
+                Ok(details) if !details.volumes.is_empty() => {
+                    cache_put(
+                        &this.comic_details_cache,
+                        series.id.clone(),
+                        details.clone(),
+                        DETAIL_CACHE_MAX_ENTRIES,
+                    );
+                    this.enqueue_comic_series(details.series, Some(details.volumes));
+                }
+                Ok(_) => {
+                    let _ = this.events.send_blocking(Event::OnlineNotice {
+                        message: format!("No downloadable volumes found for \"{series_title}\"."),
+                    });
                 }
                 Err(err) => {
                     let _ = this.events.send_blocking(Event::OnlineNotice {
@@ -822,20 +1442,49 @@ impl OnlineManager {
 
     pub fn retry_task(&self, task_id: &str) {
         let mut changed = false;
-        if let Ok(mut q) = self.queue.lock()
-            && let Some(task) = q.tasks.iter_mut().find(|t| t.snapshot.id == task_id)
-            && matches!(
-                task.snapshot.status,
-                DownloadTaskStatus::Failed | DownloadTaskStatus::Cancelled
-            )
-        {
-            task.cancel = Arc::new(AtomicBool::new(false));
-            task.snapshot.status = DownloadTaskStatus::Queued;
-            task.snapshot.progress = 0.0;
-            task.snapshot.detail = "Queued".to_owned();
-            task.snapshot.rate_limited = false;
-            task.snapshot.auth_required = false;
-            changed = true;
+        if let Ok(mut q) = self.queue.lock() {
+            let dedupe_conflict = q
+                .tasks
+                .iter()
+                .find(|t| t.snapshot.id == task_id)
+                .map(|t| t.snapshot.dedupe_key.clone())
+                .is_some_and(|key| {
+                    q.tasks.iter().any(|other| {
+                        other.snapshot.id != task_id
+                            && other.snapshot.dedupe_key == key
+                            && other.snapshot.status.is_active_or_queued()
+                    })
+                });
+            if !dedupe_conflict {
+                let starting_fresh_batch = q.active_count == 0
+                    && !q
+                        .tasks
+                        .iter()
+                        .any(|t| t.snapshot.status.is_active_or_queued());
+                if let Some(task) = q.tasks.iter_mut().find(|t| t.snapshot.id == task_id)
+                    && matches!(
+                        task.snapshot.status,
+                        DownloadTaskStatus::Failed | DownloadTaskStatus::Cancelled
+                    )
+                {
+                    task.cancel = Arc::new(AtomicBool::new(false));
+                    task.tracker = SpeedTracker::default();
+                    task.snapshot.status = DownloadTaskStatus::Queued;
+                    task.snapshot.progress = 0.0;
+                    task.snapshot.detail = "Queued".to_owned();
+                    task.snapshot.rate_limited = false;
+                    task.snapshot.auth_required = false;
+                    task.snapshot.bytes_downloaded = 0;
+                    task.snapshot.speed_bps = 0;
+                    task.snapshot.eta_secs = None;
+                    task.snapshot.pages_done = 0;
+                    task.snapshot.pages_total = 0;
+                    changed = true;
+                }
+                if changed && starting_fresh_batch {
+                    q.batch_started_at = Some(Instant::now());
+                }
+            }
         }
         if changed {
             self.emit_queue_snapshot();
@@ -846,6 +1495,9 @@ impl OnlineManager {
     pub fn clear_finished(&self) {
         if let Ok(mut q) = self.queue.lock() {
             q.tasks.retain(|t| !t.snapshot.status.is_finished());
+            if q.tasks.is_empty() {
+                q.batch_started_at = None;
+            }
         }
         self.emit_queue_snapshot();
     }
@@ -855,8 +1507,13 @@ impl OnlineManager {
             return;
         }
         if let Ok(mut q) = self.queue.lock() {
+            let starting_fresh_batch = q.active_count == 0
+                && !q
+                    .tasks
+                    .iter()
+                    .any(|t| t.snapshot.status.is_active_or_queued());
+            let mut added_any = false;
             for task in incoming {
-                // Avoid queuing duplicate active/completed items with the same dedupe_key.
                 let already = q.tasks.iter().any(|existing| {
                     existing.snapshot.dedupe_key == task.snapshot.dedupe_key
                         && matches!(
@@ -868,7 +1525,11 @@ impl OnlineManager {
                 });
                 if !already {
                     q.tasks.push(task);
+                    added_any = true;
                 }
+            }
+            if added_any && starting_fresh_batch {
+                q.batch_started_at = Some(Instant::now());
             }
         }
         self.emit_queue_snapshot();
@@ -876,19 +1537,51 @@ impl OnlineManager {
     }
 
     fn emit_queue_snapshot(&self) {
-        if let Ok(q) = self.queue.lock() {
-            let snap = q.to_snapshot(self.max_parallel.load(Ordering::Relaxed));
+        if let Ok(mut last) = self.last_progress_emit.lock() {
+            *last = Instant::now();
+        }
+        let snap = self
+            .queue
+            .lock()
+            .ok()
+            .map(|q| q.to_snapshot(self.max_parallel.load(Ordering::Relaxed)));
+        if let Some(snapshot) = snap {
             let _ = self
                 .events
-                .send_blocking(Event::DownloadQueueUpdated { snapshot: snap });
+                .send_blocking(Event::DownloadQueueUpdated { snapshot });
         }
     }
 
-    async fn run_scheduler(self: Arc<Self>) {
+    fn emit_queue_snapshot_throttled(&self) {
+        if let Ok(mut last) = self.last_progress_emit.lock() {
+            if last.elapsed() < PROGRESS_SNAPSHOT_THROTTLE {
+                return;
+            }
+            *last = Instant::now();
+        }
+        let snap = self
+            .queue
+            .lock()
+            .ok()
+            .map(|q| q.to_snapshot(self.max_parallel.load(Ordering::Relaxed)));
+        if let Some(snapshot) = snap {
+            let _ = self
+                .events
+                .send_blocking(Event::DownloadQueueUpdated { snapshot });
+        }
+    }
+
+    async fn run_scheduler(weak_mgr: Weak<Self>) {
         loop {
+            let Some(mgr) = weak_mgr.upgrade() else {
+                return;
+            };
+            if mgr.shutdown.load(Ordering::Relaxed) {
+                return;
+            }
             let next_job = {
-                let max_p = self.max_parallel.load(Ordering::Relaxed).max(1);
-                let mut q = self
+                let max_p = mgr.max_parallel.load(Ordering::Relaxed).max(1);
+                let mut q = mgr
                     .queue
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -900,6 +1593,7 @@ impl OnlineManager {
                         .map(|task| {
                             task.snapshot.status = DownloadTaskStatus::Downloading;
                             task.snapshot.detail = "Starting…".to_owned();
+                            task.tracker.start();
                             (
                                 task.snapshot.id.clone(),
                                 task.payload.clone(),
@@ -916,15 +1610,17 @@ impl OnlineManager {
             };
 
             if let Some((task_id, payload, cancel)) = next_job {
-                self.emit_queue_snapshot();
-                let worker_mgr = Arc::clone(&self);
+                mgr.emit_queue_snapshot();
+                let worker_mgr = Arc::clone(&mgr);
                 tokio::spawn(async move {
                     worker_mgr.execute_task(task_id, payload, cancel).await;
                 });
                 continue;
             }
 
-            self.notify.notified().await;
+            let notified = Arc::clone(&mgr.notify);
+            drop(mgr);
+            notified.notified().await;
         }
     }
 
@@ -934,16 +1630,57 @@ impl OnlineManager {
         payload: DownloadPayload,
         cancel: Arc<AtomicBool>,
     ) {
+        /// RAII guard so even an unexpected panic releases `active_count` and wakes the scheduler.
+        struct ActiveTaskGuard {
+            mgr: Arc<OnlineManager>,
+            task_id: String,
+            finished: bool,
+        }
+        impl Drop for ActiveTaskGuard {
+            fn drop(&mut self) {
+                if !self.finished {
+                    self.mgr.finish_task_error(
+                        &self.task_id,
+                        "Download worker exited unexpectedly.".to_owned(),
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+        let mut active_guard = ActiveTaskGuard {
+            mgr: Arc::clone(&self),
+            task_id: task_id.clone(),
+            finished: false,
+        };
+
         let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let http_client = self.client.clone();
 
         match payload {
-            DownloadPayload::ZlibBook(book) => {
+            DownloadPayload::ZlibBook(mut book) => {
                 let domain_res = self.resolve_active_domain().await;
                 let session = self.current_session();
-                let sess_opt = session.is_authenticated().then_some(&session);
 
+                // Prefetch the book cover concurrently WITH the book file download (image CDN /
+                // Open Library only — never touches Z-Library quota!) so post-download import has
+                // zero cover-fetch wait.
+                let prefetch_cover_url = book.cover_url.clone();
+                let prefetch_isbn =
+                    (!book.isbn.trim().is_empty()).then(|| book.isbn.trim().to_owned());
+                let cover_prefetch = tokio::spawn(async move {
+                    fetch_remote_thumb_bytes_with_fallback(
+                        shared_thumb_client(),
+                        prefetch_cover_url.as_deref(),
+                        prefetch_isbn.as_deref(),
+                    )
+                    .await
+                });
+
+                let mut active_domain = String::new();
                 let outcome = match domain_res {
                     Ok(domain) => {
+                        active_domain = domain.clone();
                         let book_key = if book.id.is_empty() {
                             Uuid::new_v4().simple().to_string()[..8].to_owned()
                         } else {
@@ -951,24 +1688,34 @@ impl OnlineManager {
                         };
                         let book_dir = self.root.join("downloads").join("books").join(format!(
                             "{}-{}",
-                            sanitize_filename(&book.title).chars().take(60).collect::<String>(),
+                            sanitize_filename(&book.title)
+                                .chars()
+                                .take(60)
+                                .collect::<String>(),
                             book_key
                         ));
+                        let mgr_cb = Arc::clone(&self);
+                        let tid_cb = task_id.clone();
                         download_book(
-                            &self.client,
+                            &http_client,
                             &domain,
-                            sess_opt,
+                            session.is_authenticated().then_some(&session),
                             &book,
                             &book_dir,
                             &cancel,
-                            |written, total, msg| {
+                            move |written, total, msg| {
                                 let frac = match total {
-                                    Some(t) if t > 0 => (written as f32 / t as f32).clamp(0.0, 0.99),
+                                    Some(t) if t > 0 => {
+                                        (written as f32 / t as f32).clamp(0.0, 0.99)
+                                    }
                                     _ => 0.0,
                                 };
-                                if last_emit.elapsed() >= Duration::from_millis(80) {
+                                let force = total.is_some_and(|t| written >= t);
+                                if force || last_emit.elapsed() >= Duration::from_millis(100) {
                                     last_emit = Instant::now();
-                                    self.update_task_progress(&task_id, frac, msg);
+                                    mgr_cb.update_task_progress(
+                                        &tid_cb, frac, written, total, 0, 0, msg, force,
+                                    );
                                 }
                             },
                         )
@@ -979,13 +1726,72 @@ impl OnlineManager {
 
                 match outcome {
                     Ok(path) => {
-                        // Best-effort cover download so the book row in Kindle Thing has crisp art!
-                        let cover_path = if let Some(ref cov_url) = book.cover_url {
-                            let dest = path.parent().unwrap_or(&self.root).join("cover.jpg");
-                            fetch_and_save_cover(&self.client, cov_url, &dest).await.ok()
-                        } else {
-                            None
+                        // Await prefetched cover AND best-effort ISBN/ASIN detail lookup concurrently!
+                        let need_details = book.isbn.trim().is_empty()
+                            && book.asin.trim().is_empty()
+                            && !active_domain.is_empty()
+                            && !book.id.is_empty()
+                            && !book.hash.is_empty();
+
+                        let details_fut = async {
+                            if !need_details {
+                                return None;
+                            }
+                            tokio::time::timeout(
+                                Duration::from_secs(3),
+                                fetch_book_details(
+                                    &http_client,
+                                    &active_domain,
+                                    session.is_authenticated().then_some(&session),
+                                    &book.id,
+                                    &book.hash,
+                                ),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
                         };
+
+                        let (prefetched_cover, detailed_opt) =
+                            tokio::join!(cover_prefetch, details_fut);
+                        let mut cover_bytes = prefetched_cover.ok().flatten();
+
+                        if let Some(detailed) = detailed_opt {
+                            if !detailed.isbn.trim().is_empty() {
+                                book.isbn = detailed.isbn;
+                            }
+                            if !detailed.asin.trim().is_empty() {
+                                book.asin = detailed.asin;
+                            }
+                            if book.description.is_empty() && !detailed.description.is_empty() {
+                                book.description = detailed.description;
+                            }
+                        }
+
+                        // If primary cover failed and we just discovered an ISBN, try Open Library once.
+                        if cover_bytes.is_none() && !book.isbn.trim().is_empty() {
+                            cover_bytes = fetch_remote_thumb_bytes_with_fallback(
+                                shared_thumb_client(),
+                                None,
+                                Some(book.isbn.trim()),
+                            )
+                            .await;
+                        }
+
+                        // Decode & encode cover.jpg AND canonicalize book path off-Tokio so GPUI
+                        // never touches the filesystem on the main thread!
+                        let cover_dest = path.parent().unwrap_or(&self.root).join("cover.jpg");
+                        let raw_path_for_canon = path.clone();
+                        let (cover_path, canon_path) = tokio::task::spawn_blocking(move || {
+                            let cov = cover_bytes
+                                .and_then(|raw| save_cover_bytes(&raw, &cover_dest).ok());
+                            let canon = raw_path_for_canon
+                                .canonicalize()
+                                .unwrap_or(raw_path_for_canon);
+                            (cov, canon)
+                        })
+                        .await
+                        .unwrap_or((None, path));
 
                         let prefill = DownloadedBookPrefill {
                             title: book.title.clone(),
@@ -1002,39 +1808,44 @@ impl OnlineManager {
                             cover_path,
                         };
 
-                        // Optimistically increment daily quota counter when signed in.
-                        if session.is_authenticated()
-                            && let Ok(mut s) = self.session.write()
-                        {
-                            s.daily_used = Some(s.daily_used.unwrap_or(0).saturating_add(1));
-                            let _ = s.save(&self.root);
-                            let _ = self.events.send_blocking(Event::ZlibSessionUpdated {
-                                session: s.clone(),
-                                notice: None,
+                        if session.is_authenticated() {
+                            let updated_session = self.session.write().ok().map(|mut s| {
+                                s.daily_used = Some(s.daily_used.unwrap_or(0).saturating_add(1));
+                                s.clone()
                             });
+                            if let Some(updated) = updated_session {
+                                let save_root = self.root.clone();
+                                let save_sess = updated.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = save_sess.save(&save_root);
+                                })
+                                .await;
+                                let _ = self.events.send_blocking(Event::ZlibSessionUpdated {
+                                    session: updated,
+                                    notice: None,
+                                });
+                            }
                         }
 
-                        self.finish_task_success(&task_id, path.clone());
+                        active_guard.finished = true;
+                        self.finish_task_success(&task_id, canon_path.clone());
                         let _ = self.events.send_blocking(Event::OnlineDownloadCompleted {
-                            path,
+                            path: canon_path,
                             prefill: Some(prefill),
-                            notice: format!("Downloaded \"{}\" and added to queue.", book.title),
                         });
                     }
                     Err(ZlibError::Cancelled) => {
+                        cover_prefetch.abort();
+                        active_guard.finished = true;
                         self.finish_task_cancelled(&task_id);
                     }
                     Err(err) => {
+                        cover_prefetch.abort();
                         let rate_limited = err.is_daily_limit();
                         let auth_required = err.is_auth_required();
                         let msg = err.to_string();
-                        self.finish_task_error(
-                            &task_id,
-                            msg.clone(),
-                            rate_limited,
-                            auth_required,
-                        );
-                        // Stop remaining queued Z-Library tasks cleanly if daily limit or auth gate hit!
+                        active_guard.finished = true;
+                        self.finish_task_error(&task_id, msg.clone(), rate_limited, auth_required);
                         if rate_limited || auth_required {
                             self.halt_queued_zlib_tasks(&msg, rate_limited, auth_required);
                         }
@@ -1043,16 +1854,31 @@ impl OnlineManager {
             }
             DownloadPayload::ComicVolume { series, volume } => {
                 let dest_root = self.root.join("downloads").join("comics");
+                let mut total_bytes_downloaded = 0u64;
+                let mgr_cb = Arc::clone(&self);
+                let tid_cb = task_id.clone();
                 let res = download_comic_volume_to_cbz(
-                    &self.client,
+                    &http_client,
                     &series,
                     &volume,
                     &dest_root,
                     &cancel,
-                    |frac, msg| {
-                        if last_emit.elapsed() >= Duration::from_millis(80) || frac >= 0.98 {
+                    move |prog| {
+                        total_bytes_downloaded =
+                            total_bytes_downloaded.saturating_add(prog.bytes_delta);
+                        let force_emit = prog.frac >= 0.98 || prog.pages_done <= 1;
+                        if force_emit || last_emit.elapsed() >= Duration::from_millis(100) {
                             last_emit = Instant::now();
-                            self.update_task_progress(&task_id, frac, msg);
+                            mgr_cb.update_task_progress(
+                                &tid_cb,
+                                prog.frac,
+                                total_bytes_downloaded,
+                                None,
+                                prog.pages_done,
+                                prog.pages_total,
+                                &prog.detail,
+                                force_emit,
+                            );
                         }
                     },
                 )
@@ -1060,15 +1886,20 @@ impl OnlineManager {
 
                 match res {
                     Ok(path) => {
-                        let title = volume.title.clone();
-                        self.finish_task_success(&task_id, path.clone());
+                        let canon_path = tokio::task::spawn_blocking(move || {
+                            path.canonicalize().unwrap_or(path)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        active_guard.finished = true;
+                        self.finish_task_success(&task_id, canon_path.clone());
                         let _ = self.events.send_blocking(Event::OnlineDownloadCompleted {
-                            path,
-                            prefill: None, // ComicInfo.xml & cover are already embedded in the CBZ!
-                            notice: format!("Downloaded \"{title}\" and added to queue."),
+                            path: canon_path,
+                            prefill: None, // ComicInfo.xml & cover are embedded in the CBZ!
                         });
                     }
                     Err(err) => {
+                        active_guard.finished = true;
                         if cancel.load(Ordering::Relaxed)
                             || err.to_string().to_ascii_lowercase().contains("cancelled")
                         {
@@ -1082,29 +1913,79 @@ impl OnlineManager {
         }
     }
 
-    fn update_task_progress(&self, task_id: &str, progress: f32, detail: &str) {
+    #[allow(clippy::too_many_arguments)]
+    fn update_task_progress(
+        &self,
+        task_id: &str,
+        progress: f32,
+        bytes_downloaded: u64,
+        bytes_total: Option<u64>,
+        pages_done: usize,
+        pages_total: usize,
+        detail: &str,
+        force: bool,
+    ) {
+        let mut updated = false;
         if let Ok(mut q) = self.queue.lock()
             && let Some(task) = q.tasks.iter_mut().find(|t| t.snapshot.id == task_id)
             && task.snapshot.status == DownloadTaskStatus::Downloading
         {
-            task.snapshot.progress = progress.clamp(0.0, 1.0);
+            if task.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let clamped = progress.clamp(0.0, 1.0);
+            let effective_total = bytes_total.or(task.snapshot.bytes_total);
+            let (speed_bps, eta_secs) = task.tracker.record(
+                bytes_downloaded,
+                effective_total,
+                pages_done,
+                pages_total,
+                clamped,
+            );
+            task.snapshot.progress = clamped;
+            task.snapshot.bytes_downloaded = bytes_downloaded;
+            task.snapshot.bytes_total = effective_total;
+            task.snapshot.pages_done = pages_done;
+            task.snapshot.pages_total = pages_total;
+            task.snapshot.speed_bps = speed_bps;
+            task.snapshot.eta_secs = eta_secs;
             task.snapshot.detail = detail.to_owned();
+            updated = true;
         }
-        self.emit_queue_snapshot();
+        if updated {
+            if force {
+                self.emit_queue_snapshot();
+            } else {
+                self.emit_queue_snapshot_throttled();
+            }
+        }
     }
 
     fn finish_task_success(&self, task_id: &str, output_path: PathBuf) {
-        if let Ok(mut q) = self.queue.lock() {
+        let now_idle = if let Ok(mut q) = self.queue.lock() {
             q.active_count = q.active_count.saturating_sub(1);
             if let Some(task) = q.tasks.iter_mut().find(|t| t.snapshot.id == task_id) {
+                task.tracker.finish();
                 task.snapshot.status = DownloadTaskStatus::Completed;
                 task.snapshot.progress = 1.0;
+                task.snapshot.speed_bps = 0;
+                task.snapshot.eta_secs = None;
                 task.snapshot.detail = "Added to queue".to_owned();
                 task.snapshot.output_path = Some(output_path);
             }
-        }
+            q.active_count == 0
+                && !q
+                    .tasks
+                    .iter()
+                    .any(|t| t.snapshot.status.is_active_or_queued())
+        } else {
+            false
+        };
         self.emit_queue_snapshot();
         self.notify.notify_one();
+        if now_idle {
+            crate::platform::release_unused_heap_memory();
+        }
     }
 
     fn finish_task_cancelled(&self, task_id: &str) {
@@ -1113,6 +1994,8 @@ impl OnlineManager {
             if let Some(task) = q.tasks.iter_mut().find(|t| t.snapshot.id == task_id) {
                 task.snapshot.status = DownloadTaskStatus::Cancelled;
                 task.snapshot.progress = 0.0;
+                task.snapshot.speed_bps = 0;
+                task.snapshot.eta_secs = None;
                 task.snapshot.detail = "Cancelled".to_owned();
             }
         }
@@ -1132,6 +2015,8 @@ impl OnlineManager {
             if let Some(task) = q.tasks.iter_mut().find(|t| t.snapshot.id == task_id) {
                 task.snapshot.status = DownloadTaskStatus::Failed;
                 task.snapshot.progress = 0.0;
+                task.snapshot.speed_bps = 0;
+                task.snapshot.eta_secs = None;
                 task.snapshot.detail = message;
                 task.snapshot.rate_limited = rate_limited;
                 task.snapshot.auth_required = auth_required;
@@ -1158,21 +2043,8 @@ impl OnlineManager {
     }
 }
 
-async fn fetch_and_save_cover(client: &Client, url: &str, dest: &Path) -> anyhow::Result<PathBuf> {
-    let resp = client
-        .get(url)
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        anyhow::bail!("Cover HTTP {}", resp.status());
-    }
-    let bytes = resp.bytes().await?;
-    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
-        anyhow::bail!("Invalid cover size");
-    }
-    let img = image::load_from_memory(&bytes)?;
-    let rgb = img.to_rgb8();
+fn save_cover_bytes(bytes: &[u8], dest: &Path) -> anyhow::Result<PathBuf> {
+    let rgb = crate::engine::images::decode_cover_to_rgb(bytes)?;
     let jpeg = crate::engine::images::encode_opaque_jpeg_rgb(&rgb, 88)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -1181,43 +2053,312 @@ async fn fetch_and_save_cover(client: &Client, url: &str, dest: &Path) -> anyhow
     Ok(dest.to_path_buf())
 }
 
-/// Fetch a small cover thumbnail over `reqwest` for online search result cards.
+/// Per-host circuit breaker for unreachable/blackholed cover CDNs (e.g. ISP-blocked Z-Library
+/// S3 proxies). After 2 consecutive connect/timeout failures, short-circuits that host for 90s
+/// so thumbnails never wedge behind dead hosts.
+fn thumb_host_circuit_breaker() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
+    static MAP: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_thumb_host_open(host: &str) -> bool {
+    let Ok(mut map) = thumb_host_circuit_breaker().lock() else {
+        return false;
+    };
+    if let Some((fails, last_fail)) = map.get(host).copied() {
+        if last_fail.elapsed() >= Duration::from_secs(90) {
+            map.remove(host);
+            false
+        } else {
+            fails >= 2
+        }
+    } else {
+        false
+    }
+}
+
+fn record_thumb_host_timeout(host: &str) {
+    if let Ok(mut map) = thumb_host_circuit_breaker().lock() {
+        let entry = map
+            .entry(host.to_owned())
+            .or_insert_with(|| (0, Instant::now()));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = Instant::now();
+    }
+}
+
+fn record_thumb_host_success(host: &str) {
+    if let Ok(mut map) = thumb_host_circuit_breaker().lock() {
+        map.remove(host);
+    }
+}
+
+/// Fetch a cover thumbnail over `reqwest` with automatic per-CDN `Referer` headers and fast
+/// per-host circuit breaking so dead/blocked hosts never stall other thumbnails.
 pub async fn fetch_remote_thumb_bytes(client: &Client, url: &str) -> Option<Vec<u8>> {
-    let resp = client
-        .get(url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .ok()?;
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = Url::parse(trimmed)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    if !host.is_empty() && is_thumb_host_open(&host) {
+        return None;
+    }
+
+    let mut req = client
+        .get(trimmed)
+        .header(
+            ACCEPT,
+            "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8",
+        )
+        .timeout(Duration::from_secs(5));
+    if let Some(referer) = referer_for_image_url(trimmed) {
+        req = req.header(REFERER, referer);
+    }
+    if let Some(ua) = user_agent_for_image_url(trimmed) {
+        req = req.header(USER_AGENT, ua);
+    }
+
+    let mut resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            if !host.is_empty() && (err.is_timeout() || err.is_connect()) {
+                record_thumb_host_timeout(&host);
+            }
+            return None;
+        }
+    };
+    if !host.is_empty() {
+        record_thumb_host_success(&host);
+    }
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+    if let Some(ct) = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let ct_lower = ct.to_ascii_lowercase();
+        if ct_lower.starts_with("text/")
+            || ct_lower.starts_with("application/json")
+            || ct_lower.starts_with("application/xml")
+            || ct_lower.starts_with("application/xhtml")
+        {
+            return None;
+        }
+    }
+    if let Some(cl) = resp.content_length()
+        && cl > MAX_REMOTE_THUMB_BYTES as u64
+    {
         return None;
     }
-    Some(bytes.to_vec())
+    let mut bytes = Vec::with_capacity(
+        resp.content_length()
+            .map_or(32 * 1024, |n| (n as usize).min(MAX_REMOTE_THUMB_BYTES)),
+    );
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_THUMB_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() || sniff_image_ext(&bytes).is_none() {
+        return None;
+    }
+    Some(bytes)
 }
 
-/// Shared lightweight HTTP client for UI cover thumbnail loading so cards render quickly.
+/// Fetch a remote cover thumbnail with automatic `.256.jpg` MangaDex fast-path, secondary URL
+/// fallback (e.g. series cover when a volume cover is missing/broken), and Open Library ISBN fallback.
+pub async fn fetch_remote_thumb_bytes_with_fallbacks(
+    client: &Client,
+    primary_url: Option<&str>,
+    secondary_url: Option<&str>,
+    fallback_isbn: Option<&str>,
+) -> Option<Vec<u8>> {
+    if let Some(url) = primary_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(fast_md_url) = mangadex_thumb_256_url(url)
+            && let Some(bytes) = fetch_remote_thumb_bytes(client, &fast_md_url).await
+        {
+            return Some(bytes);
+        }
+        if let Some(bytes) = fetch_remote_thumb_bytes(client, url).await {
+            return Some(bytes);
+        }
+    }
+    if let Some(sec) = secondary_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && primary_url.map(str::trim) != Some(*s))
+    {
+        if let Some(fast_md_url) = mangadex_thumb_256_url(sec)
+            && let Some(bytes) = fetch_remote_thumb_bytes(client, &fast_md_url).await
+        {
+            return Some(bytes);
+        }
+        if let Some(bytes) = fetch_remote_thumb_bytes(client, sec).await {
+            return Some(bytes);
+        }
+    }
+    let isbn = fallback_isbn
+        .map(|raw| {
+            raw.chars()
+                .filter(|c| c.is_ascii_digit() || *c == 'X' || *c == 'x')
+                .collect::<String>()
+        })
+        .filter(|s| s.len() == 10 || s.len() == 13)?;
+    let ol_url = format!("https://covers.openlibrary.org/b/isbn/{isbn}-M.jpg?default=false");
+    fetch_remote_thumb_bytes(client, &ol_url).await
+}
+
+/// Fetch a remote cover thumbnail with automatic Open Library ISBN fallback when the primary
+/// cover URL is missing, broken, or on a circuit-broken host!
+pub async fn fetch_remote_thumb_bytes_with_fallback(
+    client: &Client,
+    primary_url: Option<&str>,
+    fallback_isbn: Option<&str>,
+) -> Option<Vec<u8>> {
+    fetch_remote_thumb_bytes_with_fallbacks(client, primary_url, None, fallback_isbn).await
+}
+
+/// Shared lightweight HTTP client for UI cover thumbnail loading with HTTP/2 adaptive flow
+/// control, aggressive connect/read timeouts, and compact idle connection pooling.
 pub fn shared_thumb_client() -> &'static Client {
-    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        build_http_client(12).unwrap_or_else(|_| Client::new())
+        Client::builder()
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(1024 * 1024)
+            .http2_initial_connection_window_size(4 * 1024 * 1024)
+            .build()
+            .unwrap_or_else(|_| Client::new())
     })
 }
 
-/// Background multi-threaded tokio runtime helper for lightweight remote cover thumbnail decoding.
+/// Background compact multi-threaded tokio runtime helper for parallel remote cover thumbnail loading.
 pub fn shared_thumb_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(6)
+            .thread_keep_alive(Duration::from_secs(10))
+            .thread_stack_size(1024 * 1024)
             .enable_all()
             .thread_name("kindle-thing-thumbs")
             .build()
             .expect("thumb tokio runtime")
     })
+}
+
+fn thumb_disk_cache_path(cache_dir: &Path, key: &str) -> PathBuf {
+    let digest = Sha256::digest(key.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    cache_dir.join(format!("{hex}.jpg"))
+}
+
+/// Read an already-downscaled JPEG thumbnail from the persistent on-disk cache if present.
+pub fn read_thumb_disk_cache(cache_dir: &Path, key: &str) -> Option<Vec<u8>> {
+    let path = thumb_disk_cache_path(cache_dir, key);
+    let bytes = fs::read(&path).ok()?;
+    if bytes.len() < 16 || bytes.len() > 512 * 1024 {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Persist a tiny downscaled JPEG thumbnail atomically to the bounded on-disk cache,
+/// periodically pruning oldest files beyond `DISK_THUMB_CACHE_MAX_FILES`.
+pub fn write_thumb_disk_cache(cache_dir: &Path, key: &str, jpeg_bytes: &[u8]) {
+    static WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    if jpeg_bytes.is_empty() || jpeg_bytes.len() > 512 * 1024 {
+        return;
+    }
+    if fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let final_path = thumb_disk_cache_path(cache_dir, key);
+    if final_path.exists() {
+        return;
+    }
+    let tmp_path = cache_dir.join(format!(
+        ".{}.tmp",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    if fs::write(&tmp_path, jpeg_bytes).is_ok() {
+        if crate::platform::replace_file(&tmp_path, &final_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    if WRITE_COUNTER
+        .fetch_add(1, Ordering::Relaxed)
+        .is_multiple_of(128)
+    {
+        prune_thumb_disk_cache(cache_dir);
+    }
+}
+
+fn prune_thumb_disk_cache(cache_dir: &Path) {
+    static PRUNING: AtomicBool = AtomicBool::new(false);
+    if PRUNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    struct PruneGuard;
+    impl Drop for PruneGuard {
+        fn drop(&mut self) {
+            PRUNING.store(false, Ordering::Release);
+        }
+    }
+    let _guard = PruneGuard;
+
+    let Ok(rd) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let path = e.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("jpg") {
+                return None;
+            }
+            let modified = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if entries.len() <= DISK_THUMB_CACHE_MAX_FILES {
+        return;
+    }
+    entries.sort_by_key(|(m, _)| *m);
+    let to_remove = entries
+        .len()
+        .saturating_sub(DISK_THUMB_CACHE_MAX_FILES * 3 / 4);
+    for (_, path) in entries.into_iter().take(to_remove) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Build a map from download dedupe_key -> snapshot for fast O(1) button state lookup in the UI.
@@ -1269,5 +2410,108 @@ mod tests {
 
         assert!(max_seen.load(Ordering::SeqCst) <= 2);
         assert_eq!(max_seen.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn formats_download_speeds_and_etas_cleanly() {
+        assert_eq!(format_speed_bps(0), "");
+        assert_eq!(format_speed_bps(512), "512 B/s");
+        assert_eq!(format_speed_bps(250 * 1024), "250 KB/s");
+        assert_eq!(format_speed_bps(3_500_000), "3.3 MB/s");
+
+        assert_eq!(format_eta_secs(12), "12s");
+        assert_eq!(format_eta_secs(60), "1m");
+        assert_eq!(format_eta_secs(95), "1m 35s");
+        assert_eq!(format_eta_secs(3665), "1h 01m");
+    }
+
+    #[test]
+    fn aggregate_queue_snapshot_computes_progress_speed_and_eta() {
+        let mk = |id: &str,
+                  status: DownloadTaskStatus,
+                  progress: f32,
+                  speed_bps: u64,
+                  eta_secs: Option<u64>,
+                  finished_dur: Option<f32>| InternalDownloadTask {
+            snapshot: DownloadTaskSnapshot {
+                id: id.into(),
+                dedupe_key: id.into(),
+                kind: DownloadItemKind::ComicVolume,
+                title: id.into(),
+                subtitle: String::new(),
+                series_title: String::new(),
+                cover_url: None,
+                fallback_isbn: None,
+                status,
+                progress,
+                detail: String::new(),
+                output_path: None,
+                rate_limited: false,
+                auth_required: false,
+                bytes_downloaded: 0,
+                bytes_total: None,
+                speed_bps,
+                eta_secs,
+                pages_done: 0,
+                pages_total: 0,
+            },
+            payload: DownloadPayload::ZlibBook(ZlibBook::default()),
+            cancel: Arc::new(AtomicBool::new(false)),
+            tracker: SpeedTracker {
+                finished_duration_secs: finished_dur,
+                ..Default::default()
+            },
+        };
+
+        let state = QueueState {
+            tasks: vec![
+                mk("1", DownloadTaskStatus::Completed, 1.0, 0, None, Some(20.0)),
+                mk(
+                    "2",
+                    DownloadTaskStatus::Downloading,
+                    0.5,
+                    2_000_000,
+                    Some(10),
+                    None,
+                ),
+                mk(
+                    "3",
+                    DownloadTaskStatus::Downloading,
+                    0.5,
+                    3_000_000,
+                    Some(20),
+                    None,
+                ),
+                mk("4", DownloadTaskStatus::Queued, 0.0, 0, None, None),
+            ],
+            active_count: 2,
+            batch_started_at: None,
+        };
+        let snap = state.to_snapshot(2);
+        assert_eq!(snap.batch_total, 4);
+        assert_eq!(snap.batch_completed, 1);
+        assert!((snap.aggregate_progress - 0.5).abs() < 0.01);
+        assert_eq!(snap.aggregate_speed_bps, 5_000_000);
+        // Active remaining work = 10 + 20 = 30s; 1 queued @ 20s avg = 20s -> 50s / 2 parallel = 25s
+        assert_eq!(snap.aggregate_eta_secs, Some(25));
+    }
+
+    #[test]
+    fn disk_thumb_cache_persists_and_reads_back_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "kindle-thing-thumb-cache-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let key = "https://cdn.example.test/cover/vol-1.jpg";
+        assert!(read_thumb_disk_cache(&dir, key).is_none());
+
+        let sample = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0,
+        ];
+        write_thumb_disk_cache(&dir, key, &sample);
+        let got = read_thumb_disk_cache(&dir, key).expect("should read cached thumb");
+        assert_eq!(got, sample);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

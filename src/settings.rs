@@ -150,9 +150,9 @@ fn default_max_parallel_downloads() -> usize {
 
 pub const MIN_COMIC_GAMMA_PCT: u16 = 60;
 pub const MAX_COMIC_GAMMA_PCT: u16 = 180;
-pub const DEFAULT_MAX_PARALLEL_DOWNLOADS: usize = 3;
+pub const DEFAULT_MAX_PARALLEL_DOWNLOADS: usize = 4;
 pub const MIN_PARALLEL_DOWNLOADS: usize = 1;
-pub const MAX_PARALLEL_DOWNLOADS: usize = 6;
+pub const MAX_PARALLEL_DOWNLOADS: usize = 8;
 
 /// Target Kindle screen profile used to tune image downscaling, DPI, and color preservation.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -515,6 +515,8 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub clean_scans: bool,
     #[serde(default)]
+    pub one_bit_bw: bool,
+    #[serde(default)]
     pub panel_mode: ComicPanelMode,
     #[serde(default = "default_true")]
     pub facing_pages: bool,
@@ -565,6 +567,7 @@ impl Default for Settings {
             slice_webtoons: true,
             rainbow_eraser: true,
             clean_scans: true,
+            one_bit_bw: false,
             panel_mode: ComicPanelMode::VirtualPanels,
             facing_pages: true,
             webtoon_scroll: true,
@@ -693,6 +696,7 @@ mod tests {
             slice_webtoons: true,
             rainbow_eraser: false,
             clean_scans: false,
+            one_bit_bw: true,
             panel_mode: ComicPanelMode::GuidedView,
             facing_pages: false,
             webtoon_scroll: true,

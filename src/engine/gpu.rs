@@ -578,10 +578,11 @@ fn save_pipeline_cache_bytes(
     }
 }
 
+static GPU_INSTANCE: OnceLock<Option<GpuCompute>> = OnceLock::new();
+
 impl GpuCompute {
     fn get() -> Option<&'static Self> {
-        static INSTANCE: OnceLock<Option<GpuCompute>> = OnceLock::new();
-        INSTANCE.get_or_init(Self::try_init).as_ref()
+        GPU_INSTANCE.get_or_init(Self::try_init).as_ref()
     }
 
     fn try_init() -> Option<Self> {
@@ -647,7 +648,7 @@ impl GpuCompute {
             required_features,
             required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         }))
         .ok()?;
@@ -1105,9 +1106,29 @@ pub(crate) fn try_erase_rainbow_luma_gpu(
     false
 }
 
-/// Warm up the GPU device and compiled shader pipelines asynchronously at app startup so the
-/// very first conversion pays 0 ms shader compilation latency.
+/// Release all idle per-slot GPU compute buffers (up to ~36 MiB per slot) once conversions
+/// finish so unified memory / VRAM is returned to the OS while the app is idle.
 #[cfg_attr(any(test, feature = "fake-ui"), allow(dead_code))]
+pub(crate) fn release_idle_buffers() {
+    let Some(Some(gpu)) = GPU_INSTANCE.get() else {
+        return;
+    };
+    let mut freed = false;
+    for slot_mutex in &gpu.slots {
+        if let Ok(mut guard) = slot_mutex.try_lock()
+            && guard.take().is_some()
+        {
+            freed = true;
+        }
+    }
+    if freed {
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+    }
+}
+
+/// Warm up the GPU device and compiled shader pipelines asynchronously. Left opt-in (called
+/// lazily on first rainbow-erased conversion) so startup idle RSS stays low.
+#[allow(dead_code)]
 pub(crate) fn prewarm_async() {
     if std::env::var_os("KINDLE_THING_DISABLE_GPU").is_some() {
         return;

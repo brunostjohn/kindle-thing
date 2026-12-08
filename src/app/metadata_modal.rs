@@ -5,7 +5,7 @@ use crate::{
         normalize_isbn,
     },
     model::{Book, Status},
-    settings::{ComicPanelMode, SavedTypographyPreset},
+    settings::{ComicPanelMode, DeviceFolderLayout, SavedTypographyPreset, SeriesTitleFormat},
 };
 use gpui_kit::{
     assets::IconName as I,
@@ -29,6 +29,8 @@ pub type ModalCoverApplyCallback = Rc<dyn Fn(String, bool, &mut Window, &mut App
 pub type BulkDirectionCallback = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
 pub type BulkPanelModeCallback = Rc<dyn Fn(Option<ComicPanelMode>, &mut Window, &mut App)>;
 pub type BulkPresetCallback = Rc<dyn Fn(bool, Option<String>, &mut Window, &mut App)>;
+pub type DeviceSeriesFormatCallback = Rc<dyn Fn(SeriesTitleFormat, &mut Window, &mut App)>;
+pub type DeviceStartIndexCallback = Rc<dyn Fn(u32, &mut Window, &mut App)>;
 
 // ============================================================================
 // Part A: Interactive Metadata Search & Match + Cover Gallery Modal
@@ -2053,6 +2055,575 @@ pub fn render_bulk_metadata_modal(
                                         .disabled(!can_apply)
                                         .on_click(move |_, window, cx| on_apply(window, cx)),
                                 ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+// ============================================================================
+// Part C: On-Device Kindle In-Place Metadata / Series / Tags Editor Modal
+// ============================================================================
+
+pub struct DeviceMetadataModalState {
+    pub targets: Vec<String>,
+    pub kfx_editable_count: usize,
+    pub non_kfx_count: usize,
+    pub drm_count: usize,
+    pub is_single: bool,
+    pub apply_title: bool,
+    pub apply_author: bool,
+    pub apply_series: bool,
+    pub apply_tags: bool,
+    pub apply_publisher: bool,
+    pub apply_language: bool,
+    pub apply_asin: bool,
+    pub auto_number_series: bool,
+    pub start_index: u32,
+    pub series_title_format: SeriesTitleFormat,
+    pub organize_folders: bool,
+    pub folder_layout: DeviceFolderLayout,
+    pub title_input: Entity<InputState>,
+    pub author_input: Entity<InputState>,
+    pub series_input: Entity<InputState>,
+    pub series_index_input: Entity<InputState>,
+    pub tags_input: Entity<InputState>,
+    pub publisher_input: Entity<InputState>,
+    pub language_input: Entity<InputState>,
+    pub asin_input: Entity<InputState>,
+}
+
+impl DeviceMetadataModalState {
+    pub fn has_any_change(&self) -> bool {
+        self.apply_title
+            || self.apply_author
+            || self.apply_series
+            || self.apply_tags
+            || self.apply_publisher
+            || self.apply_language
+            || self.apply_asin
+            || self.auto_number_series
+            || self.organize_folders
+    }
+}
+
+pub struct DeviceModalCallbacks {
+    pub on_close: ModalActionCallback,
+    pub on_toggle_field: ModalFieldToggleCallback,
+    pub on_set_start_index: DeviceStartIndexCallback,
+    pub on_set_series_format: DeviceSeriesFormatCallback,
+    pub on_apply: ModalActionCallback,
+}
+
+pub fn render_device_metadata_modal(
+    state: &DeviceMetadataModalState,
+    callbacks: DeviceModalCallbacks,
+    cx: &mut App,
+) -> AnyElement {
+    let colors = cx.theme().colors;
+    let total = state.targets.len();
+    let editable = state.kfx_editable_count;
+    let can_apply = editable > 0 && state.has_any_change();
+
+    let on_close_backdrop = callbacks.on_close.clone();
+    let on_close_header = callbacks.on_close.clone();
+    let on_close_cancel = callbacks.on_close;
+    let on_apply = callbacks.on_apply;
+
+    let toggle = |key: &'static str| {
+        let cb = callbacks.on_toggle_field.clone();
+        Rc::new(move |window: &mut Window, cx: &mut App| cb(key, window, cx)) as ModalActionCallback
+    };
+
+    let checkbox_row =
+        |id: &'static str, label: &'static str, checked: bool, cb: ModalActionCallback| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| cb(window, cx))
+                .child(
+                    Icon::new(if checked { I::SquareCheck } else { I::Square })
+                        .size_4()
+                        .text_color(if checked {
+                            colors.foreground
+                        } else {
+                            colors.muted_foreground
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.foreground)
+                        .child(label),
+                )
+        };
+
+    let series_format_pills: Vec<AnyElement> = SeriesTitleFormat::all()
+        .iter()
+        .enumerate()
+        .map(|(ix, &fmt)| {
+            let active = state.series_title_format == fmt;
+            let cb = callbacks.on_set_series_format.clone();
+            div()
+                .id(SharedString::from(format!("dev-meta-sfmt-{ix}")))
+                .h(px(26.))
+                .px_2p5()
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .when(active, |el| {
+                    el.bg(colors.background).text_color(colors.foreground)
+                })
+                .when(!active, |el| {
+                    el.text_color(colors.muted_foreground)
+                        .hover(move |s| s.text_color(colors.foreground))
+                })
+                .on_click(move |_, window, cx| cb(fmt, window, cx))
+                .child(fmt.label())
+                .into_any_element()
+        })
+        .collect();
+
+    let start_idx = state.start_index.max(1);
+    let on_dec_idx = callbacks.on_set_start_index.clone();
+    let on_inc_idx = callbacks.on_set_start_index;
+    let numbering_preview = if editable >= 3 {
+        format!(
+            "Numbers #{start_idx}, #{}, #{}… in list order",
+            start_idx.saturating_add(1),
+            start_idx.saturating_add(2),
+        )
+    } else if editable == 2 {
+        format!(
+            "Numbers #{start_idx} and #{} in list order",
+            start_idx.saturating_add(1),
+        )
+    } else {
+        format!("Assigns #{start_idx}")
+    };
+
+    let subtitle = if state.is_single {
+        "Patches this KFX file directly on your Kindle in-place.".to_owned()
+    } else {
+        format!(
+            "Updates {editable} DRM-free KFX book{} directly on your Kindle in-place.",
+            if editable == 1 { "" } else { "s" }
+        )
+    };
+
+    let warning_note = if state.non_kfx_count > 0 || state.drm_count > 0 {
+        let mut parts = Vec::new();
+        if state.non_kfx_count > 0 {
+            parts.push(format!(
+                "{} non-KFX file{} (use Reprocess to convert to KFX first)",
+                state.non_kfx_count,
+                if state.non_kfx_count == 1 { "" } else { "s" }
+            ));
+        }
+        if state.drm_count > 0 {
+            parts.push(format!(
+                "{} DRM-protected store book{}",
+                state.drm_count,
+                if state.drm_count == 1 { "" } else { "s" }
+            ));
+        }
+        Some(format!("Will skip {}.", parts.join(" and ")))
+    } else {
+        None
+    };
+
+    let organize_label = match state.folder_layout {
+        DeviceFolderLayout::Flat => "Move into documents/Kindle Thing/",
+        DeviceFolderLayout::ByAuthor => "Organize into Kindle Thing / Author folders",
+        DeviceFolderLayout::BySeries => "Organize into Kindle Thing / Series folders",
+        DeviceFolderLayout::ByAuthorSeries => "Organize into Kindle Thing / Author / Series",
+    };
+
+    div()
+        .id("dev-meta-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(hsla(0., 0., 0., 0.45))
+        .occlude()
+        .p_6()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            on_close_backdrop(window, cx);
+        })
+        .child(
+            div()
+                .id("dev-meta-dialog")
+                .w(px(540.))
+                .max_w_full()
+                .max_h_full()
+                .rounded_xl()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.background)
+                .shadow_xl()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.foreground)
+                                        .child(if state.is_single {
+                                            "Edit Book on Kindle".to_owned()
+                                        } else {
+                                            format!("Edit {total} Books on Kindle")
+                                        }),
+                                )
+                                .child(MutedText::new(subtitle)),
+                        )
+                        .child(
+                            Button::new("dev-meta-close")
+                                .ghost()
+                                .small()
+                                .icon(I::X)
+                                .accessibility_label("Close on-device metadata editor")
+                                .on_click(move |_, window, cx| on_close_header(window, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("dev-meta-scroll")
+                        .min_h_0()
+                        .flex_shrink(1.0)
+                        .overflow_y_scrollbar()
+                        .child(
+                            div()
+                                .w_full()
+                                .p_4()
+                                .flex()
+                                .flex_col()
+                                .gap_3p5()
+                                .when_some(warning_note, |body, warn| {
+                                    body.child(
+                                        div()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(colors.warning)
+                                            .bg(colors.secondary)
+                                            .px_3()
+                                            .py_2()
+                                            .text_xs()
+                                            .text_color(colors.foreground)
+                                            .child(warn),
+                                    )
+                                })
+                                .when(state.is_single, |body| {
+                                    body.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(checkbox_row(
+                                                "dev-meta-chk-title",
+                                                "Title",
+                                                state.apply_title,
+                                                toggle("title"),
+                                            ))
+                                            .child(
+                                                Input::new(&state.title_input)
+                                                    .disabled(!state.apply_title),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(checkbox_row(
+                                            "dev-meta-chk-author",
+                                            "Author",
+                                            state.apply_author,
+                                            toggle("author"),
+                                        ))
+                                        .child(
+                                            Input::new(&state.author_input)
+                                                .disabled(!state.apply_author),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(checkbox_row(
+                                            "dev-meta-chk-series",
+                                            "Series",
+                                            state.apply_series,
+                                            toggle("series"),
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div().flex_1().min_w_0().child(
+                                                        Input::new(&state.series_input)
+                                                            .disabled(!state.apply_series),
+                                                    ),
+                                                )
+                                                .when(state.is_single, |row| {
+                                                    row.child(
+                                                        div().w(px(96.)).flex_shrink_0().child(
+                                                            Input::new(&state.series_index_input)
+                                                                .disabled(!state.apply_series),
+                                                        ),
+                                                    )
+                                                }),
+                                        )
+                                        .when(!state.is_single, |col| {
+                                            col.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(checkbox_row(
+                                                        "dev-meta-chk-autonum",
+                                                        "Auto-number volumes",
+                                                        state.auto_number_series,
+                                                        toggle("auto_number"),
+                                                    ))
+                                                    .when(state.auto_number_series, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .child(
+                                                                    Button::new("dev-meta-idx-dec")
+                                                                        .outline()
+                                                                        .xsmall()
+                                                                        .label("-")
+                                                                        .disabled(start_idx <= 1)
+                                                                        .on_click(
+                                                                            move |_, w, cx| {
+                                                                                on_dec_idx(
+                                                                                start_idx
+                                                                                    .saturating_sub(
+                                                                                        1,
+                                                                                    )
+                                                                                    .max(1),
+                                                                                w,
+                                                                                cx,
+                                                                            );
+                                                                            },
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .child(format!(
+                                                                            "Start #{start_idx}"
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    Button::new("dev-meta-idx-inc")
+                                                                        .outline()
+                                                                        .xsmall()
+                                                                        .label("+")
+                                                                        .on_click(
+                                                                            move |_, w, cx| {
+                                                                                on_inc_idx(
+                                                                                start_idx
+                                                                                    .saturating_add(
+                                                                                        1,
+                                                                                    ),
+                                                                                w,
+                                                                                cx,
+                                                                            );
+                                                                            },
+                                                                        ),
+                                                                ),
+                                                        )
+                                                    }),
+                                            )
+                                            .when(state.auto_number_series, |col| {
+                                                col.child(MutedText::new(numbering_preview))
+                                            })
+                                        })
+                                        .when(
+                                            state.apply_series || state.auto_number_series,
+                                            |col| {
+                                                col.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(colors.muted_foreground)
+                                                                .child("Kindle Library grouping"),
+                                                        )
+                                                        .child(
+                                                            SegmentedGroup::new(
+                                                                series_format_pills,
+                                                            )
+                                                            .wrap(),
+                                                        ),
+                                                )
+                                            },
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(checkbox_row(
+                                            "dev-meta-chk-tags",
+                                            "Tags (comma-separated)",
+                                            state.apply_tags,
+                                            toggle("tags"),
+                                        ))
+                                        .child(
+                                            Input::new(&state.tags_input)
+                                                .disabled(!state.apply_tags),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1p5()
+                                                .child(checkbox_row(
+                                                    "dev-meta-chk-publisher",
+                                                    "Publisher",
+                                                    state.apply_publisher,
+                                                    toggle("publisher"),
+                                                ))
+                                                .child(
+                                                    Input::new(&state.publisher_input)
+                                                        .disabled(!state.apply_publisher),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(130.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1p5()
+                                                .child(checkbox_row(
+                                                    "dev-meta-chk-language",
+                                                    "Language",
+                                                    state.apply_language,
+                                                    toggle("language"),
+                                                ))
+                                                .child(
+                                                    Input::new(&state.language_input)
+                                                        .disabled(!state.apply_language),
+                                                ),
+                                        ),
+                                )
+                                .when(state.is_single, |body| {
+                                    body.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(checkbox_row(
+                                                "dev-meta-chk-asin",
+                                                "ASIN (blank = personal doc)",
+                                                state.apply_asin,
+                                                toggle("asin"),
+                                            ))
+                                            .child(
+                                                Input::new(&state.asin_input)
+                                                    .disabled(!state.apply_asin),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div().pt_1().border_t_1().border_color(colors.border).child(
+                                        checkbox_row(
+                                            "dev-meta-chk-organize",
+                                            organize_label,
+                                            state.organize_folders,
+                                            toggle("organize"),
+                                        ),
+                                    ),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .flex_shrink_0()
+                        .border_t_1()
+                        .border_color(colors.border)
+                        .bg(colors.secondary)
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("dev-meta-cancel")
+                                .outline()
+                                .small()
+                                .label("Cancel")
+                                .on_click(move |_, window, cx| on_close_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("dev-meta-apply")
+                                .primary()
+                                .small()
+                                .icon(I::Check)
+                                .label(if editable <= 1 {
+                                    "Update on Kindle".to_owned()
+                                } else {
+                                    format!("Update {editable} on Kindle")
+                                })
+                                .disabled(!can_apply)
+                                .on_click(move |_, window, cx| on_apply(window, cx)),
                         ),
                 ),
         )

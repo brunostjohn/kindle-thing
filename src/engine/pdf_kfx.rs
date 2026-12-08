@@ -4355,56 +4355,62 @@ where
         title_entries.push(kv("author_pronunciation", IonValue::String(asort.into())));
     }
 
+    let mut meta_cats = vec![
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_capability_metadata".into())),
+            (
+                258,
+                IonValue::List(vec![
+                    kv("yj_fixed_layout", IonValue::Int(2)),
+                    kv("yj_textbook", IonValue::Int(1)),
+                    kv("graphical_highlights", IonValue::Int(1)),
+                ]),
+            ),
+        ]),
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_title_metadata".into())),
+            (258, IonValue::List(title_entries)),
+        ]),
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_ebook_metadata".into())),
+            (
+                258,
+                IonValue::List(vec![
+                    kv("selection", IonValue::String("enabled".into())),
+                    kv(
+                        "user_visible_labeling",
+                        IonValue::String("page_exclusive".into()),
+                    ),
+                    kv("book_orientation_lock", IonValue::String("none".into())),
+                ]),
+            ),
+        ]),
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_audit_metadata".into())),
+            (
+                258,
+                IonValue::List(vec![
+                    kv("file_creator", IonValue::String("Kindle Thing".into())),
+                    kv(
+                        "creator_version",
+                        IonValue::String(env!("CARGO_PKG_VERSION").into()),
+                    ),
+                ]),
+            ),
+        ]),
+    ];
+    if let Some(kt_cat) = crate::engine::kfx::build_kindle_thing_metadata_category(
+        overrides.series.unwrap_or(""),
+        overrides.series_index.unwrap_or(""),
+        overrides.tags,
+    ) {
+        meta_cats.push(kt_cat);
+    }
+
     entities.push(KfxEntity {
         ftype: 490,
         fid: None,
-        payload: EntityPayload::Ion(IonValue::Struct(vec![(
-            491,
-            IonValue::List(vec![
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_capability_metadata".into())),
-                    (
-                        258,
-                        IonValue::List(vec![
-                            kv("yj_fixed_layout", IonValue::Int(2)),
-                            kv("yj_textbook", IonValue::Int(1)),
-                            kv("graphical_highlights", IonValue::Int(1)),
-                        ]),
-                    ),
-                ]),
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_title_metadata".into())),
-                    (258, IonValue::List(title_entries)),
-                ]),
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_ebook_metadata".into())),
-                    (
-                        258,
-                        IonValue::List(vec![
-                            kv("selection", IonValue::String("enabled".into())),
-                            kv(
-                                "user_visible_labeling",
-                                IonValue::String("page_exclusive".into()),
-                            ),
-                            kv("book_orientation_lock", IonValue::String("none".into())),
-                        ]),
-                    ),
-                ]),
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_audit_metadata".into())),
-                    (
-                        258,
-                        IonValue::List(vec![
-                            kv("file_creator", IonValue::String("Kindle Thing".into())),
-                            kv(
-                                "creator_version",
-                                IonValue::String(env!("CARGO_PKG_VERSION").into()),
-                            ),
-                        ]),
-                    ),
-                ]),
-            ]),
-        )])),
+        payload: EntityPayload::Ion(IonValue::Struct(vec![(491, IonValue::List(meta_cats))])),
     });
 
     entities.push(KfxEntity {

@@ -5,7 +5,10 @@ use anyhow::{Context, Result};
 use futures::StreamExt as _;
 use reqwest::{
     Client, StatusCode,
-    header::{ACCEPT, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, REFERER},
+    header::{
+        ACCEPT, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue,
+        RANGE, REFERER,
+    },
     redirect,
 };
 use serde::{Deserialize, Serialize};
@@ -13,9 +16,12 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     fs::{self, File},
-    io::Write as _,
+    io::{BufWriter, Write as _},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use url::Url;
@@ -26,6 +32,9 @@ const EAPI_SOURCE_HEADER: &str = "android";
 const SESSION_FILE_NAME: &str = "zlib_session.json";
 const MAX_EAPI_BODY_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_DOWNLOAD_RETRIES: usize = 2;
+/// Minimum file size to engage parallel byte-range segmented downloads when `Accept-Ranges: bytes`
+/// is supported by the CDN.
+const RANGE_DOWNLOAD_MIN_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Official Z-Library domains ordered with the most reliably EAPI-reachable domains first.
 /// Users can also configure any custom or personal domain (e.g. `https://z-lib.sk`).
@@ -48,28 +57,13 @@ pub const KNOWN_ZLIB_DOMAINS: &[&str] = &[
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZlibError {
-    DailyLimitReached {
-        message: String,
-    },
-    AuthRequired {
-        message: String,
-    },
-    SessionExpired {
-        message: String,
-    },
-    BotProtection {
-        domain: String,
-        status: u16,
-    },
-    LoginFailed {
-        message: String,
-    },
-    NoWorkingDomain {
-        message: String,
-    },
-    Unavailable {
-        message: String,
-    },
+    DailyLimitReached { message: String },
+    AuthRequired { message: String },
+    SessionExpired { message: String },
+    BotProtection { domain: String, status: u16 },
+    LoginFailed { message: String },
+    NoWorkingDomain { message: String },
+    Unavailable { message: String },
     Cancelled,
     Network(String),
 }
@@ -80,7 +74,10 @@ impl ZlibError {
     }
 
     pub fn is_auth_required(&self) -> bool {
-        matches!(self, Self::AuthRequired { .. } | Self::SessionExpired { .. })
+        matches!(
+            self,
+            Self::AuthRequired { .. } | Self::SessionExpired { .. }
+        )
     }
 }
 
@@ -132,7 +129,10 @@ impl ZlibSession {
     }
 
     pub fn daily_remaining(&self) -> Option<u32> {
-        Some(self.daily_limit?.saturating_sub(self.daily_used.unwrap_or(0)))
+        Some(
+            self.daily_limit?
+                .saturating_sub(self.daily_used.unwrap_or(0)),
+        )
     }
 
     pub fn quota_summary(&self) -> Option<String> {
@@ -308,24 +308,156 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
 pub fn build_http_client(timeout_secs: u64) -> Result<Client> {
     Client::builder()
         .user_agent(USER_AGENT)
-        .cookie_store(true)
         .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(6))
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(1024 * 1024)
+        .http2_initial_connection_window_size(4 * 1024 * 1024)
         .redirect(redirect::Policy::limited(8))
         .build()
         .context("Failed to initialize HTTP client")
 }
 
-/// Build an HTTP client for file downloads with manual redirect handling so sensitive Z-Library
-/// session cookies are strictly scoped to the configured origin and never forwarded to CDN hosts.
-fn build_download_client() -> Result<Client> {
-    Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(300))
-        .connect_timeout(Duration::from_secs(15))
-        .redirect(redirect::Policy::none())
-        .build()
-        .context("Failed to initialize download HTTP client")
+/// Dedicated no-redirect EAPI client so sensitive `remix-userid` / `remix-userkey` headers are
+/// strictly scoped to same-origin hops and never exfiltrated on cross-origin redirects.
+fn shared_eapi_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(25))
+            .connect_timeout(Duration::from_secs(6))
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(512 * 1024)
+            .http2_initial_connection_window_size(2 * 1024 * 1024)
+            .redirect(redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
+
+async fn read_response_bytes_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, ZlibError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(ZlibError::Network(
+            "Z-Library returned an unexpectedly large response.".to_owned(),
+        ));
+    }
+    let mut out = Vec::with_capacity(
+        resp.content_length()
+            .map_or(0, |l| (l as usize).min(max_bytes).min(256 * 1024)),
+    );
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| ZlibError::Network(format!("Failed reading Z-Library response: {e}")))?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ZlibError::Network(
+                "Z-Library returned an unexpectedly large response.".to_owned(),
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Strictly verify `Content-Range: bytes {start}-{end}/{total}` matches the requested byte range
+/// so a misbehaving proxy/CDN returning `206` with offset `0` can never silently corrupt a file.
+fn verify_content_range(
+    headers: &HeaderMap,
+    expected_start: u64,
+    expected_end: u64,
+    expected_total: u64,
+) -> bool {
+    let Some(raw) = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))
+    else {
+        return false;
+    };
+    let Some((range_part, total_part)) = rest.trim().split_once('/') else {
+        return false;
+    };
+    let Some((s_str, e_str)) = range_part.trim().split_once('-') else {
+        return false;
+    };
+    let (Ok(start), Ok(end)) = (s_str.trim().parse::<u64>(), e_str.trim().parse::<u64>()) else {
+        return false;
+    };
+    let total_ok = total_part.trim() == "*"
+        || total_part
+            .trim()
+            .parse::<u64>()
+            .is_ok_and(|t| t == expected_total);
+    total_ok && start == expected_start && end >= expected_start && end <= expected_end
+}
+
+/// Shared pooled HTTP client for file downloads with manual redirect handling so sensitive
+/// Z-Library session cookies stay strictly scoped to the configured origin while preserving DNS,
+/// TLS session tickets, and HTTP/2 connection pools across consecutive book downloads.
+fn shared_download_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(300))
+            .connect_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(1024 * 1024)
+            .http2_initial_connection_window_size(4 * 1024 * 1024)
+            .redirect(redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
+
+fn write_all_at_offset(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        file.write_all_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt as _;
+        let mut remaining = buf;
+        let mut pos = offset;
+        while !remaining.is_empty() {
+            let n = file.seek_write(remaining, pos)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            remaining = &remaining[n..];
+            pos += n as u64;
+        }
+        Ok(())
+    }
 }
 
 fn urls_same_origin(a: &Url, b: &Url) -> bool {
@@ -438,12 +570,21 @@ pub async fn find_healthy_domain(
         }
     }
 
-    // Probe top official EAPI candidates concurrently.
+    // Race top official EAPI candidates concurrently and return immediately on the FIRST healthy
+    // mirror instead of waiting for slow/unreachable mirrors to time out.
     let probe_list: Vec<String> = candidates.into_iter().take(10).collect();
-    let futs = probe_list.iter().map(|d| probe_domain(client, d));
-    let results = futures::future::join_all(futs).await;
-    if let Some(ok) = results.iter().find(|r| r.healthy) {
-        return Ok(ok.domain.clone());
+    let mut set = tokio::task::JoinSet::new();
+    for domain in probe_list {
+        let client_clone = client.clone();
+        set.spawn(async move { probe_domain(&client_clone, &domain).await });
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok(probe) = joined
+            && probe.healthy
+        {
+            set.abort_all();
+            return Ok(probe.domain);
+        }
     }
 
     Err(ZlibError::NoWorkingDomain {
@@ -537,30 +678,87 @@ fn apply_session_headers(headers: &mut HeaderMap, session: Option<&ZlibSession>)
 }
 
 async fn eapi_request(
-    client: &Client,
+    _client: &Client,
     domain: &str,
     method: reqwest::Method,
     path: &str,
     form_params: Option<&[(String, String)]>,
     session: Option<&ZlibSession>,
 ) -> std::result::Result<serde_json::Value, ZlibError> {
-    let url = format!("{}{}", domain.trim_end_matches('/'), path);
-    let mut headers = HeaderMap::new();
-    apply_session_headers(&mut headers, session);
+    let eapi_client = shared_eapi_client();
+    let base_parsed = Url::parse(domain).ok();
+    let mut current_url = Url::parse(&format!("{}{}", domain.trim_end_matches('/'), path))
+        .map_err(|err| ZlibError::Network(format!("Invalid Z-Library URL: {err}")))?;
+    let mut cur_method = method;
+    let mut cur_form = form_params;
 
-    let mut req = client.request(method, &url).headers(headers);
-    if let Some(params) = form_params {
-        req = req.form(params);
+    let mut resp_opt = None;
+    for hop in 0..=4 {
+        let same_origin = base_parsed
+            .as_ref()
+            .is_some_and(|b| urls_same_origin(b, &current_url));
+        let mut headers = HeaderMap::new();
+        // NEVER send `remix-userid` / `remix-userkey` / session cookies to off-origin hosts!
+        apply_session_headers(&mut headers, if same_origin { session } else { None });
+
+        let mut req = eapi_client
+            .request(cur_method.clone(), current_url.clone())
+            .headers(headers);
+        if let Some(params) = cur_form {
+            req = req.form(params);
+        }
+
+        let r = req.send().await.map_err(|err| {
+            if err.is_timeout() {
+                ZlibError::Network(format!("Timed out contacting Z-Library ({domain})."))
+            } else {
+                ZlibError::Network(format!("Couldn't reach Z-Library ({domain}): {err}"))
+            }
+        })?;
+
+        if r.status().is_redirection() {
+            if hop >= 4 {
+                return Err(ZlibError::Network(
+                    "Too many redirects contacting Z-Library.".to_owned(),
+                ));
+            }
+            let Some(loc) = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                resp_opt = Some(r);
+                break;
+            };
+            let next_url = current_url
+                .join(loc.trim())
+                .map_err(|_| ZlibError::Network("Invalid redirect from Z-Library.".to_owned()))?;
+            // Reject cross-origin redirects for authenticated API requests to prevent token leaks.
+            if session.is_some_and(ZlibSession::is_authenticated)
+                && !base_parsed
+                    .as_ref()
+                    .is_some_and(|b| urls_same_origin(b, &next_url))
+            {
+                return Err(ZlibError::Network(
+                    "Z-Library mirror redirected to an untrusted host.".to_owned(),
+                ));
+            }
+            if matches!(
+                r.status(),
+                StatusCode::SEE_OTHER | StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND
+            ) {
+                cur_method = reqwest::Method::GET;
+                cur_form = None;
+            }
+            current_url = next_url;
+            continue;
+        }
+        resp_opt = Some(r);
+        break;
     }
 
-    let resp = req.send().await.map_err(|err| {
-        if err.is_timeout() {
-            ZlibError::Network(format!("Timed out contacting Z-Library ({domain})."))
-        } else {
-            ZlibError::Network(format!("Couldn't reach Z-Library ({domain}): {err}"))
-        }
-    })?;
-
+    let resp =
+        resp_opt.ok_or_else(|| ZlibError::Network("Empty Z-Library response.".to_owned()))?;
     let status = resp.status();
     let content_type = resp
         .headers()
@@ -568,16 +766,7 @@ async fn eapi_request(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| ZlibError::Network(format!("Failed reading Z-Library response: {e}")))?;
-
-    if body.len() > MAX_EAPI_BODY_BYTES {
-        return Err(ZlibError::Network(
-            "Z-Library returned an unexpectedly large response.".to_owned(),
-        ));
-    }
+    let body = read_response_bytes_capped(resp, MAX_EAPI_BODY_BYTES).await?;
     if is_bot_protection(status, &content_type, &body) {
         return Err(ZlibError::BotProtection {
             domain: domain.to_owned(),
@@ -694,7 +883,10 @@ pub async fn login_with_password(
 
     let Some(mut session) = session_opt else {
         let base_msg = eapi_err_msg.unwrap_or_else(|| "Login was rejected.".to_owned());
-        let hint = if base_msg.to_ascii_lowercase().contains("authorization failed") {
+        let hint = if base_msg
+            .to_ascii_lowercase()
+            .contains("authorization failed")
+        {
             " (Z-Library sometimes restricts mobile password login on certain accounts — you can sign in using your browser's remix_userid & remix_userkey cookies right below.)"
         } else {
             ""
@@ -836,16 +1028,14 @@ pub async fn fetch_profile(
     )
     .await?;
 
-    let user = json
-        .get("user")
-        .ok_or_else(|| ZlibError::SessionExpired {
-            message: "Z-Library profile response did not contain user data.".to_owned(),
-        })?;
+    let user = json.get("user").ok_or_else(|| ZlibError::SessionExpired {
+        message: "Z-Library profile response did not contain user data.".to_owned(),
+    })?;
 
-    let daily_used = json_u32(user.get("downloads_today"))
-        .or_else(|| json_u32(user.get("dailyDownloadsCount")));
-    let daily_limit = json_u32(user.get("downloads_limit"))
-        .or_else(|| json_u32(user.get("dailyDownloadLimit")));
+    let daily_used =
+        json_u32(user.get("downloads_today")).or_else(|| json_u32(user.get("dailyDownloadsCount")));
+    let daily_limit =
+        json_u32(user.get("downloads_limit")).or_else(|| json_u32(user.get("dailyDownloadLimit")));
     let personal_domains = user
         .get("personalDomains")
         .and_then(serde_json::Value::as_array)
@@ -920,7 +1110,11 @@ pub async fn search_books(
     let books = json
         .get("books")
         .and_then(serde_json::Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| parse_eapi_book(domain, v)).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| parse_eapi_book(domain, v))
+                .collect()
+        })
         .unwrap_or_default();
 
     let pagination = json.get("pagination");
@@ -948,16 +1142,12 @@ pub async fn fetch_book_details(
     id: &str,
     hash: &str,
 ) -> std::result::Result<ZlibBook, ZlibError> {
-    let path = format!("/eapi/book/{}/{}", url_path_segment(id), url_path_segment(hash));
-    let json = eapi_request(
-        client,
-        domain,
-        reqwest::Method::GET,
-        &path,
-        None,
-        session,
-    )
-    .await?;
+    let path = format!(
+        "/eapi/book/{}/{}",
+        url_path_segment(id),
+        url_path_segment(hash)
+    );
+    let json = eapi_request(client, domain, reqwest::Method::GET, &path, None, session).await?;
     let book_val = json.get("book").ok_or_else(|| ZlibError::Unavailable {
         message: "Book details were missing from Z-Library response.".to_owned(),
     })?;
@@ -1010,7 +1200,12 @@ pub fn extract_book_series_groups(books: &[ZlibBook]) -> Vec<BookSeriesGroup> {
             g
         })
         .collect();
-    out.sort_by(|a, b| b.books.len().cmp(&a.books.len()).then_with(|| b.sample_count.cmp(&a.sample_count)));
+    out.sort_by(|a, b| {
+        b.books
+            .len()
+            .cmp(&a.books.len())
+            .then_with(|| b.sample_count.cmp(&a.sample_count))
+    });
     out
 }
 
@@ -1089,14 +1284,17 @@ pub fn select_best_series_editions(
                 && (book_series_norm == target_series_norm
                     || book_series_norm.contains(&target_series_norm)
                     || target_series_norm.contains(&book_series_norm));
-            let title_match = !target_series_norm.is_empty()
-                && title_norm.contains(&target_series_norm);
+            let title_match =
+                !target_series_norm.is_empty() && title_norm.contains(&target_series_norm);
             if !series_match && !title_match {
                 return false;
             }
             if !target_author_tokens.is_empty() && !book.author.is_empty() {
                 let author_l = book.author.to_ascii_lowercase();
-                if !target_author_tokens.iter().any(|tok| author_l.contains(tok)) {
+                if !target_author_tokens
+                    .iter()
+                    .any(|tok| author_l.contains(tok))
+                {
                     return false;
                 }
             }
@@ -1120,11 +1318,10 @@ pub fn select_best_series_editions(
     // Group by volume slot (volume number if present, else canonical title).
     let mut by_slot: HashMap<String, Vec<ZlibBook>> = HashMap::new();
     for book in filtered.drain(..) {
-        let vol = normalize_book_volume(&book.volume)
-            .or_else(|| {
-                let parsed = parse_filename_metadata(&book.title);
-                normalize_book_volume(&parsed.series_index)
-            });
+        let vol = normalize_book_volume(&book.volume).or_else(|| {
+            let parsed = parse_filename_metadata(&book.title);
+            normalize_book_volume(&parsed.series_index)
+        });
         let slot_key = match vol {
             Some(ref v) => format!("vol:{v}"),
             None => format!("title:{}", canonical_alpha_key(&book.title)),
@@ -1168,7 +1365,11 @@ pub fn select_best_series_editions(
 fn edition_rank(book: &ZlibBook, pref_lang: &str) -> (u32, u32, u32, u32) {
     let lang_match = if pref_lang.is_empty() {
         1
-    } else if book.language.trim().to_ascii_lowercase().starts_with(pref_lang)
+    } else if book
+        .language
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with(pref_lang)
         || pref_lang.starts_with(&book.language.trim().to_ascii_lowercase())
     {
         2
@@ -1298,8 +1499,7 @@ async fn try_direct_download<F>(
 where
     F: FnMut(u64, Option<u64>, &str),
 {
-    let dl_client =
-        build_download_client().map_err(|e| ZlibError::Network(e.to_string()))?;
+    let dl_client = shared_download_client();
     let base_parsed = Url::parse(domain).ok();
 
     let mut last_err: Option<ZlibError> = None;
@@ -1347,7 +1547,9 @@ where
             let r = match req.send().await {
                 Ok(r) => r,
                 Err(err) => {
-                    hop_err = Some(ZlibError::Network(format!("Download request failed: {err}")));
+                    hop_err = Some(ZlibError::Network(format!(
+                        "Download request failed: {err}"
+                    )));
                     break;
                 }
             };
@@ -1394,14 +1596,16 @@ where
             status,
             StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
         ) {
-            // Inspect body in case it's a browser check instead of a transient gateway blip.
+            // Inspect body (capped to 256 KiB) in case it's a browser check instead of a transient gateway blip.
             let ctype = resp
                 .headers()
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_owned();
-            let peek = resp.bytes().await.unwrap_or_default();
+            let peek = read_response_bytes_capped(resp, 256 * 1024)
+                .await
+                .unwrap_or_default();
             if is_bot_protection(status, &ctype, &peek) {
                 return Err(ZlibError::BotProtection {
                     domain: domain.to_owned(),
@@ -1423,7 +1627,9 @@ where
             .to_owned();
 
         if !status.is_success() {
-            let body = resp.bytes().await.unwrap_or_default();
+            let body = read_response_bytes_capped(resp, 256 * 1024)
+                .await
+                .unwrap_or_default();
             if is_bot_protection(status, &ctype, &body) {
                 return Err(ZlibError::BotProtection {
                     domain: domain.to_owned(),
@@ -1455,7 +1661,9 @@ where
         let ctype_is_html = ctype.to_ascii_lowercase().contains("text/html")
             || ctype.to_ascii_lowercase().contains("application/xhtml+xml");
         if ctype_is_html && !ext_is_html {
-            let body = resp.bytes().await.unwrap_or_default();
+            let body = read_response_bytes_capped(resp, 256 * 1024)
+                .await
+                .unwrap_or_default();
             if is_bot_protection(status, &ctype, &body) {
                 return Err(ZlibError::BotProtection {
                     domain: domain.to_owned(),
@@ -1471,7 +1679,9 @@ where
                     message: "You've reached your Z-Library daily download limit. Try again tomorrow or sign in for more daily downloads.".to_owned(),
                 });
             }
-            if lower.contains("sign in") || lower.contains("log in") || lower.contains("please login")
+            if lower.contains("sign in")
+                || lower.contains("log in")
+                || lower.contains("please login")
             {
                 return Err(ZlibError::AuthRequired {
                     message: "Z-Library requires signing in to download this file. Sign in under Settings → Z-Library.".to_owned(),
@@ -1482,75 +1692,210 @@ where
             });
         }
 
-        fs::create_dir_all(dest_dir)
-            .map_err(|e| ZlibError::Network(format!("Couldn't create download folder: {e}")))?;
+        let dest_dir_owned = dest_dir.to_path_buf();
+        let filename_owned = filename.clone();
+        let final_path = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
+            fs::create_dir_all(&dest_dir_owned)?;
+            reserve_unique_dest_path(&dest_dir_owned, &filename_owned)
+        })
+        .await
+        .map_err(|e| ZlibError::Network(format!("Download task failed: {e}")))?
+        .map_err(|e| ZlibError::Network(format!("Couldn't prepare download file: {e}")))?;
 
-        let final_path = unique_dest_path(dest_dir, &filename);
         let tmp_path = final_path.with_extension(format!(
             "part-{}",
             &Uuid::new_v4().simple().to_string()[..8]
         ));
 
-        let total_bytes = resp.content_length().or_else(|| {
-            (book.filesize_bytes > 0).then_some(book.filesize_bytes)
-        });
-        let mut out_file = File::create(&tmp_path)
-            .map_err(|e| ZlibError::Network(format!("Couldn't write download file: {e}")))?;
-        let mut downloaded = 0u64;
-        let mut stream = resp.bytes_stream();
+        let exact_content_len = resp.content_length();
+        let total_bytes =
+            exact_content_len.or_else(|| (book.filesize_bytes > 0).then_some(book.filesize_bytes));
+        let accepts_ranges = status == StatusCode::OK
+            && resp
+                .headers()
+                .get(ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("bytes"));
 
-        while let Some(chunk_res) = stream.next().await {
-            if cancel.load(Ordering::Relaxed) {
-                drop(out_file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(ZlibError::Cancelled);
+        // Adaptive 4–6-way parallel byte-range segmented download for large files (>= 2 MB)
+        // whenever the CDN advertises `Accept-Ranges: bytes`. Falls back seamlessly to the
+        // already-open response stream if the server ignores `Range`!
+        let mut resp_for_single: Option<reqwest::Response> = Some(resp);
+        let mut downloaded = 0u64;
+        let mut retry_attempt = false;
+
+        if accepts_ranges
+            && let Some(exact_len) = exact_content_len
+            && exact_len >= RANGE_DOWNLOAD_MIN_BYTES
+        {
+            let same_origin = base_parsed
+                .as_ref()
+                .is_some_and(|b| urls_same_origin(b, &current_url));
+            let range_cookie = if same_origin {
+                session.filter(|s| s.is_authenticated()).map(|s| {
+                    format!(
+                        "remix_userid={}; remix_userkey={}",
+                        s.user_id.trim(),
+                        s.user_key.trim()
+                    )
+                })
+            } else {
+                None
+            };
+            let range_referer = same_origin.then(|| format!("{}/", domain.trim_end_matches('/')));
+            let original_resp = resp_for_single.take().unwrap();
+            match try_parallel_range_download(
+                dl_client,
+                &current_url,
+                base_parsed.as_ref(),
+                original_resp,
+                exact_len,
+                range_referer.as_deref(),
+                range_cookie.as_deref(),
+                &tmp_path,
+                cancel,
+                on_progress,
+            )
+            .await
+            {
+                ParallelRangeOutcome::Completed(written) => {
+                    downloaded = written;
+                }
+                ParallelRangeOutcome::FallbackSingle(orig_resp) => {
+                    let rm_tmp = tmp_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || fs::remove_file(rm_tmp)).await;
+                    resp_for_single = Some(orig_resp);
+                }
+                ParallelRangeOutcome::Err(ZlibError::Cancelled) => {
+                    let (rm_tmp, rm_final) = (tmp_path.clone(), final_path.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = fs::remove_file(rm_tmp);
+                        let _ = fs::remove_file(rm_final);
+                    })
+                    .await;
+                    return Err(ZlibError::Cancelled);
+                }
+                ParallelRangeOutcome::Err(err) => {
+                    let (rm_tmp, rm_final) = (tmp_path.clone(), final_path.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = fs::remove_file(rm_tmp);
+                        let _ = fs::remove_file(rm_final);
+                    })
+                    .await;
+                    last_err = Some(err);
+                    retry_attempt = true;
+                }
             }
-            let chunk = match chunk_res {
-                Ok(c) => c,
-                Err(err) => {
-                    drop(out_file);
-                    let _ = fs::remove_file(&tmp_path);
+        }
+
+        if retry_attempt {
+            continue;
+        }
+
+        if let Some(resp) = resp_for_single {
+            let (tx, rx) = async_channel::bounded::<bytes::Bytes>(32);
+            let writer_tmp = tmp_path.clone();
+            let writer_handle = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                let file = File::create(&writer_tmp)?;
+                let mut out_file = BufWriter::with_capacity(512 * 1024, file);
+                while let Ok(chunk) = rx.recv_blocking() {
+                    out_file.write_all(&chunk)?;
+                }
+                out_file.flush()?;
+                Ok(())
+            });
+
+            let mut stream = resp.bytes_stream();
+            let mut stream_err: Option<ZlibError> = None;
+
+            while let Some(chunk_res) = stream.next().await {
+                if cancel.load(Ordering::Relaxed) {
+                    stream_err = Some(ZlibError::Cancelled);
+                    break;
+                }
+                let chunk = match chunk_res {
+                    Ok(c) => c,
+                    Err(err) => {
+                        stream_err =
+                            Some(ZlibError::Network(format!("Download interrupted: {err}")));
+                        break;
+                    }
+                };
+                let chunk_len = chunk.len() as u64;
+                if tx.send(chunk).await.is_err() {
+                    stream_err = Some(ZlibError::Network(
+                        "Failed saving downloaded file.".to_owned(),
+                    ));
+                    break;
+                }
+                downloaded += chunk_len;
+                let status_msg = match total_bytes {
+                    Some(tot) if tot > 0 => format!(
+                        "{} / {}",
+                        crate::model::human_bytes(downloaded),
+                        crate::model::human_bytes(tot)
+                    ),
+                    _ => crate::model::human_bytes(downloaded),
+                };
+                on_progress(downloaded, total_bytes, &status_msg);
+            }
+            drop(tx);
+            let writer_res = writer_handle.await;
+
+            if let Some(err) = stream_err {
+                let (rm_tmp, rm_final) = (tmp_path.clone(), final_path.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = fs::remove_file(rm_tmp);
+                    let _ = fs::remove_file(rm_final);
+                })
+                .await;
+                if matches!(err, ZlibError::Cancelled) {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                continue;
+            }
+            match writer_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let (rm_tmp, rm_final) = (tmp_path.clone(), final_path.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = fs::remove_file(rm_tmp);
+                        let _ = fs::remove_file(rm_final);
+                    })
+                    .await;
                     return Err(ZlibError::Network(format!(
-                        "Download interrupted: {err}"
+                        "Failed saving downloaded file: {err}"
                     )));
                 }
-            };
-            if let Err(err) = out_file.write_all(&chunk) {
-                drop(out_file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(ZlibError::Network(format!(
-                    "Failed saving downloaded file: {err}"
-                )));
+                Err(err) => {
+                    let (rm_tmp, rm_final) = (tmp_path.clone(), final_path.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = fs::remove_file(rm_tmp);
+                        let _ = fs::remove_file(rm_final);
+                    })
+                    .await;
+                    return Err(ZlibError::Network(format!("Download writer failed: {err}")));
+                }
             }
-            downloaded += chunk.len() as u64;
-            let status_msg = match total_bytes {
-                Some(tot) if tot > 0 => format!(
-                    "{} / {}",
-                    crate::model::human_bytes(downloaded),
-                    crate::model::human_bytes(tot)
-                ),
-                _ => crate::model::human_bytes(downloaded),
-            };
-            on_progress(downloaded, total_bytes, &status_msg);
         }
-
-        if let Err(err) = out_file.flush() {
-            drop(out_file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(ZlibError::Network(format!(
-                "Failed flushing downloaded file: {err}"
-            )));
-        }
-        drop(out_file);
 
         if downloaded == 0 {
-            let _ = fs::remove_file(&tmp_path);
+            let (rm_tmp, rm_final) = (tmp_path.clone(), final_path.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_file(rm_tmp);
+                let _ = fs::remove_file(rm_final);
+            })
+            .await;
             return Err(ZlibError::Unavailable {
                 message: "Downloaded file was empty.".to_owned(),
             });
         }
 
-        crate::platform::replace_file(&tmp_path, &final_path)
+        let (src_tmp, dst_final) = (tmp_path.clone(), final_path.clone());
+        tokio::task::spawn_blocking(move || crate::platform::replace_file(&src_tmp, &dst_final))
+            .await
+            .map_err(|e| ZlibError::Network(format!("Couldn't finalize download: {e}")))?
             .map_err(|e| ZlibError::Network(format!("Couldn't finalize download: {e}")))?;
         return Ok(final_path);
     }
@@ -1558,21 +1903,445 @@ where
     Err(last_err.unwrap_or_else(|| ZlibError::Network("Download failed.".to_owned())))
 }
 
+enum ParallelRangeOutcome {
+    Completed(u64),
+    FallbackSingle(reqwest::Response),
+    Err(ZlibError),
+}
+
+async fn send_range_with_redirects(
+    client: &Client,
+    initial_url: &Url,
+    base_origin: Option<&Url>,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    range_header: &str,
+) -> std::result::Result<reqwest::Response, ZlibError> {
+    let mut current_url = initial_url.clone();
+    for hop in 0..=6 {
+        let same_origin = base_origin.is_some_and(|b| urls_same_origin(b, &current_url));
+        let mut req = client.get(current_url.clone()).header(RANGE, range_header);
+        if same_origin {
+            if let Some(r) = referer {
+                req = req.header(REFERER, r);
+            }
+            if let Some(c) = cookie {
+                req = req.header(COOKIE, c);
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ZlibError::Network(format!("Range request failed: {e}")))?;
+        if resp.status().is_redirection() {
+            if hop >= 6 {
+                return Err(ZlibError::Network("Too many range redirects.".to_owned()));
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(resp);
+            };
+            match current_url.join(loc.trim()) {
+                Ok(next) if matches!(next.scheme(), "http" | "https") => {
+                    current_url = next;
+                    continue;
+                }
+                _ => {
+                    return Err(ZlibError::Network("Invalid range redirect URL.".to_owned()));
+                }
+            }
+        }
+        return Ok(resp);
+    }
+    Err(ZlibError::Network("Too many range redirects.".to_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_parallel_range_download<F>(
+    client: &Client,
+    url: &Url,
+    base_origin: Option<&Url>,
+    original_resp: reqwest::Response,
+    total_bytes: u64,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    tmp_path: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> ParallelRangeOutcome
+where
+    F: FnMut(u64, Option<u64>, &str),
+{
+    let segments: u64 = if total_bytes >= 20 * 1024 * 1024 {
+        6
+    } else {
+        4
+    };
+    let seg_size = total_bytes.div_ceil(segments);
+    let seg1_start = seg_size;
+    if seg1_start >= total_bytes {
+        return ParallelRangeOutcome::FallbackSingle(original_resp);
+    }
+    let seg1_end = (seg1_start + seg_size - 1).min(total_bytes - 1);
+
+    // Probe segment 1 first while `original_resp` stays open; require BOTH `206 Partial Content`
+    // AND a strictly verified `Content-Range` header before activating segmented mode!
+    let probe_hdr = format!("bytes={seg1_start}-{seg1_end}");
+    let probe_resp = match tokio::time::timeout(
+        Duration::from_secs(6),
+        send_range_with_redirects(client, url, base_origin, referer, cookie, &probe_hdr),
+    )
+    .await
+    {
+        Ok(Ok(r))
+            if r.status() == StatusCode::PARTIAL_CONTENT
+                && verify_content_range(r.headers(), seg1_start, seg1_end, total_bytes) =>
+        {
+            r
+        }
+        _ => return ParallelRangeOutcome::FallbackSingle(original_resp),
+    };
+
+    // Pre-allocate destination file off-Tokio so parallel workers write lock-free at exact offsets.
+    let alloc_path = tmp_path.to_path_buf();
+    let file = match tokio::task::spawn_blocking(move || -> std::io::Result<File> {
+        let f = File::create(&alloc_path)?;
+        f.set_len(total_bytes)?;
+        Ok(f)
+    })
+    .await
+    {
+        Ok(Ok(f)) => Arc::new(f),
+        _ => return ParallelRangeOutcome::FallbackSingle(original_resp),
+    };
+
+    let bytes_written = Arc::new(AtomicU64::new(0));
+    let cancel_shared = Arc::new(AtomicBool::new(false));
+    let mut join_set: tokio::task::JoinSet<std::result::Result<(), ZlibError>> =
+        tokio::task::JoinSet::new();
+
+    // Segment 0: read `[0, seg1_start)` from the already-open original response, with automatic
+    // range-resume via `stream_range_segment` if the initial stream drops early!
+    {
+        let file = Arc::clone(&file);
+        let bytes_written = Arc::clone(&bytes_written);
+        let cancel_shared = Arc::clone(&cancel_shared);
+        let client = client.clone();
+        let url = url.clone();
+        let base_origin = base_origin.cloned();
+        let referer = referer.map(str::to_owned);
+        let cookie = cookie.map(str::to_owned);
+        let seg0_limit = seg1_start;
+        join_set.spawn(async move {
+            let mut offset = 0u64;
+            let mut stream = original_resp.bytes_stream();
+            while offset < seg0_limit {
+                if cancel_shared.load(Ordering::Relaxed) {
+                    return Err(ZlibError::Cancelled);
+                }
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        let take = ((seg0_limit - offset) as usize).min(chunk.len());
+                        if take > 0 {
+                            let f = Arc::clone(&file);
+                            let slice = chunk.slice(..take);
+                            let write_off = offset;
+                            tokio::task::spawn_blocking(move || {
+                                write_all_at_offset(&f, &slice, write_off)
+                            })
+                            .await
+                            .map_err(|e| {
+                                ZlibError::Network(format!("Download write task failed: {e}"))
+                            })?
+                            .map_err(|e| ZlibError::Network(format!("Failed writing file: {e}")))?;
+                            offset += take as u64;
+                            bytes_written.fetch_add(take as u64, Ordering::Relaxed);
+                        }
+                    }
+                    Some(Err(_)) | None => break,
+                }
+            }
+            if offset < seg0_limit {
+                return stream_range_segment(
+                    &client,
+                    &url,
+                    base_origin.as_ref(),
+                    referer.as_deref(),
+                    cookie.as_deref(),
+                    None,
+                    offset,
+                    seg0_limit - 1,
+                    total_bytes,
+                    &file,
+                    &bytes_written,
+                    &cancel_shared,
+                )
+                .await;
+            }
+            Ok(())
+        });
+    }
+
+    // Segment 1: stream from the already-established `206 Partial Content` probe response!
+    {
+        let file = Arc::clone(&file);
+        let bytes_written = Arc::clone(&bytes_written);
+        let cancel_shared = Arc::clone(&cancel_shared);
+        let client = client.clone();
+        let url = url.clone();
+        let base_origin = base_origin.cloned();
+        let referer = referer.map(str::to_owned);
+        let cookie = cookie.map(str::to_owned);
+        join_set.spawn(async move {
+            stream_range_segment(
+                &client,
+                &url,
+                base_origin.as_ref(),
+                referer.as_deref(),
+                cookie.as_deref(),
+                Some(probe_resp),
+                seg1_start,
+                seg1_end,
+                total_bytes,
+                &file,
+                &bytes_written,
+                &cancel_shared,
+            )
+            .await
+        });
+    }
+
+    // Segments 2..segments: download remaining byte ranges in parallel!
+    for seg_idx in 2..segments {
+        let start = seg_idx * seg_size;
+        if start >= total_bytes {
+            break;
+        }
+        let end = (start + seg_size - 1).min(total_bytes - 1);
+        let file = Arc::clone(&file);
+        let bytes_written = Arc::clone(&bytes_written);
+        let cancel_shared = Arc::clone(&cancel_shared);
+        let client = client.clone();
+        let url = url.clone();
+        let base_origin = base_origin.cloned();
+        let referer = referer.map(str::to_owned);
+        let cookie = cookie.map(str::to_owned);
+        join_set.spawn(async move {
+            stream_range_segment(
+                &client,
+                &url,
+                base_origin.as_ref(),
+                referer.as_deref(),
+                cookie.as_deref(),
+                None,
+                start,
+                end,
+                total_bytes,
+                &file,
+                &bytes_written,
+                &cancel_shared,
+            )
+            .await
+        });
+    }
+
+    // Poll progress smoothly every 80ms while all range workers stream concurrently!
+    let mut tick = tokio::time::interval(Duration::from_millis(80));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut first_err: Option<ZlibError> = None;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancel_shared.store(true, Ordering::Relaxed);
+            join_set.abort_all();
+            first_err = Some(ZlibError::Cancelled);
+            break;
+        }
+        tokio::select! {
+            joined = join_set.join_next() => {
+                match joined {
+                    Some(Ok(Ok(()))) => {}
+                    Some(Ok(Err(err))) => {
+                        cancel_shared.store(true, Ordering::Relaxed);
+                        join_set.abort_all();
+                        first_err = Some(err);
+                        break;
+                    }
+                    Some(Err(join_err)) => {
+                        cancel_shared.store(true, Ordering::Relaxed);
+                        join_set.abort_all();
+                        first_err = Some(ZlibError::Network(format!("Download task failed: {join_err}")));
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            _ = tick.tick() => {
+                let done = bytes_written.load(Ordering::Relaxed).min(total_bytes);
+                let msg = format!(
+                    "{} / {}",
+                    crate::model::human_bytes(done),
+                    crate::model::human_bytes(total_bytes)
+                );
+                on_progress(done, Some(total_bytes), &msg);
+            }
+        }
+    }
+
+    // Always drain every worker before dropping `file` so handles are closed before cleanup!
+    while join_set.join_next().await.is_some() {}
+
+    if let Some(err) = first_err {
+        drop(file);
+        return ParallelRangeOutcome::Err(err);
+    }
+
+    let final_done = bytes_written.load(Ordering::Relaxed);
+    let msg = format!(
+        "{} / {}",
+        crate::model::human_bytes(final_done.min(total_bytes)),
+        crate::model::human_bytes(total_bytes)
+    );
+    on_progress(final_done.min(total_bytes), Some(total_bytes), &msg);
+
+    let sync_res = tokio::task::spawn_blocking(move || file.sync_data()).await;
+    match sync_res {
+        Ok(Ok(())) => ParallelRangeOutcome::Completed(final_done),
+        Ok(Err(err)) => ParallelRangeOutcome::Err(ZlibError::Network(format!(
+            "Failed flushing downloaded file: {err}"
+        ))),
+        Err(err) => ParallelRangeOutcome::Err(ZlibError::Network(format!(
+            "Failed flushing downloaded file: {err}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_range_segment(
+    client: &Client,
+    url: &Url,
+    base_origin: Option<&Url>,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    mut initial_resp: Option<reqwest::Response>,
+    start: u64,
+    end: u64,
+    total_bytes: u64,
+    file: &Arc<File>,
+    bytes_written: &AtomicU64,
+    cancel: &AtomicBool,
+) -> std::result::Result<(), ZlibError> {
+    let mut pos = start;
+    let target_end_exclusive = end + 1;
+
+    for attempt in 0..3 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZlibError::Cancelled);
+        }
+        let resp = if let Some(r) = initial_resp.take() {
+            r
+        } else {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(200 * (attempt as u64))).await;
+            }
+            let range_hdr = format!("bytes={pos}-{end}");
+            match send_range_with_redirects(client, url, base_origin, referer, cookie, &range_hdr)
+                .await
+            {
+                Ok(r)
+                    if r.status() == StatusCode::PARTIAL_CONTENT
+                        && verify_content_range(r.headers(), pos, end, total_bytes) =>
+                {
+                    r
+                }
+                Ok(r) => {
+                    if attempt == 2 {
+                        return Err(ZlibError::Network(format!(
+                            "Range request returned invalid HTTP {}",
+                            r.status().as_u16()
+                        )));
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    if attempt == 2 {
+                        return Err(err);
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let mut stream = resp.bytes_stream();
+        let mut stream_ok = true;
+        while pos < target_end_exclusive {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ZlibError::Cancelled);
+            }
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    let take = ((target_end_exclusive - pos) as usize).min(chunk.len());
+                    if take > 0 {
+                        let f = Arc::clone(file);
+                        let slice = chunk.slice(..take);
+                        let write_off = pos;
+                        tokio::task::spawn_blocking(move || {
+                            write_all_at_offset(&f, &slice, write_off)
+                        })
+                        .await
+                        .map_err(|e| {
+                            ZlibError::Network(format!("Download write task failed: {e}"))
+                        })?
+                        .map_err(|e| ZlibError::Network(format!("Failed writing file: {e}")))?;
+                        pos += take as u64;
+                        bytes_written.fetch_add(take as u64, Ordering::Relaxed);
+                    }
+                }
+                Some(Err(err)) => {
+                    if attempt == 2 {
+                        return Err(ZlibError::Network(format!("Segment interrupted: {err}")));
+                    }
+                    stream_ok = false;
+                    break;
+                }
+                None => break,
+            }
+        }
+        if stream_ok && pos >= target_end_exclusive {
+            return Ok(());
+        }
+    }
+
+    Err(ZlibError::Network(
+        "Range segment ended incomplete.".to_owned(),
+    ))
+}
+
 // ============================================================================
 // Parsing & Normalization Helpers
 // ============================================================================
 
 fn parse_eapi_book(domain: &str, val: &serde_json::Value) -> Option<ZlibBook> {
-    let title = json_scalar_string(val.get("title"))?
-        .trim()
-        .to_owned();
+    let title = json_scalar_string(val.get("title"))?.trim().to_owned();
     if title.is_empty() {
         return None;
     }
 
     let id = json_scalar_string(val.get("id")).unwrap_or_default();
     let hash = json_scalar_string(val.get("hash")).unwrap_or_default();
-    let author = json_scalar_string(val.get("author")).unwrap_or_default();
+    let mut author = json_scalar_string(val.get("author"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if author.eq_ignore_ascii_case(&title)
+        || author.eq_ignore_ascii_case("unknown")
+        || author.eq_ignore_ascii_case("unknown author")
+    {
+        author.clear();
+    }
     let mut series = json_scalar_string(val.get("series")).unwrap_or_default();
     let mut volume = json_scalar_string(val.get("volume")).unwrap_or_default();
     if series.is_empty() {
@@ -1614,11 +2383,17 @@ fn parse_eapi_book(domain: &str, val: &serde_json::Value) -> Option<ZlibBook> {
 
     let cover_url = json_scalar_string(val.get("cover"))
         .map(|u| u.trim().to_owned())
-        .filter(|u| !u.is_empty() && !u.ends_with("/img/cover-not-exists.png"))
+        .filter(|u| {
+            let lower = u.to_ascii_lowercase();
+            !u.is_empty()
+                && !lower.contains("cover-not-exists")
+                && !lower.contains("no-cover")
+                && !lower.contains("nocover")
+        })
         .map(|u| absolutize_url(domain, &u));
 
     let raw_desc = json_scalar_string(val.get("description")).unwrap_or_default();
-    let description = strip_basic_html(&raw_desc);
+    let description = clean_zlib_description(&raw_desc);
 
     let (isbn, asin) = extract_identifiers(val);
     let categories = extract_categories(val.get("categories").or_else(|| val.get("category")));
@@ -1699,7 +2474,10 @@ fn extract_identifiers(val: &serde_json::Value) -> (String, String) {
         }
     }
 
-    (isbn13.or(isbn10).unwrap_or_default(), asin.unwrap_or_default())
+    (
+        isbn13.or(isbn10).unwrap_or_default(),
+        asin.unwrap_or_default(),
+    )
 }
 
 fn extract_categories(val: Option<&serde_json::Value>) -> Vec<String> {
@@ -1831,6 +2609,86 @@ fn strip_basic_html(raw: &str) -> String {
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Clean a Z-Library description: decode HTML, unescape double-escaped JSON/database quotes
+/// (`\"`, `\'`, `\n`, `\t`), and strip MARC/WorldCat physical library collation prefixes such as
+/// `"195 p. : 19 cm, "` or `"1 v. (unpaged) : 20 cm"`.
+fn clean_zlib_description(raw: &str) -> String {
+    let stripped = strip_basic_html(raw);
+    if stripped.is_empty() {
+        return String::new();
+    }
+    // Unescape double-encoded backslash sequences commonly found in Internet Archive / MARC records.
+    let unescaped = unescape_backslash_sequences(&stripped);
+
+    // Strip leading MARC physical description prefixes (e.g. "195 p. : 19 cm, ", "178, [3] p. : 19 cm, ",
+    // "1 v. (unpaged) : 20 cm", "xii, 312 pages : chiefly illustrations ; 24 cm.").
+    static MARC_PREFIX_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let marc_re = MARC_PREFIX_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)^\s*(?:[ivxlcdm]+,\s*)?(?:\d+(?:\s*,\s*\[\d+\])?|\[\d+\])\s*(?:p\.|pages?|v\.|vol(?:s)?\.|volumes?)(?:\s*\([^)]{0,40}\))?(?:\s*[:;,]\s*(?:[^.;]{0,80}?))?(?:\s*[:;,]\s*)?\d+(?:\.\d+)?\s*(?:cm|mm|in)\.?(?:\s*[,;:.–—-]+\s*|\s*$)"#,
+        )
+        .expect("valid marc regex")
+    });
+    let mut cleaned = marc_re.replace(&unescaped, "").trim().to_owned();
+
+    // Strip trailing MARC citation notes like `--P. [4] of cover.` or `--Back cover.`.
+    static MARC_SUFFIX_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let suffix_re = MARC_SUFFIX_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)\s*--+\s*(?:p\.\s*\[?\d+\]?\s*of\s*cover|back\s*cover|page\s*\d+\s*of\s*cover|cover|container|publisher(?:'s)?\s*description)\.?\s*$"#)
+            .expect("valid marc suffix regex")
+    });
+    cleaned = suffix_re.replace(&cleaned, "").trim().to_owned();
+
+    // If the cleaned blurb was wrapped in matching outer quotes (typical of MARC 520 notes), unwrap.
+    if cleaned.len() >= 2 && cleaned.starts_with('"') && cleaned.ends_with('"') {
+        cleaned = cleaned[1..cleaned.len() - 1].trim().to_owned();
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn unescape_backslash_sequences(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(&next) = chars.peek()
+        {
+            match next {
+                '"' => {
+                    chars.next();
+                    out.push('"');
+                    continue;
+                }
+                '\'' => {
+                    chars.next();
+                    out.push('\'');
+                    continue;
+                }
+                'n' | 't' => {
+                    chars.next();
+                    out.push(' ');
+                    continue;
+                }
+                'r' => {
+                    chars.next();
+                    continue;
+                }
+                '\\' => {
+                    chars.next();
+                    out.push('\\');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn absolutize_url(domain: &str, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -1883,7 +2741,12 @@ fn normalize_book_volume(raw: &str) -> Option<String> {
     if parsed.fract() == 0.0 {
         Some(format!("{}", parsed as i64))
     } else {
-        Some(digits.trim_end_matches('0').trim_end_matches('.').to_owned())
+        Some(
+            digits
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned(),
+        )
     }
 }
 
@@ -1935,10 +2798,7 @@ fn parse_content_disposition_filename(cd: &str) -> Option<String> {
             .or_else(|| p.strip_prefix("FILENAME*="))
         {
             let val = rest.trim().trim_matches('"');
-            let encoded = val
-                .split_once("''")
-                .map(|(_, e)| e)
-                .unwrap_or(val);
+            let encoded = val.split_once("''").map(|(_, e)| e).unwrap_or(val);
             let decoded = crate::engine::books::percent_decode(encoded);
             if !decoded.trim().is_empty() {
                 return Some(decoded);
@@ -2005,10 +2865,20 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-fn unique_dest_path(dest_dir: &Path, filename: &str) -> PathBuf {
+/// Atomically reserve a unique filename in `dest_dir` using `OpenOptions::create_new(true)` so
+/// two concurrent downloads can never race and overwrite each other's output file.
+fn reserve_unique_dest_path(dest_dir: &Path, filename: &str) -> std::io::Result<PathBuf> {
+    let try_create = |p: &Path| -> std::io::Result<bool> {
+        match fs::OpenOptions::new().write(true).create_new(true).open(p) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+
     let candidate = dest_dir.join(filename);
-    if !candidate.exists() {
-        return candidate;
+    if try_create(&candidate)? {
+        return Ok(candidate);
     }
     let path = Path::new(filename);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("book");
@@ -2020,11 +2890,19 @@ fn unique_dest_path(dest_dir: &Path, filename: &str) -> PathBuf {
             format!("{stem} ({n}).{ext}")
         };
         let next = dest_dir.join(name);
-        if !next.exists() {
-            return next;
+        if try_create(&next)? {
+            return Ok(next);
         }
     }
-    dest_dir.join(format!("{}-{filename}", &Uuid::new_v4().simple().to_string()[..6]))
+    let fallback = dest_dir.join(format!(
+        "{}-{filename}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&fallback)?;
+    Ok(fallback)
 }
 
 #[cfg(test)]
@@ -2084,12 +2962,8 @@ mod tests {
 
     #[test]
     fn classifies_daily_limit_and_auth_errors() {
-        assert!(
-            classify_eapi_error("Daily limit reached (5/5)", false).is_daily_limit()
-        );
-        assert!(
-            classify_eapi_error("Please login", false).is_auth_required()
-        );
+        assert!(classify_eapi_error("Daily limit reached (5/5)", false).is_daily_limit());
+        assert!(classify_eapi_error("Please login", false).is_auth_required());
         assert!(matches!(
             classify_eapi_error("Invalid credentials", true),
             ZlibError::SessionExpired { .. }
@@ -2116,10 +2990,17 @@ mod tests {
             mk("3", "Dune Messiah", "2", "mobi", "English"),
             mk("4", "Dune Messiah", "2", "epub", "English"),
             mk("5", "Children of Dune", "3", "azw3", "English"),
-            mk("6", "Dune Complete Box Set (Books 1-6)", "", "epub", "English"),
+            mk(
+                "6",
+                "Dune Complete Box Set (Books 1-6)",
+                "",
+                "epub",
+                "English",
+            ),
         ];
 
-        let resolved = select_best_series_editions("Dune Saga", "Frank Herbert", "English", candidates);
+        let resolved =
+            select_best_series_editions("Dune Saga", "Frank Herbert", "English", candidates);
         assert_eq!(resolved.len(), 3);
         assert_eq!(resolved[0].id, "2"); // EPUB beats PDF for Vol 1
         assert_eq!(resolved[1].id, "4"); // EPUB beats MOBI for Vol 2
@@ -2267,10 +3148,7 @@ mod tests {
                 );
             }
             if path == "/eapi/user/login" {
-                return http_json(
-                    "200 OK",
-                    r#"{"success":0,"error":"Authorization failed"}"#,
-                );
+                return http_json("200 OK", r#"{"success":0,"error":"Authorization failed"}"#);
             }
             if path == "/rpc.php" {
                 return http_json(
@@ -2349,10 +3227,9 @@ mod tests {
             assert!(unauth_err.is_auth_required());
 
             // 3. Login falls back to /rpc.php when /eapi/user/login fails, then loads profile quota.
-            let session =
-                login_with_password(&client, &origin_base, "reader@example.com", "pw123")
-                    .await
-                    .unwrap();
+            let session = login_with_password(&client, &origin_base, "reader@example.com", "pw123")
+                .await
+                .unwrap();
             assert_eq!(session.user_id, "9001");
             assert_eq!(session.user_key, "supersecret");
             assert_eq!(session.daily_used, Some(3));
@@ -2409,8 +3286,185 @@ mod tests {
     }
 
     #[test]
+    fn cleans_marc_physical_dimensions_and_escapes_in_zlib_descriptions() {
+        assert_eq!(
+            clean_zlib_description(
+                r#"195 p. : 19 cm, \"Shocked by the death of his foster father and the revelation that his real father is the demon lord.\"--P. [4] of cover."#
+            ),
+            "Shocked by the death of his foster father and the revelation that his real father is the demon lord."
+        );
+        assert_eq!(clean_zlib_description("1 v. (unpaged) : 20 cm"), "");
+        assert_eq!(
+            clean_zlib_description(r#"178, [3] p. : 19 cm, \"A new journey begins.\""#),
+            "A new journey begins."
+        );
+    }
+
+    #[test]
+    fn parse_eapi_book_dedupes_title_copied_into_author_and_drops_placeholder_covers() {
+        let raw = serde_json::json!({
+            "id": 999,
+            "hash": "abc123",
+            "title": "Blue Exorcist v16 (2016)",
+            "author": "Blue Exorcist v16 (2016)",
+            "extension": "cbz",
+            "cover": "https://z-lib.by/img/cover-not-exists.png",
+            "description": r#"195 p. : 19 cm, \"Shocked by the death...\""#
+        });
+        let book = parse_eapi_book("https://z-lib.by", &raw).expect("valid book");
+        assert_eq!(book.title, "Blue Exorcist v16 (2016)");
+        assert!(
+            book.author.is_empty(),
+            "duplicate title-as-author should be cleared"
+        );
+        assert!(
+            book.cover_url.is_none(),
+            "placeholder cover should be dropped"
+        );
+        assert_eq!(book.description, "Shocked by the death...");
+    }
+
+    #[test]
+    fn parallel_range_download_matches_bytes_and_falls_back_cleanly() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Build a deterministic 3 MiB pseudo-EPUB payload so parallel byte-range kicks in (>= 2 MiB).
+        let payload: Arc<Vec<u8>> = Arc::new({
+            let mut v = Vec::with_capacity(3 * 1024 * 1024 + 137);
+            v.extend_from_slice(b"PK\x03\x04");
+            for i in 4usize..(3 * 1024 * 1024 + 137) {
+                v.push(((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8);
+            }
+            v
+        });
+
+        rt.block_on(async {
+            for support_ranges in [true, false] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let range_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let payload_srv = Arc::clone(&payload);
+                let hits_srv = Arc::clone(&range_hits);
+
+                let server = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut sock, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let data = Arc::clone(&payload_srv);
+                        let hits = Arc::clone(&hits_srv);
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 4096];
+                            let Ok(n) = sock.read(&mut buf).await else {
+                                return;
+                            };
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let range_hdr = req.lines().find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.trim().eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                            });
+
+                            if let Some(rh) = range_hdr
+                                && let Some(spec) = rh.strip_prefix("bytes=")
+                                && let Some((s, e)) = spec.split_once('-')
+                                && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+                                && start <= end
+                                && end < data.len()
+                            {
+                                hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if support_ranges {
+                                    let slice = &data[start..=end];
+                                    let head = format!(
+                                        "HTTP/1.1 206 Partial Content\r\n\
+                                         Content-Type: application/epub+zip\r\n\
+                                         Accept-Ranges: bytes\r\n\
+                                         Content-Range: bytes {start}-{end}/{}\r\n\
+                                         Content-Length: {}\r\n\
+                                         Connection: close\r\n\r\n",
+                                        data.len(),
+                                        slice.len()
+                                    );
+                                    let _ = sock.write_all(head.as_bytes()).await;
+                                    let _ = sock.write_all(slice).await;
+                                    return;
+                                }
+                            }
+
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\n\
+                                 Content-Type: application/epub+zip\r\n\
+                                 Accept-Ranges: bytes\r\n\
+                                 Content-Disposition: attachment; filename=\"sample.epub\"\r\n\
+                                 Content-Length: {}\r\n\
+                                 Connection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        });
+                    }
+                });
+
+                let tmp_dir = std::env::temp_dir().join(format!(
+                    "kindle-thing-range-test-{}",
+                    Uuid::new_v4().simple()
+                ));
+                let book = ZlibBook {
+                    title: "Range Test Book".to_owned(),
+                    extension: "epub".to_owned(),
+                    ..Default::default()
+                };
+                let url = format!("http://{addr}/book.epub");
+                let domain = format!("http://{addr}");
+                let cancel = AtomicBool::new(false);
+                let mut progress_calls = 0usize;
+                let out_path = try_direct_download(
+                    &domain,
+                    None,
+                    &url,
+                    &book,
+                    &tmp_dir,
+                    &cancel,
+                    &mut |_, _, _| {
+                        progress_calls += 1;
+                    },
+                )
+                .await
+                .expect("download should succeed");
+
+                let got = fs::read(&out_path).unwrap();
+                assert_eq!(got.len(), payload.len(), "length mismatch (ranges={support_ranges})");
+                assert_eq!(got, *payload, "byte mismatch (ranges={support_ranges})");
+                assert!(progress_calls >= 1);
+                if support_ranges {
+                    assert!(
+                        range_hits.load(std::sync::atomic::Ordering::Relaxed) >= 3,
+                        "expected multi-segment parallel range requests"
+                    );
+                } else {
+                    assert_eq!(
+                        range_hits.load(std::sync::atomic::Ordering::Relaxed),
+                        1,
+                        "fallback mode should only send 1 probe range request and reuse original 200 stream"
+                    );
+                }
+
+                server.abort();
+                let _ = fs::remove_dir_all(&tmp_dir);
+            }
+        });
+    }
+
+    #[test]
     #[ignore = "live network smoke test against real Z-Library and hidden comic providers"]
     fn live_smoke_zlibrary_and_comics() {
+        use std::time::Instant;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -2418,43 +3472,163 @@ mod tests {
         let client = build_http_client(20).unwrap();
 
         rt.block_on(async {
+            let t0 = Instant::now();
             let domain = find_healthy_domain(&client, None, &[])
                 .await
                 .expect("should find a healthy Z-Library EAPI domain");
-            let page = search_books(&client, &domain, None, "Dune", 1, 10, &[], &[])
+            let t_domain = t0.elapsed();
+            let t1 = Instant::now();
+            let page = search_books(&client, &domain, None, "Blue Exorcist", 1, 10, &[], &[])
                 .await
                 .expect("unauthenticated Z-Library EAPI search should succeed");
+            let t_zlib_search = t1.elapsed();
             assert!(!page.books.is_empty(), "Z-Library search returned 0 books");
+            for b in &page.books {
+                assert!(
+                    !b.description.contains("19 cm") && !b.description.contains("\\\""),
+                    "description still uncleaned: {:?}",
+                    b.description
+                );
+                assert!(
+                    b.author.is_empty() || !b.author.eq_ignore_ascii_case(&b.title),
+                    "title duplicated in author: {:?}",
+                    b.title
+                );
+            }
             eprintln!(
-                "[LIVE ZLIB] domain={domain} books={} first={:?}",
+                "[LIVE ZLIB] domain={domain} ({t_domain:?}) search={t_zlib_search:?} books={} first={:?}",
                 page.books.len(),
                 page.books[0].title
             );
 
-            let comics = crate::engine::comics_online::search_comics(&client, "Chainsaw Man").await;
-            assert!(!comics.is_empty(), "Comic search returned 0 series");
-            eprintln!(
-                "[LIVE COMICS] series={} first={:?}",
-                comics.len(),
-                comics[0].title
-            );
-            let details = crate::engine::comics_online::load_comic_series_details(
+            let t_search = Instant::now();
+            let mut first_comic_at: Option<Duration> = None;
+            let mut batches = 0usize;
+            let comics = crate::engine::comics_online::search_comics_progressive(
                 &client,
-                &comics[0],
+                "Fullmetal Alchemist",
+                |done, total, ranked| {
+                    batches += 1;
+                    if first_comic_at.is_none() && !ranked.is_empty() {
+                        first_comic_at = Some(t_search.elapsed());
+                    }
+                    eprintln!(
+                        "[LIVE PROGRESSIVE +{:?}] {done}/{total} -> {} comics",
+                        t_search.elapsed(),
+                        ranked.len()
+                    );
+                },
             )
-            .await
-            .expect("should load comic series details and reintegrate chapters into volumes");
-            assert!(
-                !details.volumes.is_empty(),
-                "reintegrated volumes should be non-empty"
-            );
+            .await;
+            let t_search_total = t_search.elapsed();
             eprintln!(
-                "[LIVE COMIC DETAIL] title={:?} chapters={} volumes={} first_vol={:?}",
+                "[LIVE COMIC SEARCH] first_results={first_comic_at:?} total={t_search_total:?} batches={batches}"
+            );
+            assert!(batches >= 3, "expected progressive streaming batches");
+            assert!(!comics.is_empty(), "Comic search returned 0 series");
+            let fma = comics
+                .iter()
+                .find(|c| {
+                    c.title.eq_ignore_ascii_case("Fullmetal Alchemist")
+                        && !c.media_type.eq_ignore_ascii_case("webtoon")
+                })
+                .unwrap_or(&comics[0]);
+            let t_detail = Instant::now();
+            let details = crate::engine::comics_online::load_comic_series_details(&client, fma)
+                .await
+                .expect("should load comic series details and reintegrate chapters into volumes");
+            eprintln!(
+                "[LIVE FMA DETAIL {:?}] title={:?} chapters={} volumes={} first_vol={:?} estimated={}",
+                t_detail.elapsed(),
                 details.series.title,
                 details.total_chapters,
                 details.volumes.len(),
-                details.volumes[0].title
+                details.volumes[0].title,
+                details.volumes[0].is_estimated
             );
+            assert_eq!(
+                details.volumes.len(),
+                27,
+                "Fullmetal Alchemist manga should resolve to exactly 27 official volumes, got {}",
+                details.volumes.len()
+            );
+            assert!(!details.volumes[0].is_estimated, "Vol 1 should be official, not auto-grouped");
+
+            // Verify individual volume covers (MangaDex uploads.mangadex.org) actually fetch valid
+            // JPEG bytes through the shared UI thumbnail client (not a 200 text/html page)!
+            let thumb_client = crate::engine::downloads::shared_thumb_client();
+            for v_idx in 0..3 {
+                let vol = &details.volumes[v_idx];
+                let bytes = crate::engine::downloads::fetch_remote_thumb_bytes_with_fallbacks(
+                    thumb_client,
+                    vol.cover_url.as_deref(),
+                    details.series.cover_url.as_deref(),
+                    None,
+                )
+                .await
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Volume {} cover should load: {:?}",
+                        vol.volume_number, vol.cover_url
+                    )
+                });
+                assert!(
+                    bytes.len() > 2000 && image::load_from_memory(&bytes).is_ok(),
+                    "Volume {} cover should decode as a real image (got {} bytes from {:?})",
+                    vol.volume_number,
+                    bytes.len(),
+                    vol.cover_url
+                );
+                eprintln!(
+                    "[LIVE FMA VOL {} COVER] {} bytes from {:?}",
+                    vol.volume_number,
+                    bytes.len(),
+                    vol.cover_url
+                );
+            }
+
+            // End-to-end live download benchmark of Fullmetal Alchemist Vol. 1 via the 32-way
+            // pipelined streaming CBZ assembler!
+            let dl_tmp = std::env::temp_dir().join(format!(
+                "kindle-thing-live-cbz-{}",
+                Uuid::new_v4().simple()
+            ));
+            let cancel = AtomicBool::new(false);
+            let mut total_pages_dl = 0usize;
+            let t_vol = Instant::now();
+            let cbz_path = crate::engine::comics_online::download_comic_volume_to_cbz(
+                &client,
+                &details.series,
+                &details.volumes[0],
+                &dl_tmp,
+                &cancel,
+                |prog| {
+                    total_pages_dl = prog.pages_total;
+                },
+            )
+            .await
+            .expect("Vol 1 CBZ download should succeed");
+            let vol_elapsed = t_vol.elapsed();
+            let cbz_bytes = fs::metadata(&cbz_path).unwrap().len();
+            let mb_per_s = (cbz_bytes as f64 / (1024.0 * 1024.0)) / vol_elapsed.as_secs_f64();
+            eprintln!(
+                "[LIVE FMA VOL 1 CBZ] chapters={} pages={total_pages_dl} size={:.2} MB elapsed={vol_elapsed:?} throughput={mb_per_s:.2} MB/s",
+                details.volumes[0].chapters.len(),
+                cbz_bytes as f64 / (1024.0 * 1024.0),
+            );
+            let archive = zip::ZipArchive::new(File::open(&cbz_path).unwrap()).unwrap();
+            assert!(archive.len() > total_pages_dl, "expected pages + ComicInfo.xml in CBZ");
+            let _ = fs::remove_dir_all(&dl_tmp);
+
+            let looked = crate::engine::metadata::lookup_open_library(
+                "Fullmetal Alchemist Vol. 1",
+                "Hiromu Arakawa",
+                "",
+                "",
+            );
+            eprintln!("[LIVE OL FMA V1] {looked:?}");
+            assert!(looked.isbn.is_some(), "expected ISBN for Fullmetal Alchemist Vol. 1");
+            assert!(looked.asin.is_some(), "expected ASIN for Fullmetal Alchemist Vol. 1");
         });
     }
 }

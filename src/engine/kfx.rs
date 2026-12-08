@@ -8,6 +8,7 @@ use crate::engine::{
     ion::SID_VERSION,
 };
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 #[cfg(test)]
@@ -17,7 +18,6 @@ use std::{
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
-#[cfg(test)]
 use uuid::Uuid;
 
 // Well-known YJ symbol IDs
@@ -70,16 +70,31 @@ pub struct KfxContainer {
     pub entities: Vec<KfxEntity>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KfxBookMetadata {
     pub title: String,
     pub authors: Vec<String>,
     pub asin: String,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub cde_content_type: String,
     pub cover_resource: Option<String>,
     pub title_pronunciation: Option<String>,
     pub author_pronunciation: Option<String>,
+    pub publisher: String,
+    pub description: String,
+    pub pub_date: String,
+    pub language: String,
+    pub series: String,
+    pub series_index: String,
+    pub tags: Vec<String>,
+    pub is_comic: bool,
+    pub direction: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct KfxInspectResult {
+    pub meta: KfxBookMetadata,
+    pub cover: Option<CoverData>,
+    pub is_drm_protected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -410,16 +425,44 @@ impl KfxContainer {
     }
 
     /// Lightweight O(1)-RAM KFX inspector: reads only the CONT header, symbol table, index bounds,
-    /// `$490` metadata entity, and optional cover image entity without loading the full book into RAM.
+    /// `$490` metadata entity, `$585` content features (for comic/RTL detection), and optional
+    /// cover image entity without loading the full book into RAM.
     pub fn inspect_file(path: &Path) -> Result<(KfxBookMetadata, Option<CoverData>)> {
+        let res = Self::inspect_file_with_drm(path)?;
+        if res.is_drm_protected {
+            bail!("DRM-protected KFX books are not supported");
+        }
+        Ok((res.meta, res.cover))
+    }
+
+    /// Lightweight O(1)-RAM KFX inspector that reports `is_drm_protected` cleanly instead of
+    /// failing on Amazon store DRM books (used by Device Manager for full `documents/` scanning).
+    pub fn inspect_file_with_drm(path: &Path) -> Result<KfxInspectResult> {
         let mut file = File::open(path)
             .with_context(|| format!("Couldn't open KFX file {}", path.display()))?;
         let file_len = file.metadata()?.len();
+        Self::inspect_from_range(file_len, &mut |offset, len| {
+            file.seek(SeekFrom::Start(offset))?;
+            let mut buf = vec![0u8; len];
+            file.read_exact(&mut buf)?;
+            Ok(buf)
+        })
+    }
+
+    /// Transport-agnostic O(1)-RAM KFX inspector backed by arbitrary byte-range reads
+    /// (works identically on local `File` / USB Mass Storage AND MTP `Storage::read_range`
+    /// so even a 150 MB comic on a Kindle Scribe is inspected in ~5–10 ms!).
+    pub fn inspect_from_range<F>(file_len: u64, read_range: &mut F) -> Result<KfxInspectResult>
+    where
+        F: FnMut(u64, usize) -> Result<Vec<u8>>,
+    {
         if file_len < 18 {
             bail!("KFX file is too short ({file_len} bytes)");
         }
-        let mut fixed = [0u8; 18];
-        file.read_exact(&mut fixed)?;
+        let fixed = read_range(0, 18)?;
+        if fixed.len() < 18 {
+            bail!("Short read on KFX container header");
+        }
         if &fixed[0..4] != b"CONT" {
             bail!("Not a KFX container (missing CONT signature)");
         }
@@ -440,9 +483,13 @@ impl KfxContainer {
         }
 
         let mut header = vec![0u8; header_len];
-        header[..18].copy_from_slice(&fixed);
+        header[..18].copy_from_slice(&fixed[..18]);
         if header_len > 18 {
-            file.read_exact(&mut header[18..])?;
+            let tail = read_range(18, header_len - 18)?;
+            if tail.len() < header_len - 18 {
+                bail!("Short read on KFX header body");
+            }
+            header[18..].copy_from_slice(&tail[..header_len - 18]);
         }
 
         let ci = decode_single(&header[ci_offset..ci_offset + ci_len])
@@ -461,7 +508,10 @@ impl KfxContainer {
             .unwrap_or(0)
             != 0
         {
-            bail!("DRM-protected KFX books are not supported");
+            return Ok(KfxInspectResult {
+                is_drm_protected: true,
+                ..Default::default()
+            });
         }
 
         let index_offset = ci
@@ -497,11 +547,13 @@ impl KfxContainer {
         }
 
         // Validate index bounds directly over the 24-byte chunks without allocating a Vec,
-        // and capture the $490 root metadata entry location in the same pass.
+        // and capture `$490` metadata and `$585` content_features entry locations in the same pass.
         let index_chunks = header[index_offset..index_offset + index_len]
             .as_chunks::<24>()
             .0;
         let mut meta_entry: Option<(u64, u64)> = None;
+        let mut features_entry: Option<(u64, u64)> = None;
+        let mut has_drm_voucher = false;
         for chunk in index_chunks {
             let fid_sid = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
             let ftype = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
@@ -516,8 +568,14 @@ impl KfxContainer {
             if end > file_len || len < 10 {
                 bail!("KFX entity out of bounds");
             }
+            if ftype == 411 {
+                has_drm_voucher = true;
+            }
             if meta_entry.is_none() && ftype == 490 && fid_sid == SID_EMPTY_ID {
                 meta_entry = Some((start, len));
+            }
+            if features_entry.is_none() && ftype == 585 && fid_sid == SID_EMPTY_ID {
+                features_entry = Some((start, len));
             }
         }
 
@@ -535,7 +593,12 @@ impl KfxContainer {
             None
         };
 
-        let read_entity_body = |file: &mut File, start: u64, len: u64| -> Result<Vec<u8>> {
+        enum EntityRead {
+            Body(Vec<u8>),
+            DrmProtected,
+        }
+
+        let mut read_entity_body = |start: u64, len: u64| -> Result<EntityRead> {
             let len_usize = usize::try_from(len).context("KFX entity length overflow")?;
             if len_usize > MAX_INSPECT_ENTITY_BYTES {
                 bail!("KFX metadata/cover entity is too large ({len_usize} bytes)");
@@ -543,55 +606,65 @@ impl KfxContainer {
             if len_usize < 10 {
                 bail!("Invalid KFX entity header length");
             }
-            file.seek(SeekFrom::Start(start))?;
-            let mut prefix = [0u8; 10];
-            file.read_exact(&mut prefix)?;
-            if &prefix[0..4] != b"ENTY" {
+            // Fetch the whole entity in a single range read (avoids 3 separate MTP roundtrips!).
+            let raw = read_range(start, len_usize)?;
+            if raw.len() < len_usize {
+                bail!("Short read on KFX entity");
+            }
+            if &raw[0..4] != b"ENTY" {
                 bail!("Invalid KFX entity header signature");
             }
-            let e_hlen = u32::from_le_bytes(prefix[6..10].try_into().unwrap()) as usize;
+            let e_hlen = u32::from_le_bytes(raw[6..10].try_into().unwrap()) as usize;
             if e_hlen < 10 || e_hlen > len_usize {
                 bail!("Invalid KFX entity header length");
             }
             if e_hlen > 10 {
-                let einfo_len = e_hlen - 10;
-                let einfo = if einfo_len <= 64 {
-                    let mut stack_buf = [0u8; 64];
-                    let slice = &mut stack_buf[..einfo_len];
-                    file.read_exact(slice)?;
-                    decode_single(slice)?
-                } else {
-                    let mut heap_buf = vec![0u8; einfo_len];
-                    file.read_exact(&mut heap_buf)?;
-                    decode_single(&heap_buf)?
-                };
+                let einfo = decode_single(&raw[10..e_hlen])?;
+                if einfo
+                    .field(SID_DRM_SCHEME)
+                    .and_then(IonValue::as_i64)
+                    .unwrap_or(0)
+                    != 0
+                {
+                    return Ok(EntityRead::DrmProtected);
+                }
                 if einfo
                     .field(SID_COMPR_TYPE)
                     .and_then(IonValue::as_i64)
                     .unwrap_or(0)
                     != 0
-                    || einfo
-                        .field(SID_DRM_SCHEME)
-                        .and_then(IonValue::as_i64)
-                        .unwrap_or(0)
-                        != 0
                 {
-                    bail!("Compressed or DRM-protected KFX entities are not supported");
+                    bail!("Compressed KFX entities are not supported");
                 }
             }
-            let mut body = vec![0u8; len_usize - e_hlen];
-            file.read_exact(&mut body)?;
-            Ok(body)
+            Ok(EntityRead::Body(raw[e_hlen..].to_vec()))
         };
 
-        // Read only $490 book_metadata (root entity)
-        let meta = if let Some((start, len)) = meta_entry {
-            let body = read_entity_body(&mut file, start, len)?;
-            let md = decode_single(&body).context("Failed to decode KFX $490 metadata")?;
-            parse_metadata_ion(&md)
+        // Read $490 book_metadata (root entity)
+        let mut is_drm_protected = has_drm_voucher;
+        let mut meta = if let Some((start, len)) = meta_entry {
+            match read_entity_body(start, len)? {
+                EntityRead::Body(body) => {
+                    let md = decode_single(&body).context("Failed to decode KFX $490 metadata")?;
+                    parse_metadata_ion(&md)
+                }
+                EntityRead::DrmProtected => {
+                    is_drm_protected = true;
+                    KfxBookMetadata::default()
+                }
+            }
         } else {
             KfxBookMetadata::default()
         };
+
+        // Read tiny $585 content_features entity (when present) to detect comic/fixed-layout & RTL
+        if let Some((start, len)) = features_entry
+            && len <= 64 * 1024
+            && let Ok(EntityRead::Body(body)) = read_entity_body(start, len)
+            && let Ok(cf) = decode_single(&body)
+        {
+            apply_content_features_to_metadata(&cf, &mut meta);
+        }
 
         // Defer doc_symbols lookup until cover_resource is present, scanning the
         // Ion symbol table slice directly without constructing a full HashMap.
@@ -604,12 +677,16 @@ impl KfxContainer {
             (|| -> Option<(&'static str, Vec<u8>)> {
                 let res_sid = symtab.lookup(res_name)?;
                 let (res_start, res_len) = find_entry(164, res_sid)?;
-                let res_body = read_entity_body(&mut file, res_start, res_len).ok()?;
+                let EntityRead::Body(res_body) = read_entity_body(res_start, res_len).ok()? else {
+                    return None;
+                };
                 let res = decode_single(&res_body).ok()?;
                 let loc = res.field(165).and_then(IonValue::as_str)?;
                 let raw_sid = symtab.lookup(loc)?;
                 let (raw_start, raw_len) = find_entry(SID_RAW_MEDIA, raw_sid)?;
-                let raw = read_entity_body(&mut file, raw_start, raw_len).ok()?;
+                let EntityRead::Body(raw) = read_entity_body(raw_start, raw_len).ok()? else {
+                    return None;
+                };
                 let ext = match res.field(161).and_then(IonValue::as_symbol) {
                     Some(284) => "png",
                     Some(286) => "gif",
@@ -621,7 +698,42 @@ impl KfxContainer {
             None
         };
 
-        Ok((meta, cover))
+        // Probe `$260` for entity-level DRM when the container header was not itself encrypted.
+        if !is_drm_protected
+            && let Some(chunk) = index_chunks
+                .iter()
+                .find(|c| u32::from_le_bytes(c[4..8].try_into().unwrap()) == 260)
+        {
+            let rel_off = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            let len = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+            if let Some(start) = (header_len as u64).checked_add(rel_off) {
+                let probe_len = (len as usize).min(64);
+                if probe_len >= 10
+                    && let Ok(raw) = read_range(start, probe_len)
+                    && raw.len() >= 10
+                    && &raw[0..4] == b"ENTY"
+                {
+                    let e_hlen = u32::from_le_bytes(raw[6..10].try_into().unwrap()) as usize;
+                    if e_hlen > 10
+                        && e_hlen <= raw.len()
+                        && let Ok(einfo) = decode_single(&raw[10..e_hlen])
+                        && einfo
+                            .field(SID_DRM_SCHEME)
+                            .and_then(IonValue::as_i64)
+                            .unwrap_or(0)
+                            != 0
+                    {
+                        is_drm_protected = true;
+                    }
+                }
+            }
+        }
+
+        Ok(KfxInspectResult {
+            meta,
+            cover,
+            is_drm_protected,
+        })
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -865,11 +977,15 @@ impl KfxContainer {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn extract_metadata(&self) -> KfxBookMetadata {
-        if let Some(md) = self.root_ion(490) {
+        let mut meta = if let Some(md) = self.root_ion(490) {
             parse_metadata_ion(md)
         } else {
             KfxBookMetadata::default()
+        };
+        if let Some(cf) = self.root_ion(585) {
+            apply_content_features_to_metadata(cf, &mut meta);
         }
+        meta
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -891,49 +1007,940 @@ impl KfxContainer {
 }
 
 fn parse_metadata_ion(md: &IonValue) -> KfxBookMetadata {
-    let mut title = String::new();
-    let mut authors = Vec::new();
-    let mut asin = String::new();
-    let mut cde_content_type = String::new();
-    let mut cover_resource = None;
-    let mut title_pronunciation = None;
-    let mut author_pronunciation = None;
+    let mut meta = KfxBookMetadata::default();
+    let mut has_fixed_layout_cap = false;
+    let mut has_textbook_cap = false;
 
     if let Some(cats) = md.field(491).and_then(IonValue::as_list) {
         for cat in cats {
-            if cat.field(495).and_then(IonValue::as_str) == Some("kindle_title_metadata")
-                && let Some(entries) = cat.field(258).and_then(IonValue::as_list)
+            let cat_name = cat.field(495).and_then(IonValue::as_str).unwrap_or("");
+            let Some(entries) = cat.field(258).and_then(IonValue::as_list) else {
+                continue;
+            };
+            match cat_name {
+                "kindle_title_metadata" => {
+                    for entry in entries {
+                        let key = entry.field(492).and_then(IonValue::as_str).unwrap_or("");
+                        let val = entry.field(307).and_then(IonValue::as_str).unwrap_or("");
+                        match key {
+                            "title" => meta.title = val.to_owned(),
+                            "author" if !val.is_empty() => meta.authors.push(val.to_owned()),
+                            "ASIN" if !val.is_empty() => meta.asin = val.to_owned(),
+                            "cde_content_type" => meta.cde_content_type = val.to_owned(),
+                            "cover_image" if !val.is_empty() => {
+                                meta.cover_resource = Some(val.to_owned());
+                            }
+                            "title_pronunciation" if !val.is_empty() => {
+                                meta.title_pronunciation = Some(val.to_owned());
+                            }
+                            "author_pronunciation" if !val.is_empty() => {
+                                meta.author_pronunciation = Some(val.to_owned());
+                            }
+                            "publisher" if !val.is_empty() => meta.publisher = val.to_owned(),
+                            "description" if !val.is_empty() => meta.description = val.to_owned(),
+                            "issue_date" if !val.is_empty() => meta.pub_date = val.to_owned(),
+                            "language" if !val.is_empty() => meta.language = val.to_owned(),
+                            _ => {}
+                        }
+                    }
+                }
+                "kindle_capability_metadata" => {
+                    for entry in entries {
+                        let key = entry.field(492).and_then(IonValue::as_str).unwrap_or("");
+                        match key {
+                            "yj_non_pdf_fixed_layout" | "yj_fixed_layout" | "yj_virtual_panels" => {
+                                has_fixed_layout_cap = true;
+                            }
+                            "yj_textbook" => {
+                                has_textbook_cap = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "kindle_thing_metadata" => {
+                    for entry in entries {
+                        let key = entry.field(492).and_then(IonValue::as_str).unwrap_or("");
+                        let val = entry
+                            .field(307)
+                            .and_then(IonValue::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if val.is_empty() {
+                            continue;
+                        }
+                        match key {
+                            "series" => meta.series = val.to_owned(),
+                            "series_index" => meta.series_index = val.to_owned(),
+                            "tag" if !meta.tags.iter().any(|t| t.eq_ignore_ascii_case(val)) => {
+                                meta.tags.push(val.to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if has_fixed_layout_cap && !has_textbook_cap {
+        meta.is_comic = true;
+    }
+    meta
+}
+
+fn apply_content_features_to_metadata(cf: &IonValue, meta: &mut KfxBookMetadata) {
+    let Some(features) = cf.field(590).and_then(IonValue::as_list) else {
+        return;
+    };
+    let mut has_non_pdf_fxl = false;
+    let mut has_textbook = false;
+    for feat in features {
+        let name = feat.field(492).and_then(IonValue::as_str).unwrap_or("");
+        match name {
+            "yj_non_pdf_fixed_layout" | "yj_publisher_panels" | "yj_virtual_panels" => {
+                has_non_pdf_fxl = true;
+            }
+            "yj_textbook" => has_textbook = true,
+            "yj_direction_rtl" => meta.direction = "rtl".into(),
+            _ => {}
+        }
+    }
+    if has_non_pdf_fxl && !has_textbook {
+        meta.is_comic = true;
+    }
+    if meta.is_comic && meta.direction.is_empty() {
+        meta.direction = "ltr".into();
+    }
+}
+
+/// Build an optional `$490` `kindle_thing_metadata` category holding structured `series`,
+/// `series_index`, and `tag` entries while keeping `kindle_title_metadata` 100% M7-compliant.
+pub(crate) fn build_kindle_thing_metadata_category(
+    series: &str,
+    series_index: &str,
+    tags: &[String],
+) -> Option<IonValue> {
+    let kv =
+        |k: &str, v: IonValue| IonValue::Struct(vec![(492, IonValue::String(k.into())), (307, v)]);
+    let mut entries = Vec::new();
+    let s = series.trim();
+    if !s.is_empty() {
+        entries.push(kv("series", IonValue::String(s.to_owned())));
+    }
+    let idx = series_index.trim();
+    if !idx.is_empty() {
+        entries.push(kv("series_index", IonValue::String(idx.to_owned())));
+    }
+    let mut seen_tags: Vec<String> = Vec::new();
+    for raw in tags {
+        let t = raw.trim();
+        if !t.is_empty() && !seen_tags.iter().any(|e| e.eq_ignore_ascii_case(t)) {
+            seen_tags.push(t.to_owned());
+            entries.push(kv("tag", IonValue::String(t.to_owned())));
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(IonValue::Struct(vec![
+            (495, IonValue::String("kindle_thing_metadata".into())),
+            (258, IonValue::List(entries)),
+        ]))
+    }
+}
+
+/// Metadata updates to apply in-place to a DRM-free `.kfx` container's `$490` entity without
+/// re-encoding any images, storylines, fonts, or pages.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct KfxMetadataPatch {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub series: Option<String>,
+    pub series_index: Option<String>,
+    pub series_title_format: Option<crate::settings::SeriesTitleFormat>,
+    pub tags: Option<Vec<String>>,
+    pub publisher: Option<String>,
+    pub description: Option<String>,
+    pub pub_date: Option<String>,
+    pub language: Option<String>,
+    pub asin: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PatchedKfxResult {
+    pub bytes: Vec<u8>,
+    pub meta: KfxBookMetadata,
+}
+
+/// Patch `$490` metadata inside any DRM-free CONT v1/v2 `.kfx` container in-place while copying
+/// every other entity verbatim byte-for-byte (zero image or content re-encoding).
+pub fn patch_kfx_metadata(kfx_bytes: &[u8], patch: &KfxMetadataPatch) -> Result<PatchedKfxResult> {
+    if kfx_bytes.len() < 18 || &kfx_bytes[0..4] != b"CONT" {
+        bail!("Not a valid KFX container.");
+    }
+    let version = u16::from_le_bytes([kfx_bytes[4], kfx_bytes[5]]);
+    if version != 1 && version != 2 {
+        bail!("Unsupported KFX container version {version}.");
+    }
+    let header_len = u32::from_le_bytes(kfx_bytes[6..10].try_into().unwrap()) as usize;
+    let ci_offset = u32::from_le_bytes(kfx_bytes[10..14].try_into().unwrap()) as usize;
+    let ci_len = u32::from_le_bytes(kfx_bytes[14..18].try_into().unwrap()) as usize;
+    if header_len < 18
+        || header_len > kfx_bytes.len()
+        || ci_offset.checked_add(ci_len).is_none_or(|e| e > header_len)
+    {
+        bail!("KFX container header bounds are invalid.");
+    }
+
+    let ci = decode_single(&kfx_bytes[ci_offset..ci_offset + ci_len])
+        .context("Failed to decode KFX container info.")?;
+    if ci
+        .field(SID_DRM_SCHEME)
+        .and_then(IonValue::as_i64)
+        .unwrap_or(0)
+        != 0
+    {
+        bail!("This KFX book is DRM-protected and cannot be modified.");
+    }
+    if ci
+        .field(SID_COMPR_TYPE)
+        .and_then(IonValue::as_i64)
+        .unwrap_or(0)
+        != 0
+    {
+        bail!("Compressed KFX containers cannot be patched in-place.");
+    }
+
+    let index_offset = ci
+        .field(SID_INDEX_OFFSET)
+        .and_then(IonValue::as_i64)
+        .unwrap_or(18) as usize;
+    let index_len = ci
+        .field(SID_INDEX_LEN)
+        .and_then(IonValue::as_i64)
+        .unwrap_or(0) as usize;
+    if index_offset
+        .checked_add(index_len)
+        .is_none_or(|e| e > header_len)
+        || !index_len.is_multiple_of(24)
+    {
+        bail!("Invalid KFX entity index table.");
+    }
+
+    let index_chunks = kfx_bytes[index_offset..index_offset + index_len]
+        .as_chunks::<24>()
+        .0;
+
+    let mut new_index = Vec::with_capacity(index_len);
+    let mut new_payload = Vec::with_capacity(kfx_bytes.len().saturating_sub(header_len) + 512);
+    let mut patched_meta: Option<KfxBookMetadata> = None;
+    let mut features_ion: Option<IonValue> = None;
+
+    for chunk in index_chunks {
+        let fid_sid = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        let ftype = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        let rel_off = u64::from_le_bytes(chunk[8..16].try_into().unwrap()) as usize;
+        let len = u64::from_le_bytes(chunk[16..24].try_into().unwrap()) as usize;
+
+        let start = header_len
+            .checked_add(rel_off)
+            .ok_or_else(|| anyhow::anyhow!("Entity offset overflow."))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("Entity length overflow."))?;
+        if end > kfx_bytes.len() || len < 10 {
+            bail!("KFX entity out of bounds.");
+        }
+        let raw_entity = &kfx_bytes[start..end];
+        if &raw_entity[0..4] != b"ENTY" {
+            bail!("Invalid KFX entity signature.");
+        }
+        let e_hlen = u32::from_le_bytes(raw_entity[6..10].try_into().unwrap()) as usize;
+        if e_hlen < 10 || e_hlen > raw_entity.len() {
+            bail!("Invalid KFX entity header length.");
+        }
+        if e_hlen > 10 {
+            let einfo = decode_single(&raw_entity[10..e_hlen])?;
+            if einfo
+                .field(SID_DRM_SCHEME)
+                .and_then(IonValue::as_i64)
+                .unwrap_or(0)
+                != 0
             {
-                for entry in entries {
-                    let key = entry.field(492).and_then(IonValue::as_str).unwrap_or("");
-                    let val = entry.field(307).and_then(IonValue::as_str).unwrap_or("");
-                    match key {
-                        "title" => title = val.to_owned(),
-                        "author" if !val.is_empty() => authors.push(val.to_owned()),
-                        "ASIN" if !val.is_empty() => asin = val.to_owned(),
-                        "cde_content_type" => cde_content_type = val.to_owned(),
-                        "cover_image" if !val.is_empty() => cover_resource = Some(val.to_owned()),
-                        "title_pronunciation" if !val.is_empty() => {
-                            title_pronunciation = Some(val.to_owned());
+                bail!("This KFX book is DRM-protected and cannot be modified.");
+            }
+            if ftype == 490
+                && fid_sid == SID_EMPTY_ID
+                && einfo
+                    .field(SID_COMPR_TYPE)
+                    .and_then(IonValue::as_i64)
+                    .unwrap_or(0)
+                    != 0
+            {
+                bail!("Compressed metadata entities cannot be patched in-place.");
+            }
+        }
+
+        let new_rel_off = new_payload.len() as u64;
+        if ftype == 490 && fid_sid == SID_EMPTY_ID {
+            let md = decode_single(&raw_entity[e_hlen..])
+                .context("Failed to decode KFX $490 metadata.")?;
+            let (updated_ion, updated_meta) = apply_patch_to_metadata_ion(&md, patch);
+            let mut enc = IonEncoder::new();
+            let encoded_body = enc.encode_doc(&updated_ion);
+
+            // Preserve original ENTY header (typically 10 bytes, zero compression/DRM)
+            new_payload.extend_from_slice(&raw_entity[..e_hlen]);
+            new_payload.extend_from_slice(&encoded_body);
+            let new_len = (e_hlen + encoded_body.len()) as u64;
+            new_index.extend_from_slice(&fid_sid.to_le_bytes());
+            new_index.extend_from_slice(&ftype.to_le_bytes());
+            new_index.extend_from_slice(&new_rel_off.to_le_bytes());
+            new_index.extend_from_slice(&new_len.to_le_bytes());
+            patched_meta = Some(updated_meta);
+        } else {
+            if ftype == 585 && fid_sid == SID_EMPTY_ID && features_ion.is_none() {
+                features_ion = decode_single(&raw_entity[e_hlen..]).ok();
+            }
+            new_payload.extend_from_slice(raw_entity);
+            new_index.extend_from_slice(&fid_sid.to_le_bytes());
+            new_index.extend_from_slice(&ftype.to_le_bytes());
+            new_index.extend_from_slice(&new_rel_off.to_le_bytes());
+            new_index.extend_from_slice(&(raw_entity.len() as u64).to_le_bytes());
+        }
+    }
+
+    let mut meta = patched_meta
+        .ok_or_else(|| anyhow::anyhow!("KFX file does not contain a $490 metadata entity."))?;
+    if let Some(ref cf) = features_ion {
+        apply_content_features_to_metadata(cf, &mut meta);
+    }
+
+    // Recompute payload SHA-1 and splice into the trailer (preserving exact header_len so every
+    // header offset in `ci` stays 100% valid!).
+    let payload_sha1 = {
+        let mut hasher = Sha1::new();
+        hasher.update(&new_payload);
+        hex::encode(hasher.finalize())
+    };
+    let mut new_header = kfx_bytes[..header_len].to_vec();
+    new_header[index_offset..index_offset + index_len].copy_from_slice(&new_index);
+
+    let trailer_start = ci_offset + ci_len;
+    if trailer_start < header_len
+        && let Ok(trailer_str) = std::str::from_utf8(&new_header[trailer_start..header_len])
+        && let Some(pos) = trailer_str.find("kfxgen_payload_sha1")
+        && let Some(vpos) = trailer_str[pos..].find("value:\"")
+    {
+        let sha_start = trailer_start + pos + vpos + 7;
+        if sha_start + 40 <= header_len && new_header[sha_start + 40] == b'"' {
+            new_header[sha_start..sha_start + 40].copy_from_slice(payload_sha1.as_bytes());
+        }
+    }
+
+    let mut out = Vec::with_capacity(new_header.len() + new_payload.len());
+    out.extend_from_slice(&new_header);
+    out.extend_from_slice(&new_payload);
+
+    Ok(PatchedKfxResult { bytes: out, meta })
+}
+
+fn apply_patch_to_metadata_ion(
+    md: &IonValue,
+    patch: &KfxMetadataPatch,
+) -> (IonValue, KfxBookMetadata) {
+    let existing = parse_metadata_ion(md);
+    let kv =
+        |k: &str, v: IonValue| IonValue::Struct(vec![(492, IonValue::String(k.into())), (307, v)]);
+
+    let series_changed = patch.series.is_some()
+        || patch.series_index.is_some()
+        || patch.series_title_format.is_some();
+    let effective_series = patch
+        .series
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(existing.series.trim())
+        .to_owned();
+    let effective_series_index = patch
+        .series_index
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(existing.series_index.trim())
+        .to_owned();
+    let effective_base_title = patch
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(existing.title.trim())
+        .to_owned();
+
+    let (display_title, computed_title_pron) = if patch.title.is_some() || series_changed {
+        let fmt = patch
+            .series_title_format
+            .unwrap_or(crate::settings::SeriesTitleFormat::SortOnly);
+        let (t, tp) = crate::engine::metadata::resolve_series_kfx_metadata(
+            &effective_base_title,
+            "",
+            &effective_series,
+            &effective_series_index,
+            fmt,
+        );
+        let sort = tp.or_else(|| {
+            let s = crate::engine::metadata::compute_sort_title(&t);
+            (!s.is_empty()).then_some(s)
+        });
+        (t, sort)
+    } else {
+        (existing.title.clone(), existing.title_pronunciation.clone())
+    };
+
+    let effective_authors: Vec<String> = if let Some(ref raw_author) = patch.author {
+        raw_author
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        existing.authors.clone()
+    };
+    let computed_author_pron = if patch.author.is_some() {
+        let joined = effective_authors.join("; ");
+        let s = crate::engine::metadata::compute_author_sort(&joined);
+        (!s.is_empty()).then_some(s)
+    } else {
+        existing.author_pronunciation.clone()
+    };
+
+    let effective_publisher = patch
+        .publisher
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(existing.publisher.trim())
+        .to_owned();
+    let effective_description = patch
+        .description
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(existing.description.trim())
+        .to_owned();
+    let effective_pub_date = patch
+        .pub_date
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(existing.pub_date.trim())
+        .to_owned();
+    let effective_language = patch
+        .language
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(existing.language.trim())
+        .to_owned();
+    let effective_tags: Vec<String> = if let Some(ref tags) = patch.tags {
+        let mut out = Vec::new();
+        for t in tags {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
+    } else {
+        existing.tags.clone()
+    };
+
+    let new_asin_pair: Option<(String, &'static str)> = patch.asin.as_deref().map(|raw| {
+        if let Some(real) = crate::engine::metadata::normalize_asin(raw) {
+            (real, "EBOK")
+        } else {
+            let synthetic = Uuid::new_v4().simple().to_string().to_uppercase();
+            (synthetic, "PDOC")
+        }
+    });
+
+    // Rebuild `$490 -> $491` preserving every untouched category & entry (cover_image, asset_id,
+    // book_id, is_sample, override_kindle_font, illustrator, capability, audit, ebook metadata!).
+    let mut new_cats: Vec<IonValue> = Vec::new();
+    let mut saw_title_cat = false;
+
+    if let Some(cats) = md.field(491).and_then(IonValue::as_list) {
+        for cat in cats {
+            let cat_name = cat.field(495).and_then(IonValue::as_str).unwrap_or("");
+            if cat_name == "kindle_thing_metadata" {
+                // Re-emitted cleanly below
+                continue;
+            }
+            if cat_name == "kindle_title_metadata" {
+                saw_title_cat = true;
+                let mut entries: Vec<IonValue> = Vec::new();
+                if let Some(orig_entries) = cat.field(258).and_then(IonValue::as_list) {
+                    for entry in orig_entries {
+                        let key = entry.field(492).and_then(IonValue::as_str).unwrap_or("");
+                        let replaced = matches!(
+                            key,
+                            "title"
+                                | "title_pronunciation"
+                                | "author"
+                                | "author_pronunciation"
+                                | "publisher"
+                                | "description"
+                                | "issue_date"
+                                | "language"
+                        ) || (new_asin_pair.is_some()
+                            && matches!(key, "ASIN" | "content_id" | "cde_content_type"));
+                        if !replaced {
+                            entries.push(entry.clone());
                         }
-                        "author_pronunciation" if !val.is_empty() => {
-                            author_pronunciation = Some(val.to_owned());
-                        }
-                        _ => {}
+                    }
+                }
+                if let Some((ref id, cde)) = new_asin_pair {
+                    entries.push(kv("ASIN", IonValue::String(id.clone())));
+                    entries.push(kv("content_id", IonValue::String(id.clone())));
+                    entries.push(kv("cde_content_type", IonValue::String(cde.into())));
+                }
+                if !effective_language.is_empty() {
+                    entries.push(kv("language", IonValue::String(effective_language.clone())));
+                }
+                if !display_title.is_empty() {
+                    entries.push(kv("title", IonValue::String(display_title.clone())));
+                }
+                for a in &effective_authors {
+                    entries.push(kv("author", IonValue::String(a.clone())));
+                }
+                if !effective_publisher.is_empty() {
+                    entries.push(kv(
+                        "publisher",
+                        IonValue::String(effective_publisher.clone()),
+                    ));
+                }
+                if !effective_description.is_empty() {
+                    entries.push(kv(
+                        "description",
+                        IonValue::String(effective_description.clone()),
+                    ));
+                }
+                if !effective_pub_date.is_empty() {
+                    entries.push(kv(
+                        "issue_date",
+                        IonValue::String(effective_pub_date.clone()),
+                    ));
+                }
+                if let Some(ref tp) = computed_title_pron
+                    && !tp.trim().is_empty()
+                {
+                    entries.push(kv("title_pronunciation", IonValue::String(tp.clone())));
+                }
+                if let Some(ref ap) = computed_author_pron
+                    && !ap.trim().is_empty()
+                {
+                    entries.push(kv("author_pronunciation", IonValue::String(ap.clone())));
+                }
+                new_cats.push(IonValue::Struct(vec![
+                    (495, IonValue::String("kindle_title_metadata".into())),
+                    (258, IonValue::List(entries)),
+                ]));
+            } else {
+                new_cats.push(cat.clone());
+            }
+        }
+    }
+
+    if !saw_title_cat {
+        let mut entries = Vec::new();
+        if let Some((ref id, cde)) = new_asin_pair {
+            entries.push(kv("ASIN", IonValue::String(id.clone())));
+            entries.push(kv("content_id", IonValue::String(id.clone())));
+            entries.push(kv("cde_content_type", IonValue::String(cde.into())));
+        }
+        if !display_title.is_empty() {
+            entries.push(kv("title", IonValue::String(display_title.clone())));
+        }
+        for a in &effective_authors {
+            entries.push(kv("author", IonValue::String(a.clone())));
+        }
+        new_cats.push(IonValue::Struct(vec![
+            (495, IonValue::String("kindle_title_metadata".into())),
+            (258, IonValue::List(entries)),
+        ]));
+    }
+
+    if let Some(kt_cat) = build_kindle_thing_metadata_category(
+        &effective_series,
+        &effective_series_index,
+        &effective_tags,
+    ) {
+        new_cats.push(kt_cat);
+    }
+
+    let updated_ion = IonValue::Struct(vec![(491, IonValue::List(new_cats))]);
+    let updated_meta = parse_metadata_ion(&updated_ion);
+    (updated_ion, updated_meta)
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedKfxComic {
+    #[allow(dead_code)]
+    pub pages: usize,
+    pub meta: KfxBookMetadata,
+}
+
+fn collect_resource_sids_from_ion(val: &IonValue, out: &mut Vec<u32>) {
+    match val {
+        IonValue::Struct(fields) => {
+            // Skip `$439` Guided View zoom_target overlays (they repeat the page image resource)
+            let is_zoom_target = fields
+                .iter()
+                .any(|(k, v)| *k == 159 && v.as_symbol() == Some(439));
+            if is_zoom_target {
+                return;
+            }
+            // Image leaf node (`$159: $271` image with `$175` resource_name)
+            let is_image = fields
+                .iter()
+                .any(|(k, v)| *k == 159 && v.as_symbol() == Some(271));
+            if is_image {
+                if let Some(sid) = fields
+                    .iter()
+                    .find(|(k, _)| *k == 175)
+                    .and_then(|(_, v)| v.as_symbol())
+                {
+                    out.push(sid);
+                }
+                return;
+            }
+            for (k, v) in fields {
+                // Skip `$214` thumbnail links
+                if *k == 214 {
+                    continue;
+                }
+                collect_resource_sids_from_ion(v, out);
+            }
+        }
+        IonValue::List(items) => {
+            for item in items {
+                collect_resource_sids_from_ion(item, out);
+            }
+        }
+        IonValue::Annotated(_, inner) => collect_resource_sids_from_ion(inner, out),
+        _ => {}
+    }
+}
+
+fn xml_escape_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn build_comic_info_xml(meta: &KfxBookMetadata, page_count: usize) -> String {
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ComicInfo>\n");
+    if !meta.title.trim().is_empty() {
+        xml.push_str(&format!(
+            "  <Title>{}</Title>\n",
+            xml_escape_simple(meta.title.trim())
+        ));
+    }
+    if !meta.series.trim().is_empty() {
+        xml.push_str(&format!(
+            "  <Series>{}</Series>\n",
+            xml_escape_simple(meta.series.trim())
+        ));
+    }
+    if !meta.series_index.trim().is_empty() {
+        xml.push_str(&format!(
+            "  <Number>{}</Number>\n",
+            xml_escape_simple(meta.series_index.trim())
+        ));
+    }
+    if !meta.authors.is_empty() {
+        xml.push_str(&format!(
+            "  <Writer>{}</Writer>\n",
+            xml_escape_simple(&meta.authors.join(", "))
+        ));
+    }
+    if !meta.publisher.trim().is_empty() {
+        xml.push_str(&format!(
+            "  <Publisher>{}</Publisher>\n",
+            xml_escape_simple(meta.publisher.trim())
+        ));
+    }
+    if !meta.description.trim().is_empty() {
+        xml.push_str(&format!(
+            "  <Summary>{}</Summary>\n",
+            xml_escape_simple(meta.description.trim())
+        ));
+    }
+    if !meta.language.trim().is_empty() {
+        xml.push_str(&format!(
+            "  <LanguageISO>{}</LanguageISO>\n",
+            xml_escape_simple(meta.language.trim())
+        ));
+    }
+    if !meta.tags.is_empty() {
+        xml.push_str(&format!(
+            "  <Tags>{}</Tags>\n",
+            xml_escape_simple(&meta.tags.join(", "))
+        ));
+    }
+    if meta.direction.eq_ignore_ascii_case("rtl") {
+        xml.push_str("  <Manga>YesAndRightToLeft</Manga>\n");
+    }
+    xml.push_str(&format!("  <PageCount>{page_count}</PageCount>\n"));
+    xml.push_str("</ComicInfo>\n");
+    xml
+}
+
+fn ion_to_u32(val: &IonValue) -> Option<u32> {
+    match val {
+        IonValue::Int(n) => u32::try_from(*n).ok(),
+        IonValue::Decimal { coeff, exp } => {
+            if *coeff < 0 {
+                return None;
+            }
+            if *exp == 0 {
+                u32::try_from(*coeff).ok()
+            } else if *exp > 0 {
+                let mult = 10i128.checked_pow(*exp as u32)?;
+                u32::try_from(coeff.checked_mul(mult)?).ok()
+            } else {
+                let div = 10i128.checked_pow((-*exp) as u32)?;
+                u32::try_from(*coeff / div).ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn reconstruct_hdv_tiled_image(
+    container: &KfxContainer,
+    hd_res: &IonValue,
+) -> Result<Option<(&'static str, Vec<u8>)>> {
+    let Some(rows) = hd_res.field(636).and_then(IonValue::as_list) else {
+        return Ok(None);
+    };
+    let Some(full_w) = hd_res.field(422).and_then(ion_to_u32) else {
+        return Ok(None);
+    };
+    let Some(full_h) = hd_res.field(423).and_then(ion_to_u32) else {
+        return Ok(None);
+    };
+    let Some(tile_w) = hd_res.field(637).and_then(ion_to_u32) else {
+        return Ok(None);
+    };
+    let Some(tile_h) = hd_res.field(638).and_then(ion_to_u32) else {
+        return Ok(None);
+    };
+    if full_w == 0 || full_h == 0 || tile_w == 0 || tile_h == 0 {
+        return Ok(None);
+    }
+    if u64::from(full_w) * u64::from(full_h) > 120_000_000 {
+        bail!("KFX HDV image dimensions ({full_w}x{full_h}) exceed safety limit.");
+    }
+    let padding = hd_res.field(797).and_then(ion_to_u32).unwrap_or(0);
+    let mut canvas = image::RgbImage::from_pixel(full_w, full_h, image::Rgb([255, 255, 255]));
+    let mut any_tile = false;
+    for (ty, row_val) in rows.iter().enumerate() {
+        let Some(cols) = row_val.as_list() else {
+            continue;
+        };
+        let dst_y = (ty as u32).saturating_mul(tile_h);
+        if dst_y >= full_h {
+            continue;
+        }
+        let top_pad = if ty == 0 { 0 } else { padding };
+        for (tx, loc_val) in cols.iter().enumerate() {
+            let Some(loc) = loc_val.as_str() else {
+                continue;
+            };
+            let Some(raw_sid) = container.symtab.lookup(loc) else {
+                continue;
+            };
+            let Some(raw_bytes) = container.entity_raw(SID_RAW_MEDIA, raw_sid) else {
+                continue;
+            };
+            let tile_rgb = image::load_from_memory(raw_bytes)
+                .with_context(|| format!("Failed to decode KFX HDV tile {loc}"))?
+                .to_rgb8();
+            let dst_x = (tx as u32).saturating_mul(tile_w);
+            if dst_x >= full_w {
+                continue;
+            }
+            let left_pad = if tx == 0 { 0 } else { padding };
+            let copy_w = tile_w
+                .min(full_w - dst_x)
+                .min(tile_rgb.width().saturating_sub(left_pad));
+            let copy_h = tile_h
+                .min(full_h - dst_y)
+                .min(tile_rgb.height().saturating_sub(top_pad));
+            for y in 0..copy_h {
+                for x in 0..copy_w {
+                    let px = *tile_rgb.get_pixel(left_pad + x, top_pad + y);
+                    canvas.put_pixel(dst_x + x, dst_y + y, px);
+                }
+            }
+            any_tile = true;
+        }
+    }
+    if !any_tile {
+        return Ok(None);
+    }
+    let jpg = crate::engine::images::encode_opaque_jpeg_rgb(&canvas, 95)?;
+    Ok(Some(("jpg", jpg)))
+}
+
+/// Extract all full-resolution pages in reading order (reconstructing HDV `$636` tiles when
+/// present) + `ComicInfo.xml` from a DRM-free fixed-layout comic `.kfx` into a `.cbz` archive.
+pub fn extract_kfx_comic_to_cbz(kfx_bytes: &[u8], out_cbz: &Path) -> Result<ExtractedKfxComic> {
+    let container = KfxContainer::deserialize(kfx_bytes)?;
+    let meta = container.extract_metadata();
+    if !meta.is_comic {
+        bail!("This KFX book is reflowable text, not a fixed-layout comic.");
+    }
+
+    // Walk primary reading order (`$538` -> `$169` -> first order `$170` sections -> `$260` -> `$259`)
+    let mut section_sids: Vec<u32> = Vec::new();
+    if let Some(doc_data) = container.root_ion(538).or_else(|| container.root_ion(258))
+        && let Some(orders) = doc_data.field(169).and_then(IonValue::as_list)
+        && let Some(first_order) = orders.first()
+        && let Some(secs) = first_order.field(170).and_then(IonValue::as_list)
+    {
+        for s in secs {
+            if let Some(sid) = s.as_symbol() {
+                section_sids.push(sid);
+            }
+        }
+    }
+
+    let mut page_res_sids: Vec<u32> = Vec::new();
+    let mut seen_res: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+
+    for sec_sid in section_sids {
+        let Some(sec) = container.entity_ion(260, sec_sid) else {
+            continue;
+        };
+        let mut story_sids: Vec<u32> = Vec::new();
+        if let Some(pts) = sec.field(141).and_then(IonValue::as_list) {
+            for pt in pts {
+                if let Some(story_sid) = pt.field(176).and_then(IonValue::as_symbol)
+                    && !story_sids.contains(&story_sid)
+                {
+                    story_sids.push(story_sid);
+                }
+            }
+        }
+        for story_sid in story_sids {
+            if let Some(story) = container.entity_ion(259, story_sid) {
+                let mut found = Vec::new();
+                collect_resource_sids_from_ion(story, &mut found);
+                for rsid in found {
+                    if seen_res.insert(rsid) {
+                        page_res_sids.push(rsid);
                     }
                 }
             }
         }
     }
-    KfxBookMetadata {
-        title,
-        authors,
-        asin,
-        cde_content_type,
-        cover_resource,
-        title_pronunciation,
-        author_pronunciation,
+
+    // Fallback for third-party fixed-layout KFX structures: scan `$259` storylines in order
+    if page_res_sids.is_empty() {
+        for entity in &container.entities {
+            if entity.ftype == 259
+                && let EntityPayload::Ion(ref story) = entity.payload
+            {
+                let mut found = Vec::new();
+                collect_resource_sids_from_ion(story, &mut found);
+                for rsid in found {
+                    if seen_res.insert(rsid) {
+                        page_res_sids.push(rsid);
+                    }
+                }
+            }
+        }
     }
+
+    if page_res_sids.is_empty() {
+        bail!("Couldn't find any comic pages inside this KFX file.");
+    }
+
+    if let Some(parent) = out_cbz.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = out_cbz.with_extension("cbz.tmp");
+    let file = File::create(&tmp_path)
+        .with_context(|| format!("Couldn't create {}", tmp_path.display()))?;
+    let mut zip = zip::ZipWriter::new(BufWriter::new(file));
+    let store_opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+    let mut extracted_count = 0usize;
+    for rsid in page_res_sids {
+        let Some(res) = container.entity_ion(164, rsid) else {
+            continue;
+        };
+        // Prefer HDV `$635` full-res tiled variant if present, otherwise lossless raw media!
+        let mut page_img: Option<(&'static str, Vec<u8>)> = None;
+        if let Some(variants) = res.field(635).and_then(IonValue::as_list) {
+            for v in variants {
+                if let Some(hd_sid) = v.as_symbol()
+                    && let Some(hd_res) = container.entity_ion(164, hd_sid)
+                    && let Ok(Some(rebuilt)) = reconstruct_hdv_tiled_image(&container, hd_res)
+                {
+                    page_img = Some(rebuilt);
+                    break;
+                }
+            }
+        }
+        if page_img.is_none()
+            && let Some(loc) = res.field(165).and_then(IonValue::as_str)
+            && let Some(raw_sid) = container.symtab.lookup(loc)
+            && let Some(raw) = container.entity_raw(SID_RAW_MEDIA, raw_sid)
+        {
+            let ext = match res.field(161).and_then(IonValue::as_symbol) {
+                Some(284) => "png",
+                Some(286) => "gif",
+                _ => "jpg",
+            };
+            page_img = Some((ext, raw.to_vec()));
+        }
+        if let Some((ext, bytes)) = page_img {
+            extracted_count += 1;
+            let entry_name = format!("{extracted_count:04}.{ext}");
+            zip.start_file(entry_name, store_opts)?;
+            zip.write_all(&bytes)?;
+        }
+    }
+
+    if extracted_count == 0 {
+        drop(zip);
+        let _ = fs::remove_file(&tmp_path);
+        bail!("Couldn't extract any readable comic pages from this KFX file.");
+    }
+
+    let ci_xml = build_comic_info_xml(&meta, extracted_count);
+    let deflate_opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file("ComicInfo.xml", deflate_opts)?;
+    zip.write_all(ci_xml.as_bytes())?;
+    zip.finish()?;
+
+    crate::platform::replace_file(&tmp_path, out_cbz)?;
+    Ok(ExtractedKfxComic {
+        pages: extracted_count,
+        meta,
+    })
 }
 
 // ============================================================================

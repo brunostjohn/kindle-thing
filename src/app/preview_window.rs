@@ -51,6 +51,7 @@ pub struct ComicPreviewInit {
     pub sharpen: ComicSharpen,
     pub gamma_pct: u16,
     pub clean_scans: bool,
+    pub one_bit_bw: bool,
     pub trim_leading: usize,
     pub trim_trailing: usize,
     pub editable: bool,
@@ -68,6 +69,7 @@ pub struct ComicPreviewWindow {
     sharpen: ComicSharpen,
     gamma_pct: u16,
     clean_scans: bool,
+    one_bit_bw: bool,
     trim_leading: usize,
     trim_trailing: usize,
     editable: bool,
@@ -142,6 +144,7 @@ impl ComicPreviewWindow {
             sharpen: init.sharpen,
             gamma_pct: normalize_gamma_pct(init.gamma_pct),
             clean_scans: init.clean_scans,
+            one_bit_bw: init.one_bit_bw,
             trim_leading,
             trim_trailing,
             editable: init.editable,
@@ -210,6 +213,7 @@ impl ComicPreviewWindow {
         self.sharpen = init.sharpen;
         self.gamma_pct = normalize_gamma_pct(init.gamma_pct);
         self.clean_scans = init.clean_scans;
+        self.one_bit_bw = init.one_bit_bw;
         self.trim_leading = trim_leading;
         self.trim_trailing = trim_trailing;
         self.editable = init.editable;
@@ -243,6 +247,7 @@ impl ComicPreviewWindow {
         sharpen: ComicSharpen,
         gamma_pct: u16,
         clean_scans: bool,
+        one_bit_bw: bool,
         trim_leading: usize,
         trim_trailing: usize,
         editable: bool,
@@ -268,6 +273,7 @@ impl ComicPreviewWindow {
         self.sharpen = sharpen;
         self.gamma_pct = normalize_gamma_pct(gamma_pct);
         self.clean_scans = clean_scans;
+        self.one_bit_bw = one_bit_bw;
         self.trim_leading = trim_leading;
         self.trim_trailing = trim_trailing;
         self.editable = editable;
@@ -471,6 +477,37 @@ impl ComicPreviewWindow {
         }
     }
 
+    fn set_one_bit_bw(&mut self, one_bit_bw: bool, cx: &mut Context<Self>) {
+        if !self.editable {
+            return;
+        }
+        let book_id = self.book_id.clone();
+        let updated = self
+            .parent
+            .update(cx, |app, cx| {
+                if app.set_book_comic_one_bit_bw(&book_id, one_bit_bw, cx) {
+                    Some(
+                        app.comic_preview_init(&book_id)
+                            .map(|init| init.render_signature),
+                    )
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some(next_signature) = updated {
+            self.one_bit_bw = one_bit_bw;
+            self.apply_filters = true;
+            if let Some(sig) = next_signature {
+                self.render_signature = sig;
+            } else {
+                self.render_signature = self.render_signature.wrapping_add(1);
+            }
+            self.request_page(self.page_index, true, self.show_panel_boxes, cx);
+        }
+    }
+
     fn set_current_page_as_cover(&mut self, cx: &mut Context<Self>) {
         if !self.editable {
             return;
@@ -657,6 +694,7 @@ impl ComicPreviewWindow {
         let sharpen = self.sharpen;
         let gamma_pct = self.gamma_pct;
         let clean_scans = self.clean_scans;
+        let one_bit_bw = self.one_bit_bw;
         let page_index = self.page_index;
         let total_pages = self.total_pages;
         let trim_leading = self.trim_leading;
@@ -825,6 +863,33 @@ impl ComicPreviewWindow {
                                     .on_change(cx.listener(|this, _, _, cx| {
                                         let next = !this.clean_scans;
                                         this.set_clean_scans(next, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.muted_foreground)
+                                    .child("1-bit B&W"),
+                            )
+                            .child(
+                                Switch::new("preview-win-one-bit-bw")
+                                    .small()
+                                    .checked(one_bit_bw)
+                                    .disabled(!editable)
+                                    .color(colors.primary)
+                                    .accessibility_label(
+                                        "1-bit B&W compression for grayscale manga pages",
+                                    )
+                                    .on_change(cx.listener(|this, _, _, cx| {
+                                        let next = !this.one_bit_bw;
+                                        this.set_one_bit_bw(next, cx);
                                     })),
                             ),
                     ),

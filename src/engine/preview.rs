@@ -9,8 +9,10 @@ use crate::{
             resize_rgb_fast, sharpen_rgb,
         },
         images::{
-            encode_opaque_jpeg_rgb, has_highlights_for_scan_cleanup, image_paths,
-            into_flatten_to_rgb, is_bw_page_for_model, is_pdf_path, target_dimensions_for_model,
+            dither_1bit_atkinson_rgb_in_place, encode_opaque_jpeg_rgb,
+            has_highlights_for_scan_cleanup, image_paths, into_flatten_to_rgb,
+            is_bw_page_for_model, is_pdf_path, is_suitable_for_1bit_bw_rgb,
+            target_dimensions_for_model,
         },
         panels::{PanelRect, detect_panels_from_image},
         pdf_comic::{PdfComicDocument, PdfPageOutput},
@@ -81,6 +83,7 @@ struct PreviewFilterKey {
     compress: bool,
     crop_margins: bool,
     clean_scans: bool,
+    one_bit_bw: bool,
     rainbow_eraser: bool,
     auto_contrast: bool,
     comic_sharpen: ComicSharpen,
@@ -96,6 +99,7 @@ impl PreviewFilterKey {
             compress: req.compress,
             crop_margins: req.crop_margins,
             clean_scans: req.clean_scans,
+            one_bit_bw: req.one_bit_bw,
             rainbow_eraser: req.rainbow_eraser,
             auto_contrast: req.auto_contrast,
             comic_sharpen: req.comic_sharpen,
@@ -156,6 +160,8 @@ pub struct ComicPreviewRequest {
     pub rainbow_eraser: bool,
     #[serde(default = "default_true")]
     pub clean_scans: bool,
+    #[serde(default)]
+    pub one_bit_bw: bool,
     pub auto_contrast: bool,
     pub comic_sharpen: ComicSharpen,
     pub comic_gamma_pct: u16,
@@ -174,6 +180,7 @@ impl Default for ComicPreviewRequest {
             crop_margins: false,
             rainbow_eraser: false,
             clean_scans: true,
+            one_bit_bw: false,
             auto_contrast: false,
             comic_sharpen: ComicSharpen::Off,
             comic_gamma_pct: 100,
@@ -271,6 +278,7 @@ pub fn render_comic_page_preview(
         } else {
             let mut rgb = (*loaded.image).clone();
 
+            let mut page_is_bw = false;
             if req.apply_filters {
                 let is_cover = clamped_idx == 0;
                 let effective_gamma = if req.comic_gamma_pct == 0 {
@@ -294,6 +302,7 @@ pub fn render_comic_page_preview(
                 let bw = req.compress
                     && !is_cover
                     && is_bw_page_for_model(&rgb, req.kindle_model.is_color());
+                page_is_bw = bw;
                 if bw {
                     let raw: &mut [u8] = rgb.as_mut();
                     for px in raw.as_chunks_mut::<3>().0 {
@@ -352,6 +361,15 @@ pub fn render_comic_page_preview(
             } else {
                 Vec::new()
             };
+
+            if req.apply_filters
+                && req.compress
+                && req.one_bit_bw
+                && page_is_bw
+                && is_suitable_for_1bit_bw_rgb(&rgb)
+            {
+                dither_1bit_atkinson_rgb_in_place(&mut rgb);
+            }
 
             // Scale down to a snappy UI preview size (max 720px on longest edge) before drawing crisp boxes
             let max_edge = 720u32;

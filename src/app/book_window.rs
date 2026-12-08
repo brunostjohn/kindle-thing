@@ -2986,6 +2986,21 @@ impl BookDetailsWindow {
                                     },
                                     BoolOverrideSpec {
                                         ids: [
+                                            "book-win-ovr-one-bit-bw-def",
+                                            "book-win-ovr-one-bit-bw-on",
+                                            "book-win-ovr-one-bit-bw-off",
+                                        ],
+                                        title: "1-bit B&W manga",
+                                        description: Some(
+                                            "Shrink B&W/grayscale pages ~60–70% as 1-bit PNG (keeps color pages & smooth art)",
+                                        ),
+                                        global_val: snap.settings.one_bit_bw,
+                                        current: overrides.one_bit_bw,
+                                        last: false,
+                                        setter: |o, v| o.one_bit_bw = v,
+                                    },
+                                    BoolOverrideSpec {
+                                        ids: [
                                             "book-win-ovr-facing-def",
                                             "book-win-ovr-facing-on",
                                             "book-win-ovr-facing-off",

@@ -6,7 +6,7 @@ use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use regex::Regex;
 use reqwest::{
     Client,
-    header::{ACCEPT, REFERER},
+    header::{ACCEPT, REFERER, USER_AGENT},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,17 +16,20 @@ use std::{
     io::{BufWriter, Cursor, Write as _},
     path::{Path, PathBuf},
     sync::{
-        OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use url::Url;
 use uuid::Uuid;
 
 const DEFAULT_CHAPTERS_PER_VOLUME: usize = 10;
-const MAX_CONCURRENT_PAGE_FETCHES: usize = 4;
+const MAX_CONCURRENT_PAGE_FETCHES: usize = 32;
+const MAX_CONCURRENT_CHAPTER_MANIFEST_FETCHES: usize = 10;
 const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+/// MangaDex API blocks generic browser User-Agents with HTTP 302; it requires an application UA.
+const MANGADEX_USER_AGENT: &str = concat!("kindle-thing/", env!("CARGO_PKG_VERSION"));
 
 /// Hidden backend provider kinds (inspired by HakuNeko/HaruNeko connectors).
 /// Never displayed directly to end users.
@@ -36,7 +39,25 @@ pub enum HiddenComicProvider {
     WeebCentral,
     MangaDex,
     MangaPill,
+    MangaKatana,
+    TcbScans,
+    Webtoons,
+    DynastyScans,
+    MangaRead,
+    ManhuaPlus,
 }
+
+pub const ALL_HIDDEN_COMIC_PROVIDERS: [HiddenComicProvider; 9] = [
+    HiddenComicProvider::WeebCentral,
+    HiddenComicProvider::MangaDex,
+    HiddenComicProvider::MangaPill,
+    HiddenComicProvider::MangaKatana,
+    HiddenComicProvider::TcbScans,
+    HiddenComicProvider::Webtoons,
+    HiddenComicProvider::DynastyScans,
+    HiddenComicProvider::MangaRead,
+    HiddenComicProvider::ManhuaPlus,
+];
 
 impl HiddenComicProvider {
     fn priority(self) -> u8 {
@@ -44,16 +65,89 @@ impl HiddenComicProvider {
             Self::WeebCentral => 0,
             Self::MangaDex => 1,
             Self::MangaPill => 2,
+            Self::MangaKatana => 3,
+            Self::TcbScans => 4,
+            Self::Webtoons => 5,
+            Self::DynastyScans => 6,
+            Self::MangaRead => 7,
+            Self::ManhuaPlus => 8,
         }
     }
 
-    fn referer(self) -> &'static str {
+    pub fn referer(self) -> &'static str {
         match self {
             Self::WeebCentral => "https://weebcentral.com/",
             Self::MangaDex => "https://mangadex.org/",
             Self::MangaPill => "https://mangapill.com/",
+            Self::MangaKatana => "https://mangakatana.com/",
+            Self::TcbScans => "https://tcbonepiecechapters.com/",
+            Self::Webtoons => "https://www.webtoons.com/",
+            Self::DynastyScans => "https://dynasty-scans.com/",
+            Self::MangaRead => "https://www.mangaread.org/",
+            Self::ManhuaPlus => "https://manhuaplus.com/",
         }
     }
+}
+
+/// Return the proper `Referer` header for any known comic/book image CDN so cover & page requests
+/// don't fail with hotlink HTTP 403s.
+pub fn referer_for_image_url(url: &str) -> Option<&'static str> {
+    let host = Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+    if host.contains("readdetectiveconan.com") || host.contains("mangapill.com") {
+        Some("https://mangapill.com/")
+    } else if host.contains("compsci88.com")
+        || host.contains("weebcentral.com")
+        || host.contains("planeptune.us")
+        || host.contains("lowee.us")
+        || host.contains("leanbox.us")
+        || host.contains("ongoing.moe")
+    {
+        Some("https://weebcentral.com/")
+    } else if host.contains("mangadex.org") || host.contains("mangadex.network") {
+        Some("https://mangadex.org/")
+    } else if host.contains("mangakatana.com") {
+        Some("https://mangakatana.com/")
+    } else if host.contains("pstatic.net") || host.contains("webtoons.com") {
+        Some("https://www.webtoons.com/")
+    } else if host.contains("onepiecechapters.com") || host.contains("tcbscans") {
+        Some("https://tcbonepiecechapters.com/")
+    } else if host.contains("dynasty-scans.com") {
+        Some("https://dynasty-scans.com/")
+    } else if host.contains("mangaread.org") {
+        Some("https://www.mangaread.org/")
+    } else if host.contains("manhuaplus.com") {
+        Some("https://manhuaplus.com/")
+    } else {
+        None
+    }
+}
+
+/// Return a required `User-Agent` override for image CDNs that reject spoofed browser User-Agents.
+///
+/// MangaDex's `uploads.mangadex.org` and `*.mangadex.network` CDNs serve a `200 text/html` browser
+/// verification page to `Mozilla/5.0 Chrome/...` User-Agents, whereas identifying cleanly as an
+/// API app (`kindle-thing/<version>`) returns `200 image/jpeg` directly.
+pub fn user_agent_for_image_url(url: &str) -> Option<&'static str> {
+    let host = Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+    if host.contains("mangadex.org") || host.contains("mangadex.network") {
+        Some(MANGADEX_USER_AGENT)
+    } else {
+        None
+    }
+}
+
+/// Convert a MangaDex `.512.jpg` cover URL to its faster `.256.jpg` variant (~50 KB vs ~160 KB)
+/// for UI list thumbnails while keeping `.512.jpg` available for full-resolution CBZ covers.
+pub fn mangadex_thumb_256_url(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "uploads.mangadex.org"
+        && parsed.path().starts_with("/covers/")
+        && let Some(stem) = url.strip_suffix(".512.jpg")
+    {
+        return Some(format!("{stem}.256.jpg"));
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +176,10 @@ pub struct ComicSeriesResult {
     pub sources: Vec<HiddenComicSourceRef>,
     /// Optional MangaDex UUID used silently to enrich official volume boundaries & volume covers.
     pub mangadex_id: Option<String>,
+    /// Optional official volume count hint (e.g. MangaDex `lastVolume`) used as a fallback if
+    /// chapter-level volume tags aren't available.
+    #[serde(default)]
+    pub expected_volume_count: Option<u32>,
 }
 
 /// Parsed sortable chapter number supporting integers, decimals (`125.5`), letter suffixes (`125a`),
@@ -189,33 +287,131 @@ pub struct ComicSeriesDetails {
 // Unified Hidden-Source Comic Search
 // ============================================================================
 
-/// Search across hidden HakuNeko-style comic/manga connectors concurrently, merge & deduplicate
-/// results by canonical title, and enrich metadata/covers so the UI looks great while keeping
-/// underlying sources completely hidden.
-pub async fn search_comics(client: &Client, query: &str) -> Vec<ComicSeriesResult> {
+/// Search across all hidden HakuNeko/HaruNeko comic/manga connectors concurrently, streaming
+/// merged & ranked results via `on_progress` as each provider completes so results appear live
+/// instead of blocking on the slowest mirror.
+pub async fn search_comics_progressive<F>(
+    client: &Client,
+    query: &str,
+    mut on_progress: F,
+) -> Vec<ComicSeriesResult>
+where
+    F: FnMut(usize, usize, Vec<ComicSeriesResult>),
+{
     let q = query.trim();
     if q.is_empty() {
         return Vec::new();
     }
 
-    let (md_res, wc_res, mp_res) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(8), search_mangadex(client, q)),
-        tokio::time::timeout(Duration::from_secs(8), search_weebcentral(client, q)),
-        tokio::time::timeout(Duration::from_secs(8), search_mangapill(client, q)),
-    );
+    let total = ALL_HIDDEN_COMIC_PROVIDERS.len();
+    let mut set = tokio::task::JoinSet::new();
+    for provider in ALL_HIDDEN_COMIC_PROVIDERS {
+        let client = client.clone();
+        let q = q.to_owned();
+        set.spawn(async move {
+            let res = tokio::time::timeout(
+                Duration::from_millis(4500),
+                search_single_provider(&client, provider, &q),
+            )
+            .await;
+            match res {
+                Ok(Ok(items)) => items,
+                _ => Vec::new(),
+            }
+        });
+    }
 
     let mut raw: Vec<ComicSeriesResult> = Vec::new();
-    if let Ok(Ok(items)) = wc_res {
-        raw.extend(items);
-    }
-    if let Ok(Ok(items)) = md_res {
-        raw.extend(items);
-    }
-    if let Ok(Ok(items)) = mp_res {
-        raw.extend(items);
+    let mut completed = 0usize;
+    let mut latest_ranked: Vec<ComicSeriesResult> = Vec::new();
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next = if let Some(deadline) = grace_deadline {
+            match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    // Abort remaining slow/stalled mirrors once the majority have already returned!
+                    set.abort_all();
+                    if completed < total {
+                        on_progress(total, total, latest_ranked.clone());
+                    }
+                    break;
+                }
+            }
+        } else {
+            set.join_next().await
+        };
+
+        let Some(joined) = next else {
+            break;
+        };
+        completed += 1;
+        if let Ok(items) = joined
+            && !items.is_empty()
+        {
+            raw.extend(items);
+            latest_ranked = merge_and_rank_comic_results(raw.clone(), q);
+        }
+        on_progress(completed, total, latest_ranked.clone());
+
+        if grace_deadline.is_none() && completed >= 5 && !latest_ranked.is_empty() {
+            grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+        }
     }
 
-    merge_and_rank_comic_results(raw, q)
+    latest_ranked
+}
+
+/// Convenience wrapper returning the final merged comic search results after all hidden connectors
+/// complete.
+#[allow(dead_code)]
+pub async fn search_comics(client: &Client, query: &str) -> Vec<ComicSeriesResult> {
+    search_comics_progressive(client, query, |_, _, _| {}).await
+}
+
+async fn search_single_provider(
+    client: &Client,
+    provider: HiddenComicProvider,
+    query: &str,
+) -> Result<Vec<ComicSeriesResult>> {
+    match provider {
+        HiddenComicProvider::WeebCentral => search_weebcentral(client, query).await,
+        HiddenComicProvider::MangaDex => search_mangadex(client, query).await,
+        HiddenComicProvider::MangaPill => search_mangapill(client, query).await,
+        HiddenComicProvider::MangaKatana => search_mangakatana(client, query).await,
+        HiddenComicProvider::TcbScans => search_tcbscans(client, query).await,
+        HiddenComicProvider::Webtoons => search_webtoons(client, query).await,
+        HiddenComicProvider::DynastyScans => search_dynastyscans(client, query).await,
+        HiddenComicProvider::MangaRead => {
+            search_madara(
+                client,
+                HiddenComicProvider::MangaRead,
+                "https://www.mangaread.org",
+                query,
+            )
+            .await
+        }
+        HiddenComicProvider::ManhuaPlus => {
+            search_madara(
+                client,
+                HiddenComicProvider::ManhuaPlus,
+                "https://manhuaplus.com",
+                query,
+            )
+            .await
+        }
+    }
+}
+
+fn is_likely_side_work(title: &str, tags: &[String]) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("doujinshi")
+        || lower.contains("anthology")
+        || lower.contains("fan colored")
+        || tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("doujinshi") || t.eq_ignore_ascii_case("anthology"))
 }
 
 fn merge_and_rank_comic_results(
@@ -223,20 +419,30 @@ fn merge_and_rank_comic_results(
     query: &str,
 ) -> Vec<ComicSeriesResult> {
     let mut merged: Vec<ComicSeriesResult> = Vec::new();
-    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+    // Separate Webtoon vertical-scroll editions from standard Manga/Comic editions so a
+    // vertical re-cut with 200+ episodes never pollutes a 27-volume manga's chapters!
+    let mut key_to_idx: HashMap<(String, bool), usize> = HashMap::new();
 
     for item in raw {
         let primary_key = canonical_comic_key(&item.title);
         if primary_key.is_empty() {
             continue;
         }
-
-        let existing_idx = key_to_idx.get(&primary_key).copied().or_else(|| {
-            item.alt_titles
+        let is_webtoon = item.media_type.eq_ignore_ascii_case("webtoon")
+            || item
+                .sources
                 .iter()
-                .map(|a| canonical_comic_key(a))
-                .find_map(|k| key_to_idx.get(&k).copied())
-        });
+                .any(|s| s.provider == HiddenComicProvider::Webtoons);
+
+        let existing_idx = key_to_idx
+            .get(&(primary_key.clone(), is_webtoon))
+            .copied()
+            .or_else(|| {
+                item.alt_titles
+                    .iter()
+                    .map(|a| canonical_comic_key(a))
+                    .find_map(|k| key_to_idx.get(&(k, is_webtoon)).copied())
+            });
 
         if let Some(idx) = existing_idx {
             let dst = &mut merged[idx];
@@ -259,14 +465,21 @@ fn merge_and_rank_comic_results(
                 dst.media_type = item.media_type;
             }
             if dst.tags.len() < item.tags.len() {
-                for tag in item.tags {
-                    if !dst.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
-                        dst.tags.push(tag);
+                for tag in &item.tags {
+                    if !dst.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                        dst.tags.push(tag.clone());
                     }
                 }
             }
-            if dst.mangadex_id.is_none() && item.mangadex_id.is_some() {
+            let incoming_better_md = item.mangadex_id.is_some()
+                && (dst.mangadex_id.is_none()
+                    || item.expected_volume_count.unwrap_or(0)
+                        > dst.expected_volume_count.unwrap_or(0));
+            if incoming_better_md && !is_likely_side_work(&item.title, &item.tags) {
                 dst.mangadex_id = item.mangadex_id;
+            }
+            if let Some(ev) = item.expected_volume_count {
+                dst.expected_volume_count = Some(dst.expected_volume_count.unwrap_or(0).max(ev));
             }
             for src in item.sources {
                 if !dst
@@ -281,16 +494,16 @@ fn merge_and_rank_comic_results(
             for alt in item.alt_titles {
                 let ak = canonical_comic_key(&alt);
                 if !ak.is_empty() {
-                    key_to_idx.entry(ak).or_insert(idx);
+                    key_to_idx.entry((ak, is_webtoon)).or_insert(idx);
                 }
             }
         } else {
             let idx = merged.len();
-            key_to_idx.insert(primary_key, idx);
+            key_to_idx.insert((primary_key, is_webtoon), idx);
             for alt in &item.alt_titles {
                 let ak = canonical_comic_key(alt);
                 if !ak.is_empty() {
-                    key_to_idx.entry(ak).or_insert(idx);
+                    key_to_idx.entry((ak, is_webtoon)).or_insert(idx);
                 }
             }
             merged.push(item);
@@ -309,42 +522,191 @@ fn merge_and_rank_comic_results(
                 .iter()
                 .filter(|&&tok| title_key.contains(tok))
                 .count() as u32;
+            let side_penalty = u32::from(!is_likely_side_work(&c.title, &c.tags));
             let has_meta = u32::from(!c.description.is_empty())
                 + u32::from(!c.author.is_empty())
                 + u32::from(c.cover_url.is_some());
-            (exact * 10 + starts * 5 + overlap, c.sources.len() as u32, usize::from(c.mangadex_id.is_some()), has_meta)
+            (
+                exact * 10 + starts * 5 + overlap + side_penalty * 2,
+                c.sources.len() as u32,
+                usize::from(c.mangadex_id.is_some()),
+                has_meta,
+            )
         };
         score(b).cmp(&score(a)).then_with(|| a.title.cmp(&b.title))
     });
 
-    merged.truncate(24);
+    merged.truncate(40);
     merged
+}
+
+fn pick_best_mangadex_match(
+    target_title: &str,
+    candidates: Vec<ComicSeriesResult>,
+) -> Option<ComicSeriesResult> {
+    let target_key = canonical_comic_key(target_title);
+    let target_wants_side = is_likely_side_work(target_title, &[]);
+
+    let mut matching: Vec<ComicSeriesResult> = candidates
+        .into_iter()
+        .filter(|m| {
+            let exact = canonical_comic_key(&m.title) == target_key
+                || m.alt_titles
+                    .iter()
+                    .any(|a| canonical_comic_key(a) == target_key);
+            if !exact {
+                return false;
+            }
+            target_wants_side || !is_likely_side_work(&m.title, &m.tags)
+        })
+        .collect();
+
+    matching.sort_by(|a, b| {
+        let a_vol = a.expected_volume_count.unwrap_or(0);
+        let b_vol = b.expected_volume_count.unwrap_or(0);
+        let a_exact_main = u8::from(canonical_comic_key(&a.title) == target_key);
+        let b_exact_main = u8::from(canonical_comic_key(&b.title) == target_key);
+        b_vol
+            .cmp(&a_vol)
+            .then_with(|| b_exact_main.cmp(&a_exact_main))
+    });
+    matching.into_iter().next()
 }
 
 /// Fetch complete series metadata, chapters across hidden providers (with transparent fallback),
 /// official MangaDex volume mapping + official per-volume covers, and reintegrate chapters into
-/// clean volumes!
+/// clean volumes — running all independent network branches concurrently from T=0 with a fast
+/// grace window so lagging backup providers never stall series loading!
 pub async fn load_comic_series_details(
     client: &Client,
     series: &ComicSeriesResult,
 ) -> Result<ComicSeriesDetails> {
     let mut enriched = series.clone();
 
-    // Enrich metadata from WeebCentral series page if present and metadata is still sparse.
-    if let Some(wc_src) = enriched
+    // Branch A (T=0): Enrich metadata from WeebCentral series page only if metadata is sparse.
+    let wc_url_opt = enriched
         .sources
         .iter()
         .find(|s| s.provider == HiddenComicProvider::WeebCentral)
-        .cloned()
-        && (enriched.description.is_empty()
-            || enriched.author.is_empty()
-            || enriched.tags.is_empty())
-        && let Ok(Ok(meta)) = tokio::time::timeout(
-            Duration::from_secs(8),
-            fetch_weebcentral_series_meta(client, &wc_src.series_url),
+        .filter(|_| {
+            enriched.description.is_empty()
+                || enriched.author.is_empty()
+                || enriched.tags.is_empty()
+        })
+        .map(|s| s.series_url.clone());
+    let wc_meta_fut = async {
+        let url = wc_url_opt?;
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            fetch_weebcentral_series_meta(client, &url),
         )
         .await
-    {
+        .ok()
+        .and_then(Result::ok)
+    };
+
+    // Branch B (T=0): Resolve MangaDex volume boundaries & official per-volume covers.
+    let existing_md_id = enriched.mangadex_id.clone();
+    let title_for_md = enriched.title.clone();
+    let volume_meta_fut = async {
+        let mut matched_meta: Option<ComicSeriesResult> = None;
+        let md_id = if let Some(id) = existing_md_id {
+            Some(id)
+        } else if let Ok(Ok(md_matches)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            search_mangadex(client, &title_for_md),
+        )
+        .await
+            && let Some(matched) = pick_best_mangadex_match(&title_for_md, md_matches)
+        {
+            let id = matched.mangadex_id.clone();
+            matched_meta = Some(matched);
+            id
+        } else {
+            None
+        };
+
+        let Some(ref md_id) = md_id else {
+            return (matched_meta, HashMap::new(), HashMap::new());
+        };
+        let (agg, covs) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                fetch_mangadex_volume_map(client, md_id)
+            ),
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                fetch_mangadex_volume_covers(client, md_id)
+            ),
+        );
+        let vol_map = agg.ok().and_then(Result::ok).unwrap_or_default();
+        let cover_map = covs.ok().and_then(Result::ok).unwrap_or_default();
+        (matched_meta, vol_map, cover_map)
+    };
+
+    // Branch C (T=0): Fetch chapters from all attached hidden providers concurrently via JoinSet.
+    // Wait until the highest-priority attached source finishes (or >= 20 chapters arrive from a
+    // fast source) before starting a 2.0s grace timer so a 2-chapter DMCA stub never truncates
+    // a flagship series while lagging backup mirrors still can't stall loading forever!
+    let sources = enriched.sources.clone();
+    let top_priority = sources
+        .iter()
+        .map(|s| s.provider.priority())
+        .min()
+        .unwrap_or(0);
+    let chapters_fut = async {
+        let mut set = tokio::task::JoinSet::new();
+        for src in sources {
+            let client = client.clone();
+            let prio = src.provider.priority();
+            set.spawn(async move {
+                let res = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    fetch_chapters_for_source(&client, &src),
+                )
+                .await;
+                match res {
+                    Ok(Ok(chs)) => (prio, chs),
+                    _ => (prio, Vec::new()),
+                }
+            });
+        }
+
+        let mut collected: Vec<ComicChapter> = Vec::new();
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            if let Some(deadline) = grace_deadline {
+                match tokio::time::timeout_at(deadline, set.join_next()).await {
+                    Ok(Some(Ok((_, chs)))) if !chs.is_empty() => collected.extend(chs),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        set.abort_all();
+                        break;
+                    }
+                }
+            } else {
+                match set.join_next().await {
+                    Some(Ok((prio, chs))) if !chs.is_empty() => {
+                        let substantial = chs.len() >= 20 || prio == top_priority;
+                        collected.extend(chs);
+                        if substantial {
+                            grace_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(2000));
+                        }
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+        collected
+    };
+
+    let (wc_meta_opt, (md_matched_opt, mut md_volume_map, mut md_volume_covers), all_chapters) =
+        tokio::join!(wc_meta_fut, volume_meta_fut, chapters_fut);
+
+    if let Some(meta) = wc_meta_opt {
         if enriched.author.is_empty() && !meta.author.is_empty() {
             enriched.author = meta.author;
         }
@@ -361,7 +723,7 @@ pub async fn load_comic_series_details(
             enriched.media_type = meta.media_type.clone();
             if matches!(
                 meta.media_type.to_ascii_lowercase().as_str(),
-                "manhwa" | "manhua" | "comic" | "oel"
+                "manhwa" | "manhua" | "comic" | "oel" | "webtoon"
             ) {
                 enriched.direction = "ltr".to_owned();
             }
@@ -374,83 +736,93 @@ pub async fn load_comic_series_details(
         }
     }
 
-    // If we don't yet have a MangaDex ID for volume boundaries & volume covers, do a quick
-    // best-effort silent lookup by exact title.
-    if enriched.mangadex_id.is_none()
-        && let Ok(Ok(md_matches)) =
-            tokio::time::timeout(Duration::from_secs(6), search_mangadex(client, &enriched.title))
-                .await
-    {
-        let target_key = canonical_comic_key(&enriched.title);
-        if let Some(matched) = md_matches.into_iter().find(|m| {
-            canonical_comic_key(&m.title) == target_key
-                || m.alt_titles
-                    .iter()
-                    .any(|a| canonical_comic_key(a) == target_key)
-        }) {
-            enriched.mangadex_id = matched.mangadex_id;
-            if enriched.description.is_empty() {
-                enriched.description = matched.description;
-            }
-            if enriched.author.is_empty() {
-                enriched.author = matched.author;
-            }
-            if enriched.cover_url.is_none() {
-                enriched.cover_url = matched.cover_url;
-            }
-            if enriched.tags.is_empty() {
-                enriched.tags = matched.tags;
-            }
+    if let Some(matched) = md_matched_opt {
+        enriched.mangadex_id = matched.mangadex_id;
+        if enriched.expected_volume_count.is_none() {
+            enriched.expected_volume_count = matched.expected_volume_count;
+        }
+        if enriched.description.is_empty() {
+            enriched.description = matched.description;
+        }
+        if enriched.author.is_empty() {
+            enriched.author = matched.author;
+        }
+        if enriched.cover_url.is_none() {
+            enriched.cover_url = matched.cover_url;
+        }
+        if enriched.tags.is_empty() {
+            enriched.tags = matched.tags;
         }
     }
 
-    // Fetch chapters from all attached hidden providers concurrently, PLUS MangaDex official
-    // volume map & per-volume covers in parallel!
-    let md_id_clone = enriched.mangadex_id.clone();
-    let volume_meta_fut = async {
-        let Some(ref md_id) = md_id_clone else {
-            return (HashMap::new(), HashMap::new());
-        };
-        let (agg, covs) = tokio::join!(
-            tokio::time::timeout(
-                Duration::from_secs(8),
-                fetch_mangadex_volume_map(client, md_id)
-            ),
-            tokio::time::timeout(
-                Duration::from_secs(8),
-                fetch_mangadex_volume_covers(client, md_id)
-            ),
-        );
-        let vol_map = agg.ok().and_then(Result::ok).unwrap_or_default();
-        let cover_map = covs.ok().and_then(Result::ok).unwrap_or_default();
-        (vol_map, cover_map)
-    };
-
-    let sources = enriched.sources.clone();
-    let chapters_fut = async {
-        let futs = sources.iter().map(|src| async move {
-            let res = tokio::time::timeout(
-                Duration::from_secs(15),
-                fetch_chapters_for_source(client, src),
-            )
-            .await;
-            match res {
-                Ok(Ok(chs)) => chs,
-                _ => Vec::new(),
-            }
-        });
-        futures::future::join_all(futs).await
-    };
-
-    let ((md_volume_map, md_volume_covers), chapter_lists) =
-        tokio::join!(volume_meta_fut, chapters_fut);
-
-    let all_chapters: Vec<ComicChapter> = chapter_lists.into_iter().flatten().collect();
     if all_chapters.is_empty() {
         bail!(
             "Couldn't find downloadable chapters for \"{}\".",
             enriched.title
         );
+    }
+
+    // If MangaDex cover list reveals more official volumes than `expected_volume_count` (e.g.
+    // DMCA'd Shonen Jump titles whose `/aggregate` is sparse but `/cover` has all 30+ covers!),
+    // use the highest official cover volume number as a volume-count hint!
+    let max_cover_vol = md_volume_covers
+        .keys()
+        .filter_map(|v| v.split('.').next()?.parse::<u32>().ok())
+        .max();
+    if let Some(mcv) = max_cover_vol
+        && mcv >= 2
+    {
+        enriched.expected_volume_count = Some(enriched.expected_volume_count.unwrap_or(0).max(mcv));
+    }
+
+    // Double-check: if the attached MangaDex ID had < 2 mapped volumes despite many chapters,
+    // verify whether a higher-followed flagship MangaDex entry exists for the same title.
+    let distinct_mapped_vols: HashSet<&String> = md_volume_map.values().collect();
+    if distinct_mapped_vols.len() < 2
+        && all_chapters.len() >= 15
+        && let Ok(Ok(md_matches)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            search_mangadex(client, &enriched.title),
+        )
+        .await
+        && let Some(better) = pick_best_mangadex_match(&enriched.title, md_matches)
+        && let Some(better_id) = better.mangadex_id
+        && enriched.mangadex_id.as_deref() != Some(better_id.as_str())
+    {
+        let (agg, covs) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                fetch_mangadex_volume_map(client, &better_id)
+            ),
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                fetch_mangadex_volume_covers(client, &better_id)
+            ),
+        );
+        if let Ok(Ok(new_map)) = agg
+            && new_map.len() > md_volume_map.len()
+        {
+            md_volume_map = new_map;
+            enriched.mangadex_id = Some(better_id);
+            if let Some(ev) = better.expected_volume_count {
+                enriched.expected_volume_count =
+                    Some(enriched.expected_volume_count.unwrap_or(0).max(ev));
+            }
+        }
+        if let Ok(Ok(new_covs)) = covs
+            && new_covs.len() > md_volume_covers.len()
+        {
+            md_volume_covers = new_covs;
+            if let Some(mcv) = md_volume_covers
+                .keys()
+                .filter_map(|v| v.split('.').next()?.parse::<u32>().ok())
+                .max()
+                && mcv >= 2
+            {
+                enriched.expected_volume_count =
+                    Some(enriched.expected_volume_count.unwrap_or(0).max(mcv));
+            }
+        }
     }
 
     let volumes = reintegrate_chapters_into_volumes(
@@ -459,6 +831,7 @@ pub async fn load_comic_series_details(
         all_chapters,
         &md_volume_map,
         &md_volume_covers,
+        enriched.expected_volume_count,
     );
     let total_chapters = volumes.iter().map(|v| v.chapters.len()).sum();
 
@@ -474,9 +847,37 @@ async fn fetch_chapters_for_source(
     src: &HiddenComicSourceRef,
 ) -> Result<Vec<ComicChapter>> {
     match src.provider {
-        HiddenComicProvider::WeebCentral => fetch_weebcentral_chapters(client, &src.series_id).await,
+        HiddenComicProvider::WeebCentral => {
+            fetch_weebcentral_chapters(client, &src.series_id).await
+        }
         HiddenComicProvider::MangaDex => fetch_mangadex_chapters(client, &src.series_id).await,
         HiddenComicProvider::MangaPill => fetch_mangapill_chapters(client, &src.series_url).await,
+        HiddenComicProvider::MangaKatana => {
+            fetch_mangakatana_chapters(client, &src.series_url).await
+        }
+        HiddenComicProvider::TcbScans => fetch_tcbscans_chapters(client, &src.series_url).await,
+        HiddenComicProvider::Webtoons => fetch_webtoons_chapters(client, &src.series_id).await,
+        HiddenComicProvider::DynastyScans => {
+            fetch_dynastyscans_chapters(client, &src.series_id).await
+        }
+        HiddenComicProvider::MangaRead => {
+            fetch_madara_chapters(
+                client,
+                HiddenComicProvider::MangaRead,
+                "https://www.mangaread.org",
+                &src.series_url,
+            )
+            .await
+        }
+        HiddenComicProvider::ManhuaPlus => {
+            fetch_madara_chapters(
+                client,
+                HiddenComicProvider::ManhuaPlus,
+                "https://manhuaplus.com",
+                &src.series_url,
+            )
+            .await
+        }
     }
 }
 
@@ -487,7 +888,14 @@ async fn fetch_chapters_for_source(
 fn vol_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:\bvol(?:ume)?\.?\s*|\bv)(\d+(?:\.\d+)?)").expect("valid vol regex")
+        Regex::new(r"(?i)\bvol(?:ume)?\.?\s*(\d+(?:\.\d+)?)").expect("valid vol regex")
+    })
+}
+
+fn leading_short_vol_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*v\.?\s*(\d+(?:\.\d+)?)(?:\s|$|[:\-])").expect("valid short vol regex")
     })
 }
 
@@ -513,6 +921,11 @@ fn any_num_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(\d+)(?:\.(\d+))?").expect("valid any num regex"))
 }
 
+fn paren_year_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\((?:19|20)\d{2}\)").expect("valid paren year regex"))
+}
+
 /// Parse a raw chapter label (e.g. `"Vol. 14 Ch. 125.5 - Omake"`, `"Group 2 Chapter 386"`,
 /// `"Chapter 12a"`, `"Prologue"`, `"Extra 12.1"`) into `(Option<volume>, ChapterKey)`.
 pub fn parse_chapter_label(
@@ -526,6 +939,7 @@ pub fn parse_chapter_label(
         .or_else(|| {
             vol_regex()
                 .captures(raw_title)
+                .or_else(|| leading_short_vol_regex().captures(raw_title))
                 .and_then(|c| c.get(1))
                 .and_then(|m| normalize_volume_str(m.as_str()))
         });
@@ -540,7 +954,9 @@ pub fn parse_chapter_label(
         || title_lower.contains("schapter");
 
     // 1. Explicit numeric chapter string from structured API (e.g. MangaDex `attributes.chapter`).
-    if let Some(ch_str) = explicit_chapter_str.map(str::trim).filter(|s| !s.is_empty())
+    if let Some(ch_str) = explicit_chapter_str
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         && let Some(key) = parse_numeric_token(ch_str, is_extra_word)
     {
         return (volume, key);
@@ -590,9 +1006,11 @@ pub fn parse_chapter_label(
         return (volume, ChapterKey::integer(1));
     }
 
-    // 5. Bare leading number ("125.5 - Side Story") or any number after removing volume tag.
+    // 5. Bare leading number ("125.5 - Side Story") or any number after removing volume tag
+    // and parenthesized 4-digit release years like "(2024)".
     let without_vol = vol_regex().replace_all(&cleaned_title, " ");
-    if let Some(caps) = bare_num_regex().captures(&without_vol)
+    let without_vol_and_year = paren_year_regex().replace_all(&without_vol, " ");
+    if let Some(caps) = bare_num_regex().captures(&without_vol_and_year)
         && let Some(major) = caps.get(1).and_then(|m| m.as_str().parse::<i64>().ok())
     {
         let minor_milli = caps
@@ -613,7 +1031,7 @@ pub fn parse_chapter_label(
             },
         );
     }
-    if let Some(caps) = any_num_regex().captures(&without_vol)
+    if let Some(caps) = any_num_regex().captures(&without_vol_and_year)
         && let Some(major) = caps.get(1).and_then(|m| m.as_str().parse::<i64>().ok())
     {
         let minor_milli = caps
@@ -711,7 +1129,12 @@ fn normalize_volume_str(raw: &str) -> Option<String> {
         if f.fract() == 0.0 {
             return Some(format!("{}", f as u32));
         }
-        return Some(trimmed.trim_end_matches('0').trim_end_matches('.').to_owned());
+        return Some(
+            trimmed
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned(),
+        );
     }
     None
 }
@@ -741,23 +1164,32 @@ pub fn reintegrate_chapters_into_volumes(
     raw_chapters: Vec<ComicChapter>,
     mangadex_volume_map: &HashMap<String, String>,
     volume_covers: &HashMap<String, String>,
+    expected_volume_count: Option<u32>,
 ) -> Vec<ComicVolume> {
     if raw_chapters.is_empty() {
         return Vec::new();
     }
 
-    // Step 1: Group duplicate chapters by canonical ChapterKey (keeping alternates as fallbacks).
-    let mut by_key: BTreeMap<ChapterKey, Vec<ComicChapter>> = BTreeMap::new();
+    // Step 1: Group duplicate chapters by canonical identity `(major, minor_milli, sub_part, is_extra)`
+    // so e.g. "Chapter 5" and "Chapter 5: Extra Effort" deduplicate into ONE chapter while keeping
+    // distinct "Extra 5" / "Omake 5" specials separate from mainline Chapter 5.
+    let mut by_key: BTreeMap<(i64, u32, u16, bool), Vec<ComicChapter>> = BTreeMap::new();
     for ch in raw_chapters {
-        by_key.entry(ch.key.clone()).or_default().push(ch);
+        by_key
+            .entry((
+                ch.key.major,
+                ch.key.minor_milli,
+                ch.key.sub_part,
+                ch.key.is_extra,
+            ))
+            .or_default()
+            .push(ch);
     }
 
     let mut deduped: Vec<ComicChapter> = Vec::with_capacity(by_key.len());
     for (_, mut group) in by_key {
         // Carry forward any explicit volume tag known by any provider for this chapter.
-        let shared_vol = group
-            .iter()
-            .find_map(|c| c.explicit_volume.clone());
+        let shared_vol = group.iter().find_map(|c| c.explicit_volume.clone());
 
         group.sort_by(|a, b| {
             let a_group_junk = a.raw_title.to_ascii_lowercase().starts_with("group ");
@@ -808,31 +1240,54 @@ pub fn reintegrate_chapters_into_volumes(
         .filter(|c| c.explicit_volume.is_some())
         .count();
 
+    let distinct_major_count = |list: &[ComicChapter]| -> usize {
+        let mut seen = HashSet::new();
+        for c in list {
+            seen.insert(c.key.major);
+        }
+        seen.len()
+    };
+
     if tagged_count == 0 {
+        let target_per_vol = match expected_volume_count {
+            Some(exp) if exp >= 2 => {
+                let majors = distinct_major_count(&deduped);
+                if majors >= exp as usize {
+                    ((majors as f32 / exp as f32).round() as usize).clamp(3, 14)
+                } else {
+                    DEFAULT_CHAPTERS_PER_VOLUME
+                }
+            }
+            _ => DEFAULT_CHAPTERS_PER_VOLUME,
+        };
         return chunk_into_auto_volumes(
             series_title,
             series_cover,
             deduped,
             1,
-            DEFAULT_CHAPTERS_PER_VOLUME,
+            target_per_vol,
             volume_covers,
         );
     }
 
     // Compute median chapters-per-official-volume so trailing uncollected volumes match the series's
-    // real volume density (e.g. ~8 chapters/vol for monthly manga, ~10 for weekly manga).
+    // real volume density (e.g. ~4 chapters/vol for monthly manga, ~10 for weekly manga).
     let mut official_counts: HashMap<String, usize> = HashMap::new();
     for ch in &deduped {
         if let Some(ref v) = ch.explicit_volume {
             *official_counts.entry(v.clone()).or_insert(0) += 1;
         }
     }
-    let mut counts_vec: Vec<usize> = official_counts.values().copied().filter(|&n| n >= 2).collect();
+    let mut counts_vec: Vec<usize> = official_counts
+        .values()
+        .copied()
+        .filter(|&n| n >= 2)
+        .collect();
     counts_vec.sort_unstable();
     let typical_vol_size = if counts_vec.is_empty() {
         DEFAULT_CHAPTERS_PER_VOLUME
     } else {
-        counts_vec[counts_vec.len() / 2].clamp(6, 12)
+        counts_vec[counts_vec.len() / 2].clamp(4, 12)
     };
 
     // Find highest official volume and the index of the last chapter that carries an official volume.
@@ -858,7 +1313,8 @@ pub fn reintegrate_chapters_into_volumes(
             // (e.g. Vol. 42 ends at Ch. 373, and Ch. 373.5 has volume=None), keep it in Vol. 42!
             let is_attached_extra = deduped[idx].key.is_fractional_or_extra()
                 && deduped[idx].key.major == deduped[last_official_idx].key.major;
-            if is_attached_extra && let Some(ref last_vol) = deduped[last_official_idx].explicit_volume
+            if is_attached_extra
+                && let Some(ref last_vol) = deduped[last_official_idx].explicit_volume
             {
                 let sk = parse_volume_sort_key(last_vol);
                 vol_buckets
@@ -891,8 +1347,10 @@ pub fn reintegrate_chapters_into_volumes(
                     } else {
                         let pv_count = official_counts.get(&pv).copied().unwrap_or(0);
                         if pv_count < typical_vol_size {
+                            *official_counts.entry(pv.clone()).or_insert(0) += 1;
                             pv
                         } else {
+                            *official_counts.entry(nv.clone()).or_insert(0) += 1;
                             nv
                         }
                     }
@@ -927,12 +1385,24 @@ pub fn reintegrate_chapters_into_volumes(
     }
 
     if !trailing_uncollected.is_empty() {
+        let trailing_target = match expected_volume_count {
+            Some(exp) if exp > max_official_vol_num + 1 => {
+                let remaining_vols = (exp - max_official_vol_num) as usize;
+                let trailing_majors = distinct_major_count(&trailing_uncollected);
+                if trailing_majors >= remaining_vols {
+                    ((trailing_majors as f32 / remaining_vols as f32).round() as usize).clamp(3, 14)
+                } else {
+                    typical_vol_size
+                }
+            }
+            _ => typical_vol_size,
+        };
         let extra_vols = chunk_into_auto_volumes(
             series_title,
             series_cover,
             trailing_uncollected,
             max_official_vol_num + 1,
-            typical_vol_size,
+            trailing_target,
             volume_covers,
         );
         volumes.extend(extra_vols);
@@ -1066,7 +1536,11 @@ fn format_chapter_range_label(chapters: &[ComicChapter]) -> String {
     let count_word = if chapters.len() == 1 {
         "1 chapter".to_owned()
     } else if extra_count > 0 {
-        format!("{} chapters · incl. {extra_count} extra{}", chapters.len(), if extra_count == 1 { "" } else { "s" })
+        format!(
+            "{} chapters · incl. {extra_count} extra{}",
+            chapters.len(),
+            if extra_count == 1 { "" } else { "s" }
+        )
     } else {
         format!("{} chapters", chapters.len())
     };
@@ -1085,10 +1559,11 @@ async fn search_mangadex(client: &Client, query: &str) -> Result<Vec<ComicSeries
         .append_pair("includes[]", "cover_art")
         .append_pair("includes[]", "author")
         .append_pair("includes[]", "artist")
-        .append_pair("order[relevance]", "desc");
+        .append_pair("order[followedCount]", "desc");
 
     let resp = client
         .get(url)
+        .header(USER_AGENT, MANGADEX_USER_AGENT)
         .header(ACCEPT, "application/json")
         .send()
         .await?;
@@ -1127,7 +1602,9 @@ async fn search_mangadex(client: &Client, query: &str) -> Result<Vec<ComicSeries
             }
         }
 
-        let desc_map = attrs.get("description").and_then(serde_json::Value::as_object);
+        let desc_map = attrs
+            .get("description")
+            .and_then(serde_json::Value::as_object);
         let description = pick_md_localized(desc_map, &["en", "en-us"]);
         let year = attrs
             .get("year")
@@ -1135,6 +1612,11 @@ async fn search_mangadex(client: &Client, query: &str) -> Result<Vec<ComicSeries
             .filter(|&y| y > 0)
             .map(|y| y.to_string())
             .unwrap_or_default();
+        let expected_volume_count = attrs
+            .get("lastVolume")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0);
         let status = attrs
             .get("status")
             .and_then(serde_json::Value::as_str)
@@ -1175,7 +1657,10 @@ async fn search_mangadex(client: &Client, query: &str) -> Result<Vec<ComicSeries
             .and_then(serde_json::Value::as_array)
         {
             for rel in rels {
-                let kind = rel.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                let kind = rel
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
                 if (kind == "author" || kind == "artist")
                     && let Some(name) = rel
                         .get("attributes")
@@ -1183,7 +1668,9 @@ async fn search_mangadex(client: &Client, query: &str) -> Result<Vec<ComicSeries
                         .and_then(serde_json::Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                    && !authors.iter().any(|a: &String| a.eq_ignore_ascii_case(name))
+                    && !authors
+                        .iter()
+                        .any(|a: &String| a.eq_ignore_ascii_case(name))
                 {
                     authors.push(name.to_owned());
                 } else if kind == "cover_art"
@@ -1221,6 +1708,7 @@ async fn search_mangadex(client: &Client, query: &str) -> Result<Vec<ComicSeries
                 series_url: format!("https://mangadex.org/title/{id}"),
             }],
             mangadex_id: Some(id.to_owned()),
+            expected_volume_count,
         });
     }
     Ok(out)
@@ -1261,6 +1749,7 @@ async fn fetch_mangadex_chapters_for_lang(
         }
         let resp = client
             .get(url)
+            .header(USER_AGENT, MANGADEX_USER_AGENT)
             .header(ACCEPT, "application/json")
             .send()
             .await?;
@@ -1346,14 +1835,37 @@ async fn fetch_mangadex_volume_map(
     client: &Client,
     manga_id: &str,
 ) -> Result<HashMap<String, String>> {
+    // Query English AND all-language aggregates concurrently so DMCA'd Shonen Jump / Viz titles
+    // (where English is sparse but Japanese/other editions carry official tankobon volume
+    // boundaries) resolve in ONE round-trip instead of two serial round-trips!
+    let (en_res, all_res) = tokio::join!(
+        fetch_mangadex_volume_map_for_lang(client, manga_id, Some("en")),
+        fetch_mangadex_volume_map_for_lang(client, manga_id, None),
+    );
+    let mut map = en_res.unwrap_or_default();
+    if let Ok(all_lang_map) = all_res {
+        for (ch, vol) in all_lang_map {
+            map.entry(ch).or_insert(vol);
+        }
+    }
+    Ok(map)
+}
+
+async fn fetch_mangadex_volume_map_for_lang(
+    client: &Client,
+    manga_id: &str,
+    lang: Option<&str>,
+) -> Result<HashMap<String, String>> {
     let mut url = Url::parse(&format!(
         "https://api.mangadex.org/manga/{manga_id}/aggregate"
     ))?;
-    url.query_pairs_mut()
-        .append_pair("translatedLanguage[]", "en");
+    if let Some(l) = lang {
+        url.query_pairs_mut().append_pair("translatedLanguage[]", l);
+    }
 
     let resp = client
         .get(url)
+        .header(USER_AGENT, MANGADEX_USER_AGENT)
         .header(ACCEPT, "application/json")
         .send()
         .await?;
@@ -1370,7 +1882,10 @@ async fn fetch_mangadex_volume_map(
         let Some(norm_vol) = normalize_volume_str(vol_key) else {
             continue;
         };
-        let Some(chapters) = vol_obj.get("chapters").and_then(serde_json::Value::as_object) else {
+        let Some(chapters) = vol_obj
+            .get("chapters")
+            .and_then(serde_json::Value::as_object)
+        else {
             continue;
         };
         for ch_key in chapters.keys() {
@@ -1387,61 +1902,83 @@ async fn fetch_mangadex_volume_covers(
     client: &Client,
     manga_id: &str,
 ) -> Result<HashMap<String, String>> {
-    let mut url = Url::parse("https://api.mangadex.org/cover")?;
-    url.query_pairs_mut()
-        .append_pair("manga[]", manga_id)
-        .append_pair("limit", "100")
-        .append_pair("order[volume]", "asc");
-
-    let resp = client
-        .get(url)
-        .header(ACCEPT, "application/json")
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        return Ok(HashMap::new());
-    }
-    let json: serde_json::Value = resp.json().await?;
-    let Some(data) = json.get("data").and_then(serde_json::Value::as_array) else {
-        return Ok(HashMap::new());
-    };
-
+    const LIMIT: usize = 100;
+    const MAX_PAGES: usize = 5;
     let mut ranked: HashMap<String, (u8, String)> = HashMap::new();
-    for item in data {
-        let attrs = item.get("attributes").unwrap_or(&serde_json::Value::Null);
-        let Some(vol) = attrs
-            .get("volume")
-            .and_then(serde_json::Value::as_str)
-            .and_then(normalize_volume_str)
-        else {
-            continue;
+    let mut offset = 0usize;
+
+    for _ in 0..MAX_PAGES {
+        let mut url = Url::parse("https://api.mangadex.org/cover")?;
+        url.query_pairs_mut()
+            .append_pair("manga[]", manga_id)
+            .append_pair("limit", &LIMIT.to_string())
+            .append_pair("offset", &offset.to_string())
+            .append_pair("order[volume]", "asc");
+
+        let resp = client
+            .get(url)
+            .header(USER_AGENT, MANGADEX_USER_AGENT)
+            .header(ACCEPT, "application/json")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            break;
+        }
+        let json: serde_json::Value = resp.json().await?;
+        let Some(data) = json.get("data").and_then(serde_json::Value::as_array) else {
+            break;
         };
-        let Some(fname) = attrs
-            .get("fileName")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(".."))
-        else {
-            continue;
-        };
-        let locale = attrs
-            .get("locale")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let rank = match locale {
-            "en" => 0,
-            "ja" => 1,
-            _ => 2,
-        };
-        let cover_url = format!("https://uploads.mangadex.org/covers/{manga_id}/{fname}.512.jpg");
-        ranked
-            .entry(vol)
-            .and_modify(|cur| {
-                if rank < cur.0 {
-                    *cur = (rank, cover_url.clone());
-                }
-            })
-            .or_insert((rank, cover_url));
+        let batch_len = data.len();
+        if batch_len == 0 {
+            break;
+        }
+
+        for item in data {
+            let attrs = item.get("attributes").unwrap_or(&serde_json::Value::Null);
+            let Some(vol) = attrs
+                .get("volume")
+                .and_then(serde_json::Value::as_str)
+                .and_then(normalize_volume_str)
+            else {
+                continue;
+            };
+            let Some(fname) = attrs
+                .get("fileName")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(".."))
+            else {
+                continue;
+            };
+            let locale = attrs
+                .get("locale")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let rank = match locale {
+                "en" => 0,
+                "ja" => 1,
+                _ => 2,
+            };
+            let cover_url =
+                format!("https://uploads.mangadex.org/covers/{manga_id}/{fname}.512.jpg");
+            ranked
+                .entry(vol)
+                .and_modify(|cur| {
+                    if rank < cur.0 {
+                        *cur = (rank, cover_url.clone());
+                    }
+                })
+                .or_insert((rank, cover_url));
+        }
+
+        let total = json
+            .get("total")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        offset += batch_len;
+        if batch_len < LIMIT || offset >= total {
+            break;
+        }
     }
 
     Ok(ranked.into_iter().map(|(k, (_, v))| (k, v)).collect())
@@ -1451,6 +1988,7 @@ async fn fetch_mangadex_chapter_pages(client: &Client, chapter_id: &str) -> Resu
     let url = format!("https://api.mangadex.org/at-home/server/{chapter_id}");
     let resp = client
         .get(&url)
+        .header(USER_AGENT, MANGADEX_USER_AGENT)
         .header(ACCEPT, "application/json")
         .send()
         .await?;
@@ -1661,6 +2199,7 @@ fn parse_weebcentral_search_html(html: &str) -> Vec<ComicSeriesResult> {
                 series_url,
             }],
             mangadex_id: None,
+            expected_volume_count: None,
         });
     }
     out
@@ -1739,7 +2278,10 @@ async fn fetch_weebcentral_series_meta(
             }
         } else if label.starts_with("released") {
             let text = collapse_ws(&collect_text(&li));
-            if let Some(y) = text.split_whitespace().find(|w| w.len() == 4 && w.chars().all(|c| c.is_ascii_digit())) {
+            if let Some(y) = text
+                .split_whitespace()
+                .find(|w| w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()))
+            {
                 meta.year = y.to_owned();
             }
         } else if label.starts_with("description") {
@@ -1770,10 +2312,7 @@ async fn fetch_weebcentral_series_meta(
     Ok(meta)
 }
 
-async fn fetch_weebcentral_chapters(
-    client: &Client,
-    series_id: &str,
-) -> Result<Vec<ComicChapter>> {
+async fn fetch_weebcentral_chapters(client: &Client, series_id: &str) -> Result<Vec<ComicChapter>> {
     let url = format!("https://weebcentral.com/series/{series_id}/full-chapter-list");
     let resp = client.get(&url).send().await?;
     if !resp.status().is_success() {
@@ -1815,9 +2354,7 @@ fn parse_weebcentral_chapters_html(html: &str) -> Vec<ComicChapter> {
             .iter()
             .map(|s| collapse_ws(&collect_text(s)))
             .find(|t| {
-                !t.is_empty()
-                    && !t.eq_ignore_ascii_case("last read")
-                    && !t.contains("Last Read")
+                !t.is_empty() && !t.eq_ignore_ascii_case("last read") && !t.contains("Last Read")
             })
             .unwrap_or_else(|| collapse_ws(&collect_text(&a)));
         let ch_url = if href.starts_with("http") {
@@ -1856,16 +2393,16 @@ fn parse_weebcentral_chapters_html(html: &str) -> Vec<ComicChapter> {
         .collect()
 }
 
-async fn fetch_weebcentral_chapter_pages(
-    client: &Client,
-    chapter_id: &str,
-) -> Result<Vec<String>> {
+async fn fetch_weebcentral_chapter_pages(client: &Client, chapter_id: &str) -> Result<Vec<String>> {
     let url = format!(
         "https://weebcentral.com/chapters/{chapter_id}/images?is_prev=False&current_page=1&reading_style=long_strip"
     );
     let resp = client
         .get(&url)
-        .header(REFERER, format!("https://weebcentral.com/chapters/{chapter_id}"))
+        .header(
+            REFERER,
+            format!("https://weebcentral.com/chapters/{chapter_id}"),
+        )
         .send()
         .await?;
     if !resp.status().is_success() {
@@ -1974,16 +2511,14 @@ fn parse_mangapill_search_html(html: &str) -> Vec<ComicSeriesResult> {
                     series_url: format!("https://mangapill.com{path}"),
                 }],
                 mangadex_id: None,
+                expected_volume_count: None,
             })
         })
         .take(18)
         .collect()
 }
 
-async fn fetch_mangapill_chapters(
-    client: &Client,
-    series_url: &str,
-) -> Result<Vec<ComicChapter>> {
+async fn fetch_mangapill_chapters(client: &Client, series_url: &str) -> Result<Vec<ComicChapter>> {
     let resp = client
         .get(series_url)
         .header(REFERER, "https://mangapill.com/")
@@ -2039,10 +2574,7 @@ async fn fetch_mangapill_chapters(
         .collect())
 }
 
-async fn fetch_mangapill_chapter_pages(
-    client: &Client,
-    chapter_url: &str,
-) -> Result<Vec<String>> {
+async fn fetch_mangapill_chapter_pages(client: &Client, chapter_url: &str) -> Result<Vec<String>> {
     let resp = client
         .get(chapter_url)
         .header(REFERER, "https://mangapill.com/")
@@ -2070,20 +2602,1224 @@ async fn fetch_mangapill_chapter_pages(
     Ok(urls)
 }
 
+// ============================================================================
+// Hidden Provider 4: MangaKatana (`https://mangakatana.com`)
+// ============================================================================
+
+async fn search_mangakatana(client: &Client, query: &str) -> Result<Vec<ComicSeriesResult>> {
+    let mut url = Url::parse("https://mangakatana.com/")?;
+    url.query_pairs_mut()
+        .append_pair("search", query)
+        .append_pair("search_by", "book_name");
+    let resp = client
+        .get(url)
+        .header(REFERER, "https://mangakatana.com/")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("MangaKatana search HTTP {}", resp.status());
+    }
+    let final_url = resp.url().clone();
+    let html = resp.text().await?;
+    Ok(parse_mangakatana_search_html(final_url.as_str(), &html))
+}
+
+fn parse_mangakatana_search_html(final_url: &str, html: &str) -> Vec<ComicSeriesResult> {
+    let dom = parse_html_dom(html);
+
+    // Exact match redirects straight to `/manga/{slug}`!
+    if let Ok(parsed) = Url::parse(final_url)
+        && parsed.path().starts_with("/manga/")
+    {
+        let slug = parsed.path().trim_matches('/').to_owned();
+        let mut h1s = Vec::new();
+        collect_elements_by_tag(&dom.document, "h1", &mut h1s);
+        let title = h1s
+            .iter()
+            .map(|h| collapse_ws(&collect_text(h)))
+            .find(|t| !t.is_empty())
+            .unwrap_or_default();
+        if title.is_empty() {
+            return Vec::new();
+        }
+        let mut imgs = Vec::new();
+        collect_elements_by_tag(&dom.document, "img", &mut imgs);
+        let cover_url = imgs
+            .iter()
+            .filter_map(|img| element_attr(img, "src").or_else(|| element_attr(img, "data-src")))
+            .find(|s| s.contains("/imgs/cover/") && s.starts_with("http"));
+        return vec![ComicSeriesResult {
+            id: format!("comic:mk:{slug}"),
+            title,
+            alt_titles: Vec::new(),
+            author: String::new(),
+            description: String::new(),
+            cover_url,
+            year: String::new(),
+            status: String::new(),
+            media_type: "Manga".to_owned(),
+            direction: "rtl".to_owned(),
+            language: "en".to_owned(),
+            tags: Vec::new(),
+            sources: vec![HiddenComicSourceRef {
+                provider: HiddenComicProvider::MangaKatana,
+                series_id: slug,
+                series_url: final_url.to_owned(),
+            }],
+            mangadex_id: None,
+            expected_volume_count: None,
+        }];
+    }
+
+    // Scope strictly to `#book_list` so sidebar updates aren't mixed into search results.
+    let Some(book_list) = find_element_by_id(&dom.document, "book_list") else {
+        return Vec::new();
+    };
+    let mut divs = Vec::new();
+    collect_elements_by_tag(&book_list, "div", &mut divs);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for card in divs {
+        if !element_has_class(&card, "item") {
+            continue;
+        }
+        let mut h3s = Vec::new();
+        collect_elements_by_tag(&card, "h3", &mut h3s);
+        let title_link = h3s
+            .iter()
+            .filter(|h| element_has_class(h, "title"))
+            .flat_map(|h| {
+                let mut links = Vec::new();
+                collect_elements_by_tag(h, "a", &mut links);
+                links
+            })
+            .next();
+        let Some(a) = title_link else {
+            continue;
+        };
+        let Some(href) = element_attr(&a, "href") else {
+            continue;
+        };
+        if !href.contains("/manga/") {
+            continue;
+        }
+        let series_url = absolutize_url("https://mangakatana.com", &href);
+        let slug = Url::parse(&series_url)
+            .ok()
+            .map(|u| u.path().trim_matches('/').to_owned())
+            .unwrap_or_else(|| series_url.clone());
+        if !seen.insert(slug.clone()) {
+            continue;
+        }
+        let title = collapse_ws(&collect_text(&a));
+        if title.is_empty() {
+            continue;
+        }
+        let mut imgs = Vec::new();
+        collect_elements_by_tag(&card, "img", &mut imgs);
+        let cover_url = imgs
+            .iter()
+            .filter_map(|img| element_attr(img, "src").or_else(|| element_attr(img, "data-src")))
+            .find(|s| s.starts_with("http"));
+
+        out.push(ComicSeriesResult {
+            id: format!("comic:mk:{slug}"),
+            title,
+            alt_titles: Vec::new(),
+            author: String::new(),
+            description: String::new(),
+            cover_url,
+            year: String::new(),
+            status: String::new(),
+            media_type: "Manga".to_owned(),
+            direction: "rtl".to_owned(),
+            language: "en".to_owned(),
+            tags: Vec::new(),
+            sources: vec![HiddenComicSourceRef {
+                provider: HiddenComicProvider::MangaKatana,
+                series_id: slug,
+                series_url,
+            }],
+            mangadex_id: None,
+            expected_volume_count: None,
+        });
+        if out.len() >= 18 {
+            break;
+        }
+    }
+    out
+}
+
+async fn fetch_mangakatana_chapters(
+    client: &Client,
+    series_url: &str,
+) -> Result<Vec<ComicChapter>> {
+    static MK_CH_SLUG_RE: OnceLock<Regex> = OnceLock::new();
+    let slug_re = MK_CH_SLUG_RE
+        .get_or_init(|| Regex::new(r"/c(\d+(?:\.\d+)?[a-z]?)(?:[/?#]|$)").expect("mk ch re"));
+
+    let resp = client
+        .get(series_url)
+        .header(REFERER, "https://mangakatana.com/")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("MangaKatana series HTTP {}", resp.status());
+    }
+    let final_series_prefix = format!("{}/", resp.url().as_str().trim_end_matches('/'));
+    let html = resp.text().await?;
+    let dom = parse_html_dom(&html);
+    let mut divs = Vec::new();
+    collect_elements_by_tag(&dom.document, "div", &mut divs);
+
+    let mut raw_list: Vec<(String, String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for d in divs {
+        if !element_has_class(&d, "chapter") {
+            continue;
+        }
+        let mut links = Vec::new();
+        collect_elements_by_tag(&d, "a", &mut links);
+        let Some(a) = links.first() else {
+            continue;
+        };
+        let Some(href) = element_attr(a, "href") else {
+            continue;
+        };
+        let full_url = absolutize_url("https://mangakatana.com", &href);
+        // Ignore "More by this author" / sidebar chapters belonging to other series!
+        if !full_url.starts_with(&final_series_prefix) || !seen.insert(full_url.clone()) {
+            continue;
+        }
+        let label = collapse_ws(&collect_text(a));
+        raw_list.push((full_url.clone(), full_url, label));
+    }
+    raw_list.reverse();
+    Ok(raw_list
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (ch_id, ch_url, label))| {
+            let url_ch_hint = slug_re
+                .captures(&ch_url)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str());
+            let (explicit_volume, key) = parse_chapter_label(&label, url_ch_hint, None, idx + 1);
+            let display_title = if label.is_empty() {
+                format!("Ch. {}", key.display_number())
+            } else {
+                label.clone()
+            };
+            ComicChapter {
+                provider: HiddenComicProvider::MangaKatana,
+                chapter_id: ch_id,
+                chapter_url: ch_url,
+                raw_title: label,
+                display_title,
+                key,
+                explicit_volume,
+                language: "en".to_owned(),
+                page_count_hint: 0,
+                fallback_sources: Vec::new(),
+            }
+        })
+        .collect())
+}
+
+async fn fetch_mangakatana_chapter_pages(
+    client: &Client,
+    chapter_url: &str,
+) -> Result<Vec<String>> {
+    let resp = client
+        .get(chapter_url)
+        .header(REFERER, "https://mangakatana.com/")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("MangaKatana chapter HTTP {}", resp.status());
+    }
+    let html = resp.text().await?;
+    let urls = parse_mangakatana_chapter_pages_html(&html);
+    if urls.is_empty() {
+        bail!("No page images found for chapter.");
+    }
+    Ok(urls)
+}
+
+fn parse_mangakatana_chapter_pages_html(html: &str) -> Vec<String> {
+    static THZQ_RE: OnceLock<Regex> = OnceLock::new();
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    let thzq_re =
+        THZQ_RE.get_or_init(|| Regex::new(r"(?s)var\s+thzq\s*=\s*\[(.*?)\]").expect("thzq regex"));
+    let url_re =
+        URL_RE.get_or_init(|| Regex::new(r#"['"](https?://[^'"]+)['"]"#).expect("url regex"));
+    if let Some(caps) = thzq_re.captures(html)
+        && let Some(inner) = caps.get(1)
+    {
+        let urls: Vec<String> = url_re
+            .captures_iter(inner.as_str())
+            .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_owned()))
+            .collect();
+        if !urls.is_empty() {
+            return urls;
+        }
+    }
+    Vec::new()
+}
+
+// ============================================================================
+// Hidden Provider 5: TCBScans (`https://tcbonepiecechapters.com`)
+// ============================================================================
+
+type TcbProjectsCache = tokio::sync::RwLock<Option<(Instant, Vec<ComicSeriesResult>)>>;
+
+fn tcb_projects_cache() -> &'static TcbProjectsCache {
+    static CACHE: OnceLock<TcbProjectsCache> = OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+async fn load_tcbscans_projects(client: &Client) -> Result<Vec<ComicSeriesResult>> {
+    {
+        let cached = tcb_projects_cache().read().await;
+        if let Some((fetched_at, list)) = cached.as_ref()
+            && fetched_at.elapsed() < Duration::from_secs(600)
+        {
+            return Ok(list.clone());
+        }
+    }
+
+    let resp = client
+        .get("https://tcbonepiecechapters.com/projects")
+        .header(REFERER, "https://tcbonepiecechapters.com/")
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("TCBScans projects HTTP {}", resp.status());
+    }
+    let html = resp.text().await?;
+    let parsed = parse_tcbscans_projects_html(&html);
+    if !parsed.is_empty() {
+        *tcb_projects_cache().write().await = Some((Instant::now(), parsed.clone()));
+    }
+    Ok(parsed)
+}
+
+/// Best-effort background pre-warm for the TCBScans catalog cache so the user's first search
+/// doesn't pay a cold catalog fetch.
+pub async fn warm_tcbscans_cache(client: &Client) {
+    let _ = load_tcbscans_projects(client).await;
+}
+
+async fn search_tcbscans(client: &Client, query: &str) -> Result<Vec<ComicSeriesResult>> {
+    let all_projects = load_tcbscans_projects(client).await?;
+
+    let q_key = canonical_comic_key(query);
+    let q_tokens: Vec<&str> = q_key.split_whitespace().collect();
+    if q_tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(all_projects
+        .into_iter()
+        .filter(|item| {
+            let t_key = canonical_comic_key(&item.title);
+            t_key.contains(&q_key) || q_tokens.iter().all(|tok| t_key.contains(tok))
+        })
+        .collect())
+}
+
+fn parse_tcbscans_projects_html(html: &str) -> Vec<ComicSeriesResult> {
+    let dom = parse_html_dom(html);
+    let mut links = Vec::new();
+    collect_elements_by_tag(&dom.document, "a", &mut links);
+
+    let mut by_path: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for a in links {
+        let Some(href) = element_attr(&a, "href") else {
+            continue;
+        };
+        if !href.starts_with("/mangas/") {
+            continue;
+        }
+        let mut imgs = Vec::new();
+        collect_elements_by_tag(&a, "img", &mut imgs);
+        let cover = imgs
+            .first()
+            .and_then(|img| element_attr(img, "src").or_else(|| element_attr(img, "data-src")))
+            .map(|u| absolutize_url("https://tcbonepiecechapters.com", &u));
+        let text = collapse_ws(&collect_text(&a));
+        let entry = by_path.entry(href.clone()).or_insert_with(|| {
+            order.push(href.clone());
+            (String::new(), None)
+        });
+        if entry.0.is_empty() && !text.is_empty() {
+            entry.0 = text;
+        }
+        if entry.1.is_none() && cover.is_some() {
+            entry.1 = cover;
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|path| {
+            let (title, cover_url) = by_path.remove(&path)?;
+            if title.is_empty() {
+                return None;
+            }
+            Some(ComicSeriesResult {
+                id: format!("comic:tcb:{path}"),
+                title,
+                alt_titles: Vec::new(),
+                author: String::new(),
+                description: String::new(),
+                cover_url,
+                year: String::new(),
+                status: String::new(),
+                media_type: "Manga".to_owned(),
+                direction: "rtl".to_owned(),
+                language: "en".to_owned(),
+                tags: Vec::new(),
+                sources: vec![HiddenComicSourceRef {
+                    provider: HiddenComicProvider::TcbScans,
+                    series_id: path.clone(),
+                    series_url: format!("https://tcbonepiecechapters.com{path}"),
+                }],
+                mangadex_id: None,
+                expected_volume_count: None,
+            })
+        })
+        .collect()
+}
+
+async fn fetch_tcbscans_chapters(client: &Client, series_url: &str) -> Result<Vec<ComicChapter>> {
+    let resp = client
+        .get(series_url)
+        .header(REFERER, "https://tcbonepiecechapters.com/")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("TCBScans series HTTP {}", resp.status());
+    }
+    let html = resp.text().await?;
+    let dom = parse_html_dom(&html);
+    let mut links = Vec::new();
+    collect_elements_by_tag(&dom.document, "a", &mut links);
+
+    let mut raw_list: Vec<(String, String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for a in links {
+        let Some(href) = element_attr(&a, "href") else {
+            continue;
+        };
+        if !href.starts_with("/chapters/") || !seen.insert(href.clone()) {
+            continue;
+        }
+        let label = collapse_ws(&collect_text(&a));
+        let full_url = format!("https://tcbonepiecechapters.com{href}");
+        raw_list.push((href, full_url, label));
+    }
+    raw_list.reverse();
+    Ok(raw_list
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (ch_id, ch_url, label))| {
+            let (explicit_volume, key) = parse_chapter_label(&label, None, None, idx + 1);
+            let display_title = if label.is_empty() {
+                format!("Ch. {}", key.display_number())
+            } else {
+                label.clone()
+            };
+            ComicChapter {
+                provider: HiddenComicProvider::TcbScans,
+                chapter_id: ch_id,
+                chapter_url: ch_url,
+                raw_title: label,
+                display_title,
+                key,
+                explicit_volume,
+                language: "en".to_owned(),
+                page_count_hint: 0,
+                fallback_sources: Vec::new(),
+            }
+        })
+        .collect())
+}
+
+async fn fetch_tcbscans_chapter_pages(client: &Client, chapter_url: &str) -> Result<Vec<String>> {
+    let resp = client
+        .get(chapter_url)
+        .header(REFERER, "https://tcbonepiecechapters.com/")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("TCBScans chapter HTTP {}", resp.status());
+    }
+    let html = resp.text().await?;
+    let dom = parse_html_dom(&html);
+    let mut imgs = Vec::new();
+    collect_elements_by_tag(&dom.document, "img", &mut imgs);
+    let urls: Vec<String> = imgs
+        .into_iter()
+        .filter_map(|img| element_attr(&img, "src").or_else(|| element_attr(&img, "data-src")))
+        .map(|u| u.trim().to_owned())
+        .filter(|u| u.contains("cdn.onepiecechapters.com/") || u.contains("/CDN-M-A-N/"))
+        .collect();
+    if urls.is_empty() {
+        bail!("No page images found for chapter.");
+    }
+    Ok(urls)
+}
+
+// ============================================================================
+// Hidden Provider 6: Webtoons (`https://www.webtoons.com` + mobile API)
+// ============================================================================
+
+async fn search_webtoons(client: &Client, query: &str) -> Result<Vec<ComicSeriesResult>> {
+    let mut url = Url::parse("https://www.webtoons.com/en/search")?;
+    url.query_pairs_mut().append_pair("keyword", query);
+    let resp = client
+        .get(url)
+        .header(REFERER, "https://www.webtoons.com/")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("Webtoons search HTTP {}", resp.status());
+    }
+    let html = resp.text().await?;
+    Ok(parse_webtoons_search_html(&html))
+}
+
+fn parse_webtoons_search_html(html: &str) -> Vec<ComicSeriesResult> {
+    let dom = parse_html_dom(html);
+    let mut links = Vec::new();
+    collect_elements_by_tag(&dom.document, "a", &mut links);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for a in links {
+        let Some(title_no) = element_attr(&a, "data-title-no") else {
+            continue;
+        };
+        let title_no = title_no.trim().to_owned();
+        if title_no.is_empty() || !seen.insert(title_no.clone()) {
+            continue;
+        }
+        let href = element_attr(&a, "href").unwrap_or_default();
+        let series_url = if href.is_empty() {
+            format!("https://www.webtoons.com/en/episodeList?titleNo={title_no}")
+        } else {
+            absolutize_url("https://www.webtoons.com", &href)
+        };
+        let mut strongs = Vec::new();
+        collect_elements_by_tag(&a, "strong", &mut strongs);
+        let title = strongs
+            .iter()
+            .filter(|s| element_has_class(s, "title"))
+            .map(|s| collapse_ws(&collect_text(s)))
+            .find(|t| !t.is_empty())
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let mut divs = Vec::new();
+        collect_elements_by_tag(&a, "div", &mut divs);
+        let author = divs
+            .iter()
+            .filter(|d| element_has_class(d, "author"))
+            .map(|d| collapse_ws(&collect_text(d)))
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        let mut imgs = Vec::new();
+        collect_elements_by_tag(&a, "img", &mut imgs);
+        let cover_url = imgs
+            .first()
+            .and_then(|img| element_attr(img, "src").or_else(|| element_attr(img, "data-src")))
+            .filter(|u| u.starts_with("http"));
+
+        out.push(ComicSeriesResult {
+            id: format!("comic:wt:{title_no}"),
+            title,
+            alt_titles: Vec::new(),
+            author,
+            description: String::new(),
+            cover_url,
+            year: String::new(),
+            status: String::new(),
+            media_type: "Webtoon".to_owned(),
+            direction: "ltr".to_owned(),
+            language: "en".to_owned(),
+            tags: Vec::new(),
+            sources: vec![HiddenComicSourceRef {
+                provider: HiddenComicProvider::Webtoons,
+                series_id: title_no,
+                series_url,
+            }],
+            mangadex_id: None,
+            expected_volume_count: None,
+        });
+        if out.len() >= 14 {
+            break;
+        }
+    }
+    out
+}
+
+async fn fetch_webtoons_chapters(client: &Client, title_no: &str) -> Result<Vec<ComicChapter>> {
+    let url = format!("https://m.webtoons.com/api/v1/webtoon/{title_no}/episodes?pageSize=99999");
+    let resp = client
+        .get(&url)
+        .header(REFERER, "https://m.webtoons.com/")
+        .header(ACCEPT, "application/json")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("Webtoons episodes HTTP {}", resp.status());
+    }
+    let json: serde_json::Value = resp.json().await?;
+    let Some(eps) = json
+        .get("result")
+        .and_then(|r| r.get("episodeList"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::with_capacity(eps.len());
+    for (idx, ep) in eps.iter().enumerate() {
+        let ep_no = ep
+            .get("episodeNo")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or((idx + 1) as i64);
+        let viewer_link = ep
+            .get("viewerLink")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if viewer_link.is_empty() {
+            continue;
+        }
+        let ch_url = absolutize_url("https://www.webtoons.com", viewer_link);
+        let raw_title = ep
+            .get("episodeTitle")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Episode {ep_no}"));
+        let key = ChapterKey::integer(ep_no);
+        out.push(ComicChapter {
+            provider: HiddenComicProvider::Webtoons,
+            chapter_id: format!("{title_no}:{ep_no}"),
+            chapter_url: ch_url,
+            raw_title: raw_title.clone(),
+            display_title: raw_title,
+            key,
+            explicit_volume: None,
+            language: "en".to_owned(),
+            page_count_hint: 0,
+            fallback_sources: Vec::new(),
+        });
+    }
+    Ok(out)
+}
+
+async fn fetch_webtoons_chapter_pages(client: &Client, chapter_url: &str) -> Result<Vec<String>> {
+    let resp = client
+        .get(chapter_url)
+        .header(REFERER, "https://www.webtoons.com/")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("Webtoons viewer HTTP {}", resp.status());
+    }
+    let html = resp.text().await?;
+    let dom = parse_html_dom(&html);
+    let container = find_element_by_id(&dom.document, "_imageList").unwrap_or(dom.document);
+    let mut imgs = Vec::new();
+    collect_elements_by_tag(&container, "img", &mut imgs);
+    let urls: Vec<String> = imgs
+        .into_iter()
+        .filter_map(|img| element_attr(&img, "data-url").or_else(|| element_attr(&img, "src")))
+        .map(|u| u.trim().to_owned())
+        .filter(|u| {
+            u.starts_with("http")
+                && u.contains("pstatic.net")
+                && !u.contains("bg_transparency")
+                && !u.contains("watermark")
+        })
+        .collect();
+    if urls.is_empty() {
+        bail!("No episode images found.");
+    }
+    Ok(urls)
+}
+
+// ============================================================================
+// Hidden Provider 7: DynastyScans (`https://dynasty-scans.com`)
+// ============================================================================
+
+async fn search_dynastyscans(client: &Client, query: &str) -> Result<Vec<ComicSeriesResult>> {
+    let mut url = Url::parse("https://dynasty-scans.com/search")?;
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("classes[]", "Series");
+    let resp = client
+        .get(url)
+        .header(REFERER, "https://dynasty-scans.com/")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("DynastyScans search HTTP {}", resp.status());
+    }
+    let html = resp.text().await?;
+    Ok(parse_dynastyscans_search_html(&html))
+}
+
+fn parse_dynastyscans_search_html(html: &str) -> Vec<ComicSeriesResult> {
+    let dom = parse_html_dom(html);
+    let mut links = Vec::new();
+    collect_elements_by_tag(&dom.document, "a", &mut links);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for a in links {
+        let Some(href) = element_attr(&a, "href") else {
+            continue;
+        };
+        if !href.starts_with("/series/") {
+            continue;
+        }
+        let slug = href
+            .trim_start_matches("/series/")
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if slug.is_empty() || !seen.insert(slug.clone()) {
+            continue;
+        }
+        let title = collapse_ws(&collect_text(&a));
+        if title.is_empty() {
+            continue;
+        }
+        out.push(ComicSeriesResult {
+            id: format!("comic:ds:{slug}"),
+            title,
+            alt_titles: Vec::new(),
+            author: String::new(),
+            description: String::new(),
+            cover_url: None,
+            year: String::new(),
+            status: String::new(),
+            media_type: "Manga".to_owned(),
+            direction: "rtl".to_owned(),
+            language: "en".to_owned(),
+            tags: Vec::new(),
+            sources: vec![HiddenComicSourceRef {
+                provider: HiddenComicProvider::DynastyScans,
+                series_id: slug.clone(),
+                series_url: format!("https://dynasty-scans.com/series/{slug}"),
+            }],
+            mangadex_id: None,
+            expected_volume_count: None,
+        });
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+async fn fetch_dynastyscans_chapters(
+    client: &Client,
+    series_slug: &str,
+) -> Result<Vec<ComicChapter>> {
+    let url = format!("https://dynasty-scans.com/series/{series_slug}.json");
+    let resp = client
+        .get(&url)
+        .header(REFERER, "https://dynasty-scans.com/")
+        .header(ACCEPT, "application/json")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("DynastyScans series JSON HTTP {}", resp.status());
+    }
+    let json: serde_json::Value = resp.json().await?;
+    let Some(taggings) = json.get("taggings").and_then(serde_json::Value::as_array) else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    let mut current_vol: Option<String> = None;
+    for (idx, item) in taggings.iter().enumerate() {
+        if let Some(header) = item.get("header").and_then(serde_json::Value::as_str) {
+            current_vol = vol_regex()
+                .captures(header)
+                .and_then(|c| c.get(1))
+                .and_then(|m| normalize_volume_str(m.as_str()));
+            continue;
+        }
+        let Some(permalink) = item.get("permalink").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let raw_title = item
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(permalink)
+            .to_owned();
+        let (explicit_volume, key) =
+            parse_chapter_label(&raw_title, None, current_vol.as_deref(), idx + 1);
+        out.push(ComicChapter {
+            provider: HiddenComicProvider::DynastyScans,
+            chapter_id: permalink.to_owned(),
+            chapter_url: format!("https://dynasty-scans.com/chapters/{permalink}"),
+            raw_title: raw_title.clone(),
+            display_title: raw_title,
+            key,
+            explicit_volume,
+            language: "en".to_owned(),
+            page_count_hint: 0,
+            fallback_sources: Vec::new(),
+        });
+    }
+    Ok(out)
+}
+
+async fn fetch_dynastyscans_chapter_pages(client: &Client, permalink: &str) -> Result<Vec<String>> {
+    let url = format!("https://dynasty-scans.com/chapters/{permalink}.json");
+    let resp = client
+        .get(&url)
+        .header(REFERER, "https://dynasty-scans.com/")
+        .header(ACCEPT, "application/json")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("DynastyScans chapter JSON HTTP {}", resp.status());
+    }
+    let json: serde_json::Value = resp.json().await?;
+    let Some(pages) = json.get("pages").and_then(serde_json::Value::as_array) else {
+        bail!("DynastyScans chapter had no pages.");
+    };
+    let urls: Vec<String> = pages
+        .iter()
+        .filter_map(|p| p.get("url").and_then(serde_json::Value::as_str))
+        .map(|u| absolutize_url("https://dynasty-scans.com", u.trim()))
+        .collect();
+    if urls.is_empty() {
+        bail!("No page images found for chapter.");
+    }
+    Ok(urls)
+}
+
+// ============================================================================
+// Hidden Providers 8 & 9: Generic HakuNeko WordPress Madara Template
+// (Powers MangaRead.org & ManhuaPlus.com cleanly with shared DOM parsing)
+// ============================================================================
+
+async fn search_madara(
+    client: &Client,
+    provider: HiddenComicProvider,
+    base_url: &str,
+    query: &str,
+) -> Result<Vec<ComicSeriesResult>> {
+    let mut url = Url::parse(&format!("{}/", base_url.trim_end_matches('/')))?;
+    url.query_pairs_mut()
+        .append_pair("s", query)
+        .append_pair("post_type", "wp-manga");
+    let resp = client
+        .get(url)
+        .header(REFERER, provider.referer())
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("Madara search HTTP {}", resp.status());
+    }
+    let html = resp.text().await?;
+    Ok(parse_madara_search_html(provider, base_url, &html))
+}
+
+fn parse_madara_search_html(
+    provider: HiddenComicProvider,
+    base_url: &str,
+    html: &str,
+) -> Vec<ComicSeriesResult> {
+    let dom = parse_html_dom(html);
+    let mut divs = Vec::new();
+    collect_elements_by_tag(&dom.document, "div", &mut divs);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let prefix_code = match provider {
+        HiddenComicProvider::MangaRead => "mr",
+        HiddenComicProvider::ManhuaPlus => "mhp",
+        _ => "mdr",
+    };
+
+    // Pass 1: Standard Madara search result cards (`.c-tabs-item__content` / `.page-item-detail`).
+    for card in divs {
+        if !element_has_class(&card, "c-tabs-item__content")
+            && !element_has_class(&card, "page-item-detail")
+        {
+            continue;
+        }
+        let mut links = Vec::new();
+        collect_elements_by_tag(&card, "a", &mut links);
+        let series_link = links.iter().find(|a| {
+            let Some(href) = element_attr(a, "href") else {
+                return false;
+            };
+            is_madara_series_href(&href)
+        });
+        let Some(a) = series_link else {
+            continue;
+        };
+        let Some(href) = element_attr(a, "href") else {
+            continue;
+        };
+        let series_url = absolutize_url(base_url, &href);
+        let slug = madara_series_slug(&series_url);
+        if slug.is_empty() || !seen.insert(slug.clone()) {
+            continue;
+        }
+
+        let mut headings = Vec::new();
+        collect_elements_by_tag(&card, "h3", &mut headings);
+        collect_elements_by_tag(&card, "h4", &mut headings);
+        let title = headings
+            .iter()
+            .map(|h| collapse_ws(&collect_text(h)))
+            .find(|t| !t.is_empty())
+            .or_else(|| element_attr(a, "title").map(|s| collapse_ws(&s)))
+            .unwrap_or_else(|| collapse_ws(&collect_text(a)));
+        if title.is_empty() {
+            continue;
+        }
+
+        let mut imgs = Vec::new();
+        collect_elements_by_tag(&card, "img", &mut imgs);
+        let cover_url = imgs
+            .iter()
+            .filter_map(|img| {
+                element_attr(img, "data-src")
+                    .or_else(|| element_attr(img, "data-lazy-src"))
+                    .or_else(|| element_attr(img, "src"))
+            })
+            .map(|u| u.trim().to_owned())
+            .find(|u| u.starts_with("http") && !u.ends_with(".svg"));
+
+        let is_manhua = provider == HiddenComicProvider::ManhuaPlus;
+        out.push(ComicSeriesResult {
+            id: format!("comic:{prefix_code}:{slug}"),
+            title,
+            alt_titles: Vec::new(),
+            author: String::new(),
+            description: String::new(),
+            cover_url,
+            year: String::new(),
+            status: String::new(),
+            media_type: if is_manhua {
+                "Manhua".to_owned()
+            } else {
+                "Manga".to_owned()
+            },
+            direction: if is_manhua {
+                "ltr".to_owned()
+            } else {
+                "rtl".to_owned()
+            },
+            language: "en".to_owned(),
+            tags: Vec::new(),
+            sources: vec![HiddenComicSourceRef {
+                provider,
+                series_id: slug,
+                series_url,
+            }],
+            mangadex_id: None,
+            expected_volume_count: None,
+        });
+        if out.len() >= 14 {
+            break;
+        }
+    }
+
+    // Pass 2: Fallback for themed Madara layouts (e.g. ManhuaPlus) that emit `/manga/{slug}/`
+    // links directly inside headings/anchors without `.c-tabs-item__content`.
+    if out.is_empty() {
+        let mut links = Vec::new();
+        collect_elements_by_tag(&dom.document, "a", &mut links);
+        for a in links {
+            let Some(href) = element_attr(&a, "href") else {
+                continue;
+            };
+            if !is_madara_series_href(&href) {
+                continue;
+            }
+            let series_url = absolutize_url(base_url, &href);
+            let slug = madara_series_slug(&series_url);
+            if slug.is_empty() || !seen.insert(slug.clone()) {
+                continue;
+            }
+            let title = element_attr(&a, "title")
+                .map(|s| collapse_ws(&s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| collapse_ws(&collect_text(&a)));
+            if title.is_empty() {
+                continue;
+            }
+            let mut imgs = Vec::new();
+            collect_elements_by_tag(&a, "img", &mut imgs);
+            let cover_url = imgs
+                .iter()
+                .filter_map(|img| {
+                    element_attr(img, "data-src")
+                        .or_else(|| element_attr(img, "data-lazy-src"))
+                        .or_else(|| element_attr(img, "src"))
+                })
+                .map(|u| u.trim().to_owned())
+                .find(|u| u.starts_with("http") && !u.ends_with(".svg"));
+            let is_manhua = provider == HiddenComicProvider::ManhuaPlus;
+            out.push(ComicSeriesResult {
+                id: format!("comic:{prefix_code}:{slug}"),
+                title,
+                alt_titles: Vec::new(),
+                author: String::new(),
+                description: String::new(),
+                cover_url,
+                year: String::new(),
+                status: String::new(),
+                media_type: if is_manhua {
+                    "Manhua".to_owned()
+                } else {
+                    "Manga".to_owned()
+                },
+                direction: if is_manhua {
+                    "ltr".to_owned()
+                } else {
+                    "rtl".to_owned()
+                },
+                language: "en".to_owned(),
+                tags: Vec::new(),
+                sources: vec![HiddenComicSourceRef {
+                    provider,
+                    series_id: slug,
+                    series_url,
+                }],
+                mangadex_id: None,
+                expected_volume_count: None,
+            });
+            if out.len() >= 14 {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+fn is_madara_series_href(href: &str) -> bool {
+    let lower = href.to_ascii_lowercase();
+    if lower.contains("/feed") || lower.contains("/chapter-") || lower.contains("?s=") {
+        return false;
+    }
+    let path = Url::parse(href)
+        .ok()
+        .map(|u| u.path().to_owned())
+        .unwrap_or_else(|| href.to_owned());
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segs.len() == 2 && matches!(segs[0], "manga" | "comic" | "webtoon" | "series")
+}
+
+fn madara_series_slug(series_url: &str) -> String {
+    Url::parse(series_url)
+        .ok()
+        .and_then(|u| {
+            u.path()
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .nth(1)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
+async fn fetch_madara_chapters(
+    client: &Client,
+    provider: HiddenComicProvider,
+    base_url: &str,
+    series_url: &str,
+) -> Result<Vec<ComicChapter>> {
+    let resp = client
+        .get(series_url)
+        .header(REFERER, provider.referer())
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("Madara series HTTP {}", resp.status());
+    }
+    let series_prefix = format!("{}/", resp.url().as_str().trim_end_matches('/'));
+    let html = resp.text().await?;
+    let mut chapters = parse_madara_chapters_html(provider, base_url, &series_prefix, &html);
+
+    // Standard HakuNeko Madara AJAX fallback (`POST {series_url}/ajax/chapters/`).
+    if chapters.is_empty() {
+        let ajax_url = format!("{}/ajax/chapters/", series_url.trim_end_matches('/'));
+        if let Ok(ajax_resp) = client
+            .post(&ajax_url)
+            .header(REFERER, series_url)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            && ajax_resp.status().is_success()
+            && let Ok(ajax_html) = ajax_resp.text().await
+        {
+            chapters = parse_madara_chapters_html(provider, base_url, &series_prefix, &ajax_html);
+        }
+    }
+    Ok(chapters)
+}
+
+fn parse_madara_chapters_html(
+    provider: HiddenComicProvider,
+    base_url: &str,
+    series_prefix: &str,
+    html: &str,
+) -> Vec<ComicChapter> {
+    let dom = parse_html_dom(html);
+    let mut lis = Vec::new();
+    collect_elements_by_tag(&dom.document, "li", &mut lis);
+
+    let mut raw_list: Vec<(String, String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for li in lis {
+        if !element_has_class(&li, "wp-manga-chapter") {
+            continue;
+        }
+        let mut links = Vec::new();
+        collect_elements_by_tag(&li, "a", &mut links);
+        let Some(a) = links.first() else {
+            continue;
+        };
+        let Some(href) = element_attr(a, "href") else {
+            continue;
+        };
+        let full_url = absolutize_url(base_url, href.trim());
+        if !full_url.starts_with(series_prefix) || !seen.insert(full_url.clone()) {
+            continue;
+        }
+        let label = collapse_ws(&collect_text(a));
+        raw_list.push((full_url.clone(), full_url, label));
+    }
+
+    raw_list.reverse();
+    raw_list
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (ch_id, ch_url, label))| {
+            let (explicit_volume, key) = parse_chapter_label(&label, None, None, idx + 1);
+            let display_title = if label.is_empty() {
+                format!("Ch. {}", key.display_number())
+            } else {
+                label.clone()
+            };
+            ComicChapter {
+                provider,
+                chapter_id: ch_id,
+                chapter_url: ch_url,
+                raw_title: label,
+                display_title,
+                key,
+                explicit_volume,
+                language: "en".to_owned(),
+                page_count_hint: 0,
+                fallback_sources: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+async fn fetch_madara_chapter_pages(
+    client: &Client,
+    provider: HiddenComicProvider,
+    chapter_url: &str,
+) -> Result<Vec<String>> {
+    let resp = client
+        .get(chapter_url)
+        .header(REFERER, provider.referer())
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("Madara chapter HTTP {}", resp.status());
+    }
+    let html = resp.text().await?;
+    let urls = parse_madara_chapter_pages_html(&html);
+    if urls.is_empty() {
+        bail!("No page images found for chapter.");
+    }
+    Ok(urls)
+}
+
+fn parse_madara_chapter_pages_html(html: &str) -> Vec<String> {
+    let dom = parse_html_dom(html);
+    let mut divs = Vec::new();
+    collect_elements_by_tag(&dom.document, "div", &mut divs);
+
+    let mut urls = Vec::new();
+    for d in divs {
+        if !element_has_class(&d, "reading-content") {
+            continue;
+        }
+        let mut imgs = Vec::new();
+        collect_elements_by_tag(&d, "img", &mut imgs);
+        for img in imgs {
+            let src = element_attr(&img, "data-src")
+                .or_else(|| element_attr(&img, "data-lazy-src"))
+                .or_else(|| element_attr(&img, "src"))
+                .map(|s| s.trim().to_owned());
+            if let Some(u) = src
+                && u.starts_with("http")
+                && !u.contains("data:image")
+            {
+                urls.push(u);
+            }
+        }
+        if !urls.is_empty() {
+            break;
+        }
+    }
+    urls
+}
+
 async fn fetch_chapter_pages_with_fallback(
     client: &Client,
     chapter: &ComicChapter,
+    skip_providers: &[HiddenComicProvider],
 ) -> Result<(HiddenComicProvider, Vec<String>)> {
-    let mut attempts: Vec<(HiddenComicProvider, &str, &str)> = vec![(
-        chapter.provider,
-        chapter.chapter_id.as_str(),
-        chapter.chapter_url.as_str(),
-    )];
+    let mut attempts: Vec<(HiddenComicProvider, &str, &str)> = Vec::new();
+    if !skip_providers.contains(&chapter.provider) {
+        attempts.push((
+            chapter.provider,
+            chapter.chapter_id.as_str(),
+            chapter.chapter_url.as_str(),
+        ));
+    }
     for (prov, id, url) in &chapter.fallback_sources {
-        attempts.push((*prov, id.as_str(), url.as_str()));
+        if !skip_providers.contains(prov) {
+            attempts.push((*prov, id.as_str(), url.as_str()));
+        }
     }
 
-    let mut last_err = anyhow::anyhow!("No source available for chapter.");
+    if attempts.is_empty() {
+        bail!(
+            "No alternative source available for {}.",
+            chapter.display_title
+        );
+    }
+
+    let attempts_count = attempts.len();
     for (provider, ch_id, ch_url) in attempts {
         let res = match provider {
             HiddenComicProvider::MangaDex => fetch_mangadex_chapter_pages(client, ch_id).await,
@@ -2091,23 +3827,55 @@ async fn fetch_chapter_pages_with_fallback(
                 fetch_weebcentral_chapter_pages(client, ch_id).await
             }
             HiddenComicProvider::MangaPill => fetch_mangapill_chapter_pages(client, ch_url).await,
+            HiddenComicProvider::MangaKatana => {
+                fetch_mangakatana_chapter_pages(client, ch_url).await
+            }
+            HiddenComicProvider::TcbScans => fetch_tcbscans_chapter_pages(client, ch_url).await,
+            HiddenComicProvider::Webtoons => fetch_webtoons_chapter_pages(client, ch_url).await,
+            HiddenComicProvider::DynastyScans => {
+                fetch_dynastyscans_chapter_pages(client, ch_id).await
+            }
+            HiddenComicProvider::MangaRead | HiddenComicProvider::ManhuaPlus => {
+                fetch_madara_chapter_pages(client, provider, ch_url).await
+            }
         };
-        match res {
-            Ok(urls) if !urls.is_empty() => return Ok((provider, urls)),
-            Ok(_) => last_err = anyhow::anyhow!("Chapter had 0 pages."),
-            Err(err) => last_err = err,
+        if let Ok(urls) = res
+            && !urls.is_empty()
+        {
+            return Ok((provider, urls));
         }
     }
-    Err(last_err)
+    bail!(
+        "Couldn't load pages for {} (tried {} {}).",
+        chapter.display_title,
+        attempts_count,
+        if attempts_count == 1 {
+            "source"
+        } else {
+            "sources"
+        }
+    )
 }
 
 // ============================================================================
 // CBZ Volume Downloader & Assembler (with ComicInfo.xml + Chapter Subfolders)
 // ============================================================================
 
-/// Download every chapter in `volume` (with bounded page concurrency and per-chapter hidden
-/// source fallback) and package them into an atomic `.cbz` archive with per-chapter subfolders
-/// (for clickable Kindle KFX TOC) + official volume cover + rich `ComicInfo.xml` metadata.
+/// Live per-page progress update emitted while assembling a comic CBZ volume so the UI can show
+/// smooth continuous progress, real-time MB/s throughput, and per-item / overall ETA.
+#[derive(Clone, Debug)]
+pub struct ComicVolumeProgress {
+    pub frac: f32,
+    pub pages_done: usize,
+    pub pages_total: usize,
+    pub bytes_delta: u64,
+    pub detail: String,
+}
+
+/// Download every chapter in `volume` (prefetching chapter page lists in parallel and pipelining
+/// all volume page images 32-way concurrently in bounded order into an off-thread streaming CBZ
+/// writer) and package them into an atomic `.cbz` archive with per-chapter subfolders + official
+/// cover + `ComicInfo.xml`.
 pub async fn download_comic_volume_to_cbz<F>(
     client: &Client,
     series: &ComicSeriesResult,
@@ -2117,14 +3885,17 @@ pub async fn download_comic_volume_to_cbz<F>(
     mut on_progress: F,
 ) -> Result<PathBuf>
 where
-    F: FnMut(f32, &str),
+    F: FnMut(ComicVolumeProgress),
 {
     if volume.chapters.is_empty() {
         bail!("Volume \"{}\" has no chapters to download.", volume.title);
     }
 
     let series_folder = dest_root.join(sanitize_filename(&series.title));
-    fs::create_dir_all(&series_folder)?;
+    let series_folder_create = series_folder.clone();
+    tokio::task::spawn_blocking(move || fs::create_dir_all(&series_folder_create))
+        .await
+        .map_err(|_| anyhow::anyhow!("Couldn't prepare destination folder."))??;
 
     let cbz_name = sanitize_filename(&format!("{}.cbz", volume.title));
     let final_path = series_folder.join(&cbz_name);
@@ -2145,14 +3916,219 @@ where
 
     match result {
         Ok(()) => {
-            crate::platform::replace_file(&pending_path, &final_path)?;
+            let src = pending_path.clone();
+            let dst = final_path.clone();
+            tokio::task::spawn_blocking(move || crate::platform::replace_file(&src, &dst))
+                .await
+                .map_err(|_| anyhow::anyhow!("Couldn't finalize comic volume."))??;
             Ok(final_path)
         }
         Err(err) => {
-            let _ = fs::remove_file(&pending_path);
+            let rm_path = pending_path.clone();
+            let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_path)).await;
             Err(err)
         }
     }
+}
+
+type ImagePayload = (Vec<u8>, &'static str);
+type StagedPage = (usize, Result<ImagePayload>);
+type PageReorderMap = BTreeMap<(usize, usize), Option<ImagePayload>>;
+
+struct ZipPageMsg {
+    ch_idx: usize,
+    p_idx: usize,
+    data: Option<(Vec<u8>, &'static str)>,
+}
+
+enum ZipWriterCmd {
+    Page(ZipPageMsg),
+    SetChapterPageCount { ch_idx: usize, count: usize },
+}
+
+struct StreamingCbzWriter {
+    tx: async_channel::Sender<ZipWriterCmd>,
+    abort: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<Result<(usize, Vec<usize>)>>,
+}
+
+/// Dedicated OS writer thread owning a 1 MiB buffered `ZipWriter` and an in-order `BTreeMap`
+/// reorder buffer so concurrent HTTP page downloads stream straight into a properly ordered CBZ
+/// archive with zero Tokio thread blocking, instant cancel abort, and minimal peak RAM.
+fn spawn_streaming_cbz_writer(
+    pending_path: PathBuf,
+    cover_bytes: Option<(Vec<u8>, &'static str)>,
+    comic_info_xml: String,
+    chapter_folders: Vec<String>,
+    mut chapter_page_counts: Vec<usize>,
+    abort: Arc<AtomicBool>,
+) -> Result<StreamingCbzWriter> {
+    let (tx, rx) = async_channel::bounded::<ZipWriterCmd>(64);
+    let thread_abort = Arc::clone(&abort);
+    let handle = std::thread::Builder::new()
+        .name("cbz-stream-writer".to_owned())
+        .spawn(move || -> Result<(usize, Vec<usize>)> {
+            let file = File::create(&pending_path)
+                .with_context(|| format!("Couldn't create CBZ {}", pending_path.display()))?;
+            let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(1024 * 1024, file));
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let deflated = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+
+            if thread_abort.load(AtomicOrdering::Relaxed) {
+                bail!("Download cancelled.");
+            }
+
+            if let Some((bytes, ext)) = cover_bytes {
+                zip.start_file(format!("000 - Cover/0000.{ext}"), stored)?;
+                zip.write_all(&bytes)?;
+            }
+
+            zip.start_file("ComicInfo.xml", deflated)?;
+            zip.write_all(comic_info_xml.as_bytes())?;
+
+            let mut reorder: PageReorderMap = BTreeMap::new();
+            let mut next_ch = 0usize;
+            let mut next_p = 0usize;
+            while next_ch < chapter_page_counts.len() && chapter_page_counts[next_ch] == 0 {
+                next_ch += 1;
+            }
+
+            let mut total_pages_written = 0usize;
+            let mut per_chapter_written = vec![0usize; chapter_page_counts.len()];
+
+            let drain_ready = |zip: &mut zip::ZipWriter<BufWriter<File>>,
+                               reorder: &mut PageReorderMap,
+                               chapter_page_counts: &[usize],
+                               next_ch: &mut usize,
+                               next_p: &mut usize,
+                               total_pages_written: &mut usize,
+                               per_chapter_written: &mut [usize]|
+             -> Result<()> {
+                while *next_ch < chapter_page_counts.len() {
+                    if *next_p >= chapter_page_counts[*next_ch] {
+                        *next_ch += 1;
+                        *next_p = 0;
+                        continue;
+                    }
+                    let key = (*next_ch, *next_p);
+                    let Some(payload) = reorder.remove(&key) else {
+                        break;
+                    };
+                    if let Some((bytes, ext)) = payload {
+                        let ch_folder = &chapter_folders[*next_ch];
+                        zip.start_file(format!("{ch_folder}/{:04}.{ext}", *next_p + 1), stored)?;
+                        zip.write_all(&bytes)?;
+                        *total_pages_written += 1;
+                        per_chapter_written[*next_ch] += 1;
+                    }
+                    *next_p += 1;
+                    while *next_ch < chapter_page_counts.len()
+                        && *next_p >= chapter_page_counts[*next_ch]
+                    {
+                        *next_ch += 1;
+                        *next_p = 0;
+                    }
+                }
+                Ok(())
+            };
+
+            while let Ok(cmd) = rx.recv_blocking() {
+                if thread_abort.load(AtomicOrdering::Relaxed) {
+                    bail!("Download cancelled.");
+                }
+                match cmd {
+                    ZipWriterCmd::SetChapterPageCount { ch_idx, count } => {
+                        if let Some(slot) = chapter_page_counts.get_mut(ch_idx) {
+                            *slot = count;
+                        }
+                    }
+                    ZipWriterCmd::Page(msg) => {
+                        reorder.insert((msg.ch_idx, msg.p_idx), msg.data);
+                    }
+                }
+                drain_ready(
+                    &mut zip,
+                    &mut reorder,
+                    &chapter_page_counts,
+                    &mut next_ch,
+                    &mut next_p,
+                    &mut total_pages_written,
+                    &mut per_chapter_written,
+                )?;
+            }
+
+            if thread_abort.load(AtomicOrdering::Relaxed) {
+                bail!("Download cancelled.");
+            }
+
+            // Flush any remaining ordered entries.
+            for ((ch_idx, p_idx), payload) in reorder {
+                if thread_abort.load(AtomicOrdering::Relaxed) {
+                    bail!("Download cancelled.");
+                }
+                if let Some((bytes, ext)) = payload {
+                    let ch_folder = &chapter_folders[ch_idx];
+                    zip.start_file(format!("{ch_folder}/{:04}.{ext}", p_idx + 1), stored)?;
+                    zip.write_all(&bytes)?;
+                    total_pages_written += 1;
+                    per_chapter_written[ch_idx] += 1;
+                }
+            }
+
+            let mut writer = zip.finish()?;
+            writer.flush()?;
+            Ok((total_pages_written, per_chapter_written))
+        })
+        .context("Couldn't start CBZ writer thread.")?;
+
+    Ok(StreamingCbzWriter { tx, abort, handle })
+}
+
+async fn abort_and_join_writer(
+    tx: async_channel::Sender<ZipWriterCmd>,
+    abort: &AtomicBool,
+    handle: std::thread::JoinHandle<Result<(usize, Vec<usize>)>>,
+) {
+    abort.store(true, AtomicOrdering::Relaxed);
+    drop(tx);
+    let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+}
+
+async fn download_chapter_pages_from_fallback(
+    client: &Client,
+    chapter: &ComicChapter,
+    failed_provider: HiddenComicProvider,
+    cancel: &AtomicBool,
+) -> Result<Vec<(Vec<u8>, &'static str)>> {
+    let mut skip = vec![failed_provider];
+    while let Ok((provider_used, page_urls)) =
+        fetch_chapter_pages_with_fallback(client, chapter, &skip).await
+    {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            bail!("Download cancelled.");
+        }
+        skip.push(provider_used);
+        let fallback_referer = provider_used.referer();
+        let fetched: Vec<Result<(Vec<u8>, &'static str)>> = stream::iter(page_urls)
+            .map(|url| {
+                let client = client.clone();
+                let referer = referer_for_image_url(&url).unwrap_or(fallback_referer);
+                async move { fetch_image_with_retry(&client, &url, referer, cancel).await }
+            })
+            .buffered(MAX_CONCURRENT_PAGE_FETCHES)
+            .collect()
+            .await;
+
+        if fetched.iter().all(Result::is_ok) && !fetched.is_empty() {
+            return Ok(fetched.into_iter().filter_map(Result::ok).collect());
+        }
+    }
+    bail!(
+        "Couldn't download all pages for {} from any source.",
+        chapter.display_title
+    )
 }
 
 async fn assemble_volume_cbz<F>(
@@ -2164,128 +4140,385 @@ async fn assemble_volume_cbz<F>(
     on_progress: &mut F,
 ) -> Result<()>
 where
-    F: FnMut(f32, &str),
+    F: FnMut(ComicVolumeProgress),
 {
     let total_chapters = volume.chapters.len();
 
-    // Fetch official volume cover (best-effort) so page 0 is the clean tankobon cover.
-    let mut cover_bytes: Option<(Vec<u8>, &'static str)> = None;
-    if let Some(ref cov_url) = volume.cover_url {
-        on_progress(0.01, "Fetching volume cover…");
-        if let Ok((bytes, ext)) = fetch_image_with_retry(client, cov_url, "https://mangadex.org/", cancel).await {
-            cover_bytes = Some((bytes, ext));
-        }
-    }
+    // Step 1: Fetch official volume cover AND pre-fetch all chapter page manifests concurrently!
+    on_progress(ComicVolumeProgress {
+        frac: 0.01,
+        pages_done: 0,
+        pages_total: 0,
+        bytes_delta: 0,
+        detail: format!("Preparing {total_chapters} chapters…"),
+    });
 
-    let file = File::create(pending_path)
-        .with_context(|| format!("Couldn't create CBZ {}", pending_path.display()))?;
-    let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
-    let stored = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
-    let deflated = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+    let cover_url_owned = volume.cover_url.clone();
+    let cover_client = client.clone();
+    let cover_fut = async move {
+        let cov_url = cover_url_owned?;
+        let referer = referer_for_image_url(&cov_url).unwrap_or("https://mangadex.org/");
+        fetch_image_with_retry(&cover_client, &cov_url, referer, cancel)
+            .await
+            .ok()
+    };
 
-    let has_front_cover = cover_bytes.is_some();
-    if let Some((bytes, ext)) = cover_bytes {
-        zip.start_file(format!("000 - Cover/0000.{ext}"), stored)?;
-        zip.write_all(&bytes)?;
-    }
-
-    let comic_info_xml = build_comic_info_xml(series, volume, has_front_cover);
-    zip.start_file("ComicInfo.xml", deflated)?;
-    zip.write_all(comic_info_xml.as_bytes())?;
-
-    let mut total_pages_written = 0usize;
-
-    for (ch_idx, chapter) in volume.chapters.iter().enumerate() {
-        if cancel.load(AtomicOrdering::Relaxed) {
-            bail!("Download cancelled.");
-        }
-        let ch_num_display = ch_idx + 1;
-        let ch_base = 0.03 + 0.95 * (ch_idx as f32 / total_chapters.max(1) as f32);
-        let ch_span = 0.95 / total_chapters.max(1) as f32;
-        on_progress(
-            ch_base,
-            &format!(
-                "Ch. {} ({ch_num_display}/{total_chapters}) · loading pages…",
-                chapter.key.display_number()
-            ),
-        );
-
-        let (provider_used, page_urls) = fetch_chapter_pages_with_fallback(client, chapter).await?;
-        let referer = provider_used.referer();
-        let page_count = page_urls.len();
-        let done_pages = AtomicUsize::new(0);
-
-        // Fetch chapter pages with bounded concurrency while preserving exact page order.
-        type PageFetchOutcome = (usize, Result<(Vec<u8>, &'static str)>);
-        let mut results: Vec<PageFetchOutcome> =
-            stream::iter(page_urls.into_iter().enumerate())
-                .map(|(p_idx, url)| {
-                    let client = client.clone();
-                    let done_ref = &done_pages;
+    type ChapterManifestOutcome = (usize, Result<(HiddenComicProvider, Vec<String>)>);
+    let chapters_owned = volume.chapters.clone();
+    let manifest_client = client.clone();
+    let manifests_fut = async move {
+        let mut manifests: Vec<ChapterManifestOutcome> =
+            stream::iter(chapters_owned.into_iter().enumerate())
+                .map(|(ch_idx, chapter)| {
+                    let client = manifest_client.clone();
                     async move {
-                        let res = fetch_image_with_retry(&client, &url, referer, cancel).await;
-                        done_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                        (p_idx, res)
+                        if cancel.load(AtomicOrdering::Relaxed) {
+                            return (ch_idx, Err(anyhow::anyhow!("Download cancelled.")));
+                        }
+                        let res = fetch_chapter_pages_with_fallback(&client, &chapter, &[]).await;
+                        (ch_idx, res)
                     }
                 })
-                .buffer_unordered(MAX_CONCURRENT_PAGE_FETCHES)
+                .buffer_unordered(MAX_CONCURRENT_CHAPTER_MANIFEST_FETCHES)
                 .collect()
                 .await;
+        manifests.sort_by_key(|(idx, _)| *idx);
+        manifests
+    };
 
+    let (cover_bytes, manifests) = tokio::join!(cover_fut, manifests_fut);
+
+    if cancel.load(AtomicOrdering::Relaxed) {
+        bail!("Download cancelled.");
+    }
+
+    let mut chapter_manifests: Vec<(usize, HiddenComicProvider, Vec<String>)> =
+        Vec::with_capacity(total_chapters);
+    for (ch_idx, res) in manifests {
+        let (provider_used, page_urls) = res?;
+        chapter_manifests.push((ch_idx, provider_used, page_urls));
+    }
+
+    let total_pages: usize = chapter_manifests.iter().map(|(_, _, u)| u.len()).sum();
+    if total_pages == 0 {
+        bail!("No comic pages found for {}.", volume.title);
+    }
+
+    let cover_byte_len = cover_bytes.as_ref().map_or(0, |(b, _)| b.len() as u64);
+    on_progress(ComicVolumeProgress {
+        frac: 0.05,
+        pages_done: 0,
+        pages_total: total_pages,
+        bytes_delta: cover_byte_len,
+        detail: format!("0/{total_pages} pages"),
+    });
+
+    // Step 2: Launch dedicated off-thread streaming CBZ writer so ZIP CRC32 & 1 MiB buffered I/O
+    // overlap completely with 32-way ordered volume-wide HTTP page downloads!
+    let has_front_cover = cover_bytes.is_some();
+    let comic_info_xml = build_comic_info_xml(series, volume, has_front_cover);
+    let chapter_folders: Vec<String> = volume
+        .chapters
+        .iter()
+        .enumerate()
+        .map(|(ch_idx, ch)| {
+            format!(
+                "{:03} - {}",
+                ch_idx + 1,
+                sanitize_chapter_folder_name(&ch.display_title)
+            )
+        })
+        .collect();
+    let chapter_labels: Vec<String> = volume
+        .chapters
+        .iter()
+        .map(|ch| ch.key.display_number())
+        .collect();
+    let mut chapter_page_counts = vec![0usize; total_chapters];
+    let mut chapter_providers = vec![HiddenComicProvider::MangaDex; total_chapters];
+
+    struct PageDownloadJob {
+        ch_idx: usize,
+        p_idx: usize,
+        url: String,
+        referer: &'static str,
+    }
+    let mut jobs: Vec<PageDownloadJob> = Vec::with_capacity(total_pages);
+    for (ch_idx, provider_used, page_urls) in chapter_manifests {
+        chapter_page_counts[ch_idx] = page_urls.len();
+        chapter_providers[ch_idx] = provider_used;
+        let fallback_referer = provider_used.referer();
+        for (p_idx, url) in page_urls.into_iter().enumerate() {
+            let page_referer = referer_for_image_url(&url).unwrap_or(fallback_referer);
+            jobs.push(PageDownloadJob {
+                ch_idx,
+                p_idx,
+                url,
+                referer: page_referer,
+            });
+        }
+    }
+
+    let writer_abort = Arc::new(AtomicBool::new(false));
+    let StreamingCbzWriter { tx, abort, handle } = spawn_streaming_cbz_writer(
+        pending_path.to_path_buf(),
+        cover_bytes,
+        comic_info_xml,
+        chapter_folders,
+        chapter_page_counts.clone(),
+        writer_abort,
+    )?;
+
+    // Step 3: Pipeline ALL pages across ALL chapters in ONE 32-way concurrent `.buffered()` stream
+    // so peak RAM stays strictly bounded (at most 32 in-flight pages + 1 chapter staging buffer)
+    // while still prefetching across chapter boundaries! If any page fails, we automatically try
+    // the chapter's fallback sources instead of silently producing a Swiss-cheese CBZ.
+    let mut page_stream = stream::iter(jobs)
+        .map(|job| {
+            let client = client.clone();
+            async move {
+                let res = fetch_image_with_retry(&client, &job.url, job.referer, cancel).await;
+                (job.ch_idx, job.p_idx, res)
+            }
+        })
+        .buffered(MAX_CONCURRENT_PAGE_FETCHES);
+
+    let mut pages_done = 0usize;
+    let mut current_ch: Option<usize> = None;
+    let mut staged_chapter: Vec<StagedPage> = Vec::new();
+
+    // Helper closure isn't async-friendly with mutable borrows, so inline flush logic via macro-free helper.
+    while let Some((ch_idx, p_idx, res)) = page_stream.next().await {
         if cancel.load(AtomicOrdering::Relaxed) {
+            abort_and_join_writer(tx, &abort, handle).await;
             bail!("Download cancelled.");
         }
+        pages_done += 1;
+        let bytes_delta = res.as_ref().map_or(0, |(b, _)| b.len() as u64);
+        let frac = 0.05 + 0.93 * (pages_done as f32 / total_pages.max(1) as f32);
+        let ch_label = chapter_labels.get(ch_idx).map_or("", String::as_str);
+        on_progress(ComicVolumeProgress {
+            frac,
+            pages_done,
+            pages_total: total_pages,
+            bytes_delta,
+            detail: format!("Ch. {ch_label} · {pages_done}/{total_pages} pages"),
+        });
 
-        results.sort_by_key(|(idx, _)| *idx);
-        let ch_folder = format!(
-            "{:03} - {}",
-            ch_idx + 1,
-            sanitize_chapter_folder_name(&chapter.display_title)
-        );
-        let mut chapter_pages = 0usize;
-        for (p_idx, res) in results {
-            match res {
-                Ok((bytes, ext)) => {
-                    zip.start_file(format!("{ch_folder}/{:04}.{ext}", p_idx + 1), stored)?;
-                    zip.write_all(&bytes)?;
-                    chapter_pages += 1;
-                    total_pages_written += 1;
-                }
+        current_ch = Some(ch_idx);
+        staged_chapter.push((p_idx, res));
+
+        // Because `.buffered()` yields in strict `(ch_idx, p_idx)` order, once we have collected
+        // all pages for `ch_idx`, verify completeness (or retry via fallback) and stream straight
+        // to the off-thread ZIP writer!
+        if staged_chapter.len() >= chapter_page_counts[ch_idx] {
+            let pages_to_send = resolve_staged_chapter(
+                client,
+                &volume.chapters[ch_idx],
+                chapter_providers[ch_idx],
+                std::mem::take(&mut staged_chapter),
+                cancel,
+            )
+            .await;
+            let pages_to_send = match pages_to_send {
+                Ok(pages) => pages,
                 Err(err) => {
-                    // Fail only if cancellation happened or the whole chapter has zero pages.
-                    if cancel.load(AtomicOrdering::Relaxed) {
-                        return Err(err);
-                    }
+                    abort_and_join_writer(tx, &abort, handle).await;
+                    return Err(err);
+                }
+            };
+            if pages_to_send.len() != chapter_page_counts[ch_idx]
+                && tx
+                    .send(ZipWriterCmd::SetChapterPageCount {
+                        ch_idx,
+                        count: pages_to_send.len(),
+                    })
+                    .await
+                    .is_err()
+            {
+                abort_and_join_writer(tx, &abort, handle).await;
+                bail!("CBZ writer closed unexpectedly.");
+            }
+            for (out_p_idx, data) in pages_to_send.into_iter().enumerate() {
+                if tx
+                    .send(ZipWriterCmd::Page(ZipPageMsg {
+                        ch_idx,
+                        p_idx: out_p_idx,
+                        data: Some(data),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    drop(tx);
+                    let writer_res = tokio::task::spawn_blocking(move || handle.join())
+                        .await
+                        .map_err(|e| anyhow::anyhow!("CBZ writer join error: {e}"))?
+                        .map_err(|_| anyhow::anyhow!("CBZ writer thread panicked"))?;
+                    writer_res?;
+                    bail!("CBZ writer closed unexpectedly.");
                 }
             }
+            current_ch = None;
         }
-        if chapter_pages == 0 {
+    }
+
+    if let Some(ch_idx) = current_ch
+        && !staged_chapter.is_empty()
+    {
+        let pages_to_send = match resolve_staged_chapter(
+            client,
+            &volume.chapters[ch_idx],
+            chapter_providers[ch_idx],
+            std::mem::take(&mut staged_chapter),
+            cancel,
+        )
+        .await
+        {
+            Ok(pages) => pages,
+            Err(err) => {
+                abort_and_join_writer(tx, &abort, handle).await;
+                return Err(err);
+            }
+        };
+        for (out_p_idx, data) in pages_to_send.into_iter().enumerate() {
+            if tx
+                .send(ZipWriterCmd::Page(ZipPageMsg {
+                    ch_idx,
+                    p_idx: out_p_idx,
+                    data: Some(data),
+                }))
+                .await
+                .is_err()
+            {
+                abort_and_join_writer(tx, &abort, handle).await;
+                bail!("CBZ writer closed unexpectedly.");
+            }
+        }
+    }
+
+    if cancel.load(AtomicOrdering::Relaxed) {
+        abort_and_join_writer(tx, &abort, handle).await;
+        bail!("Download cancelled.");
+    }
+
+    on_progress(ComicVolumeProgress {
+        frac: 0.99,
+        pages_done: total_pages,
+        pages_total: total_pages,
+        bytes_delta: 0,
+        detail: "Finalizing CBZ volume…".to_owned(),
+    });
+
+    // Signal EOF to writer thread and await flush + central directory write off-Tokio.
+    drop(tx);
+    let (total_pages_written, per_chapter_written) =
+        tokio::task::spawn_blocking(move || handle.join())
+            .await
+            .map_err(|e| anyhow::anyhow!("CBZ writer join error: {e}"))?
+            .map_err(|_| anyhow::anyhow!("CBZ writer thread panicked"))??;
+
+    for (ch_idx, written) in per_chapter_written.into_iter().enumerate() {
+        if written == 0 {
+            let chapter = &volume.chapters[ch_idx];
             bail!(
                 "Couldn't download any pages for {} ({}).",
                 volume.title,
                 chapter.display_title
             );
         }
-
-        on_progress(
-            ch_base + ch_span,
-            &format!(
-                "Ch. {} ({ch_num_display}/{total_chapters}) · {page_count} pages",
-                chapter.key.display_number()
-            ),
-        );
     }
 
     if total_pages_written == 0 {
         bail!("No comic pages were downloaded for {}.", volume.title);
     }
 
-    on_progress(0.99, "Packaging CBZ volume…");
-    let mut writer = zip.finish()?;
-    writer.flush()?;
     Ok(())
+}
+
+async fn resolve_staged_chapter(
+    client: &Client,
+    chapter: &ComicChapter,
+    provider_used: HiddenComicProvider,
+    staged: Vec<StagedPage>,
+    cancel: &AtomicBool,
+) -> Result<Vec<ImagePayload>> {
+    let mut failed_idx: Option<(usize, String)> = None;
+    let mut ok_pages = Vec::with_capacity(staged.len());
+    for (p_idx, res) in staged {
+        match res {
+            Ok(data) => ok_pages.push(data),
+            Err(err) => {
+                if failed_idx.is_none() {
+                    failed_idx = Some((p_idx, err.to_string()));
+                }
+            }
+        }
+    }
+    let Some((bad_page, reason)) = failed_idx else {
+        return Ok(ok_pages);
+    };
+    if cancel.load(AtomicOrdering::Relaxed) {
+        bail!("Download cancelled.");
+    }
+    if !chapter.fallback_sources.is_empty()
+        && let Ok(fallback_pages) =
+            download_chapter_pages_from_fallback(client, chapter, provider_used, cancel).await
+    {
+        return Ok(fallback_pages);
+    }
+    bail!(
+        "Couldn't download page {} of {} ({reason}).",
+        bad_page + 1,
+        chapter.display_title
+    )
+}
+
+async fn wait_for_cancel(cancel: &AtomicBool) {
+    while !cancel.load(AtomicOrdering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn read_image_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        bail!("Page image exceeded size limit.");
+    }
+    let mut buf = Vec::with_capacity(
+        resp.content_length()
+            .map_or(64 * 1024, |n| (n as usize).min(max_bytes)),
+    );
+    loop {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            bail!("Download cancelled.");
+        }
+        let next_chunk = tokio::select! {
+            biased;
+            () = wait_for_cancel(cancel) => bail!("Download cancelled."),
+            chunk = resp.chunk() => chunk,
+        };
+        match next_chunk {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    bail!("Page image exceeded size limit.");
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                if err.is_timeout() {
+                    bail!("Page download timed out.");
+                }
+                bail!("Page download interrupted.");
+            }
+        }
+    }
+    Ok(buf)
 }
 
 async fn fetch_image_with_retry(
@@ -2294,51 +4527,80 @@ async fn fetch_image_with_retry(
     referer: &str,
     cancel: &AtomicBool,
 ) -> Result<(Vec<u8>, &'static str)> {
-    let mut last_err = anyhow::anyhow!("Failed fetching image {url}");
+    const TIMEOUT_SECS: [u64; 3] = [8, 15, 25];
+    const BACKOFF_MS: [u64; 3] = [0, 120, 300];
+    let mut last_err = anyhow::anyhow!("Couldn't fetch page image.");
     for attempt in 0..3 {
         if cancel.load(AtomicOrdering::Relaxed) {
             bail!("Download cancelled.");
         }
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(350 * (1u64 << attempt))).await;
+        if BACKOFF_MS[attempt] > 0 {
+            tokio::select! {
+                biased;
+                () = wait_for_cancel(cancel) => bail!("Download cancelled."),
+                () = tokio::time::sleep(Duration::from_millis(BACKOFF_MS[attempt])) => {}
+            }
         }
-        let resp = match client
+        let mut req = client
             .get(url)
             .header(REFERER, referer)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                last_err = err.into();
-                continue;
+            .header(
+                ACCEPT,
+                "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8",
+            )
+            .timeout(Duration::from_secs(TIMEOUT_SECS[attempt]));
+        if let Some(ua) = user_agent_for_image_url(url) {
+            req = req.header(USER_AGENT, ua);
+        }
+        let req_fut = req.send();
+        let resp = tokio::select! {
+            biased;
+            () = wait_for_cancel(cancel) => bail!("Download cancelled."),
+            r = req_fut => match r {
+                Ok(r) => r,
+                Err(err) => {
+                    last_err = if err.is_timeout() {
+                        anyhow::anyhow!("Page server timed out.")
+                    } else if err.is_connect() {
+                        anyhow::anyhow!("Couldn't connect to page server.")
+                    } else {
+                        anyhow::anyhow!("Page request failed.")
+                    };
+                    continue;
+                }
             }
         };
-        if !resp.status().is_success() {
-            last_err = anyhow::anyhow!("Image HTTP {}", resp.status());
+        let status = resp.status();
+        if !status.is_success() {
+            last_err = anyhow::anyhow!("Page server returned HTTP {}.", status.as_u16());
+            if status.as_u16() == 404 || status.as_u16() == 410 {
+                break;
+            }
             continue;
         }
-        let bytes = match resp.bytes().await {
+        let bytes = match read_image_bytes_capped(resp, MAX_IMAGE_BYTES, cancel).await {
             Ok(b) => b,
             Err(err) => {
-                last_err = err.into();
+                if cancel.load(AtomicOrdering::Relaxed) {
+                    return Err(err);
+                }
+                last_err = err;
                 continue;
             }
         };
-        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-            last_err = anyhow::anyhow!("Invalid image byte length ({})", bytes.len());
+        if bytes.is_empty() {
+            last_err = anyhow::anyhow!("Downloaded page image was empty.");
             continue;
         }
         if let Some(ext) = sniff_image_ext(&bytes) {
-            return Ok((bytes.to_vec(), ext));
+            return Ok((bytes, ext));
         }
         last_err = anyhow::anyhow!("Downloaded payload was not a supported image.");
     }
     Err(last_err)
 }
 
-fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         Some("jpg")
     } else if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -2347,6 +4609,8 @@ fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
         Some("webp")
     } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
         Some("gif")
+    } else if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        Some("bmp")
     } else {
         None
     }
@@ -2469,6 +4733,40 @@ fn element_attr(handle: &Handle, attr_name: &str) -> Option<String> {
     None
 }
 
+fn element_has_class(handle: &Handle, class_name: &str) -> bool {
+    element_attr(handle, "class").is_some_and(|c| {
+        c.split_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case(class_name))
+    })
+}
+
+fn find_element_by_id(handle: &Handle, target_id: &str) -> Option<Handle> {
+    if let NodeData::Element { .. } = handle.data
+        && element_attr(handle, "id").is_some_and(|id| id == target_id)
+    {
+        return Some(handle.clone());
+    }
+    for child in handle.children.borrow().iter() {
+        if let Some(found) = find_element_by_id(child, target_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn absolutize_url(base: &str, href: &str) -> String {
+    let trimmed = href.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if trimmed.starts_with('/') {
+        format!("{}{trimmed}", base.trim_end_matches('/'))
+    } else {
+        format!("{}/{trimmed}", base.trim_end_matches('/'))
+    }
+}
+
 fn collect_text(handle: &Handle) -> String {
     let mut out = String::new();
     fn walk(h: &Handle, buf: &mut String) {
@@ -2504,7 +4802,11 @@ fn collapse_ws(s: &str) -> String {
 fn capitalize_word(s: &str) -> String {
     let mut chars = s.trim().chars();
     match chars.next() {
-        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str().to_ascii_lowercase()),
+        Some(c) => format!(
+            "{}{}",
+            c.to_uppercase(),
+            chars.as_str().to_ascii_lowercase()
+        ),
         None => String::new(),
     }
 }
@@ -2594,13 +4896,49 @@ mod tests {
     #[test]
     fn reintegrates_decimal_chapter_into_preceding_volume_and_deduplicates_providers() {
         let chapters = vec![
-            mk_chapter(HiddenComicProvider::WeebCentral, "wc-124", "Chapter 124", None, 20),
-            mk_chapter(HiddenComicProvider::WeebCentral, "wc-125", "Chapter 125", None, 20),
-            mk_chapter(HiddenComicProvider::MangaDex, "md-125", "Ch. 125", Some("14"), 20),
+            mk_chapter(
+                HiddenComicProvider::WeebCentral,
+                "wc-124",
+                "Chapter 124",
+                None,
+                20,
+            ),
+            mk_chapter(
+                HiddenComicProvider::WeebCentral,
+                "wc-125",
+                "Chapter 125",
+                None,
+                20,
+            ),
+            mk_chapter(
+                HiddenComicProvider::MangaDex,
+                "md-125",
+                "Ch. 125",
+                Some("14"),
+                20,
+            ),
             // Funny case: Ch. 125.5 has NO volume tag at the boundary between Vol 14 (125) and Vol 15 (126)!
-            mk_chapter(HiddenComicProvider::WeebCentral, "wc-125.5", "Chapter 125.5 - Side Story", None, 8),
-            mk_chapter(HiddenComicProvider::MangaDex, "md-126", "Ch. 126", Some("15"), 20),
-            mk_chapter(HiddenComicProvider::MangaDex, "md-127", "Ch. 127", Some("15"), 20),
+            mk_chapter(
+                HiddenComicProvider::WeebCentral,
+                "wc-125.5",
+                "Chapter 125.5 - Side Story",
+                None,
+                8,
+            ),
+            mk_chapter(
+                HiddenComicProvider::MangaDex,
+                "md-126",
+                "Ch. 126",
+                Some("15"),
+                20,
+            ),
+            mk_chapter(
+                HiddenComicProvider::MangaDex,
+                "md-127",
+                "Ch. 127",
+                Some("15"),
+                20,
+            ),
         ];
 
         let mut md_map = HashMap::new();
@@ -2615,6 +4953,7 @@ mod tests {
             chapters,
             &md_map,
             &HashMap::new(),
+            None,
         );
         assert_eq!(vols.len(), 2);
         assert_eq!(vols[0].volume_number, "14");
@@ -2625,7 +4964,10 @@ mod tests {
             .collect();
         assert_eq!(v14_nums, vec!["124", "125", "125.5"]);
         // Chapter 125 should prefer WeebCentral primary with MangaDex as fallback!
-        assert_eq!(vols[0].chapters[1].provider, HiddenComicProvider::WeebCentral);
+        assert_eq!(
+            vols[0].chapters[1].provider,
+            HiddenComicProvider::WeebCentral
+        );
         assert_eq!(vols[0].chapters[1].fallback_sources.len(), 1);
         assert_eq!(
             vols[0].chapters[1].fallback_sources[0].0,
@@ -2669,6 +5011,7 @@ mod tests {
             chapters,
             &HashMap::new(),
             &HashMap::new(),
+            None,
         );
         assert_eq!(vols.len(), 2);
         // Volume 1 must contain 1..=10 AND 10.5 together!
@@ -2676,10 +5019,7 @@ mod tests {
             vols[0].chapters.last().unwrap().key.display_number(),
             "10.5"
         );
-        assert_eq!(
-            vols[1].chapters.first().unwrap().key.display_number(),
-            "11"
-        );
+        assert_eq!(vols[1].chapters.first().unwrap().key.display_number(), "11");
     }
 
     #[test]
@@ -2711,6 +5051,7 @@ mod tests {
             chapters,
             &HashMap::new(),
             &HashMap::new(),
+            None,
         );
         assert_eq!(vols.len(), 3);
         assert_eq!(vols[0].volume_number, "1");
@@ -2719,5 +5060,211 @@ mod tests {
         assert!(vols[1].is_estimated);
         assert_eq!(vols[2].volume_number, "3");
         assert!(vols[2].is_estimated);
+    }
+
+    #[test]
+    fn chapter_label_ignores_parenthesized_release_year_in_fallback() {
+        let (_, key) = parse_chapter_label("Special Story (2024)", None, None, 15);
+        assert_eq!(key.major, 15);
+        assert!(key.is_extra);
+    }
+
+    #[test]
+    fn expected_volume_count_guides_monthly_manga_auto_chunking() {
+        // Monthly manga with 108 chapters and 27 expected volumes -> ~4 chapters/vol (~27 volumes).
+        let chapters: Vec<ComicChapter> = (1..=108)
+            .map(|i| {
+                mk_chapter(
+                    HiddenComicProvider::WeebCentral,
+                    &format!("c-{i}"),
+                    &format!("Chapter {i}"),
+                    None,
+                    40,
+                )
+            })
+            .collect();
+        let vols = reintegrate_chapters_into_volumes(
+            "Monthly Epic",
+            None,
+            chapters,
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(27),
+        );
+        assert!((26..=28).contains(&vols.len()), "got {} vols", vols.len());
+    }
+
+    #[test]
+    fn image_referer_maps_all_known_cdns() {
+        assert_eq!(
+            referer_for_image_url("https://cdn.readdetectiveconan.com/file/mangap/1.jpg"),
+            Some("https://mangapill.com/")
+        );
+        assert_eq!(
+            referer_for_image_url("https://temp.compsci88.com/cover/normal/01.webp"),
+            Some("https://weebcentral.com/")
+        );
+        assert_eq!(
+            referer_for_image_url("https://webtoon-phinf.pstatic.net/2025/95.jpg"),
+            Some("https://www.webtoons.com/")
+        );
+        assert_eq!(
+            referer_for_image_url("https://i1.mangakatana.com/token/abc/0.jpg"),
+            Some("https://mangakatana.com/")
+        );
+        assert_eq!(
+            referer_for_image_url("https://cdn.onepiecechapters.com/file/CDN-M-A-N/01.png"),
+            Some("https://tcbonepiecechapters.com/")
+        );
+        assert_eq!(
+            user_agent_for_image_url("https://uploads.mangadex.org/covers/abc/def.jpg.512.jpg"),
+            Some(MANGADEX_USER_AGENT)
+        );
+        assert_eq!(
+            user_agent_for_image_url("https://temp.compsci88.com/cover/normal/01.webp"),
+            None
+        );
+        assert_eq!(
+            mangadex_thumb_256_url("https://uploads.mangadex.org/covers/abc/def.jpg.512.jpg")
+                .as_deref(),
+            Some("https://uploads.mangadex.org/covers/abc/def.jpg.256.jpg")
+        );
+        assert_eq!(
+            mangadex_thumb_256_url("https://temp.compsci88.com/cover/normal/01.512.jpg"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_new_hakuneko_provider_html_fixtures() {
+        let mk_html = r#"
+            <div id="book_list">
+                <div class="item">
+                    <img src="https://mangakatana.com/imgs/cover/1.jpg">
+                    <h3 class="title"><a href="https://mangakatana.com/manga/berserk.1087">Berserk</a></h3>
+                </div>
+            </div>
+        "#;
+        let mk = parse_mangakatana_search_html(
+            "https://mangakatana.com/?search=berserk&search_by=book_name",
+            mk_html,
+        );
+        assert_eq!(mk.len(), 1);
+        assert_eq!(mk[0].title, "Berserk");
+        assert_eq!(
+            mk[0].cover_url.as_deref(),
+            Some("https://mangakatana.com/imgs/cover/1.jpg")
+        );
+
+        let mk_pages = parse_mangakatana_chapter_pages_html(
+            r#"<script>var thzq=['https://i1.mangakatana.com/0.jpg','https://i1.mangakatana.com/1.jpg'];</script>"#,
+        );
+        assert_eq!(mk_pages.len(), 2);
+
+        let wt_html = r#"
+            <a href="https://www.webtoons.com/en/fantasy/tower-of-god/list?title_no=95" class="link _card_item" data-title-no="95">
+                <img src="https://webtoon-phinf.pstatic.net/95.jpg">
+                <div class="info_text">
+                    <strong class="title">Tower of God</strong>
+                    <div class="author">SIU</div>
+                </div>
+            </a>
+        "#;
+        let wt = parse_webtoons_search_html(wt_html);
+        assert_eq!(wt.len(), 1);
+        assert_eq!(wt[0].title, "Tower of God");
+        assert_eq!(wt[0].author, "SIU");
+        assert_eq!(wt[0].direction, "ltr");
+
+        let madara_html = r#"
+            <div class="reading-content">
+                <img class="wp-manga-chapter-img" data-src="  https://www.mangaread.org/uploads/1.webp  " />
+                <img class="wp-manga-chapter-img" src="https://www.mangaread.org/uploads/2.webp" />
+            </div>
+        "#;
+        let madara_pages = parse_madara_chapter_pages_html(madara_html);
+        assert_eq!(
+            madara_pages,
+            vec![
+                "https://www.mangaread.org/uploads/1.webp",
+                "https://www.mangaread.org/uploads/2.webp"
+            ]
+        );
+    }
+
+    #[test]
+    fn streaming_cbz_writer_reorders_out_of_order_pages_strictly() {
+        let dir = std::env::temp_dir().join(format!(
+            "kindle-thing-cbz-stream-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cbz_path = dir.join("vol1.cbz");
+
+        let writer = spawn_streaming_cbz_writer(
+            cbz_path.clone(),
+            Some((b"cover-bytes".to_vec(), "jpg")),
+            "<ComicInfo><Title>Vol 1</Title></ComicInfo>".to_owned(),
+            vec!["001 - Ch 1".to_owned(), "002 - Ch 2".to_owned()],
+            vec![3, 2],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        // Send pages completely out of order across both chapters, including one failed (None) page!
+        let messages = vec![
+            ZipPageMsg {
+                ch_idx: 1,
+                p_idx: 1,
+                data: Some((b"ch2-p2".to_vec(), "png")),
+            },
+            ZipPageMsg {
+                ch_idx: 0,
+                p_idx: 2,
+                data: Some((b"ch1-p3".to_vec(), "jpg")),
+            },
+            ZipPageMsg {
+                ch_idx: 0,
+                p_idx: 1,
+                data: None, // simulated failed page
+            },
+            ZipPageMsg {
+                ch_idx: 1,
+                p_idx: 0,
+                data: Some((b"ch2-p1".to_vec(), "png")),
+            },
+            ZipPageMsg {
+                ch_idx: 0,
+                p_idx: 0,
+                data: Some((b"ch1-p1".to_vec(), "jpg")),
+            },
+        ];
+        for msg in messages {
+            writer.tx.send_blocking(ZipWriterCmd::Page(msg)).unwrap();
+        }
+        drop(writer.tx);
+
+        let (total_written, per_ch) = writer.handle.join().unwrap().unwrap();
+        assert_eq!(total_written, 4);
+        assert_eq!(per_ch, vec![2, 2]);
+
+        let file = File::open(&cbz_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut names = Vec::new();
+        for i in 0..archive.len() {
+            names.push(archive.by_index(i).unwrap().name().unwrap().into_owned());
+        }
+        assert_eq!(
+            names,
+            vec![
+                "000 - Cover/0000.jpg",
+                "ComicInfo.xml",
+                "001 - Ch 1/0001.jpg",
+                "001 - Ch 1/0003.jpg",
+                "002 - Ch 2/0001.png",
+                "002 - Ch 2/0002.png",
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

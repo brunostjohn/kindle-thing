@@ -3373,39 +3373,49 @@ where
         ebook_entries.push(kv("book_orientation_lock", IonValue::String("none".into())));
     }
 
+    let mut meta_cats = vec![
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_capability_metadata".into())),
+            (258, IonValue::List(cap_entries)),
+        ]),
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_title_metadata".into())),
+            (258, IonValue::List(title_entries)),
+        ]),
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_ebook_metadata".into())),
+            (258, IonValue::List(ebook_entries)),
+        ]),
+        IonValue::Struct(vec![
+            (495, IonValue::String("kindle_audit_metadata".into())),
+            (
+                258,
+                IonValue::List(vec![
+                    kv("file_creator", IonValue::String("Kindle Thing".into())),
+                    kv(
+                        "creator_version",
+                        IonValue::String(env!("CARGO_PKG_VERSION").into()),
+                    ),
+                ]),
+            ),
+        ]),
+    ];
+    if let Some(kt_cat) = crate::engine::kfx::build_kindle_thing_metadata_category(
+        options.extra_metadata.series_name.as_deref().unwrap_or(""),
+        options
+            .extra_metadata
+            .series_position
+            .as_deref()
+            .unwrap_or(""),
+        &options.extra_metadata.tags,
+    ) {
+        meta_cats.push(kt_cat);
+    }
+
     entities.push(KfxEntity {
         ftype: 490,
         fid: None,
-        payload: EntityPayload::Ion(IonValue::Struct(vec![(
-            491,
-            IonValue::List(vec![
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_capability_metadata".into())),
-                    (258, IonValue::List(cap_entries)),
-                ]),
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_title_metadata".into())),
-                    (258, IonValue::List(title_entries)),
-                ]),
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_ebook_metadata".into())),
-                    (258, IonValue::List(ebook_entries)),
-                ]),
-                IonValue::Struct(vec![
-                    (495, IonValue::String("kindle_audit_metadata".into())),
-                    (
-                        258,
-                        IonValue::List(vec![
-                            kv("file_creator", IonValue::String("Kindle Thing".into())),
-                            kv(
-                                "creator_version",
-                                IonValue::String(env!("CARGO_PKG_VERSION").into()),
-                            ),
-                        ]),
-                    ),
-                ]),
-            ]),
-        )])),
+        payload: EntityPayload::Ion(IonValue::Struct(vec![(491, IonValue::List(meta_cats))])),
     });
 
     // $258 metadata

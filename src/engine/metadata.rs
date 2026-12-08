@@ -284,14 +284,34 @@ struct OlSearchResponse {
     docs: Vec<OlSearchDoc>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct OlSearchDoc {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     key: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     title: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    alternative_title: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     author_name: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    isbn: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    id_amazon: Vec<String>,
+    #[serde(default)]
+    editions: Option<OlInlineEditions>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+struct OlInlineEditions {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    docs: Vec<OlInlineEditionDoc>,
+}
+
+#[derive(Clone, Deserialize)]
+struct OlInlineEditionDoc {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     isbn: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -386,18 +406,26 @@ fn classify_edition(format: Option<&str>, publishers: &[String]) -> EditionTier 
 }
 
 fn pick_best_isbn(raw_isbns: &[String]) -> Option<String> {
+    let mut fallback_13 = None;
     let mut fallback_10 = None;
     for raw in raw_isbns {
         if let Some(norm) = normalize_isbn(raw) {
             if norm.len() == 13 {
-                return Some(norm);
-            }
-            if fallback_10.is_none() {
+                // Prefer English-language registration groups (978-0, 978-1, 979-8) when a work
+                // aggregates both Japanese/foreign and English ISBNs.
+                if norm.starts_with("9780") || norm.starts_with("9781") || norm.starts_with("9798")
+                {
+                    return Some(norm);
+                }
+                if fallback_13.is_none() {
+                    fallback_13 = Some(norm);
+                }
+            } else if fallback_10.is_none() {
                 fallback_10 = Some(norm);
             }
         }
     }
-    fallback_10
+    fallback_13.or(fallback_10)
 }
 
 fn pick_edition_kindle_asin(
@@ -462,7 +490,10 @@ fn pick_best_search_doc<'a>(
     let mut best: Option<(f32, &'a OlSearchDoc)> = None;
 
     for doc in docs {
-        let title_score = token_overlap_score(query_title, &doc.title);
+        let mut title_score = token_overlap_score(query_title, &doc.title);
+        for alt in &doc.alternative_title {
+            title_score = title_score.max(token_overlap_score(query_title, alt));
+        }
         if title_score < 0.65 {
             continue;
         }
@@ -487,6 +518,131 @@ fn pick_best_search_doc<'a>(
         let total = title_score + author_bonus + amazon_bonus;
         if best.is_none_or(|(score, _)| total > score) {
             best = Some((total, doc));
+        }
+    }
+
+    best.map(|(_, doc)| doc)
+}
+
+/// Normalize a title like `"Fullmetal Alchemist Vol. 1"` or `"Blue Exorcist v03"` into
+/// `("Fullmetal Alchemist 1", Some("1"))` for Open Library's broad `q=` search.
+fn normalize_volume_lookup_query(title: &str) -> (String, Option<String>) {
+    static VOL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = VOL_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:,|\s|-|:)*\b(?:vol(?:ume)?\.?\s*|v\.?\s*|book\s+|tome\s+|#)\s*0*(\d+)\b",
+        )
+        .expect("valid volume lookup regex")
+    });
+    if let Some(cap) = re.captures(title)
+        && let Some(m) = cap.get(0)
+        && let Some(num) = cap.get(1)
+    {
+        let vol = num.as_str().to_owned();
+        let prefix = title[..m.start()].trim();
+        let suffix = title[m.end()..].trim();
+        let query = if suffix.is_empty() {
+            format!("{prefix} {vol}")
+        } else {
+            format!("{prefix} {vol} {suffix}")
+        }
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+        return (query, Some(vol));
+    }
+    (title.trim().to_owned(), None)
+}
+
+fn text_matches_exact_volume(text: &str, vol: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = vol.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let after_idx = i + needle.len();
+            let next_ok = after_idx == bytes.len() || !bytes[after_idx].is_ascii_digit();
+            // Reject omnibus ranges like `1-3` or `1–3` when looking for single volume `1`.
+            let range_after = text[after_idx..].trim_start();
+            let is_range = (range_after.starts_with('-') || range_after.starts_with('–'))
+                && range_after
+                    .trim_start_matches(['-', '–', ' '])
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit());
+            if prev_ok && next_ok && !is_range {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn pick_best_broad_doc(
+    docs: &[OlSearchDoc],
+    broad_query: &str,
+    expected_vol: Option<&str>,
+) -> Option<OlSearchDoc> {
+    let mut best: Option<(f32, OlSearchDoc)> = None;
+
+    for doc in docs {
+        let mut candidate_titles: Vec<&str> = Vec::new();
+        candidate_titles.push(&doc.title);
+        for alt in &doc.alternative_title {
+            candidate_titles.push(alt);
+        }
+        if let Some(ref eds) = doc.editions {
+            for ed in &eds.docs {
+                if !ed.title.is_empty() {
+                    candidate_titles.push(&ed.title);
+                }
+            }
+        }
+
+        if let Some(vol) = expected_vol
+            && !candidate_titles
+                .iter()
+                .any(|t| text_matches_exact_volume(t, vol))
+        {
+            continue;
+        }
+
+        let mut score = candidate_titles
+            .iter()
+            .map(|t| {
+                let (norm_t, _) = normalize_volume_lookup_query(t);
+                token_overlap_score(broad_query, &norm_t).max(token_overlap_score(broad_query, t))
+            })
+            .fold(0.0f32, f32::max);
+
+        // Open Library sometimes indexes a work under its Japanese title (e.g. `鋼の錬金術師 1`)
+        // whose English translations only appear in search indexing, not always in the first
+        // inline edition snippet. Accept a top-ranked result with matching exact volume + ISBN/ASIN.
+        if score < 0.45 {
+            let is_non_ascii_title = !doc.title.is_ascii();
+            let has_ids =
+                !doc.isbn.is_empty() || doc.id_amazon.iter().any(|a| normalize_asin(a).is_some());
+            if expected_vol.is_some() && is_non_ascii_title && has_ids {
+                score = 0.55;
+            } else {
+                continue;
+            }
+        }
+
+        let mut merged = doc.clone();
+        if let Some(ref eds) = doc.editions {
+            for ed in &eds.docs {
+                merged.isbn.extend(ed.isbn.iter().cloned());
+                merged.id_amazon.extend(ed.id_amazon.iter().cloned());
+            }
+        }
+        let has_b_asin = merged.id_amazon.iter().any(|a| normalize_asin(a).is_some());
+        let has_isbn = pick_best_isbn(&merged.isbn).is_some();
+        let total = score + if has_b_asin { 0.12 } else { 0.0 } + if has_isbn { 0.08 } else { 0.0 };
+        if best.as_ref().is_none_or(|(s, _)| total > *s) {
+            best = Some((total, merged));
         }
     }
 
@@ -645,19 +801,40 @@ fn lookup_open_library_with_base(
                     pairs.append_pair("author", primary_author);
                 }
                 pairs
-                    .append_pair("fields", "key,title,author_name,isbn,id_amazon")
+                    .append_pair(
+                        "fields",
+                        "key,title,alternative_title,author_name,isbn,id_amazon",
+                    )
                     .append_pair("limit", "6");
             }
             if let Some(resp) = fetch_json::<OlSearchResponse>(&agent, url.as_str())
                 && let Some(best) = pick_best_search_doc(&resp.docs, &clean_title, primary_author)
             {
-                matched_doc = Some(OlSearchDoc {
-                    key: best.key.clone(),
-                    title: best.title.clone(),
-                    author_name: best.author_name.clone(),
-                    isbn: best.isbn.clone(),
-                    id_amazon: best.id_amazon.clone(),
-                });
+                matched_doc = Some(best.clone());
+            }
+        }
+    }
+
+    // 3. Broad `q=` fallback for manga/comic volumes & translated works (e.g. "Fullmetal Alchemist Vol. 1"
+    //    where Open Library indexes the work under its Japanese title `鋼の錬金術師 1` with English editions).
+    if matched_doc.is_none() {
+        let clean_title = clean_search_title(title);
+        let (broad_query, expected_vol) = normalize_volume_lookup_query(&clean_title);
+        if broad_query.len() >= 2
+            && let Ok(mut url) = url::Url::parse(&format!("{base}/search.json"))
+        {
+            url.query_pairs_mut()
+                .append_pair("q", &broad_query)
+                .append_pair(
+                    "fields",
+                    "key,title,alternative_title,author_name,isbn,id_amazon,editions,editions.title,editions.isbn,editions.id_amazon",
+                )
+                .append_pair("limit", "8");
+            if let Some(resp) = fetch_json::<OlSearchResponse>(&agent, url.as_str())
+                && let Some(best) =
+                    pick_best_broad_doc(&resp.docs, &broad_query, expected_vol.as_deref())
+            {
+                matched_doc = Some(best);
             }
         }
     }
@@ -3867,16 +4044,20 @@ mod tests {
             OlSearchDoc {
                 key: "/works/OL36735881W".into(),
                 title: "The Martian / Artemis / Project Hail Mary".into(),
+                alternative_title: vec![],
                 author_name: vec!["Andy Weir".into()],
                 isbn: vec![],
                 id_amazon: vec![],
+                editions: None,
             },
             OlSearchDoc {
                 key: "/works/OL21745884W".into(),
                 title: "Project Hail Mary".into(),
+                alternative_title: vec![],
                 author_name: vec!["Andy Weir".into()],
                 isbn: vec!["9780593135204".into()],
                 id_amazon: vec!["B08FHBV4ZX".into()],
+                editions: None,
             },
         ];
         let matched = pick_best_search_doc(&docs, "Project Hail Mary", "Andy Weir").unwrap();
@@ -4808,5 +4989,26 @@ mod tests {
         assert!(!merged.contains("group-position"), "{merged}");
         assert!(!merged.contains("collection-type"), "{merged}");
         assert!(merged.contains("calibre:rating"), "{merged}");
+    }
+
+    #[test]
+    fn broad_manga_volume_matching_prefers_english_isbn_and_rejects_omnibus() {
+        assert_eq!(
+            normalize_volume_lookup_query("Fullmetal Alchemist Vol. 1"),
+            ("Fullmetal Alchemist 1".to_owned(), Some("1".to_owned()))
+        );
+        assert!(text_matches_exact_volume("鋼の錬金術師 1", "1"));
+        assert!(text_matches_exact_volume(
+            "Fullmetal Alchemist, Vol. 1",
+            "1"
+        ));
+        assert!(!text_matches_exact_volume("Fullmetal Alchemist 1-3", "1"));
+        assert!(!text_matches_exact_volume(
+            "Fullmetal Alchemist Vol. 10",
+            "1"
+        ));
+
+        let isbns = vec!["9784757506206".to_owned(), "9781421519777".to_owned()];
+        assert_eq!(pick_best_isbn(&isbns).as_deref(), Some("9781421519777"));
     }
 }

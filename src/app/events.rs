@@ -2,12 +2,33 @@ use super::*;
 use crate::engine::{ErrorScope, Event, Stage};
 
 impl KindleThing {
-    pub(super) fn handle_event(
+    pub(super) fn handle_events_batch(
+        &mut self,
+        events: Vec<Event>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut any_persist = false;
+        let mut any_notify = false;
+        for event in events {
+            let (persist, notify) = self.handle_event_inner(event, window, cx);
+            any_persist |= persist;
+            any_notify |= notify;
+        }
+        if any_persist {
+            self.persist();
+        }
+        if any_notify {
+            cx.notify();
+        }
+    }
+
+    fn handle_event_inner(
         &mut self,
         event: Event,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> (bool, bool) {
         let mut should_persist = false;
         let mut dispatched = false;
         let mut should_notify = true;
@@ -85,6 +106,7 @@ impl KindleThing {
                 info,
                 lookup_started,
             } => {
+                let mut extra_lookup: Option<(String, String, String, String)> = None;
                 if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
                     book.pdf_detected_comic = info.pdf_detected_comic;
                     if book_is_pdf(book) || info.pdf_detected_comic {
@@ -138,11 +160,22 @@ impl KindleThing {
                         book.custom_cover = info.custom_cover;
                     }
                     if let Some(prefill) = self.pending_download_prefills.remove(&book.source) {
+                        let mut enriched_for_lookup = false;
                         if book.title.trim().is_empty() && !prefill.title.trim().is_empty() {
                             book.title = prefill.title;
+                            if book.sort_title.trim().is_empty() {
+                                book.sort_title =
+                                    crate::engine::metadata::compute_sort_title(&book.title);
+                            }
+                            enriched_for_lookup = true;
                         }
                         if book.author.trim().is_empty() && !prefill.author.trim().is_empty() {
                             book.author = prefill.author;
+                            if book.author_sort.trim().is_empty() {
+                                book.author_sort =
+                                    crate::engine::metadata::compute_author_sort(&book.author);
+                            }
+                            enriched_for_lookup = true;
                         }
                         if book.series.trim().is_empty() && !prefill.series.trim().is_empty() {
                             book.series = prefill.series;
@@ -154,6 +187,7 @@ impl KindleThing {
                         }
                         if book.isbn.trim().is_empty() && !prefill.isbn.trim().is_empty() {
                             book.isbn = prefill.isbn;
+                            enriched_for_lookup = true;
                         }
                         if book.asin.trim().is_empty() && !prefill.asin.trim().is_empty() {
                             book.asin = prefill.asin;
@@ -163,33 +197,69 @@ impl KindleThing {
                         {
                             book.description = prefill.description;
                         }
-                        if book.publisher.trim().is_empty() && !prefill.publisher.trim().is_empty() {
+                        if book.publisher.trim().is_empty() && !prefill.publisher.trim().is_empty()
+                        {
                             book.publisher = prefill.publisher;
                         }
                         if book.pub_date.trim().is_empty() && !prefill.pub_date.trim().is_empty() {
                             book.pub_date = prefill.pub_date;
                         }
                         if book.language.trim().is_empty() && !prefill.language.trim().is_empty() {
-                            book.language = prefill.language;
+                            book.language =
+                                super::components::canonical_language_code(&prefill.language);
                         }
                         if book.tags.is_empty() && !prefill.tags.is_empty() {
                             book.tags = prefill.tags;
                         }
                         if book.cover.is_none()
-                            && let Some(cov) = prefill.cover_path.filter(|p| p.is_file())
+                            && let Some(cov) = prefill.cover_path
                         {
                             book.cover = Some(cov.clone());
                             if book.custom_cover.is_none() {
                                 book.custom_cover = Some(cov);
                             }
                         }
+                        if !book.title.trim().is_empty()
+                            && (book.isbn.trim().is_empty() || book.asin.trim().is_empty())
+                            && (!lookup_started || enriched_for_lookup)
+                        {
+                            book.lookup_pending = true;
+                            extra_lookup = Some((
+                                book.title.clone(),
+                                book.author.clone(),
+                                book.isbn.clone(),
+                                book.asin.clone(),
+                            ));
+                        }
+                    }
+                    let expected_lookups =
+                        u8::from(lookup_started) + u8::from(extra_lookup.is_some());
+                    if expected_lookups > 0 {
+                        self.pending_lookup_counts
+                            .insert(id.clone(), expected_lookups);
+                    } else {
+                        self.pending_lookup_counts.remove(&id);
                     }
                     book.status = Status::Queued;
                     book.message = "Ready when you are".into();
                     should_persist = true;
                 } else if uuid::Uuid::parse_str(&id).is_ok() {
-                    // The book was removed while inspection was in flight; clean up any artifacts it wrote.
-                    let _ = std::fs::remove_dir_all(self.root.join("books").join(&id));
+                    // The book was removed while inspection was in flight; clean up any artifacts off-thread.
+                    let rm_dir = self.root.join("books").join(&id);
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = std::fs::remove_dir_all(rm_dir);
+                        })
+                        .detach();
+                }
+                if let Some((title, author, isbn, asin)) = extra_lookup {
+                    self.send(Request::LookupMetadata {
+                        id: id.clone(),
+                        title,
+                        author,
+                        isbn,
+                        asin,
+                    });
                 }
                 self.finish_inspect(&id);
                 self.invalidate_book_caches();
@@ -205,8 +275,18 @@ impl KindleThing {
                 let mut updated_author: Option<String> = None;
                 let mut updated_isbn: Option<String> = None;
                 let mut updated_asin: Option<String> = None;
+                let remaining_lookups = match self.pending_lookup_counts.get_mut(&id) {
+                    Some(cnt) if *cnt > 1 => {
+                        *cnt -= 1;
+                        *cnt
+                    }
+                    _ => {
+                        self.pending_lookup_counts.remove(&id);
+                        0
+                    }
+                };
                 if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
-                    book.lookup_pending = false;
+                    book.lookup_pending = remaining_lookups > 0;
                     let manual = std::mem::take(&mut book.manual_lookup);
                     let is_active = self.active.as_ref() == Some(&book.id);
                     let can_fill_book_meta = !is_active
@@ -412,8 +492,12 @@ impl KindleThing {
                     applied = true;
                 }
                 if !applied {
-                    let _ = std::fs::remove_file(&cover_path);
-                    return;
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = std::fs::remove_file(cover_path);
+                        })
+                        .detach();
+                    return (false, false);
                 }
                 if let Some(modal) = self.metadata_modal.as_mut()
                     && modal.book_id == id
@@ -705,6 +789,54 @@ impl KindleThing {
                 self.sdr_busy = false;
                 self.notice = Some(message);
             }
+            Event::DeviceMetadataUpdated { report } => {
+                self.device_loading = false;
+                let mut msg = if report.updated == 0 {
+                    "No books were updated on your Kindle.".to_owned()
+                } else if report.updated == 1 {
+                    "Updated metadata on 1 book directly on your Kindle.".to_owned()
+                } else {
+                    format!(
+                        "Updated metadata on {} books directly on your Kindle.",
+                        report.updated
+                    )
+                };
+                if report.skipped > 0 {
+                    if let Some(first_err) = report.errors.first() {
+                        msg.push_str(&format!(" Skipped {} ({first_err}).", report.skipped));
+                    } else {
+                        msg.push_str(&format!(" Skipped {}.", report.skipped));
+                    }
+                }
+                self.notice = Some(msg);
+            }
+            Event::DeviceBooksPulledForReprocess { books, errors } => {
+                self.device_loading = false;
+                let pulled_count = books.len();
+                for pulled in books {
+                    self.import_pulled_device_book(pulled, cx);
+                }
+                if pulled_count > 0 {
+                    self.device_view = false;
+                    self.completed_view = false;
+                    self.settings_view = false;
+                    self.calibre_view = false;
+                    self.reader_notes_view = false;
+                    self.online_search_view = false;
+                    let mut msg = format!(
+                        "Pulled {pulled_count} book{} from your Kindle for reprocessing. Copying back will replace the original in-place.",
+                        if pulled_count == 1 { "" } else { "s" }
+                    );
+                    if let Some(first_err) = errors.first() {
+                        msg.push_str(&format!(" ({})", first_err));
+                    }
+                    self.notice = Some(msg);
+                } else if let Some(first_err) = errors.first() {
+                    self.notice = Some(first_err.clone());
+                } else {
+                    self.notice = Some("No eligible books were pulled from your Kindle.".into());
+                }
+            }
             Event::ClippingsExported {
                 count,
                 book_count,
@@ -727,7 +859,7 @@ impl KindleThing {
             } => {
                 if scan_id != self.calibre_scan_gen || self.calibre_root.as_ref() != Some(&root) {
                     // Stale batch from an earlier library scan.
-                    return;
+                    return (false, false);
                 }
                 if reset {
                     self.calibre_books.clear();
@@ -777,8 +909,11 @@ impl KindleThing {
             }
             Event::OnlineSearchReady { results } => {
                 if results.search_id == self.online_search.search_gen {
-                    self.online_search.loading = false;
+                    self.online_search.loading = !results.done;
                     self.online_search.results = Some(results);
+                    self.online_search.rebuild_search_rows();
+                } else {
+                    should_notify = false;
                 }
             }
             Event::ComicSeriesDetailsReady {
@@ -798,6 +933,9 @@ impl KindleThing {
                     *error = None;
                     *series = details.series.clone();
                     *slot = Some(details);
+                    self.online_search.rebuild_detail_rows();
+                } else {
+                    should_notify = false;
                 }
             }
             Event::ComicSeriesDetailsError {
@@ -810,6 +948,8 @@ impl KindleThing {
                 {
                     *loading = false;
                     *error = Some(message);
+                } else {
+                    should_notify = false;
                 }
             }
             Event::BookSeriesDetailsReady { request_id, series } => {
@@ -824,6 +964,9 @@ impl KindleThing {
                     *loading = false;
                     *error = None;
                     *group = Some(series);
+                    self.online_search.rebuild_detail_rows();
+                } else {
+                    should_notify = false;
                 }
             }
             Event::BookSeriesDetailsError {
@@ -836,17 +979,31 @@ impl KindleThing {
                 {
                     *loading = false;
                     *error = Some(message);
+                } else {
+                    should_notify = false;
                 }
             }
             Event::DownloadQueueUpdated { snapshot } => {
+                let prev_pill = (
+                    self.online_search.downloads.active_count
+                        + self.online_search.downloads.queued_count,
+                    self.online_search.downloads.completed_count,
+                    self.online_search.downloads.failed_count,
+                    (self.online_search.downloads.aggregate_progress * 50.0).round() as u32,
+                );
+                let next_pill = (
+                    snapshot.active_count + snapshot.queued_count,
+                    snapshot.completed_count,
+                    snapshot.failed_count,
+                    (snapshot.aggregate_progress * 50.0).round() as u32,
+                );
                 self.online_search.downloads = snapshot;
+                self.online_search.rebuild_downloads_kinds();
+                if !self.online_search_view && (self.settings_view || prev_pill == next_pill) {
+                    should_notify = false;
+                }
             }
-            Event::OnlineDownloadCompleted {
-                path,
-                prefill,
-                notice,
-            } => {
-                self.notice = Some(notice);
+            Event::OnlineDownloadCompleted { path, prefill } => {
                 self.import_downloaded_book(path, prefill, cx);
                 dispatched = true;
             }
@@ -924,11 +1081,24 @@ impl KindleThing {
                         }
                         if let Some(book_id) = id.as_deref() {
                             self.finish_inspect(book_id);
+                            self.pending_lookup_counts.remove(book_id);
+                            if let Some(src) = self
+                                .books
+                                .iter()
+                                .find(|b| b.id == book_id)
+                                .map(|b| b.source.clone())
+                            {
+                                self.pending_download_prefills.remove(&src);
+                            }
                             if !self.books.iter().any(|b| b.id == book_id)
                                 && uuid::Uuid::parse_str(book_id).is_ok()
                             {
-                                let _ =
-                                    std::fs::remove_dir_all(self.root.join("books").join(book_id));
+                                let rm_dir = self.root.join("books").join(book_id);
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = std::fs::remove_dir_all(rm_dir);
+                                    })
+                                    .detach();
                             }
                         }
                     }
@@ -1013,6 +1183,7 @@ impl KindleThing {
                 self.pending.clear();
                 self.pending_inspects.clear();
                 self.in_flight_inspects.clear();
+                self.pending_lookup_counts.clear();
                 for book in &mut self.books {
                     book.lookup_pending = false;
                     book.manual_lookup = false;
@@ -1031,11 +1202,6 @@ impl KindleThing {
             }
         }
 
-        if should_persist && !dispatched {
-            self.persist();
-        }
-        if !dispatched && should_notify {
-            cx.notify();
-        }
+        (should_persist && !dispatched, !dispatched && should_notify)
     }
 }

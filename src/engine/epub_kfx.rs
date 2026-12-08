@@ -1403,6 +1403,15 @@ where
     if let Some(dt) = overrides.pub_date.map(str::trim).filter(|s| !s.is_empty()) {
         rich_meta.issue_date = Some(dt.to_owned());
     }
+    if !overrides.tags.is_empty() {
+        rich_meta.tags = overrides
+            .tags
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
 
     // Auto-route Fixed-Layout / Pre-paginated EPUBs (with Region Magnification, spreads & dual reading orders)
     if rich_meta.is_fixed_layout {
@@ -7807,7 +7816,7 @@ fn build_reflowable_container(
     if builder.has_illustrated_layout {
         capability_entries.push(kv("yj_illustrated_layout", IonValue::Int(1)));
     }
-    let categories = vec![
+    let mut categories = vec![
         IonValue::Struct(vec![
             (495, IonValue::String("kindle_audit_metadata".into())),
             (
@@ -7840,6 +7849,13 @@ fn build_reflowable_container(
             (258, IonValue::List(capability_entries)),
         ]),
     ];
+    if let Some(kt_cat) = crate::engine::kfx::build_kindle_thing_metadata_category(
+        rich_meta.series_name.as_deref().unwrap_or(""),
+        rich_meta.series_position.as_deref().unwrap_or(""),
+        &rich_meta.tags,
+    ) {
+        categories.push(kt_cat);
+    }
     entities.push(KfxEntity {
         ftype: 490,
         fid: None,

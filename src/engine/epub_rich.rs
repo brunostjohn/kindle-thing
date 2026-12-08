@@ -117,6 +117,7 @@ pub struct RichEpubMetadata {
     pub author_pronunciation: Option<String>,
     pub series_name: Option<String>,
     pub series_position: Option<String>,
+    pub tags: Vec<String>,
     pub is_fixed_layout: bool,
     pub rendition_orientation: Option<String>,
     pub rendition_spread: Option<String>,
