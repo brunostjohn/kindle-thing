@@ -137,10 +137,9 @@ impl RemoteUrlThumbCache {
             u.to_owned()
         } else if let Some(s) = secondary {
             s.to_owned()
-        } else if let Some(i) = isbn {
-            format!("isbn:{i}")
         } else {
-            return None;
+            let i = isbn?;
+            format!("isbn:{i}")
         };
         Some(ResolvedCoverRequest {
             key,
