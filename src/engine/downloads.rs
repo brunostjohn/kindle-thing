@@ -75,6 +75,8 @@ pub struct DownloadedBookPrefill {
     pub language: String,
     pub tags: Vec<String>,
     pub cover_path: Option<PathBuf>,
+    #[serde(default)]
+    pub direction: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1806,6 +1808,7 @@ impl OnlineManager {
                             language: book.language.clone(),
                             tags: book.categories.clone(),
                             cover_path,
+                            direction: None,
                         };
 
                         if session.is_authenticated() {

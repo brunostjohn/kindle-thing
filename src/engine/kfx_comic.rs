@@ -1605,14 +1605,12 @@ where
 
     let id_uuid = Uuid::parse_str(identity).context("Invalid comic book identity")?;
     let synthetic_id = id_uuid.simple().to_string().to_uppercase();
-    let real_asin = asin.and_then(crate::engine::metadata::normalize_asin);
-    let (effective_id, cde_content_type) = match real_asin {
-        Some(real) => (real, if options.is_magazine { "MAGZ" } else { "EBOK" }),
-        None => (
-            synthetic_id,
-            if options.is_magazine { "MAGZ" } else { "PDOC" },
-        ),
-    };
+    let (effective_id, cde_content_type) = crate::engine::kfx::resolve_asin_and_cde(
+        asin,
+        synthetic_id,
+        if options.is_magazine { "MAGZ" } else { "EBOK" },
+        if options.is_magazine { "MAGZ" } else { "PDOC" },
+    );
     let container_id = make_container_id(&format!("comic:{identity}"));
 
     let plans = build_section_plans(pages, &options.page_annotations, options.facing_pages, rtl);

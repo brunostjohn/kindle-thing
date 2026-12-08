@@ -153,6 +153,8 @@ pub struct ConvertJob {
     #[serde(default)]
     pub one_bit_bw: bool,
     #[serde(default)]
+    pub auto_stitch_spreads: bool,
+    #[serde(default)]
     pub panel_mode: ComicPanelMode,
     #[serde(default)]
     pub facing_pages: bool,
@@ -180,6 +182,12 @@ pub struct ConvertJob {
     pub pdf_comic: bool,
     #[serde(default = "default_true")]
     pub auto_generate_covers: bool,
+    #[serde(default = "default_true")]
+    pub generate_xray: bool,
+    #[serde(default = "default_true")]
+    pub generate_wordwise: bool,
+    #[serde(default = "default_wordwise_difficulty")]
+    pub wordwise_difficulty: u8,
     #[serde(default)]
     pub typography: TypographyConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,6 +222,7 @@ impl Default for ConvertJob {
             rainbow_eraser: false,
             clean_scans: true,
             one_bit_bw: false,
+            auto_stitch_spreads: false,
             panel_mode: ComicPanelMode::default(),
             facing_pages: false,
             webtoon_scroll: false,
@@ -228,6 +237,9 @@ impl Default for ConvertJob {
             pdf_reflow: false,
             pdf_comic: false,
             auto_generate_covers: false,
+            generate_xray: true,
+            generate_wordwise: true,
+            wordwise_difficulty: default_wordwise_difficulty(),
             typography: TypographyConfig::default(),
             replace_documents_path: None,
         }
@@ -240,6 +252,10 @@ fn default_true() -> bool {
 
 fn default_gamma_pct() -> u16 {
     100
+}
+
+fn default_wordwise_difficulty() -> u8 {
+    5
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1067,7 +1083,10 @@ where
         .custom_cover
         .as_deref()
         .or(calibre_fallback_cover.as_deref());
-    let normalized_asin = normalize_asin(&job.asin);
+    let normalized_asin = normalize_asin(&job.asin).or_else(|| {
+        let trimmed = job.asin.trim().to_ascii_uppercase();
+        crate::engine::kfx::is_valid_pdoc_id(&trimmed).then_some(trimmed)
+    });
     let custom_cover_sig = effective_custom_cover.map(|p| {
         let meta = fs::metadata(p).ok();
         let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -1079,46 +1098,95 @@ where
         format!("{}:{len}:{mtime}", p.display())
     });
     let typography_fp = job.typography.fingerprint();
-    let settings = serde_json::json!({
-        "asin": normalized_asin.as_deref().unwrap_or(""),
-        "author": job.author,
-        "author_sort": job.author_sort,
-        "auto_contrast": job.auto_contrast,
-        "auto_generate_covers": job.auto_generate_covers,
-        "clean_scans": job.clean_scans,
-        "comic_gamma_pct": job.comic_gamma_pct,
-        "comic_sharpen": job.comic_sharpen.as_str(),
-        "compress": job.compress,
-        "crop_margins": job.crop_margins,
-        "custom_cover": custom_cover_sig.as_deref().unwrap_or(""),
-        "description": job.description,
-        "direction": job.direction,
-        "engine_version": 11,
-        "facing_pages": job.facing_pages,
-        "hdv_tiles": job.hdv_tiles,
-        "kindle_model": job.kindle_model.as_str(),
-        "language": job.language,
-        "one_bit_bw": job.one_bit_bw,
-        "panel_mode": job.panel_mode.as_str(),
-        "pdf_comic": job.pdf_comic,
-        "pdf_reflow": job.pdf_reflow,
-        "pub_date": job.pub_date,
-        "publisher": job.publisher,
-        "rainbow_eraser": job.rainbow_eraser,
-        "series": job.series,
-        "series_index": job.series_index,
-        "series_title_format": job.series_title_format.as_str(),
-        "slice_webtoons": job.slice_webtoons,
-        "sort_title": job.sort_title,
-        "spread_mode": job.spread_mode.as_str(),
-        "tags": job.tags,
-        "thumbnails": job.thumbnails,
-        "title": job.title,
-        "trim_leading_pages": job.trim_leading_pages,
-        "trim_trailing_pages": job.trim_trailing_pages,
-        "typography": typography_fp,
-        "webtoon_scroll": job.webtoon_scroll,
-    });
+    #[derive(Serialize)]
+    struct ConversionFingerprintSettings<'a> {
+        asin: &'a str,
+        author: &'a str,
+        author_sort: &'a str,
+        auto_contrast: bool,
+        auto_generate_covers: bool,
+        auto_stitch_spreads: bool,
+        clean_scans: bool,
+        comic_gamma_pct: u16,
+        comic_sharpen: &'a str,
+        compress: bool,
+        crop_margins: bool,
+        custom_cover: &'a str,
+        description: &'a str,
+        direction: &'a str,
+        engine_version: u32,
+        facing_pages: bool,
+        generate_wordwise: bool,
+        generate_xray: bool,
+        hdv_tiles: bool,
+        kindle_model: &'a str,
+        language: &'a str,
+        one_bit_bw: bool,
+        panel_mode: &'a str,
+        pdf_comic: bool,
+        pdf_reflow: bool,
+        pub_date: &'a str,
+        publisher: &'a str,
+        rainbow_eraser: bool,
+        series: &'a str,
+        series_index: &'a str,
+        series_title_format: &'a str,
+        slice_webtoons: bool,
+        sort_title: &'a str,
+        spread_mode: &'a str,
+        tags: &'a [String],
+        thumbnails: bool,
+        title: &'a str,
+        trim_leading_pages: usize,
+        trim_trailing_pages: usize,
+        typography: &'a str,
+        webtoon_scroll: bool,
+        wordwise_difficulty: u8,
+    }
+    let settings = ConversionFingerprintSettings {
+        asin: normalized_asin.as_deref().unwrap_or(""),
+        author: &job.author,
+        author_sort: &job.author_sort,
+        auto_contrast: job.auto_contrast,
+        auto_generate_covers: job.auto_generate_covers,
+        auto_stitch_spreads: job.auto_stitch_spreads,
+        clean_scans: job.clean_scans,
+        comic_gamma_pct: job.comic_gamma_pct,
+        comic_sharpen: job.comic_sharpen.as_str(),
+        compress: job.compress,
+        crop_margins: job.crop_margins,
+        custom_cover: custom_cover_sig.as_deref().unwrap_or(""),
+        description: &job.description,
+        direction: &job.direction,
+        engine_version: 12,
+        facing_pages: job.facing_pages,
+        generate_wordwise: job.generate_wordwise,
+        generate_xray: job.generate_xray,
+        hdv_tiles: job.hdv_tiles,
+        kindle_model: job.kindle_model.as_str(),
+        language: &job.language,
+        one_bit_bw: job.one_bit_bw,
+        panel_mode: job.panel_mode.as_str(),
+        pdf_comic: job.pdf_comic,
+        pdf_reflow: job.pdf_reflow,
+        pub_date: &job.pub_date,
+        publisher: &job.publisher,
+        rainbow_eraser: job.rainbow_eraser,
+        series: &job.series,
+        series_index: &job.series_index,
+        series_title_format: job.series_title_format.as_str(),
+        slice_webtoons: job.slice_webtoons,
+        sort_title: &job.sort_title,
+        spread_mode: job.spread_mode.as_str(),
+        tags: &job.tags,
+        thumbnails: job.thumbnails,
+        title: &job.title,
+        trim_leading_pages: job.trim_leading_pages,
+        trim_trailing_pages: job.trim_trailing_pages,
+        typography: &typography_fp,
+        webtoon_scroll: job.webtoon_scroll,
+        wordwise_difficulty: job.wordwise_difficulty,
+    };
     let settings_json = serde_json::to_string(&settings)?;
 
     progress("converting", "Scanning original files…", 0.01);
@@ -1279,6 +1347,11 @@ where
             hdv_tile_size: kfx_defaults.hdv_tile_size,
             hdv_tile_padding: kfx_defaults.hdv_tile_padding,
         };
+        let pre_comic_info_chapters: Vec<usize> = cbz_comic_info
+            .as_ref()
+            .or(cbt_comic_info.as_ref())
+            .map(|ci| ci.chapter_starts.clone())
+            .unwrap_or_default();
         let img_options = ImageOptions {
             compress,
             direction: job.direction.clone(),
@@ -1293,6 +1366,8 @@ where
             rainbow_eraser: job.rainbow_eraser,
             clean_scans: job.clean_scans,
             one_bit_bw: job.one_bit_bw,
+            auto_stitch_spreads: job.auto_stitch_spreads,
+            chapter_starts: pre_comic_info_chapters,
             comic_sharpen: job.comic_sharpen,
             comic_gamma_pct: if job.comic_gamma_pct == 0 {
                 100
@@ -1453,17 +1528,17 @@ where
 
         let job_uuid = Uuid::parse_str(&job.id).context("Invalid book identity")?;
         let identity = Uuid::new_v5(&job_uuid, fingerprint.as_bytes()).to_string();
-        let (eff_asin, eff_cde) = match normalized_asin.as_deref() {
-            Some(a) => (a.to_owned(), "EBOK"),
-            None => (
-                Uuid::parse_str(&identity)
-                    .unwrap_or(job_uuid)
-                    .simple()
-                    .to_string()
-                    .to_uppercase(),
-                "PDOC",
-            ),
-        };
+        let synthetic_comic_id = Uuid::parse_str(&identity)
+            .unwrap_or(job_uuid)
+            .simple()
+            .to_string()
+            .to_uppercase();
+        let (eff_asin, eff_cde) = crate::engine::kfx::resolve_asin_and_cde(
+            normalized_asin.as_deref(),
+            synthetic_comic_id,
+            "EBOK",
+            "PDOC",
+        );
         check_cancelled(cancel)?;
         progress("converting", "Preparing cover & Kindle thumbnail…", 0.70);
         let (sidecar_bundle, ui_thumb) =
@@ -1478,11 +1553,16 @@ where
         let mut page_annotations: Vec<ComicPageAnnotations> = pages
             .iter()
             .map(|page| {
-                let side = comic_info
-                    .page_spread_sides
-                    .get(&page.source_page_index)
-                    .copied()
-                    .filter(|s| !(page.was_split && *s == SpreadSide::Center));
+                let side = if job.auto_stitch_spreads && page.width > page.height && !page.was_split
+                {
+                    Some(SpreadSide::Center)
+                } else {
+                    comic_info
+                        .page_spread_sides
+                        .get(&page.source_page_index)
+                        .copied()
+                        .filter(|s| !(page.was_split && *s == SpreadSide::Center))
+                };
                 ComicPageAnnotations {
                     spread_side: side,
                     ..Default::default()
@@ -1634,6 +1714,9 @@ where
             auto_generate_cover: job.auto_generate_covers,
             override_css: (!override_css.is_empty()).then_some(override_css.as_str()),
             auto_drop_caps: job.typography.drop_caps,
+            generate_xray: job.generate_xray,
+            generate_wordwise: job.generate_wordwise,
+            wordwise_difficulty: job.wordwise_difficulty.clamp(1, 5),
         };
         let mut updated_cover: Option<String> = None;
         if let Some(ref bytes) = custom_cov_bytes {
@@ -1746,17 +1829,17 @@ where
                         check_cancelled(cancel)?;
                         if let Some(cov_bytes) = pdf_cov_slice {
                             progress("converting", "Generating cover thumbnail sidecar…", 0.97);
-                            let (eff_asin, eff_cde) = match normalized_asin.as_deref() {
-                                Some(a) => (a.to_owned(), "EBOK"),
-                                None => (
-                                    Uuid::parse_str(&identity)
-                                        .unwrap_or(job_uuid)
-                                        .simple()
-                                        .to_string()
-                                        .to_uppercase(),
-                                    "PDOC",
-                                ),
-                            };
+                            let synthetic_pdf_id = Uuid::parse_str(&identity)
+                                .unwrap_or(job_uuid)
+                                .simple()
+                                .to_string()
+                                .to_uppercase();
+                            let (eff_asin, eff_cde) = crate::engine::kfx::resolve_asin_and_cde(
+                                normalized_asin.as_deref(),
+                                synthetic_pdf_id,
+                                "EBOK",
+                                "PDOC",
+                            );
                             if custom_cov_bytes.is_some() {
                                 let (sidecars, ui_thumb) =
                                     build_cover_thumbnails_once(cov_bytes, &eff_asin, eff_cde);
@@ -2459,6 +2542,9 @@ fn with_sibling_comic_info_fallback(mut embedded: ComicInfo, source: &Path) -> C
     if !sibling.page_spread_sides.is_empty() {
         embedded.page_spread_sides = sibling.page_spread_sides;
     }
+    if !sibling.chapter_starts.is_empty() {
+        embedded.chapter_starts = sibling.chapter_starts;
+    }
     embedded
 }
 
@@ -2505,6 +2591,7 @@ struct ComicInfo {
     language: Option<String>,
     tags: Vec<String>,
     page_spread_sides: std::collections::HashMap<usize, SpreadSide>,
+    chapter_starts: Vec<usize>,
 }
 
 fn is_rtl_language(lang: &str) -> bool {
@@ -2532,6 +2619,12 @@ fn parse_comic_info_xml(raw: &str) -> ComicInfo {
                 .attribute("Image")
                 .and_then(|v| v.trim().parse::<usize>().ok())
         {
+            if node
+                .attribute("Bookmark")
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                info.chapter_starts.push(idx);
+            }
             if node
                 .attribute("DoublePage")
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"))
@@ -3470,21 +3563,26 @@ fn inspect_kfx(path: &Path, fallback_title: &str) -> Result<ParsedBookMetadata> 
     };
     let author = meta.authors.join("; ");
     let asin = normalize_asin(&meta.asin).unwrap_or_default();
+    let direction = if meta.direction.eq_ignore_ascii_case("rtl") {
+        "rtl".into()
+    } else {
+        "ltr".into()
+    };
     Ok(ParsedBookMetadata {
         title,
         author,
-        series: String::new(),
-        series_index: String::new(),
+        series: meta.series,
+        series_index: meta.series_index,
         isbn: String::new(),
         asin,
-        description: String::new(),
-        publisher: String::new(),
-        pub_date: String::new(),
-        language: String::new(),
-        tags: Vec::new(),
+        description: meta.description,
+        publisher: meta.publisher,
+        pub_date: meta.pub_date,
+        language: meta.language,
+        tags: meta.tags,
         sort_title: meta.title_pronunciation.unwrap_or_default(),
         author_sort: meta.author_pronunciation.unwrap_or_default(),
-        direction: "ltr".into(),
+        direction,
         cover,
     })
 }

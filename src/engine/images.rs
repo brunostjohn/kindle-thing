@@ -14,6 +14,10 @@ use crate::{
         },
         panels::detect_panels_from_luma,
         pdf_comic::{PdfPageOutput, PdfWorkerSession},
+        spread_stitch::{
+            analyze_spread_seam_luma, analyze_spread_seam_rgb, stitch_spread_halves_luma,
+            stitch_spread_halves_rgb,
+        },
     },
     settings::{ComicSharpen, KindleModel, SpreadMode},
 };
@@ -280,6 +284,8 @@ pub struct ImageOptions {
     pub compress: bool,
     pub direction: String,
     pub spread_mode: SpreadMode,
+    pub auto_stitch_spreads: bool,
+    pub chapter_starts: Vec<usize>,
     pub crop_margins: bool,
     pub slice_webtoons: bool,
     pub rainbow_eraser: bool,
@@ -299,6 +305,8 @@ impl Default for ImageOptions {
             compress: false,
             direction: "rtl".into(),
             spread_mode: SpreadMode::Keep,
+            auto_stitch_spreads: false,
+            chapter_starts: Vec::new(),
             crop_margins: false,
             slice_webtoons: false,
             rainbow_eraser: false,
@@ -312,6 +320,50 @@ impl Default for ImageOptions {
             derived: DerivedAssetRequest::default(),
         }
     }
+}
+
+/// Build a mapping from untrimmed 0-based source page index (`0..source_page_count`) to the
+/// corresponding output page index in `pages` (accounting for trimmed, split, or stitched pages).
+#[allow(dead_code)]
+pub fn build_source_to_output_page_map(
+    pages: &[PreparedPage],
+    source_page_count: usize,
+) -> Vec<usize> {
+    if pages.is_empty() || source_page_count == 0 {
+        return Vec::new();
+    }
+    let mut map = vec![0usize; source_page_count];
+    let mut last_out = 0usize;
+    let mut page_cursor = 0usize;
+    for (src_idx, slot) in map.iter_mut().enumerate() {
+        while page_cursor < pages.len() && pages[page_cursor].source_page_index <= src_idx {
+            last_out = page_cursor;
+            if pages[page_cursor].source_page_index == src_idx {
+                break;
+            }
+            page_cursor += 1;
+        }
+        *slot = last_out;
+    }
+    map
+}
+
+/// Remap a single untrimmed 0-based `source_page_index` into its corresponding output page index
+/// in `pages` (if a page was stitched into its predecessor, maps cleanly to that stitched spread).
+#[allow(dead_code)]
+pub fn remap_source_page_index(pages: &[PreparedPage], source_page_index: usize) -> Option<usize> {
+    if pages.is_empty() {
+        return None;
+    }
+    if let Some(exact) = pages
+        .iter()
+        .position(|p| p.source_page_index == source_page_index)
+    {
+        return Some(exact);
+    }
+    pages
+        .iter()
+        .rposition(|p| p.source_page_index < source_page_index)
 }
 
 /// Compute aspect-preserving target dimensions fitting `(w, h)` inside `(max_w, max_h)`.
@@ -2205,6 +2257,59 @@ where
         }
     };
 
+    if options.auto_stitch_spreads {
+        let mut progress = progress;
+        let mut worker_reader = init_worker_reader(open_worker_seed()?)?;
+        let mut pipe = AutoStitchPipeline::new(total);
+        for (idx, chapter) in chapters.iter().enumerate().take(total) {
+            check_cancelled(cancel)?;
+            let page_input = read_entry(&mut worker_reader, idx)?;
+            check_cancelled(cancel)?;
+            let is_chapter_boundary = chapter.is_some()
+                || options
+                    .chapter_starts
+                    .contains(&idx.saturating_add(trim_start));
+            match page_input {
+                WorkerPageInput::RawBytes {
+                    label,
+                    bytes,
+                    passthrough_ref,
+                } => pipe.push_raw(
+                    idx,
+                    label,
+                    bytes,
+                    passthrough_ref,
+                    chapter.clone(),
+                    is_chapter_boundary,
+                    options,
+                    &budget,
+                    spool,
+                    &mut progress,
+                )?,
+                WorkerPageInput::DecodedRgb { label, rgb } => pipe.push_rgb(
+                    idx,
+                    label,
+                    rgb,
+                    chapter.clone(),
+                    is_chapter_boundary,
+                    options,
+                    &budget,
+                    spool,
+                    &mut progress,
+                )?,
+            }
+        }
+        check_cancelled(cancel)?;
+        pipe.finish(options, spool, &mut progress)?;
+        if let Some(spool_lock) = spool {
+            spool_lock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Media spool lock poisoned."))?
+                .flush()?;
+        }
+        return Ok((pipe.pages, pipe.precomputed));
+    }
+
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -2456,6 +2561,41 @@ where
     let chapters = extract_chapter_markers(&rel_paths);
 
     let budget = DecodeBudget::new(MAX_INFLIGHT_DECODE_BYTES);
+    if options.auto_stitch_spreads {
+        let mut progress = progress;
+        let mut pipe = AutoStitchPipeline::new(total);
+        let (_, comic_info_xml) =
+            stream.stream_pages_cancellable(cancel, None, |page_idx, rel_path, bytes| {
+                check_cancelled(cancel)?;
+                let chapter = chapters.get(page_idx).cloned().flatten();
+                let is_chapter_boundary = chapter.is_some()
+                    || options
+                        .chapter_starts
+                        .contains(&page_idx.saturating_add(options.trim_leading_pages));
+                pipe.push_raw(
+                    page_idx,
+                    PathBuf::from(rel_path),
+                    bytes,
+                    None,
+                    chapter,
+                    is_chapter_boundary,
+                    options,
+                    &budget,
+                    spool,
+                    &mut progress,
+                )
+            })?;
+        check_cancelled(cancel)?;
+        pipe.finish(options, spool, &mut progress)?;
+        if let Some(spool_lock) = spool {
+            spool_lock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Media spool lock poisoned."))?
+                .flush()?;
+        }
+        return Ok((pipe.pages, pipe.precomputed, comic_info_xml));
+    }
+
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -2612,6 +2752,344 @@ where
         precomputed.extend(batch_pre);
     }
     Ok((pages, precomputed, comic_info_xml))
+}
+
+struct PendingStitchPage {
+    idx: usize,
+    label: PathBuf,
+    img: DynamicImage,
+    transformed: bool,
+    source_bytes: u64,
+    src_format: Option<ImageFormat>,
+    orig_color: ImgColorType,
+    original: Option<Vec<u8>>,
+    passthrough_ref: Option<PassthroughSourceRef>,
+    chapter: Option<String>,
+}
+
+/// Bounded-RAM (`<= 2` decoded pages in memory) sliding-window auto-stitcher used when
+/// `ImageOptions::auto_stitch_spreads` is enabled. Never stitches page 0 (cover), never crosses
+/// chapter boundaries, respects RTL vs LTR reading order, and bypasses `SpreadMode::Split` on
+/// freshly stitched spreads so they remain intact wide double-page spreads in KFX.
+struct AutoStitchPipeline {
+    total: usize,
+    done: usize,
+    src_acc: u64,
+    out_acc: u64,
+    pending: Option<PendingStitchPage>,
+    pages: Vec<PreparedPage>,
+    precomputed: Vec<PrecomputedPageAssets>,
+    decode_buf: Vec<u8>,
+}
+
+impl AutoStitchPipeline {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            done: 0,
+            src_acc: 0,
+            out_acc: 0,
+            pending: None,
+            pages: Vec::with_capacity(total),
+            precomputed: Vec::with_capacity(total),
+            decode_buf: Vec::new(),
+        }
+    }
+
+    fn emit_batch<F>(
+        &mut self,
+        batch: Vec<PreparedPage>,
+        batch_pre: Vec<PrecomputedPageAssets>,
+        source_pages_consumed: usize,
+        progress: &mut F,
+    ) where
+        F: FnMut(PrepareStats),
+    {
+        for p in &batch {
+            self.src_acc += p.source_bytes;
+            self.out_acc += p.bytes;
+        }
+        self.pages.extend(batch);
+        self.precomputed.extend(batch_pre);
+        self.done = self
+            .done
+            .saturating_add(source_pages_consumed)
+            .min(self.total);
+        progress(PrepareStats {
+            done: self.done,
+            total: self.total,
+            source_bytes: self.src_acc,
+            output_bytes: self.out_acc,
+        });
+    }
+
+    fn flush_single<F>(
+        &mut self,
+        page: PendingStitchPage,
+        options: &ImageOptions,
+        spool: Option<&Mutex<MediaSpool>>,
+        progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(PrepareStats),
+    {
+        let (batch, batch_pre) = match page.img {
+            DynamicImage::ImageLuma8(gray) if page.idx > 0 => prepare_decoded_luma_pages(
+                page.idx,
+                &page.label,
+                gray,
+                page.transformed,
+                page.source_bytes,
+                page.src_format,
+                page.original,
+                page.passthrough_ref.as_ref(),
+                page.chapter,
+                options,
+                spool,
+                &mut self.decode_buf,
+            )?,
+            other => {
+                let rgb = into_flatten_to_rgb(other);
+                prepare_decoded_rgb_pages(
+                    page.idx,
+                    &page.label,
+                    rgb,
+                    page.transformed,
+                    Some(page.source_bytes),
+                    page.src_format,
+                    page.orig_color,
+                    page.original,
+                    page.passthrough_ref.as_ref(),
+                    page.chapter,
+                    options,
+                    spool,
+                    &mut self.decode_buf,
+                )?
+            }
+        };
+        self.emit_batch(batch, batch_pre, 1, progress);
+        Ok(())
+    }
+
+    fn try_stitch_or_advance<F>(
+        &mut self,
+        second: PendingStitchPage,
+        is_chapter_boundary: bool,
+        options: &ImageOptions,
+        spool: Option<&Mutex<MediaSpool>>,
+        progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(PrepareStats),
+    {
+        let Some(first) = self.pending.take() else {
+            self.pending = Some(second);
+            return Ok(());
+        };
+
+        let rtl = options.direction.eq_ignore_ascii_case("rtl");
+        let should_stitch = if is_chapter_boundary {
+            false
+        } else {
+            match (&first.img, &second.img) {
+                (DynamicImage::ImageLuma8(g1), DynamicImage::ImageLuma8(g2)) => {
+                    analyze_spread_seam_luma(g1, g2, rtl).should_stitch
+                }
+                _ => {
+                    let r1 = first.img.to_rgb8();
+                    let r2 = second.img.to_rgb8();
+                    analyze_spread_seam_rgb(&r1, &r2, rtl).should_stitch
+                }
+            }
+        };
+
+        if should_stitch {
+            let mut stitch_opts = options.clone();
+            // Never immediately re-split a freshly auto-stitched double-page spread!
+            stitch_opts.spread_mode = SpreadMode::Keep;
+            let combined_src_bytes = first.source_bytes.saturating_add(second.source_bytes);
+            let combined_chapter = first.chapter.or(second.chapter);
+            let (batch, batch_pre) = match (first.img, second.img) {
+                (DynamicImage::ImageLuma8(g1), DynamicImage::ImageLuma8(g2)) => {
+                    let stitched = stitch_spread_halves_luma(&g1, &g2, rtl);
+                    prepare_decoded_luma_pages(
+                        first.idx,
+                        &first.label,
+                        stitched,
+                        true,
+                        combined_src_bytes,
+                        None,
+                        None,
+                        None,
+                        combined_chapter,
+                        &stitch_opts,
+                        spool,
+                        &mut self.decode_buf,
+                    )?
+                }
+                (img1, img2) => {
+                    let r1 = into_flatten_to_rgb(img1);
+                    let r2 = into_flatten_to_rgb(img2);
+                    let stitched = stitch_spread_halves_rgb(&r1, &r2, rtl);
+                    prepare_decoded_rgb_pages(
+                        first.idx,
+                        &first.label,
+                        stitched,
+                        true,
+                        Some(combined_src_bytes),
+                        None,
+                        ImgColorType::Rgb8,
+                        None,
+                        None,
+                        combined_chapter,
+                        &stitch_opts,
+                        spool,
+                        &mut self.decode_buf,
+                    )?
+                }
+            };
+            self.emit_batch(batch, batch_pre, 2, progress);
+            Ok(())
+        } else {
+            self.flush_single(first, options, spool, progress)?;
+            self.pending = Some(second);
+            Ok(())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_raw<F>(
+        &mut self,
+        idx: usize,
+        label: PathBuf,
+        original: Vec<u8>,
+        passthrough_ref: Option<PassthroughSourceRef>,
+        chapter: Option<String>,
+        is_chapter_boundary: bool,
+        options: &ImageOptions,
+        budget: &DecodeBudget,
+        spool: Option<&Mutex<MediaSpool>>,
+        progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(PrepareStats),
+    {
+        // Page 0 is always the cover — never stitch it with page 1.
+        if idx == 0 {
+            let (batch, batch_pre) = prepare_single_page_bytes(
+                idx,
+                &label,
+                original,
+                passthrough_ref.as_ref(),
+                chapter,
+                options,
+                budget,
+                spool,
+                &mut self.decode_buf,
+            )?;
+            self.emit_batch(batch, batch_pre, 1, progress);
+            return Ok(());
+        }
+
+        let source_bytes = original.len() as u64;
+        let reader = ImageReader::new(Cursor::new(&original))
+            .with_guessed_format()
+            .with_context(|| format!("Couldn't identify image format for {}", label.display()))?;
+        let src_format = reader.format();
+        let mut decoder = reader
+            .into_decoder()
+            .with_context(|| format!("Couldn't decode {}", label.display()))?;
+        let (peek_w, peek_h) = decoder.dimensions();
+        if peek_w == 0 || peek_h == 0 {
+            bail!("Image has zero dimensions: {}", label.display());
+        }
+        let orig_color = decoder.color_type();
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let est = (peek_w as usize)
+            .saturating_mul(peek_h as usize)
+            .saturating_mul(if orig_color == ImgColorType::L8 { 3 } else { 6 });
+        let _permit = budget.acquire(est);
+        let mut decoded = DynamicImage::from_decoder(decoder)
+            .with_context(|| format!("Couldn't load image pixels for {}", label.display()))?;
+        if orientation != Orientation::NoTransforms {
+            decoded.apply_orientation(orientation);
+        }
+        let cand = PendingStitchPage {
+            idx,
+            label,
+            img: decoded,
+            transformed: orientation != Orientation::NoTransforms,
+            source_bytes,
+            src_format,
+            orig_color,
+            original: Some(original),
+            passthrough_ref,
+            chapter,
+        };
+        self.try_stitch_or_advance(cand, is_chapter_boundary, options, spool, progress)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_rgb<F>(
+        &mut self,
+        idx: usize,
+        label: PathBuf,
+        rgb: RgbImage,
+        chapter: Option<String>,
+        is_chapter_boundary: bool,
+        options: &ImageOptions,
+        budget: &DecodeBudget,
+        spool: Option<&Mutex<MediaSpool>>,
+        progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(PrepareStats),
+    {
+        if idx == 0 {
+            let (batch, batch_pre) = prepare_single_page_rgb(
+                idx,
+                &label,
+                rgb,
+                chapter,
+                options,
+                budget,
+                spool,
+                &mut self.decode_buf,
+            )?;
+            self.emit_batch(batch, batch_pre, 1, progress);
+            return Ok(());
+        }
+        let (w, h) = rgb.dimensions();
+        let source_bytes = (w as u64).saturating_mul(h as u64).saturating_mul(3);
+        let cand = PendingStitchPage {
+            idx,
+            label,
+            img: DynamicImage::ImageRgb8(rgb),
+            transformed: false,
+            source_bytes,
+            src_format: None,
+            orig_color: ImgColorType::Rgb8,
+            original: None,
+            passthrough_ref: None,
+            chapter,
+        };
+        self.try_stitch_or_advance(cand, is_chapter_boundary, options, spool, progress)
+    }
+
+    fn finish<F>(
+        &mut self,
+        options: &ImageOptions,
+        spool: Option<&Mutex<MediaSpool>>,
+        progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(PrepareStats),
+    {
+        if let Some(last) = self.pending.take() {
+            self.flush_single(last, options, spool, progress)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

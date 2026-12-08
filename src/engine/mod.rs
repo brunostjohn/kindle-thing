@@ -1,4 +1,5 @@
 pub mod archives;
+pub mod auto_group;
 pub mod book_preview;
 pub mod books;
 pub mod calibre;
@@ -34,11 +35,14 @@ pub mod mobi_kfx;
 pub mod panels;
 pub mod pdf_comic;
 pub mod pdf_kfx;
+pub mod pdoc_upgrade;
 pub mod preview;
 pub(crate) mod progress;
 pub mod sdr_backup;
+pub mod sdr_progress;
 pub mod sidecars;
 pub mod splitter;
+pub mod spread_stitch;
 pub(crate) mod syntax;
 pub mod typography;
 pub mod vocab;
@@ -230,8 +234,24 @@ pub enum Request {
     DeleteDeviceBooks {
         filenames: Vec<String>,
     },
+    CleanUpFinishedDeviceBooks {
+        filenames: Vec<String>,
+    },
     UpdateDeviceBooksMetadata {
         options: device::DeviceMetadataUpdateOptions,
+    },
+    UpdateDeviceBooksMetadataBatch {
+        patches: Vec<(String, kfx::KfxMetadataPatch)>,
+    },
+    PreparePdocToEbokUpgrade {
+        request_id: u64,
+        books: Vec<RemoteBookEntry>,
+        target_paths: Option<Vec<String>>,
+        local_hints: Vec<pdoc_upgrade::PdocLocalHint>,
+    },
+    SwapDeviceBookCover {
+        documents_path: String,
+        cover_bytes: Vec<u8>,
     },
     PullDeviceBooksForReprocess {
         targets: Vec<String>,
@@ -333,6 +353,7 @@ pub enum Event {
         detected: bool,
         connected: bool,
         name: String,
+        serial: Option<String>,
         released: bool,
         free_bytes: Option<u64>,
         total_bytes: Option<u64>,
@@ -428,6 +449,7 @@ pub enum Event {
         page_index: usize,
         total_pages: usize,
         preview_jpeg: Vec<u8>,
+        stitched_with_page: Option<usize>,
     },
     ComicPreviewError {
         book_id: String,
@@ -456,6 +478,15 @@ pub enum Event {
     },
     DeviceMetadataUpdated {
         report: device::DeviceMetadataUpdateReport,
+    },
+    PdocToEbokPlanReady {
+        request_id: u64,
+        plan: pdoc_upgrade::PdocUpgradePlan,
+    },
+    DeviceBookCoverSwapped {
+        documents_path: String,
+        cover_jpeg: Vec<u8>,
+        meta: kfx::KfxBookMetadata,
     },
     DeviceBooksPulledForReprocess {
         books: Vec<device::PulledDeviceBook>,
@@ -529,6 +560,7 @@ struct FastLane {
     lookup_tx: Sender<MetadataLookupJob>,
     preview: Arc<PreviewMailbox>,
     online: Arc<downloads::OnlineManager>,
+    pdoc_upgrade_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 pub struct Engine {
@@ -599,6 +631,7 @@ impl Engine {
                     lookup_tx,
                     preview,
                     online,
+                    pdoc_upgrade_cancel: Arc::new(Mutex::new(None)),
                 }),
                 cancel_flags,
             },
@@ -715,6 +748,32 @@ impl Engine {
                 }
                 Request::ScanCalibreLibrary { scan_id, root } => {
                     spawn_scan_calibre_library(&lane.events, scan_id, root);
+                    return Ok(());
+                }
+                Request::PreparePdocToEbokUpgrade {
+                    request_id,
+                    books,
+                    target_paths,
+                    local_hints,
+                } => {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    {
+                        let mut guard = lane
+                            .pdoc_upgrade_cancel
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(prev) = guard.replace(Arc::clone(&cancel)) {
+                            prev.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    spawn_prepare_pdoc_to_ebok_upgrade(
+                        &lane.events,
+                        request_id,
+                        books,
+                        target_paths,
+                        local_hints,
+                        Some(cancel),
+                    );
                     return Ok(());
                 }
                 Request::FetchOpenLibraryCover { id, isbn } => {
@@ -943,6 +1002,14 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         if let Some(lane) = self.fast_lane.take() {
+            if let Some(cancel) = lane
+                .pdoc_upgrade_cancel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                cancel.store(true, Ordering::Relaxed);
+            }
             lane.preview.close();
             lane.online.shutdown();
         }
@@ -1007,7 +1074,7 @@ fn emit_device_books_batched(
 }
 
 fn spawn_usb_watcher(
-    initial: Vec<(nusb::DeviceId, String)>,
+    initial: Vec<(nusb::DeviceId, String, Option<String>)>,
     notify: mpsc::Sender<Request>,
     stop_rx: Receiver<()>,
 ) {
@@ -1017,7 +1084,10 @@ fn spawn_usb_watcher(
     let _ = std::thread::Builder::new()
         .name("kindle-thing-usb".into())
         .spawn(move || {
-            let mut tracked: HashMap<nusb::DeviceId, String> = initial.into_iter().collect();
+            let mut tracked: HashMap<nusb::DeviceId, String> = initial
+                .into_iter()
+                .map(|(id, name, _)| (id, name))
+                .collect();
             let mut watch = watch;
             smol::block_on(async move {
                 loop {
@@ -1049,7 +1119,7 @@ fn spawn_usb_watcher(
 #[cfg_attr(feature = "fake-ui", allow(dead_code))]
 fn detect_passive_kindle_model(
     volumes: &[(PathBuf, String)],
-    kindles: &[(nusb::DeviceId, String)],
+    kindles: &[(nusb::DeviceId, String, Option<String>)],
 ) -> Option<crate::settings::KindleModel> {
     let version_txt = volumes.first().and_then(|(vol_path, _)| {
         fs::read_to_string(vol_path.join("system").join("version.txt")).ok()
@@ -1077,7 +1147,7 @@ fn detect_passive_kindle_model(
             }
         }
     }
-    kindles.first().and_then(|(_, usb_name)| {
+    kindles.first().and_then(|(_, usb_name, _)| {
         crate::settings::KindleModel::detect_from_device_info(
             usb_name,
             version_txt.as_deref(),
@@ -1088,7 +1158,7 @@ fn detect_passive_kindle_model(
 
 fn emit_usb_state(
     device: &KindleDevice,
-    kindles: &[(nusb::DeviceId, String)],
+    kindles: &[(nusb::DeviceId, String, Option<String>)],
     events: &Sender<Event>,
     released: bool,
 ) {
@@ -1098,7 +1168,7 @@ fn emit_usb_state(
 
 fn emit_usb_state_with_volumes(
     device: &KindleDevice,
-    kindles: &[(nusb::DeviceId, String)],
+    kindles: &[(nusb::DeviceId, String, Option<String>)],
     volumes: &[(PathBuf, String)],
     events: &Sender<Event>,
     released: bool,
@@ -1109,10 +1179,18 @@ fn emit_usb_state_with_volumes(
         info.name
     } else if let Some((_, vol_name)) = volumes.first() {
         vol_name.clone()
-    } else if let Some((_, usb_name)) = kindles.first() {
+    } else if let Some((_, usb_name, _)) = kindles.first() {
         usb_name.clone()
     } else {
         "Your Kindle".into()
+    };
+    let serial = if info.connected {
+        info.serial
+            .or_else(|| kindles.first().and_then(|(_, _, s)| s.clone()))
+    } else if detected && !released {
+        kindles.first().and_then(|(_, _, s)| s.clone())
+    } else {
+        None
     };
     let (free_bytes, total_bytes) = if info.connected {
         (info.free_bytes, info.total_bytes)
@@ -1135,6 +1213,7 @@ fn emit_usb_state_with_volumes(
             detected,
             connected: info.connected,
             name,
+            serial,
             released,
             free_bytes,
             total_bytes,
@@ -1497,6 +1576,7 @@ impl PreviewMailbox {
                                         page_index: out.page_index,
                                         total_pages: out.total_pages,
                                         preview_jpeg: out.preview_jpeg,
+                                        stitched_with_page: out.stitched_with_page,
                                     },
                                 );
                             }
@@ -1600,6 +1680,52 @@ impl PreviewMailbox {
         drop(guard);
         cv.notify_all();
     }
+}
+
+fn spawn_prepare_pdoc_to_ebok_upgrade(
+    events: &Sender<Event>,
+    request_id: u64,
+    books: Vec<RemoteBookEntry>,
+    target_paths: Option<Vec<String>>,
+    local_hints: Vec<pdoc_upgrade::PdocLocalHint>,
+    cancel: Option<Arc<AtomicBool>>,
+) {
+    let events_bg = events.clone();
+    let _ = std::thread::Builder::new()
+        .name("kindle-thing-pdoc-upgrade".into())
+        .spawn(move || {
+            let events_prog = events_bg.clone();
+            let cancel_ref = cancel.as_deref();
+            let plan = pdoc_upgrade::build_pdoc_upgrade_plan(
+                &books,
+                target_paths.as_deref(),
+                &local_hints,
+                cancel_ref,
+                move |done, total, title| {
+                    let progress = if total == 0 {
+                        1.0
+                    } else {
+                        (done as f32 / total as f32).clamp(0.0, 1.0)
+                    };
+                    let msg = if title.trim().is_empty() {
+                        format!("Matching PDOC books ({done}/{total})…")
+                    } else {
+                        format!("Matching PDOC ({done}/{total}): {title}")
+                    };
+                    emit(
+                        &events_prog,
+                        Event::TaskProgress {
+                            message: msg,
+                            progress,
+                        },
+                    );
+                },
+            );
+            if cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return;
+            }
+            emit(&events_bg, Event::PdocToEbokPlanReady { request_id, plan });
+        });
 }
 
 fn spawn_scan_calibre_library(events: &Sender<Event>, scan_id: u64, lib_root: PathBuf) {
@@ -1723,6 +1849,7 @@ fn emit_connected_device(events: &Sender<Event>, info: device::DeviceInfoState) 
             detected: true,
             connected: info.connected,
             name: info.name,
+            serial: info.serial,
             released: false,
             free_bytes: info.free_bytes,
             total_bytes: info.total_bytes,
@@ -2053,8 +2180,18 @@ enum UsbCommand {
     DeleteDeviceBooks {
         filenames: Vec<String>,
     },
+    CleanUpFinishedDeviceBooks {
+        filenames: Vec<String>,
+    },
     UpdateDeviceBooksMetadata {
         options: Box<device::DeviceMetadataUpdateOptions>,
+    },
+    UpdateDeviceBooksMetadataBatch {
+        patches: Vec<(String, kfx::KfxMetadataPatch)>,
+    },
+    SwapDeviceBookCover {
+        documents_path: String,
+        cover_bytes: Vec<u8>,
     },
     PullDeviceBooksForReprocess {
         targets: Vec<String>,
@@ -2122,8 +2259,17 @@ fn spawn_usb_worker(
                         UsbCommand::DeleteDeviceBooks { .. } => {
                             ("delete_device_books", None, ErrorScope::Device)
                         }
+                        UsbCommand::CleanUpFinishedDeviceBooks { .. } => {
+                            ("clean_up_finished_device_books", None, ErrorScope::Device)
+                        }
                         UsbCommand::UpdateDeviceBooksMetadata { .. } => {
                             ("update_device_books_metadata", None, ErrorScope::Device)
+                        }
+                        UsbCommand::UpdateDeviceBooksMetadataBatch { .. } => {
+                            ("update_device_books_metadata_batch", None, ErrorScope::Device)
+                        }
+                        UsbCommand::SwapDeviceBookCover { .. } => {
+                            ("swap_device_book_cover", None, ErrorScope::Cover)
                         }
                         UsbCommand::PullDeviceBooksForReprocess { .. } => {
                             ("pull_device_books_for_reprocess", None, ErrorScope::Device)
@@ -2297,6 +2443,57 @@ fn spawn_usb_worker(
                         );
                         Ok(())
                     }
+                    UsbCommand::CleanUpFinishedDeviceBooks { filenames } => {
+                        let backups_root = root.join("sdr-backups");
+                        let events_prog = events.clone();
+                        let summary = sdr_backup::backup_device_sdrs(
+                            &mut device,
+                            &backups_root,
+                            move |msg, frac| {
+                                emit(
+                                    &events_prog,
+                                    Event::TaskProgress {
+                                        message: format!("Backing up notes before cleanup: {msg}"),
+                                        progress: (frac.clamp(0.0, 1.0)) * 0.65,
+                                    },
+                                );
+                            },
+                        )?;
+                        let all_backups = sdr_backup::list_sdr_backups(&backups_root);
+                        emit(
+                            &events,
+                            Event::SdrBackupFinished {
+                                summary,
+                                all_backups,
+                            },
+                        );
+                        emit(
+                            &events,
+                            Event::TaskProgress {
+                                message: format!("Removing {} finished book(s)…", filenames.len()),
+                                progress: 0.80,
+                            },
+                        );
+                        let removed = device.delete_books(&filenames)?;
+                        let books = device.list_books()?;
+                        let info = device.info();
+                        let (free_bytes, total_bytes) = (info.free_bytes, info.total_bytes);
+                        emit_connected_device(&events, info);
+                        emit_device_books_batched(&events, books, free_bytes, total_bytes);
+                        emit(
+                            &events,
+                            Event::DeviceActionDone {
+                                message: if removed == 1 {
+                                    "Backed up .sdr notes & removed 1 finished book from your Kindle.".into()
+                                } else {
+                                    format!(
+                                        "Backed up .sdr notes & removed {removed} finished books from your Kindle."
+                                    )
+                                },
+                            },
+                        );
+                        Ok(())
+                    }
                     UsbCommand::UpdateDeviceBooksMetadata { options } => {
                         let events_cb = events.clone();
                         let report =
@@ -2317,6 +2514,54 @@ fn spawn_usb_worker(
                         emit_connected_device(&events, info);
                         emit_device_books_batched(&events, books, free_bytes, total_bytes);
                         emit(&events, Event::DeviceMetadataUpdated { report });
+                        Ok(())
+                    }
+                    UsbCommand::UpdateDeviceBooksMetadataBatch { patches } => {
+                        let events_cb = events.clone();
+                        let report = device.update_books_metadata_batch(
+                            &patches,
+                            move |done, total, name| {
+                                emit(
+                                    &events_cb,
+                                    Event::TaskProgress {
+                                        message: format!(
+                                            "Auto-grouping series on Kindle ({done} of {total}): {name}"
+                                        ),
+                                        progress: done as f32 / total.max(1) as f32,
+                                    },
+                                );
+                            },
+                        )?;
+                        let books = device.list_books()?;
+                        let info = device.info();
+                        let (free_bytes, total_bytes) = (info.free_bytes, info.total_bytes);
+                        emit_connected_device(&events, info);
+                        emit_device_books_batched(&events, books, free_bytes, total_bytes);
+                        emit(&events, Event::DeviceMetadataUpdated { report });
+                        Ok(())
+                    }
+                    UsbCommand::SwapDeviceBookCover {
+                        documents_path,
+                        cover_bytes,
+                    } => {
+                        emit(
+                            &events,
+                            Event::TaskProgress {
+                                message: "Updating cover & lockscreen thumbnail on Kindle…".into(),
+                                progress: 0.4,
+                            },
+                        );
+                        let (cover_jpeg, meta) =
+                            device.swap_book_cover_in_place(&documents_path, &cover_bytes)?;
+                        emit_connected_device(&events, device.info());
+                        emit(
+                            &events,
+                            Event::DeviceBookCoverSwapped {
+                                documents_path,
+                                cover_jpeg,
+                                meta,
+                            },
+                        );
                         Ok(())
                     }
                     UsbCommand::PullDeviceBooksForReprocess { targets } => {
@@ -2644,8 +2889,22 @@ fn run_worker(ctx: WorkerContext) {
                 Request::DeleteDeviceBooks { .. } => {
                     ("delete_device_books", None, ErrorScope::Device)
                 }
+                Request::CleanUpFinishedDeviceBooks { .. } => {
+                    ("clean_up_finished_device_books", None, ErrorScope::Device)
+                }
                 Request::UpdateDeviceBooksMetadata { .. } => {
                     ("update_device_books_metadata", None, ErrorScope::Device)
+                }
+                Request::UpdateDeviceBooksMetadataBatch { .. } => (
+                    "update_device_books_metadata_batch",
+                    None,
+                    ErrorScope::Device,
+                ),
+                Request::PreparePdocToEbokUpgrade { .. } => {
+                    ("prepare_pdoc_to_ebok_upgrade", None, ErrorScope::Metadata)
+                }
+                Request::SwapDeviceBookCover { .. } => {
+                    ("swap_device_book_cover", None, ErrorScope::Cover)
                 }
                 Request::PullDeviceBooksForReprocess { .. } => {
                     ("pull_device_books_for_reprocess", None, ErrorScope::Device)
@@ -3179,11 +3438,40 @@ fn run_worker(ctx: WorkerContext) {
             Request::DeleteDeviceBooks { filenames } => {
                 send_usb(UsbCommand::DeleteDeviceBooks { filenames })
             }
+            Request::CleanUpFinishedDeviceBooks { filenames } => {
+                send_usb(UsbCommand::CleanUpFinishedDeviceBooks { filenames })
+            }
             Request::UpdateDeviceBooksMetadata { options } => {
                 send_usb(UsbCommand::UpdateDeviceBooksMetadata {
                     options: Box::new(options),
                 })
             }
+            Request::UpdateDeviceBooksMetadataBatch { patches } => {
+                send_usb(UsbCommand::UpdateDeviceBooksMetadataBatch { patches })
+            }
+            Request::PreparePdocToEbokUpgrade {
+                request_id,
+                books,
+                target_paths,
+                local_hints,
+            } => {
+                spawn_prepare_pdoc_to_ebok_upgrade(
+                    &events,
+                    request_id,
+                    books,
+                    target_paths,
+                    local_hints,
+                    None,
+                );
+                Ok(())
+            }
+            Request::SwapDeviceBookCover {
+                documents_path,
+                cover_bytes,
+            } => send_usb(UsbCommand::SwapDeviceBookCover {
+                documents_path,
+                cover_bytes,
+            }),
             Request::PullDeviceBooksForReprocess { targets } => {
                 send_usb(UsbCommand::PullDeviceBooksForReprocess { targets })
             }

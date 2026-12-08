@@ -2630,6 +2630,972 @@ pub fn render_device_metadata_modal(
         .into_any_element()
 }
 
+// ============================================================================
+// Part D: One-Click "Auto-Group Series on Kindle" Preview Modal
+// ============================================================================
+
+pub struct AutoGroupModalState {
+    pub plan: crate::engine::auto_group::AutoGroupPlan,
+    pub format: SeriesTitleFormat,
+    pub scroll_handle: ScrollHandle,
+}
+
+pub type AutoGroupToggleCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+pub struct AutoGroupModalCallbacks {
+    pub on_close: ModalActionCallback,
+    pub on_toggle_group: AutoGroupToggleCallback,
+    pub on_set_format: DeviceSeriesFormatCallback,
+    pub on_apply: ModalActionCallback,
+}
+
+pub fn render_auto_group_modal(
+    state: &AutoGroupModalState,
+    callbacks: AutoGroupModalCallbacks,
+    cx: &mut App,
+) -> AnyElement {
+    let colors = cx.theme().colors;
+    let selected_groups = state.plan.proposals.iter().filter(|p| p.enabled).count();
+    let selected_books: usize = state
+        .plan
+        .proposals
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.members.len())
+        .sum();
+    let can_apply = selected_books > 0;
+
+    let on_close_backdrop = callbacks.on_close.clone();
+    let on_close_header = callbacks.on_close.clone();
+    let on_close_cancel = callbacks.on_close;
+    let on_apply = callbacks.on_apply;
+
+    let series_format_pills: Vec<AnyElement> = SeriesTitleFormat::all()
+        .iter()
+        .enumerate()
+        .map(|(ix, &fmt)| {
+            let active = state.format == fmt;
+            let cb = callbacks.on_set_format.clone();
+            div()
+                .id(SharedString::from(format!("auto-group-sfmt-{ix}")))
+                .h(px(26.))
+                .px_2p5()
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .when(active, |el| {
+                    el.bg(colors.background).text_color(colors.foreground)
+                })
+                .when(!active, |el| {
+                    el.text_color(colors.muted_foreground)
+                        .hover(move |s| s.text_color(colors.foreground))
+                })
+                .on_click(move |_, window, cx| cb(fmt, window, cx))
+                .child(fmt.label())
+                .into_any_element()
+        })
+        .collect();
+
+    let mut skipped_parts: Vec<String> = Vec::new();
+    if state.plan.already_grouped > 0 {
+        skipped_parts.push(format!("{} already grouped", state.plan.already_grouped));
+    }
+    if state.plan.skipped_non_kfx > 0 {
+        skipped_parts.push(format!("{} non-KFX", state.plan.skipped_non_kfx));
+    }
+    if state.plan.skipped_drm > 0 {
+        skipped_parts.push(format!("{} DRM", state.plan.skipped_drm));
+    }
+    let skipped_summary = if skipped_parts.is_empty() {
+        String::new()
+    } else {
+        format!("Untouched: {}", skipped_parts.join(" · "))
+    };
+
+    let body: AnyElement = if state.plan.proposals.is_empty() {
+        div()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.foreground)
+                    .child("No ungrouped multi-volume KFX series detected."),
+            )
+            .child(MutedText::new(if skipped_summary.is_empty() {
+                "Connect your Kindle with 2 or more DRM-free KFX books from the same series."
+                    .to_owned()
+            } else {
+                skipped_summary.clone()
+            }))
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("auto-group-modal-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&state.scroll_handle)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.muted_foreground)
+                                    .child("Kindle library grouping format"),
+                            )
+                            .child(SegmentedGroup::new(series_format_pills).wrap()),
+                    )
+                    .children(state.plan.proposals.iter().enumerate().map(|(ix, prop)| {
+                        let cb = callbacks.on_toggle_group.clone();
+                        let preview_items: String = prop
+                            .members
+                            .iter()
+                            .take(6)
+                            .map(|m| {
+                                if m.proposed_index.is_empty() {
+                                    m.current_title.clone()
+                                } else {
+                                    format!("#{} {}", m.proposed_index, m.proposed_display_title)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let more_suffix = if prop.members.len() > 6 {
+                            format!(" (+{} more)", prop.members.len() - 6)
+                        } else {
+                            String::new()
+                        };
+                        div()
+                            .id(SharedString::from(format!("auto-group-prop-{ix}")))
+                            .w_full()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(if prop.enabled {
+                                colors.ring.opacity(0.45)
+                            } else {
+                                colors.border
+                            })
+                            .bg(if prop.enabled {
+                                colors.secondary.opacity(0.6)
+                            } else {
+                                colors.background
+                            })
+                            .p_3()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(colors.secondary))
+                            .on_click(move |_, window, cx| cb(ix, window, cx))
+                            .flex()
+                            .items_start()
+                            .gap_2p5()
+                            .child(
+                                Icon::new(if prop.enabled {
+                                    I::SquareCheck
+                                } else {
+                                    I::Square
+                                })
+                                .size_4()
+                                .mt(px(2.))
+                                .text_color(if prop.enabled {
+                                    colors.foreground
+                                } else {
+                                    colors.muted_foreground
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(colors.foreground)
+                                                    .truncate()
+                                                    .child(prop.series_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(colors.background)
+                                                    .border_1()
+                                                    .border_color(colors.border)
+                                                    .text_xs()
+                                                    .text_color(colors.muted_foreground)
+                                                    .child(format!("{} books", prop.members.len())),
+                                            ),
+                                    )
+                                    .when(!prop.author.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(colors.muted_foreground)
+                                                .truncate()
+                                                .child(prop.author.clone()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors.muted_foreground)
+                                            .child(format!("{preview_items}{more_suffix}")),
+                                    ),
+                            )
+                    }))
+                    .when(!skipped_summary.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .pt_1()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(skipped_summary),
+                        )
+                    }),
+            )
+            .child(Scrollbar::vertical(&state.scroll_handle))
+            .into_any_element()
+    };
+
+    div()
+        .id("auto-group-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(colors.background.opacity(0.68))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .on_click(move |_, window, cx| on_close_backdrop(window, cx))
+        .child(
+            div()
+                .id("auto-group-modal-card")
+                .w(px(620.))
+                .max_h(px(620.))
+                .rounded_xl()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.background)
+                .shadow_xl()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px_4()
+                        .py_3p5()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.foreground)
+                                        .child("Auto-Group Series on Kindle"),
+                                )
+                                .child(MutedText::new(
+                                    "Detects ungrouped series across DRM-free KFX books and patches series metadata in-place without losing reading progress.",
+                                )),
+                        )
+                        .child(
+                            Button::new("auto-group-modal-close")
+                                .ghost()
+                                .small()
+                                .icon(I::X)
+                                .tooltip("Close")
+                                .on_click(move |_, window, cx| on_close_header(window, cx)),
+                        ),
+                )
+                .child(body)
+                .child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .border_t_1()
+                        .border_color(colors.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .truncate()
+                                .child(if selected_books > 0 {
+                                    format!(
+                                        "{selected_groups} series · {selected_books} KFX {} will be patched in-place.",
+                                        if selected_books == 1 { "book" } else { "books" },
+                                    )
+                                } else {
+                                    "Select one or more series to group on your Kindle.".to_owned()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("auto-group-modal-cancel")
+                                        .outline()
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(move |_, window, cx| on_close_cancel(window, cx)),
+                                )
+                                .child(
+                                    Button::new("auto-group-modal-apply")
+                                        .primary()
+                                        .small()
+                                        .icon(I::Check)
+                                        .label(if selected_books > 0 {
+                                            format!("Apply ({selected_books})")
+                                        } else {
+                                            "Apply".to_owned()
+                                        })
+                                        .disabled(!can_apply)
+                                        .on_click(move |_, window, cx| on_apply(window, cx)),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+// ============================================================================
+// Part E: Graceful "Upgrade PDOC → EBOK" Preview & ASIN Matcher Modal
+// ============================================================================
+
+pub struct PdocUpgradeModalState {
+    pub plan: crate::engine::pdoc_upgrade::PdocUpgradePlan,
+    pub asin_inputs: Vec<Entity<InputState>>,
+    pub scroll_handle: ScrollHandle,
+}
+
+pub struct PdocUpgradeModalCallbacks {
+    pub on_close: ModalActionCallback,
+    pub on_toggle_item: ModalIndexCallback,
+    pub on_toggle_fill_metadata: ModalActionCallback,
+    pub on_apply: ModalActionCallback,
+}
+
+pub fn render_pdoc_upgrade_modal(
+    state: &PdocUpgradeModalState,
+    callbacks: PdocUpgradeModalCallbacks,
+    cx: &mut App,
+) -> AnyElement {
+    use crate::engine::pdoc_upgrade::PdocMatchConfidence;
+
+    let colors = cx.theme().colors;
+    let selected_count = state.plan.selected_count();
+    let ready_count = state.plan.ready_count();
+    let review_count = state.plan.review_count();
+    let no_match_count = state.plan.no_match_count();
+    let can_apply = selected_count > 0;
+
+    let on_close_backdrop = callbacks.on_close.clone();
+    let on_close_header = callbacks.on_close.clone();
+    let on_close_cancel = callbacks.on_close;
+    let on_toggle_fill = callbacks.on_toggle_fill_metadata;
+    let on_apply = callbacks.on_apply;
+
+    let mut skipped_parts: Vec<String> = Vec::new();
+    if state.plan.skipped_already_ebok > 0 {
+        skipped_parts.push(format!("{} already EBOK", state.plan.skipped_already_ebok));
+    }
+    if state.plan.skipped_non_kfx > 0 {
+        skipped_parts.push(format!("{} non-KFX", state.plan.skipped_non_kfx));
+    }
+    if state.plan.skipped_drm > 0 {
+        skipped_parts.push(format!("{} DRM", state.plan.skipped_drm));
+    }
+    let skipped_summary = if skipped_parts.is_empty() {
+        String::new()
+    } else {
+        format!("Untouched: {}", skipped_parts.join(" · "))
+    };
+
+    let body: AnyElement = if state.plan.items.is_empty() {
+        div()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.foreground)
+                    .child("No DRM-free PDOC KFX books to upgrade."),
+            )
+            .child(MutedText::new(if skipped_summary.is_empty() {
+                "Every DRM-free KFX book in this selection already has a valid Kindle EBOK ASIN."
+                    .to_owned()
+            } else {
+                skipped_summary.clone()
+            }))
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("pdoc-upgrade-modal-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&state.scroll_handle)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(colors.success.opacity(0.14))
+                                    .border_1()
+                                    .border_color(colors.success.opacity(0.35))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.success)
+                                    .child(format!("{ready_count} ready")),
+                            )
+                            .when(review_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(colors.warning.opacity(0.14))
+                                        .border_1()
+                                        .border_color(colors.warning.opacity(0.4))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors.warning)
+                                        .child(format!("{review_count} needs review")),
+                                )
+                            })
+                            .when(no_match_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(colors.secondary)
+                                        .border_1()
+                                        .border_color(colors.border)
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .child(format!("{no_match_count} manual ASIN")),
+                                )
+                            })
+                            .when(!skipped_summary.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .ml_auto()
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .child(skipped_summary),
+                                )
+                            }),
+                    )
+                    .children(state.plan.items.iter().enumerate().map(|(ix, item)| {
+                        let can_toggle = item.proposed_asin.is_some();
+                        let on_toggle = callbacks.on_toggle_item.clone();
+                        let search_title = item.title.clone();
+                        let search_author = item.author.clone();
+
+                        let (badge_bg, badge_border, badge_fg) = match item.confidence {
+                            PdocMatchConfidence::Exact | PdocMatchConfidence::High => (
+                                colors.success.opacity(0.14),
+                                colors.success.opacity(0.35),
+                                colors.success,
+                            ),
+                            PdocMatchConfidence::Manual => (
+                                colors.secondary,
+                                colors.ring.opacity(0.55),
+                                colors.foreground,
+                            ),
+                            PdocMatchConfidence::NeedsReview => (
+                                colors.warning.opacity(0.14),
+                                colors.warning.opacity(0.4),
+                                colors.warning,
+                            ),
+                            PdocMatchConfidence::NoMatch => {
+                                (colors.secondary, colors.border, colors.muted_foreground)
+                            }
+                        };
+
+                        let show_matched_line = !item.matched_title.trim().is_empty()
+                            && item.source != "Embedded in KFX"
+                            && item.source != "Manual";
+
+                        let matched_summary = if show_matched_line {
+                            let mut parts = vec![format!("Matched: {}", item.matched_title.trim())];
+                            if !item.matched_author.trim().is_empty() {
+                                parts.push(item.matched_author.trim().to_owned());
+                            }
+                            if !item.source.trim().is_empty() {
+                                parts.push(item.source.trim().to_owned());
+                            }
+                            parts.join(" · ")
+                        } else if !item.source.trim().is_empty()
+                            && item.source != "Manual"
+                            && item.proposed_asin.is_some()
+                        {
+                            format!("Source: {}", item.source.trim())
+                        } else {
+                            String::new()
+                        };
+
+                        div()
+                            .id(SharedString::from(format!("pdoc-upgrade-row-{ix}")))
+                            .w_full()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(if item.enabled && can_toggle {
+                                colors.ring.opacity(0.45)
+                            } else {
+                                colors.border
+                            })
+                            .bg(if item.enabled && can_toggle {
+                                colors.secondary.opacity(0.55)
+                            } else {
+                                colors.background
+                            })
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "pdoc-upgrade-chk-{ix}"
+                                            )))
+                                            .mt(px(1.))
+                                            .flex_shrink_0()
+                                            .when(can_toggle, |el| {
+                                                el.cursor_pointer().on_click(
+                                                    move |_, window, cx| on_toggle(ix, window, cx),
+                                                )
+                                            })
+                                            .child(
+                                                Icon::new(if item.enabled && can_toggle {
+                                                    I::SquareCheck
+                                                } else {
+                                                    I::Square
+                                                })
+                                                .size_4()
+                                                .text_color(if item.enabled && can_toggle {
+                                                    colors.foreground
+                                                } else if can_toggle {
+                                                    colors.muted_foreground
+                                                } else {
+                                                    colors.muted_foreground.opacity(0.4)
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(colors.foreground)
+                                                                    .truncate()
+                                                                    .child(item.title.clone()),
+                                                            )
+                                                            .when(!item.author.is_empty(), |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            colors.muted_foreground,
+                                                                        )
+                                                                        .truncate()
+                                                                        .child(format!(
+                                                                            "· {}",
+                                                                            item.author
+                                                                        )),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .when_some(
+                                                                item.proposed_asin.clone(),
+                                                                |el, asin| {
+                                                                    el.child(
+                                                                        div()
+                                                                            .px_1p5()
+                                                                            .py_0p5()
+                                                                            .rounded_sm()
+                                                                            .bg(colors.background)
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                colors.border,
+                                                                            )
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(
+                                                                                colors.foreground,
+                                                                            )
+                                                                            .child(asin),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_2()
+                                                                    .py_0p5()
+                                                                    .rounded_sm()
+                                                                    .bg(badge_bg)
+                                                                    .border_1()
+                                                                    .border_color(badge_border)
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(badge_fg)
+                                                                    .child(
+                                                                        item.confidence
+                                                                            .badge_label(),
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            )
+                                            .when(!matched_summary.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(colors.foreground.opacity(0.85))
+                                                        .truncate()
+                                                        .child(matched_summary),
+                                                )
+                                            })
+                                            .when(!item.reason.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(colors.muted_foreground)
+                                                        .child(item.reason.clone()),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when_some(item.warning.clone(), |card, warning| {
+                                card.child(
+                                    div()
+                                        .ml_6()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(colors.warning.opacity(0.1))
+                                        .border_1()
+                                        .border_color(colors.warning.opacity(0.4))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Icon::new(I::CircleAlert)
+                                                .size_3p5()
+                                                .flex_shrink_0()
+                                                .text_color(colors.warning),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(colors.warning)
+                                                .child(warning),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .ml_6()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when_some(state.asin_inputs.get(ix), |row, input| {
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Input::new(input).small().cleanable(true)),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "pdoc-find-amazon-{ix}"
+                                        )))
+                                        .outline()
+                                        .small()
+                                        .icon(I::Search)
+                                        .label("Find on Amazon")
+                                        .tooltip("Search Kindle Store for this book's B… ASIN")
+                                        .on_click(
+                                            move |_, _, _| {
+                                                let url =
+                                                    crate::engine::metadata::amazon_search_url(
+                                                        &search_title,
+                                                        &search_author,
+                                                        "",
+                                                    );
+                                                crate::platform::open_url(&url);
+                                            },
+                                        ),
+                                    ),
+                            )
+                    })),
+            )
+            .child(Scrollbar::vertical(&state.scroll_handle))
+            .into_any_element()
+    };
+
+    div()
+        .id("pdoc-upgrade-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(colors.background.opacity(0.68))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .on_click(move |_, window, cx| on_close_backdrop(window, cx))
+        .child(
+            div()
+                .id("pdoc-upgrade-modal-card")
+                .w(px(700.))
+                .max_h(px(660.))
+                .rounded_xl()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.background)
+                .shadow_xl()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px_4()
+                        .py_3p5()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.foreground)
+                                        .child("Upgrade PDOC → EBOK"),
+                                )
+                                .child(MutedText::new(
+                                    "Patches DRM-free KFX personal documents in-place with a verified Kindle B… ASIN and refreshes lockscreen cover thumbnails.",
+                                )),
+                        )
+                        .child(
+                            Button::new("pdoc-upgrade-modal-close")
+                                .ghost()
+                                .small()
+                                .icon(I::X)
+                                .tooltip("Close")
+                                .on_click(move |_, window, cx| on_close_header(window, cx)),
+                        ),
+                )
+                .child(body)
+                .child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .border_t_1()
+                        .border_color(colors.border)
+                        .bg(colors.secondary)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("pdoc-upgrade-fill-meta-toggle")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .cursor_pointer()
+                                        .on_click(move |_, window, cx| on_toggle_fill(window, cx))
+                                        .child(
+                                            Icon::new(if state.plan.fill_missing_metadata {
+                                                I::SquareCheck
+                                            } else {
+                                                I::Square
+                                            })
+                                            .size_3p5()
+                                            .text_color(if state.plan.fill_missing_metadata {
+                                                colors.foreground
+                                            } else {
+                                                colors.muted_foreground
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(colors.foreground)
+                                                .child("Also fill missing author / publisher"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .truncate()
+                                        .child(if selected_count > 0 {
+                                            format!(
+                                                "{selected_count} PDOC {} will be upgraded to EBOK in-place.",
+                                                if selected_count == 1 { "book" } else { "books" },
+                                            )
+                                        } else {
+                                            "Select a matched book or paste a valid Kindle B… ASIN."
+                                                .to_owned()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("pdoc-upgrade-modal-cancel")
+                                        .outline()
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(move |_, window, cx| on_close_cancel(window, cx)),
+                                )
+                                .child(
+                                    Button::new("pdoc-upgrade-modal-apply")
+                                        .primary()
+                                        .small()
+                                        .icon(I::Sparkles)
+                                        .label(if selected_count > 0 {
+                                            format!("Upgrade to EBOK ({selected_count})")
+                                        } else {
+                                            "Upgrade to EBOK".to_owned()
+                                        })
+                                        .disabled(!can_apply)
+                                        .on_click(move |_, window, cx| on_apply(window, cx)),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

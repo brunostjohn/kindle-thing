@@ -52,6 +52,7 @@ pub struct ComicPreviewInit {
     pub gamma_pct: u16,
     pub clean_scans: bool,
     pub one_bit_bw: bool,
+    pub auto_stitch_spreads: bool,
     pub trim_leading: usize,
     pub trim_trailing: usize,
     pub editable: bool,
@@ -70,6 +71,8 @@ pub struct ComicPreviewWindow {
     gamma_pct: u16,
     clean_scans: bool,
     one_bit_bw: bool,
+    auto_stitch_spreads: bool,
+    stitched_with_page: Option<usize>,
     trim_leading: usize,
     trim_trailing: usize,
     editable: bool,
@@ -145,6 +148,8 @@ impl ComicPreviewWindow {
             gamma_pct: normalize_gamma_pct(init.gamma_pct),
             clean_scans: init.clean_scans,
             one_bit_bw: init.one_bit_bw,
+            auto_stitch_spreads: init.auto_stitch_spreads,
+            stitched_with_page: None,
             trim_leading,
             trim_trailing,
             editable: init.editable,
@@ -214,12 +219,14 @@ impl ComicPreviewWindow {
         self.gamma_pct = normalize_gamma_pct(init.gamma_pct);
         self.clean_scans = init.clean_scans;
         self.one_bit_bw = init.one_bit_bw;
+        self.auto_stitch_spreads = init.auto_stitch_spreads;
         self.trim_leading = trim_leading;
         self.trim_trailing = trim_trailing;
         self.editable = init.editable;
         self.render_signature = init.render_signature;
         if changed {
             self.page_index = 0;
+            self.stitched_with_page = None;
             self.pending_cover_set = false;
             self.status_hint = None;
             self.decode_gen = self.decode_gen.wrapping_add(1);
@@ -248,6 +255,7 @@ impl ComicPreviewWindow {
         gamma_pct: u16,
         clean_scans: bool,
         one_bit_bw: bool,
+        auto_stitch_spreads: bool,
         trim_leading: usize,
         trim_trailing: usize,
         editable: bool,
@@ -274,6 +282,7 @@ impl ComicPreviewWindow {
         self.gamma_pct = normalize_gamma_pct(gamma_pct);
         self.clean_scans = clean_scans;
         self.one_bit_bw = one_bit_bw;
+        self.auto_stitch_spreads = auto_stitch_spreads;
         self.trim_leading = trim_leading;
         self.trim_trailing = trim_trailing;
         self.editable = editable;
@@ -290,6 +299,7 @@ impl ComicPreviewWindow {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_preview_ready(
         &mut self,
         book_id: &str,
@@ -297,6 +307,7 @@ impl ComicPreviewWindow {
         page_index: usize,
         total_pages: usize,
         preview_jpeg: Vec<u8>,
+        stitched_with_page: Option<usize>,
         cx: &mut Context<Self>,
     ) {
         if self.book_id != book_id || request_id != self.request_gen {
@@ -305,6 +316,7 @@ impl ComicPreviewWindow {
         self.has_real_page_count = total_pages > 0;
         self.total_pages = total_pages.max(1);
         self.page_index = page_index.min(self.total_pages - 1);
+        self.stitched_with_page = stitched_with_page;
         let (trim_leading, trim_trailing) =
             clamp_trim(self.total_pages, self.trim_leading, self.trim_trailing);
         self.trim_leading = trim_leading;
@@ -508,6 +520,37 @@ impl ComicPreviewWindow {
         }
     }
 
+    fn set_auto_stitch_spreads(&mut self, auto_stitch: bool, cx: &mut Context<Self>) {
+        if !self.editable {
+            return;
+        }
+        let book_id = self.book_id.clone();
+        let updated = self
+            .parent
+            .update(cx, |app, cx| {
+                if app.set_book_comic_auto_stitch_spreads(&book_id, auto_stitch, cx) {
+                    Some(
+                        app.comic_preview_init(&book_id)
+                            .map(|init| init.render_signature),
+                    )
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some(next_signature) = updated {
+            self.auto_stitch_spreads = auto_stitch;
+            self.apply_filters = true;
+            if let Some(sig) = next_signature {
+                self.render_signature = sig;
+            } else {
+                self.render_signature = self.render_signature.wrapping_add(1);
+            }
+            self.request_page(self.page_index, true, self.show_panel_boxes, cx);
+        }
+    }
+
     fn set_current_page_as_cover(&mut self, cx: &mut Context<Self>) {
         if !self.editable {
             return;
@@ -606,6 +649,26 @@ impl ComicPreviewWindow {
                                 self.total_pages
                             )),
                     )
+                    .when_some(
+                        self.apply_filters
+                            .then_some(self.stitched_with_page)
+                            .flatten(),
+                        |bar, other_page| {
+                            bar.child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .bg(colors.success.opacity(0.14))
+                                    .border_1()
+                                    .border_color(colors.success.opacity(0.35))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.success)
+                                    .child(format!("Stitched with p. {}", other_page + 1)),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("preview-win-next")
                             .outline()
@@ -695,6 +758,7 @@ impl ComicPreviewWindow {
         let gamma_pct = self.gamma_pct;
         let clean_scans = self.clean_scans;
         let one_bit_bw = self.one_bit_bw;
+        let auto_stitch = self.auto_stitch_spreads;
         let page_index = self.page_index;
         let total_pages = self.total_pages;
         let trim_leading = self.trim_leading;
@@ -890,6 +954,31 @@ impl ComicPreviewWindow {
                                     .on_change(cx.listener(|this, _, _, cx| {
                                         let next = !this.one_bit_bw;
                                         this.set_one_bit_bw(next, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.muted_foreground)
+                                    .child("Auto-stitch"),
+                            )
+                            .child(
+                                Switch::new("preview-win-auto-stitch")
+                                    .small()
+                                    .checked(auto_stitch)
+                                    .disabled(!editable)
+                                    .color(colors.primary)
+                                    .accessibility_label("Auto-stitch split double-page spreads")
+                                    .on_change(cx.listener(|this, _, _, cx| {
+                                        let next = !this.auto_stitch_spreads;
+                                        this.set_auto_stitch_spreads(next, cx);
                                     })),
                             ),
                     ),

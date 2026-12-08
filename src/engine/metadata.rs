@@ -428,6 +428,7 @@ fn pick_best_isbn(raw_isbns: &[String]) -> Option<String> {
     fallback_13.or(fallback_10)
 }
 
+#[cfg(test)]
 fn pick_edition_kindle_asin(
     entries: &[OlEditionEntry],
 ) -> (Option<(EditionTier, String)>, Vec<String>) {
@@ -456,7 +457,7 @@ fn pick_edition_kindle_asin(
     (best, disqualified_asins)
 }
 
-fn normalize_tokens(s: &str) -> Vec<String> {
+pub(crate) fn normalize_tokens(s: &str) -> Vec<String> {
     s.to_ascii_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|tok| !tok.is_empty())
@@ -464,7 +465,7 @@ fn normalize_tokens(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn token_overlap_score(expected: &str, candidate: &str) -> f32 {
+pub(crate) fn token_overlap_score(expected: &str, candidate: &str) -> f32 {
     let a = normalize_tokens(expected);
     let b = normalize_tokens(candidate);
     if a.is_empty() || b.is_empty() {
@@ -526,7 +527,7 @@ fn pick_best_search_doc<'a>(
 
 /// Normalize a title like `"Fullmetal Alchemist Vol. 1"` or `"Blue Exorcist v03"` into
 /// `("Fullmetal Alchemist 1", Some("1"))` for Open Library's broad `q=` search.
-fn normalize_volume_lookup_query(title: &str) -> (String, Option<String>) {
+pub(crate) fn normalize_volume_lookup_query(title: &str) -> (String, Option<String>) {
     static VOL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = VOL_RE.get_or_init(|| {
         regex::Regex::new(
@@ -554,7 +555,7 @@ fn normalize_volume_lookup_query(title: &str) -> (String, Option<String>) {
     (title.trim().to_owned(), None)
 }
 
-fn text_matches_exact_volume(text: &str, vol: &str) -> bool {
+pub(crate) fn text_matches_exact_volume(text: &str, vol: &str) -> bool {
     let bytes = text.as_bytes();
     let needle = vol.as_bytes();
     let mut i = 0usize;
@@ -664,21 +665,31 @@ fn fetch_json<T: for<'de> Deserialize<'de>>(agent: &ureq::Agent, url: &str) -> O
     serde_json::from_str(&body).ok()
 }
 
-fn resolve_work_editions(
+#[derive(Clone, Debug, Default)]
+struct ResolvedWorkEditions {
+    asin: Option<String>,
+    isbn: Option<String>,
+    publisher: Option<String>,
+    edition_verified: bool,
+    is_kindle_edition: bool,
+}
+
+fn resolve_work_editions_detailed(
     agent: &ureq::Agent,
     base_url: &str,
     work_key: &str,
     search_amazon_ids: &[String],
-) -> (Option<String>, Option<String>) {
+) -> ResolvedWorkEditions {
     if !work_key.starts_with("/works/") {
-        return (None, None);
+        return ResolvedWorkEditions::default();
     }
     let has_candidate_b_asin = search_amazon_ids
         .iter()
         .any(|id| normalize_asin(id).is_some());
     let mut all_disqualified = Vec::new();
-    let mut best_overall: Option<(EditionTier, String)> = None;
+    let mut best_overall: Option<(EditionTier, String, Option<String>)> = None;
     let mut fallback_isbn = None;
+    let mut fallback_publisher = None;
 
     // Fetch up to 2 pages (200 editions) when we know the work has a B-ASIN,
     // or 1 page (50 editions) otherwise.
@@ -693,35 +704,67 @@ fn resolve_work_editions(
         let Some(resp) = fetch_json::<OlEditionsResponse>(agent, &url) else {
             break;
         };
-        if fallback_isbn.is_none() {
-            for e in &resp.entries {
-                if let Some(isbn) =
+        for e in &resp.entries {
+            if fallback_isbn.is_none()
+                && let Some(isbn) =
                     pick_best_isbn(&e.isbn_13).or_else(|| pick_best_isbn(&e.isbn_10))
+            {
+                fallback_isbn = Some(isbn);
+            }
+            if fallback_publisher.is_none()
+                && let Some(pub_name) = e
+                    .publishers
+                    .first()
+                    .map(|p| p.trim())
+                    .filter(|p| !p.is_empty())
+            {
+                fallback_publisher = Some(pub_name.to_owned());
+            }
+            let Some(ids) = &e.identifiers else {
+                continue;
+            };
+            let tier = classify_edition(e.physical_format.as_deref(), &e.publishers);
+            for raw in &ids.amazon {
+                let Some(asin) = normalize_asin(raw) else {
+                    continue;
+                };
+                if tier == EditionTier::Disqualified {
+                    all_disqualified.push(asin);
+                    continue;
+                }
+                if best_overall
+                    .as_ref()
+                    .is_none_or(|(b_tier, _, _)| tier > *b_tier)
                 {
-                    fallback_isbn = Some(isbn);
-                    break;
+                    let pub_name = e
+                        .publishers
+                        .first()
+                        .map(|p| p.trim())
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned);
+                    best_overall = Some((tier, asin, pub_name));
                 }
             }
         }
-        let (found_asin, disqualified) = pick_edition_kindle_asin(&resp.entries);
-        all_disqualified.extend(disqualified);
-        if let Some((tier, asin)) = found_asin
-            && best_overall
-                .as_ref()
-                .is_none_or(|(b_tier, _)| tier > *b_tier)
+        if best_overall
+            .as_ref()
+            .is_some_and(|(tier, _, _)| *tier >= EditionTier::Ebook)
         {
-            best_overall = Some((tier, asin));
-            if tier >= EditionTier::Ebook {
-                break;
-            }
+            break;
         }
         if resp.entries.len() < limit {
             break;
         }
     }
 
-    if let Some((_, asin)) = best_overall {
-        return (Some(asin), fallback_isbn);
+    if let Some((tier, asin, pub_name)) = best_overall {
+        return ResolvedWorkEditions {
+            asin: Some(asin),
+            isbn: fallback_isbn,
+            publisher: pub_name.or(fallback_publisher),
+            edition_verified: true,
+            is_kindle_edition: tier >= EditionTier::Ebook,
+        };
     }
 
     // Fallback: pick a B-ASIN from the work's aggregated `id_amazon` that wasn't
@@ -731,7 +774,302 @@ fn resolve_work_editions(
         .filter_map(|raw| normalize_asin(raw))
         .find(|asin| !all_disqualified.contains(asin));
 
-    (fallback_asin, fallback_isbn)
+    ResolvedWorkEditions {
+        asin: fallback_asin,
+        isbn: fallback_isbn,
+        publisher: fallback_publisher,
+        edition_verified: false,
+        is_kindle_edition: false,
+    }
+}
+
+fn resolve_work_editions(
+    agent: &ureq::Agent,
+    base_url: &str,
+    work_key: &str,
+    search_amazon_ids: &[String],
+) -> (Option<String>, Option<String>) {
+    let resolved = resolve_work_editions_detailed(agent, base_url, work_key, search_amazon_ids);
+    (resolved.asin, resolved.isbn)
+}
+
+/// Convert `"Last, First"` author metadata (common in Calibre / Kindle Create / manga) into
+/// `"First Last"` for higher-precision Open Library queries and token matching.
+pub(crate) fn normalize_author_for_search(raw: &str) -> String {
+    let first = raw.split(';').next().unwrap_or("").trim();
+    if first.is_empty() {
+        return String::new();
+    }
+    if let Some((last, rest)) = first.split_once(',') {
+        let last = last.trim();
+        let rest = rest.trim();
+        if !last.is_empty() && !rest.is_empty() && !rest.contains(',') {
+            return format!("{rest} {last}");
+        }
+    }
+    first.to_owned()
+}
+
+/// Structured evidence returned by [`lookup_kindle_asin_match`] so callers (like the PDOC → EBOK
+/// upgrader) can classify matches into high-confidence, needs-review, or no-match gracefully.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AsinLookupMatch {
+    pub asin: Option<String>,
+    pub matched_title: String,
+    pub matched_author: String,
+    pub matched_publisher: String,
+    pub isbn: Option<String>,
+    pub title_score: f32,
+    pub author_score: Option<f32>,
+    pub volume_expected: Option<String>,
+    pub volume_matched: bool,
+    pub edition_verified: bool,
+    pub is_kindle_edition: bool,
+    pub used_broad_search: bool,
+    pub source: String,
+}
+
+/// Search Open Library for a verified Kindle `B…` ASIN and return detailed match evidence for
+/// graceful confidence scoring. Never panics; returns an empty match on network failure.
+pub(crate) fn lookup_kindle_asin_match_with_base(
+    base_url: &str,
+    title: &str,
+    author: &str,
+    series: &str,
+    series_index: &str,
+    existing_isbn: &str,
+) -> AsinLookupMatch {
+    let mut out = AsinLookupMatch {
+        source: "Open Library".to_owned(),
+        ..Default::default()
+    };
+
+    let clean_title = clean_search_title(title);
+    let norm_author = normalize_author_for_search(author);
+    let raw_author = author.split(';').next().unwrap_or("").trim();
+    let have_isbn = normalize_isbn(existing_isbn);
+
+    // Derive expected volume number from explicit series_index first, else title volume marker.
+    let (norm_vol_query, title_vol) = normalize_volume_lookup_query(&clean_title);
+    let norm_idx = normalize_series_index(series_index);
+    let expected_vol: Option<String> =
+        if !norm_idx.is_empty() && norm_idx.as_bytes().iter().all(u8::is_ascii_digit) {
+            Some(norm_idx)
+        } else {
+            title_vol
+        };
+    out.volume_expected = expected_vol.clone();
+
+    // Build candidate title queries (full clean title, plus series+vol / subtitle-stripped fallback)
+    let mut title_queries: Vec<String> = Vec::new();
+    if clean_title.len() >= 2 {
+        title_queries.push(clean_title.clone());
+    }
+    let clean_series = series.trim();
+    if !clean_series.is_empty()
+        && let Some(ref vol) = expected_vol
+    {
+        let sv = format!("{clean_series} Vol. {vol}");
+        if !title_queries.iter().any(|q| q.eq_ignore_ascii_case(&sv)) {
+            title_queries.push(sv);
+        }
+    }
+    if let Some((before_colon, _)) = clean_title.split_once(':') {
+        let stripped = before_colon.trim();
+        if stripped.len() >= 3
+            && !title_queries
+                .iter()
+                .any(|q| q.eq_ignore_ascii_case(stripped))
+        {
+            title_queries.push(stripped.to_owned());
+        }
+    }
+
+    let agent = build_agent();
+    let base = base_url.trim_end_matches('/');
+    let mut matched_doc: Option<OlSearchDoc> = None;
+    let mut matched_by_isbn = false;
+    let mut used_broad = false;
+
+    // 1. Exact ISBN lookup
+    if let Some(ref isbn) = have_isbn
+        && let Ok(mut url) = url::Url::parse(&format!("{base}/search.json"))
+    {
+        url.query_pairs_mut()
+            .append_pair("isbn", isbn)
+            .append_pair(
+                "fields",
+                "key,title,alternative_title,author_name,isbn,id_amazon",
+            )
+            .append_pair("limit", "3");
+        if let Some(resp) = fetch_json::<OlSearchResponse>(&agent, url.as_str())
+            && !resp.docs.is_empty()
+        {
+            let idx = resp
+                .docs
+                .iter()
+                .position(|d| d.id_amazon.iter().any(|a| normalize_asin(a).is_some()))
+                .unwrap_or(0);
+            matched_doc = resp.docs.into_iter().nth(idx);
+            matched_by_isbn = matched_doc.is_some();
+        }
+    }
+
+    // 2. Title + normalized author queries (with volume guard when expected_vol is known)
+    if matched_doc.is_none() {
+        'title_search: for q_title in &title_queries {
+            let Ok(mut url) = url::Url::parse(&format!("{base}/search.json")) else {
+                continue;
+            };
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("title", q_title);
+                if !norm_author.is_empty() {
+                    pairs.append_pair("author", &norm_author);
+                }
+                pairs
+                    .append_pair(
+                        "fields",
+                        "key,title,alternative_title,author_name,isbn,id_amazon",
+                    )
+                    .append_pair("limit", "6");
+            }
+            if let Some(resp) = fetch_json::<OlSearchResponse>(&agent, url.as_str()) {
+                let filtered: Vec<OlSearchDoc> = if let Some(ref vol) = expected_vol {
+                    resp.docs
+                        .into_iter()
+                        .filter(|d| {
+                            text_matches_exact_volume(&d.title, vol)
+                                || d.alternative_title
+                                    .iter()
+                                    .any(|alt| text_matches_exact_volume(alt, vol))
+                        })
+                        .collect()
+                } else {
+                    resp.docs
+                };
+                if let Some(best) = pick_best_search_doc(&filtered, q_title, &norm_author) {
+                    matched_doc = Some(best.clone());
+                    break 'title_search;
+                }
+            }
+        }
+    }
+
+    // 3. Broad `q=` fallback for manga/series volumes and translated works
+    if matched_doc.is_none() {
+        let mut broad_queries: Vec<String> = Vec::new();
+        if !clean_series.is_empty()
+            && let Some(ref vol) = expected_vol
+        {
+            broad_queries.push(format!("{clean_series} {vol}"));
+        }
+        if norm_vol_query.len() >= 2
+            && !broad_queries
+                .iter()
+                .any(|q| q.eq_ignore_ascii_case(&norm_vol_query))
+        {
+            broad_queries.push(norm_vol_query.clone());
+        }
+        for bq in &broad_queries {
+            let Ok(mut url) = url::Url::parse(&format!("{base}/search.json")) else {
+                continue;
+            };
+            url.query_pairs_mut()
+                .append_pair("q", bq)
+                .append_pair(
+                    "fields",
+                    "key,title,alternative_title,author_name,isbn,id_amazon,editions,editions.title,editions.isbn,editions.id_amazon",
+                )
+                .append_pair("limit", "8");
+            if let Some(resp) = fetch_json::<OlSearchResponse>(&agent, url.as_str())
+                && let Some(best) = pick_best_broad_doc(&resp.docs, bq, expected_vol.as_deref())
+            {
+                matched_doc = Some(best);
+                used_broad = true;
+                break;
+            }
+        }
+    }
+
+    let Some(doc) = matched_doc else {
+        return out;
+    };
+
+    out.matched_title = doc.title.trim().to_owned();
+    out.matched_author = doc
+        .author_name
+        .first()
+        .map(|a| a.trim().to_owned())
+        .unwrap_or_default();
+    out.used_broad_search = used_broad;
+
+    // Score title similarity across all clean query variants and doc title/alternative titles/editions
+    let mut doc_titles: Vec<&str> = vec![doc.title.as_str()];
+    for alt in &doc.alternative_title {
+        doc_titles.push(alt.as_str());
+    }
+    if let Some(ref eds) = doc.editions {
+        for ed in &eds.docs {
+            if !ed.title.is_empty() {
+                doc_titles.push(ed.title.as_str());
+            }
+        }
+    }
+
+    let mut best_title_score = 0.0f32;
+    let mut query_variants = title_queries.clone();
+    if !norm_vol_query.is_empty() {
+        query_variants.push(norm_vol_query);
+    }
+    for qt in &query_variants {
+        for dt in &doc_titles {
+            let (norm_dt, _) = normalize_volume_lookup_query(dt);
+            best_title_score = best_title_score
+                .max(token_overlap_score(qt, dt))
+                .max(token_overlap_score(qt, &norm_dt));
+        }
+    }
+    if matched_by_isbn {
+        best_title_score = best_title_score.max(0.95);
+    }
+    out.title_score = best_title_score;
+
+    // Score author similarity against both raw and normalized ("First Last") query author
+    if !norm_author.is_empty() || !raw_author.is_empty() {
+        let mut best_author_score = 0.0f32;
+        for doc_a in &doc.author_name {
+            let doc_a_norm = normalize_author_for_search(doc_a);
+            for qa in [norm_author.as_str(), raw_author] {
+                if qa.is_empty() {
+                    continue;
+                }
+                best_author_score = best_author_score
+                    .max(token_overlap_score(qa, doc_a))
+                    .max(token_overlap_score(qa, &doc_a_norm));
+            }
+        }
+        out.author_score = Some(best_author_score);
+    }
+
+    // Verify volume number agreement if a volume was expected
+    out.volume_matched = match expected_vol.as_deref() {
+        None => true,
+        Some(vol) => doc_titles
+            .iter()
+            .any(|dt| text_matches_exact_volume(dt, vol)),
+    };
+
+    let resolved = resolve_work_editions_detailed(&agent, base, &doc.key, &doc.id_amazon);
+    out.asin = resolved.asin;
+    out.isbn = have_isbn
+        .or_else(|| pick_best_isbn(&doc.isbn))
+        .or(resolved.isbn);
+    out.matched_publisher = resolved.publisher.unwrap_or_default();
+    out.edition_verified = resolved.edition_verified;
+    out.is_kindle_edition = resolved.is_kindle_edition;
+
+    out
 }
 
 /// Best-effort Open Library lookup for missing ISBN / Kindle ASIN / Author.

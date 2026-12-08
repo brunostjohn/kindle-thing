@@ -12,8 +12,9 @@ use crate::{
     engine::{splitter::SplitMode, typography::TocEntry},
     model::{Book, BookOverrides, Status, human_bytes},
     settings::{
-        ComicPanelMode, ComicSharpen, KindleModel, MAX_COMIC_GAMMA_PCT, MIN_COMIC_GAMMA_PCT,
-        PdfMode, SavedTypographyPreset, Settings, SpreadMode,
+        ComicPanelMode, ComicSharpen, KindleModel, MAX_COMIC_GAMMA_PCT, MAX_WORDWISE_DIFFICULTY,
+        MIN_COMIC_GAMMA_PCT, MIN_WORDWISE_DIFFICULTY, PdfMode, SavedTypographyPreset, Settings,
+        SpreadMode,
     },
 };
 use gpui_kit::{
@@ -2602,7 +2603,7 @@ impl BookDetailsWindow {
         let overrides = &book.overrides;
         let comic = book.kind == "comic";
         let override_count = overrides.count();
-        let has_more_override_rows = comic;
+        let has_more_override_rows = true;
 
         let badge_text = if override_count == 0 {
             "Using global defaults".to_owned()
@@ -3001,6 +3002,21 @@ impl BookDetailsWindow {
                                     },
                                     BoolOverrideSpec {
                                         ids: [
+                                            "book-win-ovr-auto-stitch-def",
+                                            "book-win-ovr-auto-stitch-on",
+                                            "book-win-ovr-auto-stitch-off",
+                                        ],
+                                        title: "Auto-stitch split spreads",
+                                        description: Some(
+                                            "Join consecutive single pages into seamless spreads when seam continuity matches",
+                                        ),
+                                        global_val: snap.settings.auto_stitch_spreads,
+                                        current: overrides.auto_stitch_spreads,
+                                        last: false,
+                                        setter: |o, v| o.auto_stitch_spreads = v,
+                                    },
+                                    BoolOverrideSpec {
+                                        ids: [
                                             "book-win-ovr-facing-def",
                                             "book-win-ovr-facing-on",
                                             "book-win-ovr-facing-off",
@@ -3109,6 +3125,98 @@ impl BookDetailsWindow {
                                     bool_specs.into_iter().map(|spec| {
                                         Self::render_bool_override_row(spec, editable, cx)
                                     }),
+                                )
+                            })
+                            .when(!comic, |col| {
+                                let sidecar_specs = [
+                                    BoolOverrideSpec {
+                                        ids: [
+                                            "book-win-ovr-xray-def",
+                                            "book-win-ovr-xray-on",
+                                            "book-win-ovr-xray-off",
+                                        ],
+                                        title: "Offline X-Ray (.asc)",
+                                        description: Some(
+                                            "Generate local character & term index sidecar for Kindle X-Ray",
+                                        ),
+                                        global_val: snap.settings.generate_xray,
+                                        current: overrides.generate_xray,
+                                        last: false,
+                                        setter: |o, v| o.generate_xray = v,
+                                    },
+                                    BoolOverrideSpec {
+                                        ids: [
+                                            "book-win-ovr-wordwise-def",
+                                            "book-win-ovr-wordwise-on",
+                                            "book-win-ovr-wordwise-off",
+                                        ],
+                                        title: "Offline Word Wise (.kll)",
+                                        description: Some(
+                                            "Generate inline vocabulary definitions for difficult English words",
+                                        ),
+                                        global_val: snap.settings.generate_wordwise,
+                                        current: overrides.generate_wordwise,
+                                        last: false,
+                                        setter: |o, v| o.generate_wordwise = v,
+                                    },
+                                ];
+                                let global_ww_diff = snap
+                                    .settings
+                                    .wordwise_difficulty
+                                    .clamp(MIN_WORDWISE_DIFFICULTY, MAX_WORDWISE_DIFFICULTY);
+                                let mut ww_pills = Vec::with_capacity(6);
+                                ww_pills.push(Self::render_pill(
+                                    "book-win-ovr-ww-diff-global",
+                                    "Global",
+                                    overrides.wordwise_difficulty.is_none(),
+                                    editable,
+                                    Box::new(|this, cx| {
+                                        this.update_overrides(cx, |o| o.wordwise_difficulty = None)
+                                    }),
+                                    cx,
+                                ));
+                                for level in MIN_WORDWISE_DIFFICULTY..=MAX_WORDWISE_DIFFICULTY {
+                                    let pid = match level {
+                                        1 => "book-win-ovr-ww-diff-1",
+                                        2 => "book-win-ovr-ww-diff-2",
+                                        3 => "book-win-ovr-ww-diff-3",
+                                        4 => "book-win-ovr-ww-diff-4",
+                                        _ => "book-win-ovr-ww-diff-5",
+                                    };
+                                    let lbl = match level {
+                                        1 => "1",
+                                        2 => "2",
+                                        3 => "3",
+                                        4 => "4",
+                                        _ => "5",
+                                    };
+                                    ww_pills.push(Self::render_pill(
+                                        pid,
+                                        lbl,
+                                        overrides.wordwise_difficulty == Some(level),
+                                        editable,
+                                        Box::new(move |this, cx| {
+                                            this.update_overrides(cx, |o| {
+                                                o.wordwise_difficulty = Some(level)
+                                            })
+                                        }),
+                                        cx,
+                                    ));
+                                }
+                                col.children(
+                                    sidecar_specs.into_iter().map(|spec| {
+                                        Self::render_bool_override_row(spec, editable, cx)
+                                    }),
+                                )
+                                .child(
+                                    SettingRow::new(
+                                        "Word Wise hint density",
+                                        format!(
+                                            "1 = fewest hints, 5 = most hints (Global: {global_ww_diff})"
+                                        ),
+                                        SegmentedGroup::new(ww_pills),
+                                    )
+                                    .last(),
                                 )
                             }),
                     )

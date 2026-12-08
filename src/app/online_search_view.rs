@@ -1648,6 +1648,8 @@ impl KindleThing {
         };
         let dl_key = format!("book:{}", book.dedupe_key());
         let dl_state = dl_map.get(&dl_key);
+        let kindle_match = self.match_online_book_on_kindle(book).cloned();
+        let in_queue = self.is_online_book_in_queue(book);
 
         let mut meta_parts: Vec<&str> = Vec::with_capacity(5);
         if !book.author.is_empty() && !book.author.trim().eq_ignore_ascii_case(book.title.trim()) {
@@ -1759,6 +1761,59 @@ impl KindleThing {
                                             .child(book.title.clone()),
                                     )
                                     .child(mini_badge(&book.display_extension(), colors))
+                                    .when_some(kindle_match, |row, km| {
+                                        let (label, fg, bg) = if km.is_upgradeable_to_kfx() {
+                                            (
+                                                format!("Upgrade {} → KFX", km.format),
+                                                colors.primary,
+                                                colors.primary.opacity(0.14),
+                                            )
+                                        } else if km.is_drm_protected {
+                                            (
+                                                "On Kindle (DRM)".to_owned(),
+                                                colors.warning,
+                                                colors.warning.opacity(0.14),
+                                            )
+                                        } else {
+                                            (
+                                                "On Kindle".to_owned(),
+                                                colors.success,
+                                                colors.success.opacity(0.14),
+                                            )
+                                        };
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .bg(bg)
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(label),
+                                        )
+                                    })
+                                    .when(in_queue, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .bg(colors.secondary)
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.muted_foreground)
+                                                .child("In Queue"),
+                                        )
+                                    })
                                     .when_some(series_pill_label, |row, label| {
                                         row.child(
                                             div()
@@ -2101,29 +2156,42 @@ impl KindleThing {
                                     None,
                                     cx,
                                 );
-                            let Some((series_id, vol_title, vol_num, vol_estimated, vol_ch_label)) =
-                                this.online_search.detail.as_ref().and_then(|d| {
-                                    if let OnlineDetailView::ComicSeries {
-                                        details: Some(det),
-                                        ..
-                                    } = d
-                                    {
-                                        det.volumes.get(vol_idx).map(|v| {
-                                            (
-                                                det.series.id.as_str(),
-                                                v.title.clone(),
-                                                v.volume_number.clone(),
-                                                v.is_estimated,
-                                                v.chapter_range_label.clone(),
-                                            )
-                                        })
-                                    } else {
-                                        None
-                                    }
-                                })
+                            let Some((
+                                series_id,
+                                series_title,
+                                vol_title,
+                                vol_num,
+                                vol_estimated,
+                                vol_ch_label,
+                            )) = this.online_search.detail.as_ref().and_then(|d| {
+                                if let OnlineDetailView::ComicSeries {
+                                    details: Some(det),
+                                    ..
+                                } = d
+                                {
+                                    det.volumes.get(vol_idx).map(|v| {
+                                        (
+                                            det.series.id.as_str(),
+                                            det.series.title.clone(),
+                                            v.title.clone(),
+                                            v.volume_number.clone(),
+                                            v.is_estimated,
+                                            v.chapter_range_label.clone(),
+                                        )
+                                    })
+                                } else {
+                                    None
+                                }
+                            })
                             else {
                                 continue;
                             };
+
+                            let vol_on_kindle = this
+                                .match_comic_volume_on_kindle(&series_title, &vol_title, &vol_num)
+                                .is_some();
+                            let vol_in_queue =
+                                this.is_comic_volume_in_queue(&series_title, &vol_title, &vol_num);
 
                             let dl_key = format!("comic:{series_id}:vol:{vol_num}");
                             let dl_state = dl_map.get(&dl_key);
@@ -2208,6 +2276,40 @@ impl KindleThing {
                                                                     "Auto-grouped",
                                                                     colors,
                                                                 ))
+                                                            })
+                                                            .when(vol_on_kindle, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .h(px(18.))
+                                                                        .px_1p5()
+                                                                        .rounded_sm()
+                                                                        .bg(colors.success.opacity(0.14))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(colors.success)
+                                                                        .child("On Kindle"),
+                                                                )
+                                                            })
+                                                            .when(vol_in_queue && !vol_on_kindle, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .h(px(18.))
+                                                                        .px_1p5()
+                                                                        .rounded_sm()
+                                                                        .bg(colors.secondary)
+                                                                        .border_1()
+                                                                        .border_color(colors.border)
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(colors.muted_foreground)
+                                                                        .child("In Queue"),
+                                                                )
                                                             }),
                                                     )
                                                     .child(

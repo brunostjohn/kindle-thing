@@ -210,7 +210,11 @@ pub fn load_custom_cover_jpeg(path: &Path) -> Result<Vec<u8>> {
     normalize_cover_bytes_to_jpeg(&raw)
 }
 
-fn normalize_cover_bytes_to_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn normalize_cover_bytes_to_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
+    Ok(normalize_cover_bytes_to_jpeg_with_dims(raw)?.0)
+}
+
+pub(crate) fn normalize_cover_bytes_to_jpeg_with_dims(raw: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     let reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .context("Unsupported cover image format.")?;
@@ -234,7 +238,9 @@ fn normalize_cover_bytes_to_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
         let nh = ((rgb.height() as f64 * scale).round() as u32).max(1);
         rgb = image::imageops::resize(&rgb, nw, nh, FilterType::Lanczos3);
     }
-    encode_opaque_jpeg_rgb(&rgb, 88)
+    let (w, h) = rgb.dimensions();
+    let jpeg = encode_opaque_jpeg_rgb(&rgb, 88)?;
+    Ok((jpeg, w, h))
 }
 
 /// Decode a cover image, flatten transparency onto white RGB, center-crop to the exact 2:3

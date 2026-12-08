@@ -67,6 +67,14 @@ pub struct BookOverrides {
     pub pdf_reflow: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf_mode: Option<crate::settings::PdfMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stitch_spreads: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate_xray: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate_wordwise: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wordwise_difficulty: Option<u8>,
 }
 
 impl BookOverrides {
@@ -87,6 +95,10 @@ impl BookOverrides {
             && self.kindle_model.is_none()
             && self.pdf_reflow.is_none()
             && self.pdf_mode.is_none()
+            && self.auto_stitch_spreads.is_none()
+            && self.generate_xray.is_none()
+            && self.generate_wordwise.is_none()
+            && self.wordwise_difficulty.is_none()
     }
 
     pub fn count(&self) -> usize {
@@ -105,6 +117,10 @@ impl BookOverrides {
             + usize::from(self.comic_gamma_pct.is_some())
             + usize::from(self.kindle_model.is_some())
             + usize::from(self.pdf_mode.is_some() || self.pdf_reflow.is_some())
+            + usize::from(self.auto_stitch_spreads.is_some())
+            + usize::from(self.generate_xray.is_some())
+            + usize::from(self.generate_wordwise.is_some())
+            + usize::from(self.wordwise_difficulty.is_some())
     }
 
     pub fn clear(&mut self) {
@@ -323,9 +339,13 @@ impl Book {
             rainbow_eraser: self
                 .overrides
                 .rainbow_eraser
-                .unwrap_or(settings.rainbow_eraser),
+                .unwrap_or_else(|| settings.rainbow_eraser && effective_model.is_color()),
             clean_scans: self.overrides.clean_scans.unwrap_or(settings.clean_scans),
             one_bit_bw: self.overrides.one_bit_bw.unwrap_or(settings.one_bit_bw),
+            auto_stitch_spreads: self
+                .overrides
+                .auto_stitch_spreads
+                .unwrap_or(settings.auto_stitch_spreads),
             panel_mode: self.panel_mode.unwrap_or(settings.panel_mode),
             facing_pages: self.overrides.facing_pages.unwrap_or(settings.facing_pages),
             webtoon_scroll: self
@@ -356,6 +376,22 @@ impl Book {
             pdf_reflow: pdf_mode == crate::settings::PdfMode::Reflow,
             pdf_comic: pdf_mode == crate::settings::PdfMode::Comic,
             auto_generate_covers: settings.auto_generate_covers,
+            generate_xray: self
+                .overrides
+                .generate_xray
+                .unwrap_or(settings.generate_xray),
+            generate_wordwise: self
+                .overrides
+                .generate_wordwise
+                .unwrap_or(settings.generate_wordwise),
+            wordwise_difficulty: self
+                .overrides
+                .wordwise_difficulty
+                .unwrap_or(settings.wordwise_difficulty)
+                .clamp(
+                    crate::settings::MIN_WORDWISE_DIFFICULTY,
+                    crate::settings::MAX_WORDWISE_DIFFICULTY,
+                ),
             typography: settings.typography_for_preset(self.typography_preset_id.as_deref()),
             replace_documents_path: self.device_origin_path.clone(),
         }
@@ -490,5 +526,29 @@ mod tests {
         book.overrides.clear();
         assert!(book.overrides.is_empty());
         assert_eq!(book.overrides.count(), 0);
+    }
+
+    #[test]
+    fn rainbow_eraser_only_defaults_on_for_color_kindles() {
+        use crate::settings::{KindleModel, Settings};
+
+        let settings = Settings::default();
+        assert!(settings.rainbow_eraser);
+        let book = Book::new(PathBuf::from("/tmp/manga.cbz"));
+
+        // B&W Paperwhite 12 must NOT run Kaleido color rainbow eraser by default.
+        let bw_job = book.to_convert_job_for_model(&settings, Some(KindleModel::Paperwhite12));
+        assert!(!bw_job.rainbow_eraser);
+
+        // Colorsoft DOES enable rainbow eraser by default.
+        let color_job = book.to_convert_job_for_model(&settings, Some(KindleModel::Colorsoft));
+        assert!(color_job.rainbow_eraser);
+
+        // Explicit per-book override always wins.
+        let mut forced = book.clone();
+        forced.overrides.rainbow_eraser = Some(true);
+        let forced_job =
+            forced.to_convert_job_for_model(&settings, Some(KindleModel::Paperwhite12));
+        assert!(forced_job.rainbow_eraser);
     }
 }

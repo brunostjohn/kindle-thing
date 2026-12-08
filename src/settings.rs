@@ -144,6 +144,37 @@ fn default_gamma_pct() -> u16 {
     100
 }
 
+fn default_wordwise_difficulty() -> u8 {
+    5
+}
+
+pub const MIN_WORDWISE_DIFFICULTY: u8 = 1;
+pub const MAX_WORDWISE_DIFFICULTY: u8 = 5;
+
+/// Persisted per-device settings profile matched automatically by USB serial number.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct KindleDeviceProfile {
+    pub id: String,
+    pub serial: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub kindle_model: KindleModel,
+    #[serde(default)]
+    pub folder_layout: DeviceFolderLayout,
+    #[serde(default = "default_true")]
+    pub compress: bool,
+    #[serde(default = "default_true")]
+    pub rainbow_eraser: bool,
+    #[serde(default)]
+    pub one_bit_bw: bool,
+    #[serde(default)]
+    pub auto_stitch_spreads: bool,
+    #[serde(default)]
+    pub series_title_format: SeriesTitleFormat,
+    #[serde(default)]
+    pub last_seen_epoch_ms: u64,
+}
+
 fn default_max_parallel_downloads() -> usize {
     DEFAULT_MAX_PARALLEL_DOWNLOADS
 }
@@ -517,6 +548,8 @@ pub struct Settings {
     #[serde(default)]
     pub one_bit_bw: bool,
     #[serde(default)]
+    pub auto_stitch_spreads: bool,
+    #[serde(default)]
     pub panel_mode: ComicPanelMode,
     #[serde(default = "default_true")]
     pub facing_pages: bool,
@@ -544,6 +577,14 @@ pub struct Settings {
     pub auto_detect_pdf_comics: bool,
     #[serde(default = "default_true")]
     pub auto_generate_covers: bool,
+    #[serde(default = "default_true")]
+    pub generate_xray: bool,
+    #[serde(default = "default_true")]
+    pub generate_wordwise: bool,
+    #[serde(default = "default_wordwise_difficulty")]
+    pub wordwise_difficulty: u8,
+    #[serde(default)]
+    pub device_profiles: Vec<KindleDeviceProfile>,
     #[serde(default)]
     pub typography: crate::engine::typography::TypographyConfig,
     #[serde(default)]
@@ -568,6 +609,7 @@ impl Default for Settings {
             rainbow_eraser: true,
             clean_scans: true,
             one_bit_bw: false,
+            auto_stitch_spreads: false,
             panel_mode: ComicPanelMode::VirtualPanels,
             facing_pages: true,
             webtoon_scroll: true,
@@ -582,6 +624,10 @@ impl Default for Settings {
             pdf_reflow: false,
             auto_detect_pdf_comics: true,
             auto_generate_covers: true,
+            generate_xray: true,
+            generate_wordwise: true,
+            wordwise_difficulty: default_wordwise_difficulty(),
+            device_profiles: Vec::new(),
             typography: crate::engine::typography::TypographyConfig::default(),
             typography_presets: Vec::new(),
             calibre_library_path: None,
@@ -595,6 +641,110 @@ impl Default for Settings {
 impl Settings {
     pub fn preset_by_id(&self, id: &str) -> Option<&SavedTypographyPreset> {
         self.typography_presets.iter().find(|p| p.id == id)
+    }
+
+    pub fn find_profile_by_serial(&self, serial: &str) -> Option<&KindleDeviceProfile> {
+        let needle = serial.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.device_profiles
+            .iter()
+            .find(|p| p.serial.eq_ignore_ascii_case(needle))
+    }
+
+    /// Save or update a per-Kindle device profile from the current settings for `serial`.
+    pub fn upsert_profile_from_current(
+        &mut self,
+        serial: &str,
+        display_name: &str,
+        detected_model: Option<KindleModel>,
+    ) -> Option<KindleDeviceProfile> {
+        let trimmed_serial = serial.trim();
+        if trimmed_serial.is_empty() {
+            return None;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let effective_model = match self.kindle_model {
+            KindleModel::Auto => detected_model.unwrap_or(KindleModel::Auto),
+            other => other,
+        };
+        let clean_name = display_name.trim();
+        let fallback_name = if clean_name.is_empty() {
+            format!(
+                "Kindle ({})",
+                &trimmed_serial[..trimmed_serial.len().min(6)]
+            )
+        } else {
+            clean_name.to_owned()
+        };
+        if let Some(existing) = self
+            .device_profiles
+            .iter_mut()
+            .find(|p| p.serial.eq_ignore_ascii_case(trimmed_serial))
+        {
+            if !clean_name.is_empty() {
+                existing.display_name = clean_name.to_owned();
+            }
+            existing.kindle_model = effective_model;
+            existing.folder_layout = self.device_folder_layout;
+            existing.rainbow_eraser = self.rainbow_eraser;
+            existing.one_bit_bw = self.one_bit_bw;
+            existing.auto_stitch_spreads = self.auto_stitch_spreads;
+            existing.series_title_format = self.series_title_format;
+            existing.last_seen_epoch_ms = now_ms;
+            return Some(existing.clone());
+        }
+        let profile = KindleDeviceProfile {
+            id: uuid::Uuid::new_v4().to_string(),
+            serial: trimmed_serial.to_owned(),
+            display_name: fallback_name,
+            kindle_model: effective_model,
+            folder_layout: self.device_folder_layout,
+            compress: true,
+            rainbow_eraser: self.rainbow_eraser,
+            one_bit_bw: self.one_bit_bw,
+            auto_stitch_spreads: self.auto_stitch_spreads,
+            series_title_format: self.series_title_format,
+            last_seen_epoch_ms: now_ms,
+        };
+        self.device_profiles.push(profile.clone());
+        Some(profile)
+    }
+
+    /// Apply a saved device profile matching `serial` onto `self`, updating `last_seen_epoch_ms`.
+    /// Returns the applied profile's display name if matched.
+    pub fn apply_device_profile(&mut self, serial: &str) -> Option<String> {
+        let needle = serial.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let idx = self
+            .device_profiles
+            .iter()
+            .position(|p| p.serial.eq_ignore_ascii_case(needle))?;
+        self.device_profiles[idx].last_seen_epoch_ms = now_ms;
+        let profile = self.device_profiles[idx].clone();
+        self.kindle_model = profile.kindle_model;
+        self.device_folder_layout = profile.folder_layout;
+        self.rainbow_eraser = profile.rainbow_eraser;
+        self.one_bit_bw = profile.one_bit_bw;
+        self.auto_stitch_spreads = profile.auto_stitch_spreads;
+        self.series_title_format = profile.series_title_format;
+        Some(profile.display_name)
+    }
+
+    pub fn delete_device_profile(&mut self, id: &str) -> bool {
+        let before = self.device_profiles.len();
+        self.device_profiles.retain(|p| p.id != id);
+        self.device_profiles.len() != before
     }
 
     /// Resolve the effective `TypographyConfig` for a book given its optional assigned preset ID.
@@ -697,6 +847,7 @@ mod tests {
             rainbow_eraser: false,
             clean_scans: false,
             one_bit_bw: true,
+            auto_stitch_spreads: true,
             panel_mode: ComicPanelMode::GuidedView,
             facing_pages: false,
             webtoon_scroll: true,
@@ -711,6 +862,22 @@ mod tests {
             pdf_reflow: true,
             auto_detect_pdf_comics: false,
             auto_generate_covers: false,
+            generate_xray: false,
+            generate_wordwise: true,
+            wordwise_difficulty: 3,
+            device_profiles: vec![KindleDeviceProfile {
+                id: "prof-1".into(),
+                serial: "G0920X0123456789".into(),
+                display_name: "Colorsoft".into(),
+                kindle_model: KindleModel::Colorsoft,
+                folder_layout: DeviceFolderLayout::BySeries,
+                compress: true,
+                rainbow_eraser: true,
+                one_bit_bw: false,
+                auto_stitch_spreads: true,
+                series_title_format: SeriesTitleFormat::PrefixSeries,
+                last_seen_epoch_ms: 1_700_000_000_000,
+            }],
             typography: crate::engine::typography::TypographyConfig::from_preset(
                 crate::engine::typography::ReadingPreset::Novel,
             ),
@@ -799,5 +966,64 @@ mod tests {
         assert!(!folders[1].eq_ignore_ascii_case("AUX"));
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn device_profile_upsert_apply_and_delete_round_trip() {
+        let mut settings = Settings {
+            kindle_model: KindleModel::ScribeColorsoft,
+            device_folder_layout: DeviceFolderLayout::BySeries,
+            rainbow_eraser: true,
+            one_bit_bw: false,
+            auto_stitch_spreads: true,
+            series_title_format: SeriesTitleFormat::PrefixSeries,
+            ..Settings::default()
+        };
+
+        let p1 = settings
+            .upsert_profile_from_current("G001TESTCOLOR", "My Colorsoft", None)
+            .expect("profile should save");
+        assert_eq!(p1.display_name, "My Colorsoft");
+        assert_eq!(p1.kindle_model, KindleModel::ScribeColorsoft);
+        assert!(settings.find_profile_by_serial("g001testcolor").is_some());
+
+        // Switch settings to a B&W Paperwhite and save a second profile
+        settings.kindle_model = KindleModel::Paperwhite12;
+        settings.device_folder_layout = DeviceFolderLayout::ByAuthor;
+        settings.rainbow_eraser = false;
+        settings.one_bit_bw = true;
+        settings.auto_stitch_spreads = false;
+        settings.series_title_format = SeriesTitleFormat::SortOnly;
+        let p2 = settings
+            .upsert_profile_from_current("G002TESTPW12", "Bedside PW12", None)
+            .expect("second profile should save");
+        assert_eq!(settings.device_profiles.len(), 2);
+
+        // Applying Colorsoft profile restores all Colorsoft settings cleanly
+        let applied = settings.apply_device_profile("g001testcolor");
+        assert_eq!(applied.as_deref(), Some("My Colorsoft"));
+        assert_eq!(settings.kindle_model, KindleModel::ScribeColorsoft);
+        assert_eq!(settings.device_folder_layout, DeviceFolderLayout::BySeries);
+        assert!(settings.rainbow_eraser);
+        assert!(!settings.one_bit_bw);
+        assert!(settings.auto_stitch_spreads);
+        assert_eq!(
+            settings.series_title_format,
+            SeriesTitleFormat::PrefixSeries
+        );
+
+        // Updating existing serial mutates in-place instead of duplicating
+        settings.auto_stitch_spreads = false;
+        let p1_updated = settings
+            .upsert_profile_from_current("G001TESTCOLOR", "Desk Colorsoft", None)
+            .unwrap();
+        assert_eq!(p1_updated.id, p1.id);
+        assert_eq!(settings.device_profiles.len(), 2);
+        assert_eq!(p1_updated.display_name, "Desk Colorsoft");
+        assert!(!p1_updated.auto_stitch_spreads);
+
+        assert!(settings.delete_device_profile(&p2.id));
+        assert_eq!(settings.device_profiles.len(), 1);
+        assert!(!settings.delete_device_profile("nonexistent"));
     }
 }

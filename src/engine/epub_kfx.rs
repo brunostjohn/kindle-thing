@@ -36,7 +36,8 @@ use crate::engine::{
         kvg_drawing_to_ion, mathml_to_ion,
     },
     sidecars::{
-        KindleSidecarBundle, generate_sidecar_bundle, generate_sidecar_bundle_with_progress,
+        KindleSidecarBundle, PidTextRun, SidecarOptions, generate_sidecar_bundle,
+        generate_sidecar_bundle_from_pid_runs_with_progress,
     },
     syntax::{
         HighlightState, SyntaxLang, detect_language, highlight_line, parse_lang_from_class_attr,
@@ -1251,7 +1252,7 @@ struct HeadingEntry {
 // Pure-Rust EPUB → Reflowable KFX Compiler
 // ============================================================================
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct EpubCompileOverrides<'a> {
     pub series: Option<&'a str>,
     pub series_index: Option<&'a str>,
@@ -1266,6 +1267,32 @@ pub struct EpubCompileOverrides<'a> {
     pub auto_generate_cover: bool,
     pub override_css: Option<&'a str>,
     pub auto_drop_caps: bool,
+    pub generate_xray: bool,
+    pub generate_wordwise: bool,
+    pub wordwise_difficulty: u8,
+}
+
+impl Default for EpubCompileOverrides<'_> {
+    fn default() -> Self {
+        Self {
+            series: None,
+            series_index: None,
+            description: None,
+            publisher: None,
+            pub_date: None,
+            language: None,
+            tags: &[],
+            sort_title: None,
+            author_sort: None,
+            custom_cover_jpeg: None,
+            auto_generate_cover: false,
+            override_css: None,
+            auto_drop_caps: false,
+            generate_xray: true,
+            generate_wordwise: true,
+            wordwise_difficulty: 5,
+        }
+    }
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -1348,11 +1375,8 @@ where
 
     let id_uuid = Uuid::parse_str(identity).unwrap_or_else(|_| Uuid::new_v4());
     let synthetic_id = id_uuid.simple().to_string().to_uppercase();
-    let real_asin = asin.and_then(crate::engine::metadata::normalize_asin);
-    let (eff_asin, eff_cde) = match real_asin {
-        Some(real) => (real, "EBOK"),
-        None => (synthetic_id, "PDOC"),
-    };
+    let (eff_asin, eff_cde) =
+        crate::engine::kfx::resolve_asin_and_cde(asin, synthetic_id, "EBOK", "PDOC");
 
     // Auto-route native Kindle Dictionary EPUBs
     if is_dictionary_epub_opf(&opf_doc) {
@@ -2142,23 +2166,9 @@ where
     }
     let embedded_fonts = load_embedded_fonts(&mut archive, &builder.font_specs);
 
-    // Build Kindle USB sidecars (X-Ray .asc, Word Wise .kll, lockscreen cover thumbnail)
-    progress("Generating X-Ray, Word Wise & cover sidecars", 0.76);
-    let sidecars = generate_sidecar_bundle_with_progress(
-        "book",
-        &eff_asin,
-        eff_cde,
-        cover_raw_bytes.as_deref(),
-        &builder.chapter_plain_texts,
-        |done, total| {
-            let pct = ((done as f32 / total.max(1) as f32) * 100.0).round() as u32;
-            progress(
-                &format!("Generating X-Ray, Word Wise & cover sidecars ({pct}%)"),
-                0.76 + 0.09 * (done as f32 / total.max(1) as f32),
-            );
-        },
-    );
-    // Free chapter plain texts before building the KFX Ion AST to keep peak RAM tight.
+    // Free unused chapter plain texts before building the KFX Ion AST (exact KFX PID runs are
+    // collected directly during `build_reflowable_container` so X-Ray & Word Wise offsets align
+    // character-for-character with Kindle's `YJPosition` PID space).
     builder.chapter_plain_texts.clear();
     builder.chapter_plain_texts.shrink_to_fit();
 
@@ -2172,12 +2182,19 @@ where
                 "sections"
             }
         ),
-        0.86,
+        0.77,
     );
 
-    // Assemble final CONT v2 KFX container
+    let sidecar_opts = SidecarOptions {
+        generate_xray: overrides.generate_xray,
+        generate_wordwise: overrides.generate_wordwise,
+        wordwise_difficulty: overrides.wordwise_difficulty.clamp(1, 5),
+    };
+    let collect_pid_runs = sidecar_opts.generate_xray || sidecar_opts.generate_wordwise;
+
+    // Assemble final CONT v2 KFX container and collect exact untruncated KFX PID text runs
     builder.spool.flush()?;
-    let mut container = build_reflowable_container(
+    let (mut container, max_pid, pid_runs) = build_reflowable_container(
         builder,
         &toc_entries,
         &page_list,
@@ -2197,7 +2214,29 @@ where
         rtl,
         identity,
         asin,
+        collect_pid_runs,
     );
+
+    // Build Kindle USB sidecars (X-Ray .asc, Word Wise .kll, lockscreen cover thumbnail) using exact KFX PIDs
+    progress("Generating X-Ray, Word Wise & cover sidecars", 0.80);
+    let sidecars = generate_sidecar_bundle_from_pid_runs_with_progress(
+        "book",
+        &eff_asin,
+        &container.container_id,
+        eff_cde,
+        cover_raw_bytes.as_deref(),
+        &pid_runs,
+        max_pid,
+        sidecar_opts,
+        |done, total| {
+            let pct = ((done as f32 / total.max(1) as f32) * 100.0).round() as u32;
+            progress(
+                &format!("Generating X-Ray, Word Wise & cover sidecars ({pct}%)"),
+                0.80 + 0.08 * (done as f32 / total.max(1) as f32),
+            );
+        },
+    );
+    drop(pid_runs);
 
     progress("Streaming KFX file to disk", 0.89);
     let (expected_len, payload_sha1) =
@@ -6895,14 +6934,12 @@ fn build_reflowable_container(
     rtl: bool,
     identity: &str,
     asin: Option<&str>,
-) -> KfxContainer {
+    collect_pid_runs: bool,
+) -> (KfxContainer, i64, Vec<PidTextRun>) {
     let id_uuid = Uuid::parse_str(identity).unwrap_or_else(|_| Uuid::new_v4());
     let synthetic_id = id_uuid.simple().to_string().to_uppercase();
-    let real_asin = asin.and_then(crate::engine::metadata::normalize_asin);
-    let (effective_id, cde_content_type) = match real_asin {
-        Some(real) => (real, "EBOK"),
-        None => (synthetic_id, "PDOC"),
-    };
+    let (effective_id, cde_content_type) =
+        crate::engine::kfx::resolve_asin_and_cde(asin, synthetic_id, "EBOK", "PDOC");
     let container_id = make_container_id(&format!("epub:{identity}"));
 
     let mut symtab = SymbolTable::new();
@@ -7130,6 +7167,7 @@ fn build_reflowable_container(
     let mut cur_pid: i64 = 0;
     let mut max_section_pid_count: i64 = 0;
     let mut next_loc_pid: i64 = 0;
+    let mut pid_runs: Vec<PidTextRun> = Vec::new();
 
     for mut section in builder.sections {
         let sec_sid = symtab.intern(&section.sec_name);
@@ -7381,6 +7419,7 @@ fn build_reflowable_container(
             &mut location_entries,
             &mut next_loc_pid,
             &mut cur_pid,
+            collect_pid_runs.then_some(&mut pid_runs),
             Some(&mut semantic_groups),
             &mut story_nodes,
         );
@@ -7969,7 +8008,7 @@ fn build_reflowable_container(
 
     entities.sort_by_key(|e| (fragment_order(e.ftype), e.fid.unwrap_or(0)));
 
-    KfxContainer {
+    let container = KfxContainer {
         container_id,
         creator_app: "Kindle Thing".into(),
         creator_version: env!("CARGO_PKG_VERSION").into(),
@@ -7979,7 +8018,8 @@ fn build_reflowable_container(
             (SID_VERSION, IonValue::Int(1)),
         ])]),
         entities,
-    }
+    };
+    (container, cur_pid, pid_runs)
 }
 
 fn advance_locations(
@@ -8048,6 +8088,7 @@ fn serialize_table_nodes<FS, FA, FC, FE>(
     location_entries: &mut Vec<IonValue>,
     next_loc_pid: &mut i64,
     cur_pid: &mut i64,
+    mut pid_runs: Option<&mut Vec<PidTextRun>>,
     out_nodes: &mut Vec<IonValue>,
 ) where
     FS: FnMut(&mut SymbolTable, &StyleKey) -> u32,
@@ -8060,6 +8101,7 @@ fn serialize_table_nodes<FS, FA, FC, FE>(
     if let Some(cap) = caption {
         let cap_style_sid = intern_style(symtab, &cap.style);
         let char_count = cap.text.chars().count().max(1) as i64;
+        let sidecar_text = pid_runs.is_some().then(|| cap.text.clone());
         let cap_ref = intern_content(symtab, cap.text);
         let cap_events = build_style_events(
             &cap.spans,
@@ -8092,6 +8134,12 @@ fn serialize_table_nodes<FS, FA, FC, FE>(
             next_loc_pid,
             cur_pid,
         );
+        if let (Some(runs), Some(text)) = (pid_runs.as_deref_mut(), sidecar_text) {
+            runs.push(PidTextRun {
+                start_pid: *cur_pid,
+                text,
+            });
+        }
         sec_eids.push(cap.eid);
         pid_offsets.push(IonValue::Struct(vec![
             (184, IonValue::Int(*cur_pid as i128)),
@@ -8191,6 +8239,7 @@ fn serialize_table_nodes<FS, FA, FC, FE>(
                 if !cell.block.text.is_empty() {
                     let txt_style_sid = intern_style(symtab, &cell.block.style);
                     let char_count = cell.block.text.chars().count().max(1) as i64;
+                    let sidecar_text = pid_runs.is_some().then(|| cell.block.text.clone());
                     let content_ref = intern_content(symtab, cell.block.text);
                     let events = build_style_events(
                         &cell.block.spans,
@@ -8222,6 +8271,12 @@ fn serialize_table_nodes<FS, FA, FC, FE>(
                         next_loc_pid,
                         cur_pid,
                     );
+                    if let (Some(runs), Some(text)) = (pid_runs.as_deref_mut(), sidecar_text) {
+                        runs.push(PidTextRun {
+                            start_pid: *cur_pid,
+                            text,
+                        });
+                    }
                     sec_eids.push(cell.block.eid);
                     pid_offsets.push(IonValue::Struct(vec![
                         (184, IonValue::Int(*cur_pid as i128)),
@@ -8313,6 +8368,7 @@ fn serialize_story_items<FS, FA, FC, FE>(
     location_entries: &mut Vec<IonValue>,
     next_loc_pid: &mut i64,
     cur_pid: &mut i64,
+    mut pid_runs: Option<&mut Vec<PidTextRun>>,
     mut semantic_groups: Option<&mut Vec<IonValue>>,
     out_nodes: &mut Vec<IonValue>,
 ) where
@@ -8326,6 +8382,7 @@ fn serialize_story_items<FS, FA, FC, FE>(
             StoryItem::Text(tb) => {
                 let style_sid = intern_style(symtab, &tb.style);
                 let char_count = tb.text.chars().count().max(1) as i64;
+                let sidecar_text = pid_runs.is_some().then(|| tb.text.clone());
                 let content_ref = intern_content(symtab, tb.text);
                 let events = build_style_events(
                     &tb.spans,
@@ -8379,6 +8436,12 @@ fn serialize_story_items<FS, FA, FC, FE>(
                     next_loc_pid,
                     cur_pid,
                 );
+                if let (Some(runs), Some(text)) = (pid_runs.as_deref_mut(), sidecar_text) {
+                    runs.push(PidTextRun {
+                        start_pid: *cur_pid,
+                        text,
+                    });
+                }
                 sec_eids.push(tb.eid);
                 pid_offsets.push(IonValue::Struct(vec![
                     (184, IonValue::Int(*cur_pid as i128)),
@@ -8565,6 +8628,7 @@ fn serialize_story_items<FS, FA, FC, FE>(
                     location_entries,
                     next_loc_pid,
                     cur_pid,
+                    pid_runs.as_deref_mut(),
                 );
                 out_nodes.push(list_node);
             }
@@ -8604,6 +8668,7 @@ fn serialize_story_items<FS, FA, FC, FE>(
                     location_entries,
                     next_loc_pid,
                     cur_pid,
+                    pid_runs.as_deref_mut(),
                     out_nodes,
                 );
             }
@@ -8654,6 +8719,7 @@ fn serialize_story_items<FS, FA, FC, FE>(
                     location_entries,
                     next_loc_pid,
                     cur_pid,
+                    pid_runs.as_deref_mut(),
                     semantic_groups.as_deref_mut(),
                     &mut child_nodes,
                 );
@@ -8722,6 +8788,7 @@ fn serialize_list_item<FS, FA, FC, FE>(
     location_entries: &mut Vec<IonValue>,
     next_loc_pid: &mut i64,
     cur_pid: &mut i64,
+    mut pid_runs: Option<&mut Vec<PidTextRun>>,
 ) -> IonValue
 where
     FS: FnMut(&mut SymbolTable, &StyleKey) -> u32,
@@ -8766,6 +8833,7 @@ where
             };
             let char_count = tb.text.chars().count().max(1) as i64;
             let tb_style_sid = intern_style(symtab, &tb.style);
+            let sidecar_text = pid_runs.is_some().then(|| tb.text.clone());
             let content_ref = intern_content(symtab, tb.text);
             let events = build_style_events(
                 &tb.spans,
@@ -8798,6 +8866,12 @@ where
                 next_loc_pid,
                 cur_pid,
             );
+            if let (Some(runs), Some(text)) = (pid_runs.as_deref_mut(), sidecar_text) {
+                runs.push(PidTextRun {
+                    start_pid: *cur_pid,
+                    text,
+                });
+            }
             sec_eids.push(tb.eid);
             pid_offsets.push(IonValue::Struct(vec![
                 (184, IonValue::Int(*cur_pid as i128)),
@@ -8846,6 +8920,7 @@ where
             location_entries,
             next_loc_pid,
             cur_pid,
+            pid_runs.as_deref_mut(),
             None,
             &mut child_nodes,
         );
@@ -9758,7 +9833,7 @@ mod tests {
         });
         builder.next_eid = 1002;
 
-        let container = build_reflowable_container(
+        let (container, _, _) = build_reflowable_container(
             builder,
             &[],
             &[],
@@ -9778,6 +9853,7 @@ mod tests {
             true,
             &Uuid::new_v4().to_string(),
             None,
+            false,
         );
 
         assert_eq!(
@@ -9849,7 +9925,7 @@ mod tests {
         });
         builder2.next_eid = 1002;
 
-        let container2 = build_reflowable_container(
+        let (container2, _, _) = build_reflowable_container(
             builder2,
             &[],
             &[],
@@ -9869,6 +9945,7 @@ mod tests {
             false,
             &Uuid::new_v4().to_string(),
             None,
+            false,
         );
         assert!(find_feature_major(&container2, "com.amazon.yjconversion", "yj_hdv").is_none());
         assert!(

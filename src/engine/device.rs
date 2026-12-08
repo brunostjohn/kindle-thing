@@ -76,13 +76,26 @@ pub fn kindle_device_name(dev: &nusb::DeviceInfo) -> String {
         .unwrap_or_else(|| "Kindle".into())
 }
 
+pub fn kindle_device_serial(dev: &nusb::DeviceInfo) -> Option<String> {
+    dev.serial_number()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// Passive, read-only USB scan of currently attached Kindles (both MTP and USB Mass Storage).
-pub fn scan_connected_kindles() -> Vec<(nusb::DeviceId, String)> {
+pub fn scan_connected_kindles() -> Vec<(nusb::DeviceId, String, Option<String>)> {
     let Ok(list) = nusb::list_devices().wait() else {
         return Vec::new();
     };
     list.filter(is_kindle_usb_device)
-        .map(|dev| (dev.id(), kindle_device_name(&dev)))
+        .map(|dev| {
+            (
+                dev.id(),
+                kindle_device_name(&dev),
+                kindle_device_serial(&dev),
+            )
+        })
         .collect()
 }
 
@@ -285,13 +298,16 @@ struct UsbKindleSnapshot {
     /// Non-mass-storage Amazon USB VID/PID pairs so `mtp-rs` matches vendor-class (0xFF)
     /// MTP Kindles on Windows WPD without needing raw WinUSB access.
     mtp_vid_pids: Vec<(u16, u16)>,
-    /// First attached USB Mass Storage Kindle `(product_name, product_id)` if any.
-    ums_device: Option<(String, u16)>,
+    /// USB serial of the first attached MTP Kindle, if exposed by USB descriptors.
+    mtp_serial: Option<String>,
+    /// First attached USB Mass Storage Kindle `(product_name, product_id, serial)` if any.
+    ums_device: Option<(String, u16, Option<String>)>,
 }
 
 impl UsbKindleSnapshot {
     fn capture() -> Self {
         let mut mtp_vid_pids = Vec::new();
+        let mut mtp_serial = None;
         let mut ums_device = None;
         if let Ok(list) = nusb::list_devices().wait() {
             for dev in list {
@@ -303,13 +319,21 @@ impl UsbKindleSnapshot {
                     if !mtp_vid_pids.contains(&pair) {
                         mtp_vid_pids.push(pair);
                     }
+                    if mtp_serial.is_none() {
+                        mtp_serial = kindle_device_serial(&dev);
+                    }
                 } else if ums_device.is_none() {
-                    ums_device = Some((kindle_device_name(&dev), dev.product_id()));
+                    ums_device = Some((
+                        kindle_device_name(&dev),
+                        dev.product_id(),
+                        kindle_device_serial(&dev),
+                    ));
                 }
             }
         }
         Self {
             mtp_vid_pids,
+            mtp_serial,
             ums_device,
         }
     }
@@ -327,6 +351,8 @@ impl UsbKindleSnapshot {
 pub struct DeviceInfoState {
     pub connected: bool,
     pub name: String,
+    #[serde(default)]
+    pub serial: Option<String>,
     #[serde(default)]
     pub free_bytes: Option<u64>,
     #[serde(default)]
@@ -377,6 +403,8 @@ pub struct RemoteBookEntry {
     #[serde(default)]
     pub asin: Option<String>,
     #[serde(default)]
+    pub cde_content_type: String,
+    #[serde(default)]
     pub hash_prefix: Option<String>,
     #[serde(default)]
     pub is_comic: bool,
@@ -384,6 +412,16 @@ pub struct RemoteBookEntry {
     pub direction: String,
     #[serde(default)]
     pub is_drm_protected: bool,
+    #[serde(default)]
+    pub reading_progress_pct: Option<u8>,
+    #[serde(default)]
+    pub is_finished: bool,
+    #[serde(default)]
+    pub has_opened: bool,
+    #[serde(default)]
+    pub last_read_epoch_ms: Option<u64>,
+    #[serde(default)]
+    pub has_sdr: bool,
     #[serde(skip)]
     #[allow(dead_code)]
     pub cover_jpeg: Option<Vec<u8>>,
@@ -401,9 +439,11 @@ pub struct RemoteBookMeta {
     pub pub_date: Option<String>,
     pub language: Option<String>,
     pub asin: Option<String>,
+    pub cde_content_type: String,
     pub is_comic: bool,
     pub direction: String,
     pub is_drm_protected: bool,
+    pub max_pid: Option<i64>,
     pub cover_jpeg: Option<Vec<u8>>,
 }
 
@@ -504,6 +544,9 @@ pub trait DeviceSession: Send {
     fn detected_model(&self) -> Option<KindleModel> {
         None
     }
+    fn device_serial(&self) -> Option<&str> {
+        None
+    }
     fn ensure_kindle_thing_folder(&mut self) -> Result<u64>;
     /// Return the handle for the Kindle `documents/` folder when full-device scanning is supported.
     fn documents_folder(&mut self) -> Result<Option<u64>> {
@@ -513,6 +556,9 @@ pub trait DeviceSession: Send {
         Ok(None)
     }
     fn ensure_system_thumbnails_folder(&mut self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+    fn ensure_system_kll_folder(&mut self) -> Result<Option<u64>> {
         Ok(None)
     }
     fn ensure_root_folder(&mut self, _name: &str) -> Result<Option<u64>> {
@@ -836,6 +882,7 @@ struct UsbMtpSession {
     documents: ObjectHandle,
     location_id: u64,
     product_id: u16,
+    serial: Option<String>,
     detected_model: Option<KindleModel>,
     /// Cached `documents/Kindle Thing` folder handle.
     kindle_thing_folder: Option<u64>,
@@ -855,7 +902,10 @@ impl UsbMtpSession {
         self.existing_thumbnails = None;
     }
 
-    fn connect_with_known(known_amazon: &[(u16, u16)]) -> Result<(Self, String)> {
+    fn connect_with_known(
+        known_amazon: &[(u16, u16)],
+        usb_serial: Option<String>,
+    ) -> Result<(Self, String)> {
         let devices: Vec<_> = MtpDevice::list_devices_with_known(known_amazon)
             .context("Couldn't scan USB devices.")?
             .into_iter()
@@ -927,6 +977,10 @@ impl UsbMtpSession {
                 .then_some(mtp_info.device_version.as_str());
             let detected_model =
                 KindleModel::detect_from_device_info(&product_hint, ver_hint, Some(usb_pid));
+            let serial = Some(mtp_info.serial_number.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(usb_serial);
             Ok((
                 Self {
                     device: Some(device),
@@ -934,6 +988,7 @@ impl UsbMtpSession {
                     documents,
                     location_id: location,
                     product_id: usb_pid,
+                    serial,
                     detected_model,
                     kindle_thing_folder: None,
                     folder_cache,
@@ -949,6 +1004,10 @@ impl UsbMtpSession {
 impl DeviceSession for UsbMtpSession {
     fn detected_model(&self) -> Option<KindleModel> {
         self.detected_model
+    }
+
+    fn device_serial(&self) -> Option<&str> {
+        self.serial.as_deref()
     }
 
     fn is_alive(&self) -> bool {
@@ -1101,6 +1160,26 @@ impl DeviceSession for UsbMtpSession {
             self.invalidate_caches();
         }
         res
+    }
+
+    fn ensure_system_kll_folder(&mut self) -> Result<Option<u64>> {
+        let sys_key = (None, "system".to_owned());
+        let system_dir = if let Some(&h) = self.folder_cache.get(&sys_key) {
+            Some(h)
+        } else {
+            let root_objects = smol::block_on(self.storage.list_objects(None))?;
+            for obj in &root_objects {
+                if obj.is_folder() {
+                    self.folder_cache
+                        .insert((None, obj.filename.to_ascii_lowercase()), obj.handle.0);
+                }
+            }
+            self.folder_cache.get(&sys_key).copied()
+        };
+        let Some(system_dir) = system_dir else {
+            return Ok(None);
+        };
+        self.ensure_subfolder(system_dir, "kll")
     }
 
     fn ensure_root_folder(&mut self, name: &str) -> Result<Option<u64>> {
@@ -1519,6 +1598,7 @@ pub struct UsbMassStorageSession {
     canon_root: PathBuf,
     handles: Vec<PathBuf>,
     handle_index: HashMap<PathBuf, u64>,
+    serial: Option<String>,
     detected_model: Option<KindleModel>,
     thumbnail_index: Option<FxHashMap<String, PathBuf>>,
     defer_sync: bool,
@@ -1531,7 +1611,10 @@ impl UsbMassStorageSession {
         Self::open_with_usb_hint(root, None)
     }
 
-    fn open_with_usb_hint(root: PathBuf, usb_hint: Option<(String, u16)>) -> Result<Self> {
+    fn open_with_usb_hint(
+        root: PathBuf,
+        usb_hint: Option<(String, u16, Option<String>)>,
+    ) -> Result<Self> {
         if !is_kindle_volume_dir(&root) {
             bail!("This volume has no Kindle documents/system folder.");
         }
@@ -1542,18 +1625,26 @@ impl UsbMassStorageSession {
             .and_then(|sys| Self::resolve_child_case_insensitive(&sys, "version.txt"))
             .and_then(|vp| fs::read_to_string(vp).ok());
         let vol_name = friendly_volume_name(&root);
+        let usb_info = usb_hint.or_else(|| {
+            nusb::list_devices().wait().ok().and_then(|mut list| {
+                list.find(is_kindle_mass_storage_device).map(|dev| {
+                    (
+                        kindle_device_name(&dev),
+                        dev.product_id(),
+                        kindle_device_serial(&dev),
+                    )
+                })
+            })
+        });
+        let serial = usb_info.as_ref().and_then(|(_, _, s)| s.clone());
         let detected_model =
             KindleModel::detect_from_device_info(&vol_name, version_txt.as_deref(), None).or_else(
                 || {
-                    let (usb_name, usb_pid) = usb_hint
-                        .or_else(|| {
-                            nusb::list_devices().wait().ok().and_then(|mut list| {
-                                list.find(is_kindle_mass_storage_device)
-                                    .map(|dev| (kindle_device_name(&dev), dev.product_id()))
-                            })
-                        })
-                        .unzip();
-                    let product = usb_name.as_deref().unwrap_or(&vol_name);
+                    let (usb_name, usb_pid) = match usb_info.as_ref() {
+                        Some((name, pid, _)) => (Some(name.as_str()), Some(*pid)),
+                        None => (None, None),
+                    };
+                    let product = usb_name.unwrap_or(&vol_name);
                     KindleModel::detect_from_device_info(product, version_txt.as_deref(), usb_pid)
                 },
             );
@@ -1562,6 +1653,7 @@ impl UsbMassStorageSession {
             canon_root,
             handles: Vec::new(),
             handle_index: HashMap::new(),
+            serial,
             detected_model,
             thumbnail_index: None,
             defer_sync: false,
@@ -1572,7 +1664,7 @@ impl UsbMassStorageSession {
 
     fn connect_with_snapshot(
         mut volumes: Vec<(PathBuf, String)>,
-        ums_usb_hint: Option<(String, u16)>,
+        ums_usb_hint: Option<(String, u16, Option<String>)>,
     ) -> Result<(Self, String)> {
         if volumes.is_empty() && ums_usb_hint.is_some() {
             // Give the OS a brief window to finish mounting a newly plugged-in Kindle drive.
@@ -1810,6 +1902,10 @@ impl DeviceSession for UsbMassStorageSession {
         self.detected_model
     }
 
+    fn device_serial(&self) -> Option<&str> {
+        self.serial.as_deref()
+    }
+
     fn begin_book_listing(&mut self) {
         self.thumbnail_index = Some(self.build_thumbnail_index());
     }
@@ -1862,6 +1958,19 @@ impl DeviceSession for UsbMassStorageSession {
             .unwrap_or_else(|| sys.join("thumbnails"));
         fs::create_dir_all(&thumbs)?;
         Ok(Some(self.handle_for(thumbs)))
+    }
+
+    fn ensure_system_kll_folder(&mut self) -> Result<Option<u64>> {
+        let Some(sys) = Self::resolve_child_case_insensitive(&self.root, "system") else {
+            return Ok(None);
+        };
+        if !sys.is_dir() {
+            return Ok(None);
+        }
+        let kll =
+            Self::resolve_child_case_insensitive(&sys, "kll").unwrap_or_else(|| sys.join("kll"));
+        fs::create_dir_all(&kll)?;
+        Ok(Some(self.handle_for(kll)))
     }
 
     fn ensure_root_folder(&mut self, name: &str) -> Result<Option<u64>> {
@@ -2275,9 +2384,11 @@ fn remote_meta_from_kfx_inspect(res: crate::engine::kfx::KfxInspectResult) -> Re
         pub_date,
         language,
         asin,
+        cde_content_type: kfx_meta.cde_content_type,
         is_comic: kfx_meta.is_comic,
         direction: kfx_meta.direction,
         is_drm_protected: res.is_drm_protected,
+        max_pid: kfx_meta.max_pid,
         cover_jpeg,
     }
 }
@@ -2323,6 +2434,7 @@ where
     if rec0.len() < 32 || &rec0[16..20] != b"MOBI" {
         bail!("Missing MOBI header signature");
     }
+    let text_length = u32::from_be_bytes([rec0[4], rec0[5], rec0[6], rec0[7]]);
     let encryption = u16::from_be_bytes([rec0[12], rec0[13]]);
     let is_drm_protected = encryption != 0;
 
@@ -2428,6 +2540,7 @@ where
         asin: (!asin.is_empty()).then_some(asin),
         tags,
         is_drm_protected,
+        max_pid: (text_length > 0).then_some(i64::from(text_length)),
         ..Default::default()
     })
 }
@@ -2451,6 +2564,32 @@ struct RemoteBookLocation {
     in_kindle_thing: bool,
 }
 
+const MAX_PROGRESS_SIDECAR_BYTES: u64 = 512 * 1024;
+
+fn read_sdr_reading_progress(
+    session: &mut dyn DeviceSession,
+    sdr_handle: u64,
+    total_units: Option<i64>,
+) -> Option<crate::engine::sdr_progress::SdrReadingProgress> {
+    let children = session.list_folder_entries(sdr_handle).ok()?;
+    let mut best: Option<(u8, u64, String)> = None;
+    for (handle, name, size, is_dir) in children {
+        if is_dir || size == 0 || size > MAX_PROGRESS_SIDECAR_BYTES {
+            continue;
+        }
+        let prio = crate::engine::sdr_progress::progress_sidecar_priority(&name);
+        if prio == 0 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(bp, _, _)| prio > *bp) {
+            best = Some((prio, handle, name));
+        }
+    }
+    let (_, handle, filename) = best?;
+    let bytes = session.download_object(handle).ok()?;
+    crate::engine::sdr_progress::parse_sdr_progress(&filename, &bytes, total_units)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_books_recursive(
     session: &mut dyn DeviceSession,
@@ -2461,6 +2600,17 @@ fn collect_books_recursive(
     out: &mut Vec<RemoteBookEntry>,
 ) -> Result<()> {
     let entries = session.list_folder_entries(folder)?;
+    let mut sdr_folders: FxHashMap<String, u64> = FxHashMap::default();
+    for (handle, name, _, is_dir) in &entries {
+        if *is_dir
+            && let Some(stem) = name
+                .strip_suffix(".sdr")
+                .or_else(|| name.strip_suffix(".SDR"))
+            && !stem.is_empty()
+        {
+            sdr_folders.insert(stem.to_ascii_lowercase(), *handle);
+        }
+    }
     for (handle, name, size, is_dir) in entries {
         if name.starts_with('.') {
             continue;
@@ -2516,6 +2666,24 @@ fn collect_books_recursive(
             let format = format_from_filename(&name);
             let fallback_title = clean_title_from_filename(&name);
             let inspected = session.inspect_remote_book(handle, &name, size);
+            let max_pid = inspected.as_ref().and_then(|m| m.max_pid);
+            let stem_lower = Path::new(&name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let (has_sdr, sdr_prog) = match sdr_folders.get(&stem_lower).copied() {
+                Some(sdr_handle) => (
+                    true,
+                    read_sdr_reading_progress(session, sdr_handle, max_pid),
+                ),
+                None => (false, None),
+            };
+            let (reading_progress_pct, is_finished, has_opened, last_read_epoch_ms) = match sdr_prog
+            {
+                Some(p) => (p.percent, p.is_finished, p.has_opened, p.last_read_epoch_ms),
+                None => (None, false, false, None),
+            };
             let (
                 title,
                 author,
@@ -2527,6 +2695,7 @@ fn collect_books_recursive(
                 pub_date,
                 language,
                 asin,
+                cde_content_type,
                 is_comic,
                 direction,
                 is_drm_protected,
@@ -2545,6 +2714,7 @@ fn collect_books_recursive(
                     meta.pub_date.unwrap_or_default(),
                     meta.language.unwrap_or_default(),
                     meta.asin.filter(|s| !s.trim().is_empty()),
+                    meta.cde_content_type,
                     meta.is_comic,
                     meta.direction,
                     meta.is_drm_protected,
@@ -2561,6 +2731,7 @@ fn collect_books_recursive(
                     String::new(),
                     String::new(),
                     None,
+                    String::new(),
                     false,
                     String::new(),
                     false,
@@ -2585,10 +2756,16 @@ fn collect_books_recursive(
                 language,
                 format,
                 asin,
+                cde_content_type,
                 hash_prefix,
                 is_comic,
                 direction,
                 is_drm_protected,
+                reading_progress_pct,
+                is_finished,
+                has_opened,
+                last_read_epoch_ms,
+                has_sdr,
                 cover_jpeg,
             });
         }
@@ -2732,6 +2909,7 @@ fn delete_folder_recursive(session: &mut dyn DeviceSession, folder_handle: u64, 
 pub struct KindleDevice {
     session: Option<Box<dyn DeviceSession>>,
     name: String,
+    serial: Option<String>,
     storage: Option<KindleStorageSummary>,
     detected_model: Option<KindleModel>,
     defer_sync: bool,
@@ -2748,6 +2926,7 @@ impl KindleDevice {
         Self {
             session: None,
             name: "Kindle".into(),
+            serial: None,
             storage: None,
             detected_model: None,
             defer_sync: false,
@@ -2757,9 +2936,11 @@ impl KindleDevice {
     #[cfg(test)]
     pub fn with_session(session: Box<dyn DeviceSession>, name: impl Into<String>) -> Self {
         let detected_model = session.detected_model();
+        let serial = session.device_serial().map(str::to_owned);
         Self {
             session: Some(session),
             name: name.into(),
+            serial,
             storage: None,
             detected_model,
             defer_sync: false,
@@ -2805,6 +2986,7 @@ impl KindleDevice {
         DeviceInfoState {
             connected: self.session.is_some(),
             name: self.name.clone(),
+            serial: self.serial.clone(),
             free_bytes: self.storage.map(|s| s.free_bytes),
             total_bytes: self.storage.map(|s| s.total_bytes),
             detected_model: self.detected_model,
@@ -2825,6 +3007,9 @@ impl KindleDevice {
                 if self.detected_model.is_none() {
                     self.detected_model = session.detected_model();
                 }
+                if self.serial.is_none() {
+                    self.serial = session.device_serial().map(str::to_owned);
+                }
                 return Ok(self.info());
             }
             let _ = self.disconnect();
@@ -2841,20 +3026,21 @@ impl KindleDevice {
         }
 
         let (mut session, name): (Box<dyn DeviceSession>, String) = if mtp_present {
-            let (s, n) = UsbMtpSession::connect_with_known(&usb.mtp_vid_pids)?;
+            let (s, n) = UsbMtpSession::connect_with_known(&usb.mtp_vid_pids, usb.mtp_serial)?;
             (Box::new(s), n)
         } else if volumes_present || ums_usb_present {
             let (s, n) = UsbMassStorageSession::connect_with_snapshot(volumes, usb.ums_device)?;
             (Box::new(s), n)
         } else {
             // Fall back to MTP connect for standard error messaging
-            let (s, n) = UsbMtpSession::connect_with_known(&usb.mtp_vid_pids)?;
+            let (s, n) = UsbMtpSession::connect_with_known(&usb.mtp_vid_pids, usb.mtp_serial)?;
             (Box::new(s), n)
         };
 
         session.set_defer_sync(self.defer_sync);
         self.storage = session.storage_info().ok().flatten();
         self.detected_model = session.detected_model();
+        self.serial = session.device_serial().map(str::to_owned);
         self.session = Some(session);
         self.name = name;
         Ok(self.info())
@@ -2863,6 +3049,7 @@ impl KindleDevice {
     pub fn disconnect(&mut self) -> Result<()> {
         self.storage = None;
         self.detected_model = None;
+        self.serial = None;
         if let Some(mut session) = self.session.take() {
             session.close()?;
         }
@@ -2872,6 +3059,7 @@ impl KindleDevice {
     pub fn eject(&mut self) -> Result<()> {
         self.storage = None;
         self.detected_model = None;
+        self.serial = None;
         if let Some(mut session) = self.session.take() {
             session.eject()?;
         } else {
@@ -3301,6 +3489,269 @@ impl KindleDevice {
         res
     }
 
+    /// Apply distinct per-book `KfxMetadataPatch` updates in-place across multiple DRM-free `.kfx`
+    /// books in a single device scan (used by one-click "Auto-group series").
+    pub fn update_books_metadata_batch<F>(
+        &mut self,
+        patches: &[(String, crate::engine::kfx::KfxMetadataPatch)],
+        mut on_progress: F,
+    ) -> Result<DeviceMetadataUpdateReport>
+    where
+        F: FnMut(usize, usize, &str),
+    {
+        if patches.is_empty() {
+            return Ok(DeviceMetadataUpdateReport::default());
+        }
+        self.connect()?;
+        let res = (|| -> Result<DeviceMetadataUpdateReport> {
+            let session = self
+                .session
+                .as_deref_mut()
+                .ok_or_else(|| anyhow::anyhow!("Kindle session is not connected."))?;
+            let mut locations = Vec::new();
+            let mut siblings_by_folder: FxHashMap<u64, Vec<(u64, String, bool)>> =
+                FxHashMap::default();
+            if let Some(docs_folder) = session.documents_folder()? {
+                collect_book_locations_recursive(
+                    session,
+                    docs_folder,
+                    "",
+                    None,
+                    0,
+                    &mut locations,
+                    &mut siblings_by_folder,
+                )?;
+            } else {
+                let root_folder = session.ensure_kindle_thing_folder()?;
+                collect_book_locations_recursive(
+                    session,
+                    root_folder,
+                    REMOTE_SUBFOLDER,
+                    Some(""),
+                    0,
+                    &mut locations,
+                    &mut siblings_by_folder,
+                )?;
+            }
+
+            let mut report = DeviceMetadataUpdateReport::default();
+            let total = patches.len();
+            let mut processed_handles: FxHashSet<u64> = FxHashSet::default();
+
+            for (idx, (target, patch)) in patches.iter().enumerate() {
+                let target_norm = target.replace('\\', "/");
+                let target_trimmed = target_norm.trim_matches('/');
+                let matched = locations
+                    .iter()
+                    .find(|loc| {
+                        !processed_handles.contains(&loc.handle)
+                            && loc.documents_path.eq_ignore_ascii_case(target_trimmed)
+                    })
+                    .or_else(|| {
+                        locations.iter().find(|loc| {
+                            !processed_handles.contains(&loc.handle)
+                                && loc.relative_path.eq_ignore_ascii_case(target_trimmed)
+                        })
+                    })
+                    .or_else(|| {
+                        locations.iter().find(|loc| {
+                            !processed_handles.contains(&loc.handle)
+                                && loc.filename.eq_ignore_ascii_case(target_trimmed)
+                        })
+                    });
+                let Some(matched) = matched else {
+                    report.skipped += 1;
+                    report
+                        .errors
+                        .push(format!("Couldn't find '{target}' on Kindle."));
+                    continue;
+                };
+                processed_handles.insert(matched.handle);
+                on_progress(idx + 1, total, &matched.filename);
+
+                let is_kfx = Path::new(&matched.filename)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("kfx"));
+                if !is_kfx {
+                    report.skipped += 1;
+                    continue;
+                }
+
+                let raw_bytes = match session.download_object(matched.handle) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        report.skipped += 1;
+                        report.errors.push(format!(
+                            "{}: couldn't read from Kindle ({err}).",
+                            matched.filename
+                        ));
+                        continue;
+                    }
+                };
+                let patched = match crate::engine::kfx::patch_kfx_metadata(&raw_bytes, patch) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        report.skipped += 1;
+                        report.errors.push(format!("{}: {err}", matched.filename));
+                        continue;
+                    }
+                };
+                if let Err(err) =
+                    session.replace_bytes(matched.parent_folder, &matched.filename, &patched.bytes)
+                {
+                    report.skipped += 1;
+                    report.errors.push(format!(
+                        "{}: couldn't save to Kindle ({err}).",
+                        matched.filename
+                    ));
+                    continue;
+                }
+                // Refresh Kindle lockscreen cover thumbnail when ASIN / CDE type changed
+                // (e.g. PDOC -> EBOK upgrades need `thumbnail_<ASIN>_EBOK_portrait.jpg`).
+                if patch.asin.is_some()
+                    && !patched.meta.asin.trim().is_empty()
+                    && let Ok(container) =
+                        crate::engine::kfx::KfxContainer::deserialize(&patched.bytes)
+                    && let Some((_, cov_bytes)) = container.extract_cover_bytes()
+                    && let Ok(Some(thumbs_folder)) = session.ensure_system_thumbnails_folder()
+                {
+                    let thumb_jpg =
+                        crate::engine::sidecars::generate_kindle_cover_thumbnail(&cov_bytes)
+                            .ok()
+                            .or_else(|| normalize_cover_jpeg(cov_bytes));
+                    if let Some(thumb_jpg) = thumb_jpg {
+                        let cde = if patched.meta.cde_content_type.eq_ignore_ascii_case("EBOK") {
+                            "EBOK"
+                        } else {
+                            "PDOC"
+                        };
+                        let thumb_name = crate::engine::sidecars::kindle_thumbnail_filename(
+                            patched.meta.asin.trim(),
+                            cde,
+                        );
+                        let _ = session.replace_bytes(thumbs_folder, &thumb_name, &thumb_jpg);
+                    }
+                }
+                report.updated += 1;
+            }
+            let _ = session.flush_writes();
+            self.storage = session.storage_info().ok().flatten();
+            Ok(report)
+        })();
+        if res.is_err() {
+            let _ = self.disconnect();
+        }
+        res
+    }
+
+    /// Replace the embedded cover inside a DRM-free `.kfx` file on the connected Kindle in-place
+    /// (preserving comic page 0 and `.sdr` reading progress) AND overwrite Kindle's lockscreen
+    /// thumbnail in `system/thumbnails/`. Returns `(ui_cover_jpeg, updated_meta)`.
+    pub fn swap_book_cover_in_place(
+        &mut self,
+        target: &str,
+        cover_bytes: &[u8],
+    ) -> Result<(Vec<u8>, crate::engine::kfx::KfxBookMetadata)> {
+        if cover_bytes.is_empty() {
+            bail!("Cover image is empty.");
+        }
+        self.connect()?;
+        let res = (|| -> Result<(Vec<u8>, crate::engine::kfx::KfxBookMetadata)> {
+            let session = self
+                .session
+                .as_deref_mut()
+                .ok_or_else(|| anyhow::anyhow!("Kindle session is not connected."))?;
+            let mut locations = Vec::new();
+            let mut siblings_by_folder: FxHashMap<u64, Vec<(u64, String, bool)>> =
+                FxHashMap::default();
+            if let Some(docs_folder) = session.documents_folder()? {
+                collect_book_locations_recursive(
+                    session,
+                    docs_folder,
+                    "",
+                    None,
+                    0,
+                    &mut locations,
+                    &mut siblings_by_folder,
+                )?;
+            } else {
+                let root_folder = session.ensure_kindle_thing_folder()?;
+                collect_book_locations_recursive(
+                    session,
+                    root_folder,
+                    REMOTE_SUBFOLDER,
+                    Some(""),
+                    0,
+                    &mut locations,
+                    &mut siblings_by_folder,
+                )?;
+            }
+
+            let target_norm = target.replace('\\', "/");
+            let target_trimmed = target_norm.trim_matches('/');
+            let matched = locations
+                .iter()
+                .find(|loc| loc.documents_path.eq_ignore_ascii_case(target_trimmed))
+                .or_else(|| {
+                    locations
+                        .iter()
+                        .find(|loc| loc.relative_path.eq_ignore_ascii_case(target_trimmed))
+                })
+                .or_else(|| {
+                    locations
+                        .iter()
+                        .find(|loc| loc.filename.eq_ignore_ascii_case(target_trimmed))
+                })
+                .ok_or_else(|| anyhow::anyhow!("Couldn't find '{target}' on your Kindle."))?;
+
+            let is_kfx = Path::new(&matched.filename)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("kfx"));
+            if !is_kfx {
+                bail!("In-place cover swapping supports DRM-free KFX books.");
+            }
+
+            let raw_bytes = session
+                .download_object(matched.handle)
+                .with_context(|| format!("Couldn't read '{}' from Kindle.", matched.filename))?;
+            let patched = crate::engine::kfx::patch_kfx_cover(&raw_bytes, cover_bytes)?;
+            session
+                .replace_bytes(matched.parent_folder, &matched.filename, &patched.bytes)
+                .with_context(|| format!("Couldn't save '{}' to Kindle.", matched.filename))?;
+
+            // Unconditionally overwrite Kindle lockscreen cover thumbnail in system/thumbnails/.
+            let asin_trimmed = patched.meta.asin.trim();
+            if !asin_trimmed.is_empty()
+                && let Ok(Some(thumbs_folder)) = session.ensure_system_thumbnails_folder()
+            {
+                let cde = if patched.meta.cde_content_type.eq_ignore_ascii_case("EBOK") {
+                    "EBOK"
+                } else {
+                    "PDOC"
+                };
+                let thumb_name =
+                    crate::engine::sidecars::kindle_thumbnail_filename(asin_trimmed, cde);
+                let thumb_jpg = crate::engine::sidecars::generate_kindle_cover_thumbnail(
+                    &patched.normalized_cover_jpeg,
+                )
+                .unwrap_or_else(|_| patched.normalized_cover_jpeg.clone());
+                let _ = session.replace_bytes(thumbs_folder, &thumb_name, &thumb_jpg);
+            }
+
+            let _ = session.flush_writes();
+            self.storage = session.storage_info().ok().flatten();
+            let ui_cover = normalize_cover_jpeg(patched.normalized_cover_jpeg.clone())
+                .unwrap_or(patched.normalized_cover_jpeg);
+            Ok((ui_cover, patched.meta))
+        })();
+        if res.is_err() {
+            let _ = self.disconnect();
+        }
+        res
+    }
+
     /// Download one or more books from the connected Kindle into `dest_dir` for reprocessing in
     /// Kindle Thing. DRM-free fixed-layout comic `.kfx` files are extracted losslessly into `.cbz`
     /// archives (reconstructing HDV tiles if present); `.epub`, `.pdf`, `.azw3`, `.mobi`, `.txt`
@@ -3444,6 +3895,7 @@ impl KindleDevice {
                                     language: kfx_m.language,
                                     format: "KFX".into(),
                                     asin: (!kfx_m.asin.trim().is_empty()).then_some(kfx_m.asin),
+                                    cde_content_type: kfx_m.cde_content_type,
                                     hash_prefix: parse_hash_prefix_from_filename(&matched.filename),
                                     is_comic: true,
                                     direction: if kfx_m.direction.is_empty() {
@@ -3452,6 +3904,11 @@ impl KindleDevice {
                                         kfx_m.direction
                                     },
                                     is_drm_protected: false,
+                                    reading_progress_pct: None,
+                                    is_finished: false,
+                                    has_opened: false,
+                                    last_read_epoch_ms: None,
+                                    has_sdr: false,
                                     cover_jpeg: None,
                                 };
                                 (cbz_path, meta)
@@ -3526,10 +3983,19 @@ impl KindleDevice {
                                 .unwrap_or_default(),
                             format: ext.to_ascii_uppercase(),
                             asin: inspected.as_ref().and_then(|m| m.asin.clone()),
+                            cde_content_type: inspected
+                                .as_ref()
+                                .map(|m| m.cde_content_type.clone())
+                                .unwrap_or_default(),
                             hash_prefix: parse_hash_prefix_from_filename(&matched.filename),
                             is_comic: false,
                             direction: "ltr".into(),
                             is_drm_protected: false,
+                            reading_progress_pct: None,
+                            is_finished: false,
+                            has_opened: false,
+                            last_read_epoch_ms: None,
+                            has_sdr: false,
                             cover_jpeg: None,
                         };
                         (out_path, meta)
@@ -3865,8 +4331,10 @@ impl KindleDevice {
         let existing_handle = session.find_file(folder, &filename)?;
         let need_upload = if replace_in_place {
             if let Some(old_same) = existing_handle {
+                let reclaimed = session.get_file_size(old_same).unwrap_or(0);
                 if let Ok(Some(st)) = session.storage_info()
-                    && st.free_bytes < expected_size.saturating_add(64 * 1024)
+                    && st.free_bytes.saturating_add(reclaimed)
+                        < expected_size.saturating_add(64 * 1024)
                 {
                     bail!("Not enough free space on your Kindle to replace '{filename}'.");
                 }
@@ -3952,7 +4420,11 @@ impl KindleDevice {
                     if is_cancelled(options.cancel) {
                         break;
                     }
-                    if !session
+                    if replace_in_place {
+                        if let Ok(bytes) = fs::read(&path) {
+                            let _ = session.replace_bytes(thumbs_folder, &fname, &bytes);
+                        }
+                    } else if !session
                         .has_thumbnail(thumbs_folder, &fname)
                         .unwrap_or(false)
                         && let Ok(meta) = fs::metadata(&path)
@@ -3971,6 +4443,9 @@ impl KindleDevice {
             }
 
             if !sdr_files.is_empty() && !is_cancelled(options.cancel) {
+                let has_wordwise = sdr_files
+                    .iter()
+                    .any(|(fname, _)| fname.starts_with("LanguageLayer."));
                 let target_stem = Path::new(&filename)
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -3982,22 +4457,56 @@ impl KindleDevice {
                         if is_cancelled(options.cancel) {
                             break;
                         }
+                        if let Ok(meta) = fs::metadata(&path) {
+                            let existing = session.find_file(sdr_folder, &fname).ok().flatten();
+                            let unchanged = !replace_in_place
+                                && existing.is_some_and(|h| {
+                                    session.get_file_size(h).ok() == Some(meta.len())
+                                });
+                            if unchanged {
+                                continue;
+                            }
+                            if existing.is_some() {
+                                if let Ok(bytes) = fs::read(&path) {
+                                    let _ = session.replace_bytes(sdr_folder, &fname, &bytes);
+                                }
+                            } else {
+                                let mut noop = |_, _| {};
+                                let _ = session.put_file_cancellable(
+                                    sdr_folder,
+                                    &fname,
+                                    &path,
+                                    meta.len(),
+                                    options.cancel,
+                                    &mut noop,
+                                );
+                            }
+                        }
+                    }
+                }
+                // Ensure offline Word Wise companion dictionaries exist in `system/kll/`
+                // (`kll.en.en.klld` for registered Kindles and `cn-kll.en.en.klld` for
+                // unregistered Kindles). Never overwrites existing Amazon-installed files.
+                if has_wordwise
+                    && !is_cancelled(options.cancel)
+                    && let Ok(Some(kll_folder)) = session.ensure_system_kll_folder()
+                {
+                    for (dict_id, fname) in [
+                        ("kll.en.en", "kll.en.en.klld"),
+                        ("cn-kll.en.en", "cn-kll.en.en.klld"),
+                    ] {
+                        if is_cancelled(options.cancel) {
+                            break;
+                        }
                         if session
-                            .find_file(sdr_folder, &fname)
+                            .find_file(kll_folder, fname)
                             .ok()
                             .flatten()
                             .is_none()
-                            && let Ok(meta) = fs::metadata(&path)
+                            && let Ok(klld_bytes) =
+                                crate::engine::sidecars::build_wordwise_dictionary_klld(dict_id)
                         {
-                            let mut noop = |_, _| {};
-                            let _ = session.put_file_cancellable(
-                                sdr_folder,
-                                &fname,
-                                &path,
-                                meta.len(),
-                                options.cancel,
-                                &mut noop,
-                            );
+                            let _ = session.put_bytes(kll_folder, fname, &klld_bytes);
                         }
                     }
                 }
@@ -5217,6 +5726,126 @@ mod tests {
             fs::read(sdr1.join("progress.kfx-yjr")).unwrap(),
             b"page-42-bookmark"
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pdoc_to_ebok_batch_upgrade_flips_cde_and_writes_lockscreen_thumbnail() {
+        use crate::engine::{
+            images::{MediaBlob, PreparedPage},
+            kfx::{KfxContainer, KfxMetadataPatch},
+            kfx_comic::{ComicKfxOptions, write_comic_kfx_with_options},
+            pdoc_upgrade::is_pdoc_kfx_entry,
+        };
+
+        let vol = make_mock_kindle_vol("pdoc-ebok", "Kindle Paperwhite 5.20.3\n");
+        let root = vol.parent().unwrap().to_path_buf();
+        let docs = vol.join("documents");
+        let downloads = docs.join("Downloads");
+        fs::create_dir_all(&downloads).unwrap();
+
+        let make_page = |w: u32, h: u32, rgb: [u8; 3], idx: usize| -> PreparedPage {
+            let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+            let jpg = crate::engine::images::encode_opaque_jpeg_rgb(&img, 88).unwrap();
+            let len = jpg.len() as u64;
+            PreparedPage {
+                blob: MediaBlob::Memory(jpg),
+                width: w,
+                height: h,
+                source_bytes: len,
+                bytes: len,
+                color: true,
+                format: "jpg".into(),
+                psnr: 99.0,
+                chapter: None,
+                source_page_index: idx,
+                was_split: false,
+                was_webtoon_sliced: false,
+                has_rst_marker: false,
+            }
+        };
+
+        let kfx_path = downloads.join("Berserk Vol 1.kfx");
+        let mut pages = vec![
+            make_page(400, 600, [180, 30, 30], 0),
+            make_page(400, 600, [240, 240, 240], 1),
+        ];
+        write_comic_kfx_with_options(
+            &mut pages,
+            &kfx_path,
+            "Berserk Vol. 1",
+            "Kentaro Miura",
+            "rtl",
+            "11111111111111111111111111111111",
+            None,
+            &ComicKfxOptions {
+                panel_mode: crate::settings::ComicPanelMode::Off,
+                facing_pages: false,
+                hdv_tiles: false,
+                thumbnails: false,
+                ..Default::default()
+            },
+            |_, _| {},
+        )
+        .unwrap();
+
+        let session = UsbMassStorageSession::open(vol.clone()).unwrap();
+        let mut dev = KindleDevice::with_session(Box::new(session), "Kindle Paperwhite");
+
+        let before = dev.list_books().unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].cde_content_type, "PDOC");
+        assert!(
+            before[0]
+                .asin
+                .as_deref()
+                .and_then(crate::engine::metadata::normalize_asin)
+                .is_none()
+        );
+        assert!(is_pdoc_kfx_entry(&before[0]));
+
+        let patches = vec![(
+            before[0].documents_path.clone(),
+            KfxMetadataPatch {
+                asin: Some("B073ZJV2VG".into()),
+                publisher: Some("Dark Horse Manga".into()),
+                ..KfxMetadataPatch::default()
+            },
+        )];
+        let report = dev
+            .update_books_metadata_batch(&patches, |_, _, _| {})
+            .unwrap();
+        assert_eq!(report.updated, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        // Re-inspect directly on disk and via list_books()
+        let (inspected, _) = KfxContainer::inspect_file(&kfx_path).unwrap();
+        assert_eq!(inspected.asin, "B073ZJV2VG");
+        assert_eq!(inspected.cde_content_type, "EBOK");
+        assert_eq!(inspected.publisher, "Dark Horse Manga");
+        assert_eq!(inspected.title, "Berserk Vol. 1");
+
+        let after = dev.list_books().unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].cde_content_type, "EBOK");
+        assert_eq!(after[0].asin.as_deref(), Some("B073ZJV2VG"));
+        assert!(!is_pdoc_kfx_entry(&after[0]));
+
+        // Verify EBOK lockscreen cover thumbnail was automatically written!
+        let thumb_path = vol
+            .join("system")
+            .join("thumbnails")
+            .join("thumbnail_B073ZJV2VG_EBOK_portrait.jpg");
+        assert!(
+            thumb_path.exists(),
+            "expected EBOK thumbnail at {}",
+            thumb_path.display()
+        );
+        let thumb_bytes = fs::read(&thumb_path).unwrap();
+        let thumb_img = image::load_from_memory(&thumb_bytes).unwrap();
+        assert!(thumb_img.width() > 0 && thumb_img.height() > 0);
 
         let _ = fs::remove_dir_all(root);
     }

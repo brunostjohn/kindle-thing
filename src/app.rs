@@ -25,8 +25,9 @@ use crate::{
     model::{Book, BookOverrides, Status},
     settings::{
         ComicPanelMode, ComicSharpen, DeviceFolderLayout, KindleModel, MAX_COMIC_GAMMA_PCT,
-        MAX_PARALLEL_DOWNLOADS, MIN_COMIC_GAMMA_PCT, MIN_PARALLEL_DOWNLOADS, PdfMode,
-        SavedTypographyPreset, SeriesTitleFormat, Settings, SpreadMode,
+        MAX_PARALLEL_DOWNLOADS, MAX_WORDWISE_DIFFICULTY, MIN_COMIC_GAMMA_PCT,
+        MIN_PARALLEL_DOWNLOADS, MIN_WORDWISE_DIFFICULTY, PdfMode, SavedTypographyPreset,
+        SeriesTitleFormat, Settings, SpreadMode,
     },
     updater::{self, UpdateEvent, UpdateState},
 };
@@ -48,8 +49,8 @@ use gpui_kit::{
     *,
 };
 use metadata_modal::{
-    BulkMetadataModalState, DeviceMetadataModalState, MetadataMatchModalState, MetadataModalTab,
-    apply_bulk_metadata_to_books, apply_candidate_to_book,
+    AutoGroupModalState, BulkMetadataModalState, DeviceMetadataModalState, MetadataMatchModalState,
+    MetadataModalTab, PdocUpgradeModalState, apply_bulk_metadata_to_books, apply_candidate_to_book,
 };
 use online_search_view::{OnlineDetailView, OnlineSearchState, OnlineSearchTab};
 use preset_window::PresetEditorWindow;
@@ -108,6 +109,24 @@ enum DeviceAction {
     Ejecting,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum DeviceProgressFilter {
+    #[default]
+    All,
+    Reading,
+    Finished,
+}
+
+impl DeviceProgressFilter {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Reading => "Reading",
+            Self::Finished => "Finished",
+        }
+    }
+}
+
 #[cfg(feature = "fake-ui")]
 struct FakeSandboxGuard(PathBuf);
 
@@ -140,11 +159,15 @@ pub struct KindleThing {
     device_ejected: bool,
     device_action: Option<DeviceAction>,
     device_name: String,
+    device_serial: Option<String>,
+    active_profile_name: Option<String>,
     detected_kindle_model: Option<KindleModel>,
     device_free_bytes: Option<u64>,
     device_total_bytes: Option<u64>,
     device_books: Vec<crate::engine::device::RemoteBookEntry>,
     device_index: RemoteDeviceIndex,
+    local_library_index: LocalLibraryIndex,
+    device_progress_filter: DeviceProgressFilter,
     device_loading: bool,
     device_search_input: Entity<InputState>,
     remote_cover_images: HashMap<u64, Arc<RenderImage>>,
@@ -193,6 +216,11 @@ pub struct KindleThing {
     bulk_modal_subs: Vec<Subscription>,
     device_meta_modal: Option<DeviceMetadataModalState>,
     device_meta_modal_subs: Vec<Subscription>,
+    auto_group_modal: Option<AutoGroupModalState>,
+    pdoc_upgrade_modal: Option<PdocUpgradeModalState>,
+    pdoc_upgrade_modal_subs: Vec<Subscription>,
+    pdoc_upgrade_scanning: bool,
+    pdoc_upgrade_req_gen: u64,
     reader_notes: ReaderNotesState,
     online_search: OnlineSearchState,
     zlib_session: ZlibSession,
@@ -279,6 +307,7 @@ pub(super) enum SelectionBarSnapshot {
     Device {
         count: usize,
         reprocessable_count: usize,
+        pdoc_count: usize,
     },
     Calibre {
         count: usize,
@@ -808,11 +837,15 @@ impl KindleThing {
             device_ejected: false,
             device_action: None,
             device_name: "Your Kindle".into(),
+            device_serial: None,
+            active_profile_name: None,
             detected_kindle_model: None,
             device_free_bytes: None,
             device_total_bytes: None,
             device_books: Vec::new(),
             device_index: RemoteDeviceIndex::default(),
+            local_library_index: LocalLibraryIndex::default(),
+            device_progress_filter: DeviceProgressFilter::All,
             device_loading: false,
             device_search_input,
             remote_cover_images: HashMap::new(),
@@ -861,6 +894,11 @@ impl KindleThing {
             bulk_modal_subs: Vec::new(),
             device_meta_modal: None,
             device_meta_modal_subs: Vec::new(),
+            auto_group_modal: None,
+            pdoc_upgrade_modal: None,
+            pdoc_upgrade_modal_subs: Vec::new(),
+            pdoc_upgrade_scanning: false,
+            pdoc_upgrade_req_gen: 0,
             reader_notes,
             online_search,
             zlib_session,
@@ -1000,6 +1038,8 @@ impl KindleThing {
             || self.metadata_modal.is_some()
             || self.bulk_modal.is_some()
             || self.device_meta_modal.is_some()
+            || self.auto_group_modal.is_some()
+            || self.pdoc_upgrade_modal.is_some()
     }
 
     pub(super) fn on_book_window_closed(&mut self) {
@@ -1249,8 +1289,8 @@ impl KindleThing {
         .detach();
     }
 
-    pub(super) fn is_book_on_kindle(&self, book: &Book) -> bool {
-        self.device_index.matches_with_series(
+    pub(super) fn match_book_on_kindle(&self, book: &Book) -> Option<&DeviceBookMatch> {
+        self.device_index.find_match_with_series(
             &book.title,
             &book.author,
             &book.asin,
@@ -1259,16 +1299,76 @@ impl KindleThing {
         )
     }
 
-    pub(super) fn is_calibre_entry_on_kindle(&self, entry: &CalibreBookEntry) -> bool {
+    pub(super) fn match_calibre_entry_on_kindle(
+        &self,
+        entry: &CalibreBookEntry,
+    ) -> Option<&DeviceBookMatch> {
         if self.device_index.is_empty() {
-            return false;
+            return None;
         }
         let author = entry.author_display();
         let asin = entry.asin.as_deref().unwrap_or("");
         let series = entry.series.as_deref().unwrap_or("");
         let series_index = entry.series_index.as_deref().unwrap_or("");
         self.device_index
-            .matches_with_series(&entry.title, &author, asin, series, series_index)
+            .find_match_with_series(&entry.title, &author, asin, series, series_index)
+    }
+
+    pub(super) fn match_online_book_on_kindle(&self, book: &ZlibBook) -> Option<&DeviceBookMatch> {
+        self.device_index.find_match_with_series(
+            &book.title,
+            &book.author,
+            "",
+            &book.series,
+            &book.volume,
+        )
+    }
+
+    pub(super) fn is_online_book_in_queue(&self, book: &ZlibBook) -> bool {
+        self.local_library_index
+            .has_match(&book.title, &book.author, "", &book.isbn)
+    }
+
+    pub(super) fn match_comic_volume_on_kindle(
+        &self,
+        series_title: &str,
+        vol_title: &str,
+        vol_num: &str,
+    ) -> Option<&DeviceBookMatch> {
+        self.device_index
+            .find_match_with_series(vol_title, "", "", series_title, vol_num)
+            .or_else(|| {
+                if !series_title.trim().is_empty() && !vol_num.trim().is_empty() {
+                    self.device_index.find_match(
+                        &format!("{} Vol. {}", series_title.trim(), vol_num.trim()),
+                        "",
+                        "",
+                    )
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub(super) fn is_comic_volume_in_queue(
+        &self,
+        series_title: &str,
+        vol_title: &str,
+        vol_num: &str,
+    ) -> bool {
+        self.local_library_index.has_match(vol_title, "", "", "")
+            || (!series_title.trim().is_empty()
+                && !vol_num.trim().is_empty()
+                && self.local_library_index.has_match(
+                    &format!("{} Vol. {}", series_title.trim(), vol_num.trim()),
+                    "",
+                    "",
+                    "",
+                ))
+    }
+
+    pub(super) fn is_book_duplicate_in_queue(&self, book: &Book) -> bool {
+        self.local_library_index.is_duplicate_in_queue(book)
     }
 
     pub(super) fn invalidate_book_caches(&mut self) {
@@ -1313,6 +1413,7 @@ impl KindleThing {
         self.needs_conversion = needs_conv;
         self.mergeable_comics = mergeable_comics;
         self.mergeable_docs = mergeable_docs;
+        self.local_library_index = LocalLibraryIndex::from_books(&self.books);
     }
 
     pub(super) fn invalidate_device_cache(&mut self) {
@@ -1394,6 +1495,21 @@ impl KindleThing {
         let tokens = search_tokens(&query);
         let mut indices = Vec::new();
         for (ix, entry) in self.device_books.iter().enumerate() {
+            match self.device_progress_filter {
+                DeviceProgressFilter::All => {}
+                DeviceProgressFilter::Reading => {
+                    let is_reading = !entry.is_finished
+                        && (entry.has_opened || entry.reading_progress_pct.is_some_and(|p| p > 0));
+                    if !is_reading {
+                        continue;
+                    }
+                }
+                DeviceProgressFilter::Finished => {
+                    if !entry.is_finished {
+                        continue;
+                    }
+                }
+            }
             if !tokens.is_empty() {
                 let filename = entry.filename.to_lowercase();
                 let title = entry.title.to_lowercase();
@@ -1623,6 +1739,8 @@ impl KindleThing {
             language: pulled.meta.language,
             tags: pulled.meta.tags,
             cover_path: None,
+            direction: (!pulled.meta.direction.trim().is_empty())
+                .then(|| pulled.meta.direction.clone()),
         };
         self.pending_download_prefills
             .insert(source.clone(), prefill);
@@ -2338,6 +2456,66 @@ impl KindleThing {
         true
     }
 
+    pub(crate) fn set_book_comic_auto_stitch_spreads(
+        &mut self,
+        id: &str,
+        auto_stitch: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let desired = if auto_stitch == self.settings.auto_stitch_spreads {
+            None
+        } else {
+            Some(auto_stitch)
+        };
+        let Some(book) = self.books.iter_mut().find(|book| {
+            book.id == id
+                && book.kind == "comic"
+                && book.editable()
+                && self.active.as_deref() != Some(book.id.as_str())
+                && self.splitting_id.as_deref() != Some(book.id.as_str())
+        }) else {
+            return false;
+        };
+        if book.overrides.auto_stitch_spreads != desired {
+            book.overrides.auto_stitch_spreads = desired;
+            book.invalidate_output_on_edit();
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window_for(Some(id), false, cx);
+            cx.notify();
+        }
+        true
+    }
+
+    pub(super) fn toggle_book_upgrade_replace(
+        &mut self,
+        book_id: &str,
+        documents_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(book) = self.books.iter_mut().find(|b| {
+            b.id == book_id && b.editable() && self.active.as_deref() != Some(b.id.as_str())
+        }) {
+            if book.device_origin_path == documents_path {
+                book.device_origin_path = None;
+                self.notice = Some(format!(
+                    "\"{}\" will be copied as a new KFX alongside the existing book.",
+                    book.title
+                ));
+            } else {
+                book.device_origin_path = documents_path;
+                self.notice = Some(format!(
+                    "\"{}\" will replace the older format on Kindle in-place (keeping .sdr progress).",
+                    book.title
+                ));
+            }
+            self.invalidate_book_caches();
+            self.persist();
+            self.sync_book_window_for(Some(book_id), false, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn set_comic_page_as_cover(
         &mut self,
         book_id: &str,
@@ -2387,6 +2565,464 @@ impl KindleThing {
     pub(super) fn close_device_metadata_modal(&mut self) {
         self.device_meta_modal = None;
         self.device_meta_modal_subs.clear();
+    }
+
+    pub(super) fn close_auto_group_modal(&mut self) {
+        self.auto_group_modal = None;
+    }
+
+    pub(super) fn close_pdoc_upgrade_modal(&mut self) {
+        self.pdoc_upgrade_modal = None;
+        self.pdoc_upgrade_modal_subs.clear();
+    }
+
+    pub(super) fn set_device_progress_filter(
+        &mut self,
+        filter: DeviceProgressFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.device_progress_filter != filter {
+            self.device_progress_filter = filter;
+            self.focused_row_index = None;
+            self.selection_anchor = None;
+            self.device_cache.invalidate();
+            self.device_scroll.scroll_to_list_top();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clean_up_finished_device_books(&mut self, cx: &mut Context<Self>) {
+        if !self.engine_ready() || self.active.is_some() || self.device_loading {
+            return;
+        }
+        let finished: Vec<String> = self
+            .device_books
+            .iter()
+            .filter(|e| e.is_finished)
+            .map(device_entry_key)
+            .collect();
+        if finished.is_empty() {
+            self.notice = Some("No finished books found on your Kindle.".into());
+            cx.notify();
+            return;
+        }
+        let count = finished.len();
+        self.device_loading = true;
+        if self.send(Request::CleanUpFinishedDeviceBooks {
+            filenames: finished,
+        }) {
+            self.notice = Some(format!(
+                "Backing up .sdr reading state & cleaning up {count} finished book{}…",
+                if count == 1 { "" } else { "s" }
+            ));
+        } else {
+            self.device_loading = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_auto_group_modal(&mut self, cx: &mut Context<Self>) {
+        if !self.engine_ready() || self.active.is_some() || self.device_loading {
+            return;
+        }
+        let format = self.settings.series_title_format;
+        let plan = crate::engine::auto_group::build_auto_group_plan(&self.device_books, format);
+        self.close_metadata_modal();
+        self.close_bulk_modal();
+        self.close_device_metadata_modal();
+        self.close_pdoc_upgrade_modal();
+        self.command_palette.close_immediate();
+        self.auto_group_modal = Some(AutoGroupModalState {
+            plan,
+            format,
+            scroll_handle: ScrollHandle::new(),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn apply_auto_group_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.auto_group_modal.as_ref() else {
+            return;
+        };
+        let patches = crate::engine::auto_group::collect_selected_patches(&modal.plan);
+        if patches.is_empty() {
+            return;
+        }
+        let count = patches.len();
+        self.close_auto_group_modal();
+        self.device_loading = true;
+        if self.send(Request::UpdateDeviceBooksMetadataBatch { patches }) {
+            self.notice = Some(format!(
+                "Auto-grouping {count} book{} on your Kindle…",
+                if count == 1 { "" } else { "s" }
+            ));
+        } else {
+            self.device_loading = false;
+        }
+        cx.notify();
+    }
+
+    fn collect_pdoc_local_hints(&self) -> Vec<crate::engine::pdoc_upgrade::PdocLocalHint> {
+        let mut hints = Vec::new();
+        for book in &self.books {
+            if let Some(asin) = crate::engine::metadata::normalize_asin(&book.asin) {
+                hints.push(crate::engine::pdoc_upgrade::PdocLocalHint {
+                    title: book.title.clone(),
+                    author: book.author.clone(),
+                    series: book.series.clone(),
+                    series_index: book.series_index.clone(),
+                    asin,
+                    isbn: book.isbn.clone(),
+                    publisher: book.publisher.clone(),
+                    source_label: "Kindle Thing Queue".to_owned(),
+                });
+            }
+        }
+        for entry in &self.calibre_books {
+            if let Some(asin) = entry
+                .asin
+                .as_deref()
+                .and_then(crate::engine::metadata::normalize_asin)
+            {
+                hints.push(crate::engine::pdoc_upgrade::PdocLocalHint {
+                    title: entry.title.clone(),
+                    author: entry.author_display(),
+                    series: entry.series.clone().unwrap_or_default(),
+                    series_index: entry.series_index.clone().unwrap_or_default(),
+                    asin,
+                    isbn: entry.isbn.clone().unwrap_or_default(),
+                    publisher: entry.publisher.clone().unwrap_or_default(),
+                    source_label: "Calibre Library".to_owned(),
+                });
+            }
+        }
+        hints
+    }
+
+    pub(super) fn start_pdoc_to_ebok_upgrade(
+        &mut self,
+        target_paths: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready()
+            || self.active.is_some()
+            || self.device_loading
+            || self.pdoc_upgrade_scanning
+        {
+            return;
+        }
+        let eligible_count = self
+            .device_books
+            .iter()
+            .filter(|entry| {
+                if !crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(entry) {
+                    return false;
+                }
+                match target_paths.as_deref() {
+                    Some(paths) => {
+                        let key = device_entry_key(entry);
+                        paths.iter().any(|p| {
+                            p.eq_ignore_ascii_case(&key)
+                                || p.eq_ignore_ascii_case(&entry.documents_path)
+                                || p.eq_ignore_ascii_case(&entry.relative_path)
+                                || p.eq_ignore_ascii_case(&entry.filename)
+                        })
+                    }
+                    None => true,
+                }
+            })
+            .count();
+        if eligible_count == 0 {
+            self.notice = Some("All DRM-free KFX books here are already EBOK.".into());
+            cx.notify();
+            return;
+        }
+
+        let books_light: Vec<crate::engine::device::RemoteBookEntry> = self
+            .device_books
+            .iter()
+            .map(|b| {
+                let mut cloned = b.clone();
+                cloned.cover_jpeg = None;
+                cloned
+            })
+            .collect();
+        let local_hints = self.collect_pdoc_local_hints();
+        self.pdoc_upgrade_req_gen = self.pdoc_upgrade_req_gen.wrapping_add(1);
+        let request_id = self.pdoc_upgrade_req_gen;
+        self.pdoc_upgrade_scanning = true;
+        if self.send(Request::PreparePdocToEbokUpgrade {
+            request_id,
+            books: books_light,
+            target_paths,
+            local_hints,
+        }) {
+            self.notice = Some(format!(
+                "Matching Kindle ASINs for {eligible_count} PDOC {}…",
+                if eligible_count == 1 { "book" } else { "books" }
+            ));
+        } else {
+            self.pdoc_upgrade_scanning = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn start_pdoc_to_ebok_upgrade_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selected_device_paths.is_empty() {
+            return;
+        }
+        let targets: Vec<String> = self
+            .device_books
+            .iter()
+            .filter(|e| {
+                self.selected_device_paths.contains(&device_entry_key(e))
+                    && crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(e)
+            })
+            .map(device_entry_key)
+            .collect();
+        if targets.is_empty() {
+            self.notice = Some("None of the selected books are DRM-free PDOC KFX files.".into());
+            cx.notify();
+            return;
+        }
+        self.start_pdoc_to_ebok_upgrade(Some(targets), cx);
+    }
+
+    pub(super) fn open_pdoc_upgrade_modal(
+        &mut self,
+        plan: crate::engine::pdoc_upgrade::PdocUpgradePlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut asin_inputs = Vec::with_capacity(plan.items.len());
+        let mut subs = Vec::with_capacity(plan.items.len());
+        for (ix, item) in plan.items.iter().enumerate() {
+            let initial = item.proposed_asin.clone().unwrap_or_default();
+            let input = cx.new(|cx| {
+                let mut state = InputState::new(window, cx).placeholder("B0… or Amazon URL");
+                if !initial.is_empty() {
+                    state.set_value(initial, window, cx);
+                }
+                state
+            });
+            subs.push(cx.subscribe_in(
+                &input,
+                window,
+                move |this, entity, ev: &InputEvent, _window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let raw = entity.read(cx).value().to_string();
+                        if let Some(modal) = this.pdoc_upgrade_modal.as_mut() {
+                            crate::engine::pdoc_upgrade::apply_manual_asin_override(
+                                &mut modal.plan,
+                                ix,
+                                &raw,
+                            );
+                            cx.notify();
+                        }
+                    }
+                },
+            ));
+            asin_inputs.push(input);
+        }
+
+        self.close_metadata_modal();
+        self.close_bulk_modal();
+        self.close_device_metadata_modal();
+        self.close_auto_group_modal();
+        self.close_pdoc_upgrade_modal();
+        self.command_palette.close_immediate();
+        self.pdoc_upgrade_modal_subs = subs;
+        self.pdoc_upgrade_modal = Some(PdocUpgradeModalState {
+            plan,
+            asin_inputs,
+            scroll_handle: ScrollHandle::new(),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn apply_pdoc_upgrade_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.pdoc_upgrade_modal.as_ref() else {
+            return;
+        };
+        let patches = crate::engine::pdoc_upgrade::collect_selected_pdoc_patches(&modal.plan);
+        if patches.is_empty() {
+            return;
+        }
+        let count = patches.len();
+        self.close_pdoc_upgrade_modal();
+        self.device_loading = true;
+        if self.send(Request::UpdateDeviceBooksMetadataBatch { patches }) {
+            self.notice = Some(format!(
+                "Upgrading {count} PDOC {} to EBOK & refreshing cover thumbnails…",
+                if count == 1 { "book" } else { "books" }
+            ));
+        } else {
+            self.device_loading = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn pick_swap_device_cover(
+        &mut self,
+        documents_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() || self.active.is_some() || self.device_loading {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let rx = crate::platform::prompt_for_filtered_files(
+                "Choose Cover",
+                false,
+                crate::platform::SUPPORTED_COVER_SUFFIXES,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Some(paths)) = rx.recv().await
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    let _ = this.update(cx, |view, cx| {
+                        view.swap_device_book_cover_from_path(documents_path, path, cx);
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let picker = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Choose Cover".into()),
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Ok(Some(paths))) = picker.await
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    let _ = this.update(cx, |view, cx| {
+                        view.swap_device_book_cover_from_path(documents_path, path, cx);
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn swap_device_book_cover_from_path(
+        &mut self,
+        documents_path: String,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine_ready() || self.active.is_some() || self.device_loading {
+            return;
+        }
+        self.device_loading = true;
+        self.notice = Some("Reading cover image…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let read_res = cx
+                .background_executor()
+                .spawn(async move { std::fs::read(&path) })
+                .await;
+            let _ = this.update(cx, |app, cx| match read_res {
+                Ok(cover_bytes) => {
+                    if app.send(Request::SwapDeviceBookCover {
+                        documents_path,
+                        cover_bytes,
+                    }) {
+                        app.notice =
+                            Some("Swapping cover & lockscreen thumbnail on Kindle…".into());
+                    } else {
+                        app.device_loading = false;
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    app.device_loading = false;
+                    app.notice = Some(format!("Couldn't read cover image: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn sync_kindle_model_select(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = KindleModel::all()
+            .iter()
+            .position(|&m| m == self.settings.kindle_model)
+        {
+            self.kindle_model_select.update(cx, |sel, cx| {
+                sel.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
+            });
+        }
+    }
+
+    pub(super) fn save_current_kindle_profile(&mut self, cx: &mut Context<Self>) {
+        let Some(serial) = self.device_serial.clone() else {
+            self.notice = Some("Connect a Kindle over USB to save a device profile.".into());
+            cx.notify();
+            return;
+        };
+        let label = self
+            .detected_kindle_model
+            .filter(|m| *m != KindleModel::Auto)
+            .map(|m| m.label().to_owned())
+            .unwrap_or_else(|| self.device_name.clone());
+        if let Some(profile) =
+            self.settings
+                .upsert_profile_from_current(&serial, &label, self.detected_kindle_model)
+        {
+            self.active_profile_name = Some(profile.display_name.clone());
+            self.persist_settings();
+            self.notice = Some(format!(
+                "Saved Kindle profile \"{}\" — settings will auto-switch whenever this Kindle connects.",
+                profile.display_name
+            ));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn apply_saved_kindle_profile(
+        &mut self,
+        serial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(name) = self.settings.apply_device_profile(serial) {
+            self.active_profile_name = Some(name.clone());
+            self.sync_kindle_model_select(window, cx);
+            self.persist_settings();
+            self.invalidate_ready_comics();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+            self.notice = Some(format!("Applied Kindle profile \"{name}\"."));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn delete_saved_kindle_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        let deleted_matches_active = self
+            .settings
+            .device_profiles
+            .iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| {
+                self.device_serial
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&p.serial))
+            });
+        if self.settings.delete_device_profile(id) {
+            if deleted_matches_active {
+                self.active_profile_name = None;
+            }
+            self.persist_settings();
+            self.notice = Some("Deleted Kindle device profile.".into());
+            cx.notify();
+        }
     }
 
     pub(super) fn open_device_metadata_modal_for(
@@ -2530,6 +3166,8 @@ impl KindleThing {
         self.close_metadata_modal();
         self.close_bulk_modal();
         self.close_device_metadata_modal();
+        self.close_auto_group_modal();
+        self.close_pdoc_upgrade_modal();
         self.command_palette.close_immediate();
         self.device_meta_modal_subs = subs;
         self.device_meta_modal = Some(DeviceMetadataModalState {
@@ -4488,9 +5126,14 @@ impl KindleThing {
             .crop_margins
             .unwrap_or(self.settings.crop_margins)
             .hash(&mut hasher);
+        let effective_model = book
+            .overrides
+            .kindle_model
+            .unwrap_or(self.settings.kindle_model)
+            .resolve(self.detected_kindle_model);
         book.overrides
             .rainbow_eraser
-            .unwrap_or(self.settings.rainbow_eraser)
+            .unwrap_or_else(|| self.settings.rainbow_eraser && effective_model.is_color())
             .hash(&mut hasher);
         book.overrides
             .clean_scans
@@ -4499,6 +5142,10 @@ impl KindleThing {
         book.overrides
             .one_bit_bw
             .unwrap_or(self.settings.one_bit_bw)
+            .hash(&mut hasher);
+        book.overrides
+            .auto_stitch_spreads
+            .unwrap_or(self.settings.auto_stitch_spreads)
             .hash(&mut hasher);
         book.overrides
             .auto_contrast
@@ -4550,6 +5197,10 @@ impl KindleThing {
                 .overrides
                 .one_bit_bw
                 .unwrap_or(self.settings.one_bit_bw),
+            auto_stitch_spreads: book
+                .overrides
+                .auto_stitch_spreads
+                .unwrap_or(self.settings.auto_stitch_spreads),
             trim_leading: book.trim_leading_pages,
             trim_trailing: book.trim_trailing_pages,
             editable: book.editable()
@@ -4593,6 +5244,7 @@ impl KindleThing {
                             init.gamma_pct,
                             init.clean_scans,
                             init.one_bit_bw,
+                            init.auto_stitch_spreads,
                             init.trim_leading,
                             init.trim_trailing,
                             init.editable,
@@ -4752,6 +5404,11 @@ impl KindleThing {
         } else {
             page_index
         };
+        let effective_model = book
+            .overrides
+            .kindle_model
+            .unwrap_or(self.settings.kindle_model)
+            .resolve(self.detected_kindle_model);
         let req = crate::engine::preview::ComicPreviewRequest {
             page_index: clamped,
             rtl: book.direction == "rtl",
@@ -4763,7 +5420,7 @@ impl KindleThing {
             rainbow_eraser: book
                 .overrides
                 .rainbow_eraser
-                .unwrap_or(self.settings.rainbow_eraser),
+                .unwrap_or_else(|| self.settings.rainbow_eraser && effective_model.is_color()),
             clean_scans: book
                 .overrides
                 .clean_scans
@@ -4772,6 +5429,10 @@ impl KindleThing {
                 .overrides
                 .one_bit_bw
                 .unwrap_or(self.settings.one_bit_bw),
+            auto_stitch_spreads: book
+                .overrides
+                .auto_stitch_spreads
+                .unwrap_or(self.settings.auto_stitch_spreads),
             auto_contrast: book
                 .overrides
                 .auto_contrast
@@ -4785,11 +5446,7 @@ impl KindleThing {
                 .comic_gamma_pct
                 .unwrap_or(self.settings.comic_gamma_pct)
                 .clamp(MIN_COMIC_GAMMA_PCT, MAX_COMIC_GAMMA_PCT),
-            kindle_model: book
-                .overrides
-                .kindle_model
-                .unwrap_or(self.settings.kindle_model)
-                .resolve(self.detected_kindle_model),
+            kindle_model: effective_model,
             compress: book.compress,
             apply_filters,
             show_panel_boxes,
@@ -6796,6 +7453,18 @@ impl KindleThing {
             cx.notify();
             return;
         }
+        if self.auto_group_modal.is_some() {
+            self.close_auto_group_modal();
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.pdoc_upgrade_modal.is_some() {
+            self.close_pdoc_upgrade_modal();
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         if self.url_bar_open && self.on_queue_view() {
             self.url_bar_open = false;
             self.focus.focus(window, cx);
@@ -7131,6 +7800,59 @@ impl KindleThing {
         self.sync_book_window(false, cx);
         self.sync_preview_window(cx);
         cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_stitch_spreads(&mut self, cx: &mut Context<Self>) {
+        self.settings.auto_stitch_spreads = !self.settings.auto_stitch_spreads;
+        self.persist_settings();
+        self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
+        cx.notify();
+    }
+
+    fn invalidate_ready_non_comic_books(&mut self) {
+        let mut changed = false;
+        for book in &mut self.books {
+            if book.status == Status::Ready
+                && self.active.as_deref() != Some(book.id.as_str())
+                && book.kind != "comic"
+            {
+                book.invalidate_output_on_edit();
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_book_caches();
+            self.persist();
+        }
+    }
+
+    pub(crate) fn toggle_generate_xray(&mut self, cx: &mut Context<Self>) {
+        self.settings.generate_xray = !self.settings.generate_xray;
+        self.persist_settings();
+        self.invalidate_ready_non_comic_books();
+        self.sync_book_window(false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_generate_wordwise(&mut self, cx: &mut Context<Self>) {
+        self.settings.generate_wordwise = !self.settings.generate_wordwise;
+        self.persist_settings();
+        self.invalidate_ready_non_comic_books();
+        self.sync_book_window(false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_wordwise_difficulty(&mut self, level: u8, cx: &mut Context<Self>) {
+        let clamped = level.clamp(MIN_WORDWISE_DIFFICULTY, MAX_WORDWISE_DIFFICULTY);
+        if self.settings.wordwise_difficulty != clamped {
+            self.settings.wordwise_difficulty = clamped;
+            self.persist_settings();
+            self.invalidate_ready_non_comic_books();
+            self.sync_book_window(false, cx);
+            cx.notify();
+        }
     }
 
     fn set_panel_mode(&mut self, mode: ComicPanelMode, cx: &mut Context<Self>) {
@@ -7574,28 +8296,73 @@ fn authors_loosely_match(a: &str, b: &str) -> bool {
     shorter.iter().all(|t| longer.contains(t))
 }
 
+/// Details about a matching book already stored on the connected Kindle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DeviceBookMatch {
+    pub documents_path: String,
+    pub format: String,
+    pub is_drm_protected: bool,
+    pub is_kfx: bool,
+}
+
+impl DeviceBookMatch {
+    pub(super) fn is_upgradeable_to_kfx(&self) -> bool {
+        !self.is_kfx
+            && !self.is_drm_protected
+            && matches!(
+                self.format.as_str(),
+                "MOBI" | "AZW3" | "AZW" | "PRC" | "EPUB" | "PDF" | "TXT"
+            )
+    }
+
+    fn priority(&self) -> u8 {
+        if self.is_kfx && !self.is_drm_protected {
+            4
+        } else if self.is_upgradeable_to_kfx() {
+            3
+        } else if self.is_kfx {
+            2
+        } else {
+            1
+        }
+    }
+}
+
 /// Pre-indexed remote Kindle library lookup built once per device refresh so per-row
-/// "On Kindle" badge checks run in O(1) hash lookups instead of O(N_device) string scans.
+/// "On Kindle" & "Upgrade MOBI → KFX" checks run in O(1) hash lookups instead of O(N_device) scans.
 #[derive(Default)]
 struct RemoteDeviceIndex {
-    asins: rustc_hash::FxHashSet<String>,
-    by_title: rustc_hash::FxHashMap<String, Vec<String>>,
+    asins: rustc_hash::FxHashMap<String, DeviceBookMatch>,
+    by_title: rustc_hash::FxHashMap<String, Vec<(String, DeviceBookMatch)>>,
 }
 
 impl RemoteDeviceIndex {
     fn from_books(remote_books: &[crate::engine::device::RemoteBookEntry]) -> Self {
-        let mut asins = rustc_hash::FxHashSet::default();
-        let mut by_title: rustc_hash::FxHashMap<String, Vec<String>> =
+        let mut asins: rustc_hash::FxHashMap<String, DeviceBookMatch> =
+            rustc_hash::FxHashMap::default();
+        let mut by_title: rustc_hash::FxHashMap<String, Vec<(String, DeviceBookMatch)>> =
             rustc_hash::FxHashMap::default();
         asins.reserve(remote_books.len());
         by_title.reserve(remote_books.len());
         for entry in remote_books {
+            let fmt = entry.format.trim().to_ascii_uppercase();
+            let info = DeviceBookMatch {
+                documents_path: device_entry_key(entry),
+                is_kfx: fmt == "KFX",
+                format: fmt,
+                is_drm_protected: entry.is_drm_protected,
+            };
             if let Some(norm_asin) = entry
                 .asin
                 .as_deref()
                 .and_then(crate::engine::metadata::normalize_asin)
             {
-                asins.insert(norm_asin);
+                let replace = asins
+                    .get(&norm_asin)
+                    .is_none_or(|prev| info.priority() > prev.priority());
+                if replace {
+                    asins.insert(norm_asin, info.clone());
+                }
             }
             let remote_title_raw = if entry.title.trim().is_empty() {
                 remote_filename_stem(&entry.filename)
@@ -7607,7 +8374,7 @@ impl RemoteDeviceIndex {
                 by_title
                     .entry(norm_title)
                     .or_default()
-                    .push(entry.author.clone());
+                    .push((entry.author.clone(), info));
             }
         }
         Self { asins, by_title }
@@ -7617,43 +8384,45 @@ impl RemoteDeviceIndex {
         self.asins.is_empty() && self.by_title.is_empty()
     }
 
-    fn matches(&self, title: &str, author: &str, asin: &str) -> bool {
+    fn find_match(&self, title: &str, author: &str, asin: &str) -> Option<&DeviceBookMatch> {
         if self.is_empty() {
-            return false;
+            return None;
         }
         if let Some(target_asin) = crate::engine::metadata::normalize_asin(asin)
-            && self.asins.contains(target_asin.as_str())
+            && let Some(m) = self.asins.get(target_asin.as_str())
         {
-            return true;
+            return Some(m);
         }
         let norm_title = normalize_match_key(title);
         if norm_title.is_empty() {
-            return false;
+            return None;
         }
-        let Some(remote_authors) = self.by_title.get(&norm_title) else {
-            return false;
-        };
+        let entries = self.by_title.get(&norm_title)?;
         let has_author = !author.trim().is_empty();
-        remote_authors.iter().any(|remote_author| {
-            !has_author
-                || remote_author.trim().is_empty()
-                || authors_loosely_match(author, remote_author)
-        })
+        entries
+            .iter()
+            .filter(|(remote_author, _)| {
+                !has_author
+                    || remote_author.trim().is_empty()
+                    || authors_loosely_match(author, remote_author)
+            })
+            .max_by_key(|(_, m)| m.priority())
+            .map(|(_, m)| m)
     }
 
-    fn matches_with_series(
+    fn find_match_with_series(
         &self,
         title: &str,
         author: &str,
         asin: &str,
         series: &str,
         series_index: &str,
-    ) -> bool {
-        if self.matches(title, author, asin) {
-            return true;
+    ) -> Option<&DeviceBookMatch> {
+        if let Some(m) = self.find_match(title, author, asin) {
+            return Some(m);
         }
         if series.trim().is_empty() {
-            return false;
+            return None;
         }
         for fmt in [
             SeriesTitleFormat::PrefixSeries,
@@ -7666,11 +8435,143 @@ impl RemoteDeviceIndex {
                 series_index,
                 fmt,
             );
-            if formatted_title != title.trim() && self.matches(&formatted_title, author, asin) {
-                return true;
+            if formatted_title != title.trim()
+                && let Some(m) = self.find_match(&formatted_title, author, asin)
+            {
+                return Some(m);
             }
         }
-        false
+        None
+    }
+
+    #[cfg(test)]
+    fn matches(&self, title: &str, author: &str, asin: &str) -> bool {
+        self.find_match(title, author, asin).is_some()
+    }
+
+    #[cfg(test)]
+    fn matches_with_series(
+        &self,
+        title: &str,
+        author: &str,
+        asin: &str,
+        series: &str,
+        series_index: &str,
+    ) -> bool {
+        self.find_match_with_series(title, author, asin, series, series_index)
+            .is_some()
+    }
+}
+
+/// Pre-indexed local queue lookup built inside `invalidate_book_caches` so duplicate checks
+/// and Online Search "In Queue" badges run in O(1) hash lookups.
+#[derive(Default)]
+struct LocalLibraryIndex {
+    /// Active (non-complete) queue counts by normalized ASIN.
+    queue_asins: rustc_hash::FxHashMap<String, usize>,
+    /// Active (non-complete) queue counts by normalized ISBN.
+    queue_isbns: rustc_hash::FxHashMap<String, usize>,
+    /// Active (non-complete) queue entries `(book_id, author)` by normalized title.
+    queue_by_title: rustc_hash::FxHashMap<String, Vec<(String, String)>>,
+    /// All known books (queue + completed) for Online Search "In Queue" detection.
+    all_asins: rustc_hash::FxHashSet<String>,
+    all_isbns: rustc_hash::FxHashSet<String>,
+    all_by_title: rustc_hash::FxHashMap<String, Vec<String>>,
+}
+
+impl LocalLibraryIndex {
+    fn from_books(books: &[Book]) -> Self {
+        let mut idx = Self::default();
+        for book in books {
+            let norm_asin = crate::engine::metadata::normalize_asin(&book.asin);
+            let norm_isbn = crate::engine::metadata::normalize_isbn(&book.isbn);
+            let norm_title = normalize_match_key(&book.title);
+            let is_active_queue = book.status != Status::Complete;
+            if let Some(a) = norm_asin {
+                if is_active_queue {
+                    *idx.queue_asins.entry(a.clone()).or_insert(0) += 1;
+                }
+                idx.all_asins.insert(a);
+            }
+            if let Some(i) = norm_isbn {
+                if is_active_queue {
+                    *idx.queue_isbns.entry(i.clone()).or_insert(0) += 1;
+                }
+                idx.all_isbns.insert(i);
+            }
+            if !norm_title.is_empty() {
+                if is_active_queue {
+                    idx.queue_by_title
+                        .entry(norm_title.clone())
+                        .or_default()
+                        .push((book.id.clone(), book.author.clone()));
+                }
+                idx.all_by_title
+                    .entry(norm_title)
+                    .or_default()
+                    .push(book.author.clone());
+            }
+        }
+        idx
+    }
+
+    fn is_duplicate_in_queue(&self, book: &Book) -> bool {
+        if book.status == Status::Complete {
+            return false;
+        }
+        if let Some(a) = crate::engine::metadata::normalize_asin(&book.asin)
+            && self.queue_asins.get(&a).copied().unwrap_or(0) > 1
+        {
+            return true;
+        }
+        if let Some(i) = crate::engine::metadata::normalize_isbn(&book.isbn)
+            && self.queue_isbns.get(&i).copied().unwrap_or(0) > 1
+        {
+            return true;
+        }
+        let norm_title = normalize_match_key(&book.title);
+        if norm_title.is_empty() {
+            return false;
+        }
+        let Some(entries) = self.queue_by_title.get(&norm_title) else {
+            return false;
+        };
+        if entries.len() <= 1 {
+            return false;
+        }
+        let has_author = !book.author.trim().is_empty();
+        entries.iter().any(|(other_id, other_author)| {
+            other_id != &book.id
+                && (!has_author
+                    || other_author.trim().is_empty()
+                    || authors_loosely_match(&book.author, other_author))
+        })
+    }
+
+    fn has_match(&self, title: &str, author: &str, asin: &str, isbn: &str) -> bool {
+        if let Some(a) = crate::engine::metadata::normalize_asin(asin)
+            && self.all_asins.contains(&a)
+        {
+            return true;
+        }
+        if let Some(i) = crate::engine::metadata::normalize_isbn(isbn)
+            && self.all_isbns.contains(&i)
+        {
+            return true;
+        }
+        let norm_title = normalize_match_key(title);
+        if norm_title.is_empty() {
+            return false;
+        }
+        let Some(authors) = self.all_by_title.get(&norm_title) else {
+            return false;
+        };
+        let has_author = !author.trim().is_empty();
+        authors.iter().any(|existing_author| {
+            !has_author
+                || existing_author.trim().is_empty()
+                || authors_loosely_match(author, existing_author)
+        })
     }
 }
 

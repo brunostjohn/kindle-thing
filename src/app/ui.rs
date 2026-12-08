@@ -239,6 +239,16 @@ impl Render for KindleThing {
                 }),
             )
             .on_action(
+                cx.listener(|this, action: &SwapDeviceBookCoverAction, window, cx| {
+                    this.pick_swap_device_cover(action.target.clone(), window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &UpgradePdocToEbokAction, _, cx| {
+                    this.start_pdoc_to_ebok_upgrade(Some(vec![action.target.clone()]), cx);
+                }),
+            )
+            .on_action(
                 cx.listener(|this, action: &AddCalibreBookAction, window, cx| {
                     this.add_calibre_book_by_dir(&action.book_dir, window, cx);
                 }),
@@ -302,6 +312,12 @@ impl Render for KindleThing {
             .when(self.device_meta_modal.is_some(), |root| {
                 root.child(self.device_meta_modal_overlay(cx))
             })
+            .when(self.auto_group_modal.is_some(), |root| {
+                root.child(self.auto_group_modal_overlay(cx))
+            })
+            .when(self.pdoc_upgrade_modal.is_some(), |root| {
+                root.child(self.pdoc_upgrade_modal_overlay(cx))
+            })
             .when_some(
                 {
                     #[cfg(feature = "fake-ui")]
@@ -331,8 +347,10 @@ impl KindleThing {
             SelectionBarSnapshot::Device {
                 count,
                 reprocessable_count,
+                pdoc_count,
             } => {
                 let busy = self.active.is_some() || self.device_loading || !self.engine_ready();
+                let scanning_pdoc = self.pdoc_upgrade_scanning;
                 div()
                     .w_full()
                     .flex()
@@ -385,6 +403,25 @@ impl KindleThing {
                                         }))
                                     }),
                             )
+                            .when(*pdoc_count > 0, |bar| {
+                                bar.child(
+                                    Button::new("device-bulk-upgrade-pdoc")
+                                        .outline()
+                                        .small()
+                                        .icon(I::Sparkles)
+                                        .label(if scanning_pdoc {
+                                            "Matching…".to_owned()
+                                        } else {
+                                            format!("Upgrade to EBOK ({pdoc_count})")
+                                        })
+                                        .disabled(busy || scanning_pdoc)
+                                        .when(!closing, |b| {
+                                            b.on_click(cx.listener(|this, _, _, cx| {
+                                                this.start_pdoc_to_ebok_upgrade_selected(cx);
+                                            }))
+                                        }),
+                                )
+                            })
                             .child(
                                 Button::new("device-bulk-reprocess")
                                     .outline()
@@ -1071,6 +1108,18 @@ impl KindleThing {
         self.settings.kindle_model.as_str().hash(&mut hasher);
         self.settings.series_title_format.as_str().hash(&mut hasher);
         self.settings.device_folder_layout.label().hash(&mut hasher);
+        self.settings.auto_stitch_spreads.hash(&mut hasher);
+        self.settings.generate_xray.hash(&mut hasher);
+        self.settings.generate_wordwise.hash(&mut hasher);
+        self.settings.wordwise_difficulty.hash(&mut hasher);
+        self.device_serial.hash(&mut hasher);
+        self.active_profile_name.hash(&mut hasher);
+        self.settings.device_profiles.len().hash(&mut hasher);
+        for p in &self.settings.device_profiles {
+            p.id.hash(&mut hasher);
+            p.display_name.hash(&mut hasher);
+            p.kindle_model.as_str().hash(&mut hasher);
+        }
         self.zlib_session.is_authenticated().hash(&mut hasher);
         self.zlib_session.domain.hash(&mut hasher);
         self.zlib_session.email.hash(&mut hasher);
@@ -1217,7 +1266,9 @@ impl KindleThing {
             0 => self.updates_card(cx),
             1 => {
                 let model_subtitle = if self.settings.kindle_model == KindleModel::Auto {
-                    if let Some(m) = self.detected_kindle_model.filter(|m| *m != KindleModel::Auto)
+                    if let Some(m) = self
+                        .detected_kindle_model
+                        .filter(|m| *m != KindleModel::Auto)
                     {
                         let (w, h) = m.dimensions();
                         format!("Auto-detected: {} ({w}×{h})", m.label())
@@ -1318,14 +1369,152 @@ impl KindleThing {
                             self.settings.series_title_format.description(),
                             SegmentedGroup::new(series_format_pills).wrap(),
                         ))
+                        .child(SettingRow::new(
+                            "On-device folder organization",
+                            self.settings.device_folder_layout.description(),
+                            SegmentedGroup::new(layout_pills).wrap(),
+                        ))
                         .child(
                             SettingRow::new(
-                                "On-device folder organization",
-                                self.settings.device_folder_layout.description(),
-                                SegmentedGroup::new(layout_pills).wrap(),
+                                "Per-Kindle auto-profiles",
+                                if let Some(ref prof_name) = self.active_profile_name {
+                                    format!("Active profile: {prof_name} (switches automatically on USB connect)")
+                                } else if self.device_serial.is_some() {
+                                    "Save your current model, layout, and comic settings for this Kindle's USB serial".to_owned()
+                                } else {
+                                    "Connect a Kindle over USB to save a profile that auto-switches whenever that device plugs in".to_owned()
+                                },
+                                Button::new("settings-save-kindle-profile")
+                                    .outline()
+                                    .small()
+                                    .icon(I::Tablet)
+                                    .label(if self.active_profile_name.is_some() {
+                                        "Update profile"
+                                    } else {
+                                        "Save profile"
+                                    })
+                                    .disabled(busy || self.device_serial.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_current_kindle_profile(cx);
+                                    })),
                             )
-                            .last(),
-                        ),
+                            .when(self.settings.device_profiles.is_empty(), SettingRow::last),
+                        )
+                        .when(!self.settings.device_profiles.is_empty(), |card| {
+                            card.children(self.settings.device_profiles.iter().enumerate().map(
+                                |(idx, profile)| {
+                                    let is_active_serial = self
+                                        .device_serial
+                                        .as_deref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(&profile.serial));
+                                    let serial_apply = profile.serial.clone();
+                                    let id_del = profile.id.clone();
+                                    let summary = format!(
+                                        "{} · {} · {}",
+                                        profile.kindle_model.label(),
+                                        profile.folder_layout.label(),
+                                        if profile.auto_stitch_spreads {
+                                            "Auto-stitch on"
+                                        } else {
+                                            "Auto-stitch off"
+                                        }
+                                    );
+                                    div()
+                                        .id(SharedString::from(format!("settings-profile-{idx}")))
+                                        .px_4()
+                                        .py_2p5()
+                                        .border_t_1()
+                                        .border_color(colors.border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .truncate()
+                                                                .child(profile.display_name.clone()),
+                                                        )
+                                                        .when(is_active_serial, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded_sm()
+                                                                    .bg(colors.success.opacity(0.14))
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(colors.success)
+                                                                    .child("Connected"),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(colors.muted_foreground)
+                                                        .truncate()
+                                                        .child(summary),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "apply-profile-{idx}"
+                                                    )))
+                                                    .outline()
+                                                    .small()
+                                                    .label("Apply")
+                                                    .disabled(busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.apply_saved_kindle_profile(
+                                                                &serial_apply,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "delete-profile-{idx}"
+                                                    )))
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(I::Trash)
+                                                    .tooltip("Delete profile")
+                                                    .disabled(busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.delete_saved_kindle_profile(
+                                                                &id_del, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                ),
+                                        )
+                                },
+                            ))
+                        }),
                 )
                 .into_any_element()
             }
@@ -1459,6 +1648,14 @@ impl KindleThing {
                                 spread_option("spread-split", "Split", SpreadMode::Split),
                                 spread_option("spread-rotate", "Rotate", SpreadMode::Rotate),
                             ]),
+                        ))
+                        .child(toggle_row(
+                            "setting-auto-stitch-spreads",
+                            "Auto-stitch split spreads",
+                            "Detect consecutive manga/comic pages that form one double-page spread and stitch them seamlessly (respects covers & chapter boundaries)",
+                            self.settings.auto_stitch_spreads,
+                            false,
+                            KindleThing::toggle_auto_stitch_spreads,
                         ))
                         .child(toggle_row(
                             "setting-crop-margins",
@@ -1605,41 +1802,93 @@ impl KindleThing {
                 )
                 .into_any_element()
             }
-            5 => SectionCard::new(
-                "Documents & PDF",
-                div()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.background)
-                    .flex()
-                    .flex_col()
-                    .child(toggle_row(
-                        "setting-pdf-reflow",
-                        "Reflowable PDF mode",
-                        "Default for PDFs: extract text & chapters into reflowable KFX instead of Print Replica (can also be toggled per PDF)",
-                        self.settings.pdf_reflow,
-                        false,
-                        KindleThing::toggle_pdf_reflow,
-                    ))
-                    .child(toggle_row(
-                        "setting-auto-detect-pdf-comics",
-                        "Auto-detect comic PDFs",
-                        "Treat image-based PDF comics (such as Humble Bundle) as comics automatically",
-                        self.settings.auto_detect_pdf_comics,
-                        false,
-                        KindleThing::toggle_auto_detect_pdf_comics,
-                    ))
-                    .child(toggle_row(
-                        "setting-auto-covers",
-                        "Auto-generate covers",
-                        "Create clean typographic covers for coverless Markdown, TXT, LaTeX, Org, AsciiDoc, and PDF files",
-                        self.settings.auto_generate_covers,
-                        true,
-                        KindleThing::toggle_auto_generate_covers,
-                    )),
-            )
-            .into_any_element(),
+            5 => {
+                let ww_diff_pills: Vec<_> = (MIN_WORDWISE_DIFFICULTY..=MAX_WORDWISE_DIFFICULTY)
+                    .map(|level| {
+                        let active = self.settings.wordwise_difficulty == level;
+                        div()
+                            .id(SharedString::from(format!("setting-ww-diff-{level}")))
+                            .h(px(26.))
+                            .px_2p5()
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(!busy, |el| el.cursor_pointer())
+                            .when(active, |el| {
+                                el.bg(colors.background).text_color(colors.foreground)
+                            })
+                            .when(!active, |el| {
+                                el.text_color(colors.muted_foreground).when(!busy, |el| {
+                                    el.hover(move |s| s.text_color(colors.foreground))
+                                })
+                            })
+                            .when(!busy, |el| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_wordwise_difficulty(level, cx);
+                                }))
+                            })
+                            .child(level.to_string())
+                    })
+                    .collect();
+                SectionCard::new(
+                    "Books, sidecars & PDF",
+                    div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.background)
+                        .flex()
+                        .flex_col()
+                        .child(toggle_row(
+                            "setting-generate-xray",
+                            "Offline X-Ray (.asc)",
+                            "Generate local character & term index sidecars for reflowable books with an ASIN (works fully offline on Kindle)",
+                            self.settings.generate_xray,
+                            false,
+                            KindleThing::toggle_generate_xray,
+                        ))
+                        .child(toggle_row(
+                            "setting-generate-wordwise",
+                            "Offline Word Wise (.kll)",
+                            "Generate inline vocabulary glosses & auto-install offline English companion dictionaries to Kindle /system/kll/",
+                            self.settings.generate_wordwise,
+                            false,
+                            KindleThing::toggle_generate_wordwise,
+                        ))
+                        .child(SettingRow::new(
+                            "Word Wise hint density",
+                            "1 = fewest hints (hardest words only) · 5 = most hints",
+                            SegmentedGroup::new(ww_diff_pills),
+                        ))
+                        .child(toggle_row(
+                            "setting-pdf-reflow",
+                            "Reflowable PDF mode",
+                            "Default for PDFs: extract text & chapters into reflowable KFX instead of Print Replica (can also be toggled per PDF)",
+                            self.settings.pdf_reflow,
+                            false,
+                            KindleThing::toggle_pdf_reflow,
+                        ))
+                        .child(toggle_row(
+                            "setting-auto-detect-pdf-comics",
+                            "Auto-detect comic PDFs",
+                            "Treat image-based PDF comics (such as Humble Bundle) as comics automatically",
+                            self.settings.auto_detect_pdf_comics,
+                            false,
+                            KindleThing::toggle_auto_detect_pdf_comics,
+                        ))
+                        .child(toggle_row(
+                            "setting-auto-covers",
+                            "Auto-generate covers",
+                            "Create clean typographic covers for coverless Markdown, TXT, LaTeX, Org, AsciiDoc, and PDF files",
+                            self.settings.auto_generate_covers,
+                            true,
+                            KindleThing::toggle_auto_generate_covers,
+                        )),
+                )
+                .into_any_element()
+            }
             _ => {
                 let total_presets = self.settings.typography_presets.len();
                 div()
@@ -2858,16 +3107,46 @@ impl KindleThing {
         } else {
             0
         };
+        let selected_pdoc = if selected_count > 0 {
+            self.device_books
+                .iter()
+                .filter(|e| {
+                    crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(e)
+                        && self.selected_device_paths.contains(&device_entry_key(e))
+                })
+                .count()
+        } else {
+            0
+        };
         let query = self.device_search_input.read(cx).value();
         let filtering = !query.trim().is_empty();
+
+        let finished_total = self.device_books.iter().filter(|e| e.is_finished).count();
+        let kfx_editable_total = self
+            .device_books
+            .iter()
+            .filter(|e| e.format.eq_ignore_ascii_case("KFX") && !e.is_drm_protected)
+            .count();
+        let pdoc_total = self
+            .device_books
+            .iter()
+            .filter(|e| crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(e))
+            .count();
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         has_storage_bar.hash(&mut hasher);
         can_talk.hash(&mut hasher);
         self.device_name.hash(&mut hasher);
+        self.device_serial.hash(&mut hasher);
+        self.active_profile_name.hash(&mut hasher);
         self.device_loading.hash(&mut hasher);
+        self.pdoc_upgrade_scanning.hash(&mut hasher);
         (total_books == 0).hash(&mut hasher);
         (reprocessable_total > 0).hash(&mut hasher);
+        (finished_total > 0).hash(&mut hasher);
+        (kfx_editable_total >= 2).hash(&mut hasher);
+        (pdoc_total > 0).hash(&mut hasher);
+        self.device_progress_filter.hash(&mut hasher);
         self.sdr_backups.len().min(6).hash(&mut hasher);
         self.sdr_busy.hash(&mut hasher);
         self.detected_kindle_model
@@ -2913,6 +3192,44 @@ impl KindleThing {
         );
 
         let page = if total_books > 0 {
+            let filter_pills: Vec<_> = [
+                DeviceProgressFilter::All,
+                DeviceProgressFilter::Reading,
+                DeviceProgressFilter::Finished,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(ix, flt)| {
+                let active = self.device_progress_filter == flt;
+                let lbl = if flt == DeviceProgressFilter::Finished && finished_total > 0 {
+                    format!("Finished ({finished_total})")
+                } else {
+                    flt.label().to_owned()
+                };
+                div()
+                    .id(SharedString::from(format!("device-prog-filter-{ix}")))
+                    .h(px(24.))
+                    .px_2p5()
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .when(active, |el| {
+                        el.bg(colors.background).text_color(colors.foreground)
+                    })
+                    .when(!active, |el| {
+                        el.text_color(colors.muted_foreground)
+                            .hover(move |s| s.text_color(colors.foreground))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_device_progress_filter(flt, cx);
+                    }))
+                    .child(lbl)
+            })
+            .collect();
+            let show_count = filtering || self.device_progress_filter != DeviceProgressFilter::All;
             page.sticky(
                 div()
                     .w_full()
@@ -2929,7 +3246,8 @@ impl KindleThing {
                                 .cleanable(true),
                         ),
                     )
-                    .when(filtering, |bar| {
+                    .child(SegmentedGroup::new(filter_pills))
+                    .when(show_count, |bar| {
                         bar.child(
                             div()
                                 .text_xs()
@@ -2962,6 +3280,7 @@ impl KindleThing {
         let selection_snapshot = (selected_count > 0).then_some(SelectionBarSnapshot::Device {
             count: selected_count,
             reprocessable_count: selected_reprocessable,
+            pdoc_count: selected_pdoc,
         });
 
         self.wrap_page_with_bottom_selection_bar(
@@ -3053,10 +3372,43 @@ impl KindleThing {
                                                             .child(model.label()),
                                                     )
                                                 },
+                                            )
+                                            .when_some(
+                                                self.active_profile_name.clone(),
+                                                |row, prof| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .bg(colors.success.opacity(0.14))
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(colors.success)
+                                                            .child(format!("Profile: {prof}")),
+                                                    )
+                                                },
                                             ),
                                     )
                                     .child(muted(storage_sub, cx)),
-                            ),
+                            )
+                            .when(can_talk && self.device_serial.is_some(), |row| {
+                                row.child(
+                                    Button::new("device-save-profile")
+                                        .outline()
+                                        .small()
+                                        .label(if self.active_profile_name.is_some() {
+                                            "Update profile"
+                                        } else {
+                                            "Save profile"
+                                        })
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_current_kindle_profile(cx);
+                                        })),
+                                )
+                            }),
                     )
                     .when_some(used_frac, |card, frac| {
                         card.child(ProgressMeter::new(frac, px(6.)))
@@ -3069,6 +3421,27 @@ impl KindleThing {
                     .iter()
                     .filter(|e| is_device_book_reprocessable(e))
                     .count();
+                let finished_count = self.device_books.iter().filter(|e| e.is_finished).count();
+                let kfx_editable_count = self
+                    .device_books
+                    .iter()
+                    .filter(|e| e.format.eq_ignore_ascii_case("KFX") && !e.is_drm_protected)
+                    .count();
+                let pdoc_count = self
+                    .device_books
+                    .iter()
+                    .filter(|e| crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(e))
+                    .count();
+                let scanning_pdoc = self.pdoc_upgrade_scanning;
+                let pdoc_desc = if pdoc_count > 0 {
+                    format!(
+                        "Match {pdoc_count} DRM-free PDOC KFX {} to verified Kindle B… ASINs, flip to EBOK in-place, and refresh lockscreen covers",
+                        if pdoc_count == 1 { "book" } else { "books" }
+                    )
+                } else {
+                    "Match DRM-free PDOC KFX books on your Kindle to verified Kindle B… ASINs and flip them to EBOK in-place"
+                        .to_owned()
+                };
                 let reprocess_desc = if reprocessable_count > 0 {
                     format!(
                         "Pull all {reprocessable_count} DRM-free {} into Kindle Thing to reconvert with your current settings",
@@ -3082,6 +3455,22 @@ impl KindleThing {
                     "Pull DRM-free books & comics from your Kindle into Kindle Thing to reconvert with your current settings"
                         .to_owned()
                 };
+                let finished_bytes: u64 = self
+                    .device_books
+                    .iter()
+                    .filter(|e| e.is_finished)
+                    .map(|e| e.size)
+                    .sum();
+                let cleanup_desc = if finished_count > 0 {
+                    format!(
+                        "Back up .sdr reading progress & highlights first, then remove {finished_count} finished {} (frees {})",
+                        if finished_count == 1 { "book" } else { "books" },
+                        human_bytes(finished_bytes)
+                    )
+                } else {
+                    "Back up .sdr notes & remove books marked finished on your Kindle to free up storage"
+                        .to_owned()
+                };
                 SectionCard::new(
                     "Tools",
                     div()
@@ -3091,6 +3480,55 @@ impl KindleThing {
                         .bg(colors.background)
                         .flex()
                         .flex_col()
+                        .child(SettingRow::new(
+                            "Auto-group series",
+                            "Scan DRM-free KFX books on your Kindle, detect ungrouped series, and patch series metadata in-place",
+                            Button::new("auto-group-kindle-series")
+                                .outline()
+                                .small()
+                                .icon(I::Layers)
+                                .label("Auto-group…")
+                                .disabled(busy || !can_talk || kfx_editable_count < 2)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_auto_group_modal(cx);
+                                })),
+                        ))
+                        .child(SettingRow::new(
+                            "Upgrade PDOC → EBOK",
+                            pdoc_desc,
+                            Button::new("upgrade-pdoc-to-ebok")
+                                .outline()
+                                .small()
+                                .icon(I::Sparkles)
+                                .label(if scanning_pdoc {
+                                    "Matching…".to_owned()
+                                } else if pdoc_count > 0 {
+                                    format!("Upgrade ({pdoc_count})…")
+                                } else {
+                                    "Upgrade…".to_owned()
+                                })
+                                .disabled(busy || scanning_pdoc || !can_talk || pdoc_count == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_pdoc_to_ebok_upgrade(None, cx);
+                                })),
+                        ))
+                        .child(SettingRow::new(
+                            "Clean up finished books",
+                            cleanup_desc,
+                            Button::new("cleanup-finished-kindle-books")
+                                .outline()
+                                .small()
+                                .icon(I::Trash)
+                                .label(if finished_count > 0 {
+                                    format!("Clean up finished ({finished_count})")
+                                } else {
+                                    "Clean up finished".to_owned()
+                                })
+                                .disabled(busy || !can_talk || finished_count == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clean_up_finished_device_books(cx);
+                                })),
+                        ))
                         .child(SettingRow::new(
                             "Reprocess books",
                             reprocess_desc,
@@ -3358,15 +3796,29 @@ impl KindleThing {
         let key_check = key.clone();
         let key_click = key.clone();
         let key_ctx_edit = key.clone();
+        let key_ctx_cover = key.clone();
+        let key_ctx_pdoc = key.clone();
         let key_ctx_reproc = key.clone();
         let key_ctx_del = key.clone();
         let key_edit = key.clone();
+        let key_cover = key.clone();
+        let key_pdoc = key.clone();
         let key_reproc = key.clone();
         let key_del = key;
 
         let is_kfx = entry.format.eq_ignore_ascii_case("KFX");
         let can_edit_in_place = is_kfx && !entry.is_drm_protected;
+        let is_pdoc_kfx = crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(entry);
+        let scanning_pdoc = self.pdoc_upgrade_scanning;
         let can_reprocess = is_device_book_reprocessable(entry);
+        let progress_badge: Option<(String, bool)> = if entry.is_finished {
+            Some(("Finished".to_owned(), true))
+        } else {
+            entry
+                .reading_progress_pct
+                .filter(|&p| p > 0)
+                .map(|pct| (format!("{pct}%"), false))
+        };
 
         let cover_img = self.remote_cover_images.get(&entry.handle).cloned();
         let display_title = if !entry.title.trim().is_empty() {
@@ -3448,6 +3900,22 @@ impl KindleThing {
                             busy || !can_edit_in_place,
                             Box::new(EditDeviceBookMetadataAction {
                                 target: key_ctx_edit.clone(),
+                            }),
+                        )
+                        .menu_with_icon_disabled(
+                            "Swap cover on Kindle…",
+                            Icon::new(I::Image),
+                            busy || !can_edit_in_place,
+                            Box::new(SwapDeviceBookCoverAction {
+                                target: key_ctx_cover.clone(),
+                            }),
+                        )
+                        .menu_with_icon_disabled(
+                            "Upgrade PDOC → EBOK…",
+                            Icon::new(I::Sparkles),
+                            busy || scanning_pdoc || !is_pdoc_kfx,
+                            Box::new(UpgradePdocToEbokAction {
+                                target: key_ctx_pdoc.clone(),
                             }),
                         )
                         .menu_with_icon_disabled(
@@ -3560,6 +4028,24 @@ impl KindleThing {
                                                 .child(fmt),
                                         )
                                     })
+                                    .when(is_pdoc_kfx, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .bg(colors.secondary)
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.muted_foreground)
+                                                .child("PDOC"),
+                                        )
+                                    })
                                     .when(entry.is_drm_protected, |row| {
                                         row.child(
                                             div()
@@ -3576,6 +4062,30 @@ impl KindleThing {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(colors.warning)
                                                 .child("DRM"),
+                                        )
+                                    })
+                                    .when_some(progress_badge, |row, (label, is_done)| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .bg(if is_done {
+                                                    colors.success.opacity(0.14)
+                                                } else {
+                                                    colors.primary.opacity(0.14)
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_done {
+                                                    colors.success
+                                                } else {
+                                                    colors.primary
+                                                })
+                                                .child(label),
                                         )
                                     })
                                     .when_some(series_badge, |row, s| {
@@ -3644,6 +4154,37 @@ impl KindleThing {
                                     this.open_device_metadata_modal_for(
                                         vec![key_edit.clone()],
                                         window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("cover-dev-book-{entry_ix}")))
+                                .outline()
+                                .small()
+                                .icon(I::Image)
+                                .tooltip("Swap cover & lockscreen thumbnail directly on Kindle")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.pick_swap_device_cover(key_cover.clone(), window, cx);
+                                })),
+                        )
+                    })
+                    .when(is_pdoc_kfx, |bar| {
+                        bar.child(
+                            Button::new(SharedString::from(format!("pdoc-dev-book-{entry_ix}")))
+                                .outline()
+                                .small()
+                                .icon(I::Sparkles)
+                                .tooltip(
+                                    "Upgrade PDOC → EBOK (match Kindle ASIN & cover thumbnail)",
+                                )
+                                .disabled(busy || scanning_pdoc)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.start_pdoc_to_ebok_upgrade(
+                                        Some(vec![key_pdoc.clone()]),
                                         cx,
                                     );
                                 })),
@@ -3945,7 +4486,7 @@ impl KindleThing {
         let is_first = row_ix == 0;
         let is_last = row_ix + 1 == total_matched;
         let already = self.is_calibre_entry_in_queue(entry);
-        let on_kindle = self.is_calibre_entry_on_kindle(entry);
+        let kindle_match = self.match_calibre_entry_on_kindle(entry).cloned();
         let is_selected = self.selected_calibre_dirs.contains(&entry.book_dir);
         let is_focused = self.focused_row_index == Some(row_ix);
         let book_dir_check = entry.book_dir.clone();
@@ -4117,20 +4658,45 @@ impl KindleThing {
                                                 .child(div().min_w_0().truncate().child(badge)),
                                         )
                                     })
-                                    .when(on_kindle, |row| {
+                                    .when_some(kindle_match, |row, km| {
+                                        let (label, fg, bg) = if km.is_upgradeable_to_kfx() {
+                                            (
+                                                format!("Upgrade {} → KFX", km.format),
+                                                colors.primary,
+                                                colors.primary.opacity(0.14),
+                                            )
+                                        } else if km.is_drm_protected {
+                                            (
+                                                "On Kindle (DRM)".to_owned(),
+                                                colors.warning,
+                                                colors.warning.opacity(0.14),
+                                            )
+                                        } else if km.is_kfx {
+                                            (
+                                                "On Kindle (KFX)".to_owned(),
+                                                colors.success,
+                                                colors.success.opacity(0.14),
+                                            )
+                                        } else {
+                                            (
+                                                "On Kindle".to_owned(),
+                                                colors.success,
+                                                colors.success.opacity(0.14),
+                                            )
+                                        };
                                         row.child(
                                             div()
                                                 .flex_shrink_0()
                                                 .h(px(18.))
                                                 .px_1p5()
                                                 .rounded_sm()
-                                                .bg(colors.success.opacity(0.14))
+                                                .bg(bg)
                                                 .flex()
                                                 .items_center()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors.success)
-                                                .child("On Kindle"),
+                                                .text_color(fg)
+                                                .child(label),
                                         )
                                     }),
                             )
@@ -4936,7 +5502,15 @@ impl KindleThing {
             self.selected_queue_ids.contains(&book.id)
         };
         let is_focused = self.focused_row_index == Some(row_ix);
-        let on_kindle = !completed && self.is_book_on_kindle(book);
+        let kindle_match = if completed {
+            None
+        } else {
+            self.match_book_on_kindle(book).cloned()
+        };
+        let is_replaces_on_kindle = !completed && book.device_origin_path.is_some();
+        let is_duplicate = !completed && self.is_book_duplicate_in_queue(book);
+        let can_toggle_upgrade =
+            book.editable() && self.active.as_deref() != Some(book.id.as_str());
         let series_badge =
             crate::engine::metadata::format_series_badge(&book.series, &book.series_index);
         let override_count = book.overrides.count();
@@ -5127,20 +5701,142 @@ impl KindleThing {
                                                 .child(div().min_w_0().truncate().child(badge)),
                                         )
                                     })
-                                    .when(on_kindle, |row| {
+                                    .when(is_replaces_on_kindle, |row| {
+                                        let id_rep = id.clone();
+                                        let cur_path = book.device_origin_path.clone();
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "replace-kindle-pill-{id}"
+                                                )))
+                                                .flex_shrink_0()
+                                                .h(px(18.))
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .bg(colors.primary.opacity(0.16))
+                                                .border_1()
+                                                .border_color(colors.primary.opacity(0.35))
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.primary)
+                                                .when(can_toggle_upgrade, |el| {
+                                                    el.cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.toggle_book_upgrade_replace(
+                                                                    &id_rep,
+                                                                    cur_path.clone(),
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                                })
+                                                .child("Replaces on Kindle"),
+                                        )
+                                    })
+                                    .when(!is_replaces_on_kindle, |row| {
+                                        row.when_some(kindle_match, |row, km| {
+                                            if km.is_upgradeable_to_kfx() {
+                                                let id_upg = id.clone();
+                                                let target_path = km.documents_path.clone();
+                                                row.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "upgrade-kindle-pill-{id}"
+                                                        )))
+                                                        .flex_shrink_0()
+                                                        .h(px(18.))
+                                                        .px_1p5()
+                                                        .rounded_sm()
+                                                        .bg(colors.primary.opacity(0.14))
+                                                        .border_1()
+                                                        .border_color(colors.primary.opacity(0.3))
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(colors.primary)
+                                                        .when(can_toggle_upgrade, |el| {
+                                                            el.cursor_pointer()
+                                                                .hover(move |s| {
+                                                                    s.bg(colors.primary.opacity(0.24))
+                                                                })
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.toggle_book_upgrade_replace(
+                                                                            &id_upg,
+                                                                            Some(target_path.clone()),
+                                                                            cx,
+                                                                        );
+                                                                    }),
+                                                                )
+                                                                .on_click(|_, _, cx| {
+                                                                    cx.stop_propagation()
+                                                                })
+                                                        })
+                                                        .child(format!(
+                                                            "Upgrade {} → KFX",
+                                                            km.format
+                                                        )),
+                                                )
+                                            } else {
+                                                let (label, fg, bg) = if km.is_drm_protected {
+                                                    (
+                                                        "On Kindle (DRM)".to_owned(),
+                                                        colors.warning,
+                                                        colors.warning.opacity(0.14),
+                                                    )
+                                                } else if km.is_kfx {
+                                                    (
+                                                        "On Kindle (KFX)".to_owned(),
+                                                        colors.success,
+                                                        colors.success.opacity(0.14),
+                                                    )
+                                                } else {
+                                                    (
+                                                        "On Kindle".to_owned(),
+                                                        colors.success,
+                                                        colors.success.opacity(0.14),
+                                                    )
+                                                };
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .h(px(18.))
+                                                        .px_1p5()
+                                                        .rounded_sm()
+                                                        .bg(bg)
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(fg)
+                                                        .child(label),
+                                                )
+                                            }
+                                        })
+                                    })
+                                    .when(is_duplicate, |row| {
                                         row.child(
                                             div()
                                                 .flex_shrink_0()
                                                 .h(px(18.))
                                                 .px_1p5()
                                                 .rounded_sm()
-                                                .bg(colors.success.opacity(0.14))
+                                                .bg(colors.warning.opacity(0.14))
                                                 .flex()
                                                 .items_center()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors.success)
-                                                .child("On Kindle"),
+                                                .text_color(colors.warning)
+                                                .child("Duplicate"),
                                         )
                                     })
                                     .when_some(effective_pdf_mode, |row, mode| {
@@ -5763,5 +6459,117 @@ impl KindleThing {
         };
 
         metadata_modal::render_device_metadata_modal(modal, callbacks, cx)
+    }
+
+    fn auto_group_modal_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(modal) = self.auto_group_modal.as_ref() else {
+            return div().into_any_element();
+        };
+        let weak = cx.entity().downgrade();
+        let w_close = weak.clone();
+        let w_toggle = weak.clone();
+        let w_fmt = weak.clone();
+        let w_apply = weak;
+
+        let callbacks = metadata_modal::AutoGroupModalCallbacks {
+            on_close: Rc::new(move |window, cx| {
+                let _ = w_close.update(cx, |this, cx| {
+                    this.close_auto_group_modal();
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                });
+            }),
+            on_toggle_group: Rc::new(move |group_ix, _window, cx| {
+                let _ = w_toggle.update(cx, |this, cx| {
+                    if let Some(m) = this.auto_group_modal.as_mut()
+                        && let Some(prop) = m.plan.proposals.get_mut(group_ix)
+                    {
+                        prop.enabled = !prop.enabled;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_set_format: Rc::new(move |fmt, _window, cx| {
+                let _ = w_fmt.update(cx, |this, cx| {
+                    if let Some(m) = this.auto_group_modal.as_mut()
+                        && m.format != fmt
+                    {
+                        let prev_selected: std::collections::HashSet<String> = m
+                            .plan
+                            .proposals
+                            .iter()
+                            .filter(|p| p.enabled)
+                            .map(|p| p.series_name.to_ascii_lowercase())
+                            .collect();
+                        let mut next_plan = crate::engine::auto_group::build_auto_group_plan(
+                            &this.device_books,
+                            fmt,
+                        );
+                        for p in &mut next_plan.proposals {
+                            p.enabled = prev_selected.contains(&p.series_name.to_ascii_lowercase());
+                        }
+                        m.format = fmt;
+                        m.plan = next_plan;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_apply: Rc::new(move |window, cx| {
+                let _ = w_apply.update(cx, |this, cx| {
+                    this.apply_auto_group_modal(cx);
+                    this.focus.focus(window, cx);
+                });
+            }),
+        };
+
+        metadata_modal::render_auto_group_modal(modal, callbacks, cx)
+    }
+
+    fn pdoc_upgrade_modal_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(modal) = self.pdoc_upgrade_modal.as_ref() else {
+            return div().into_any_element();
+        };
+        let weak = cx.entity().downgrade();
+        let w_close = weak.clone();
+        let w_toggle = weak.clone();
+        let w_fill = weak.clone();
+        let w_apply = weak;
+
+        let callbacks = metadata_modal::PdocUpgradeModalCallbacks {
+            on_close: Rc::new(move |window, cx| {
+                let _ = w_close.update(cx, |this, cx| {
+                    this.close_pdoc_upgrade_modal();
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                });
+            }),
+            on_toggle_item: Rc::new(move |row_ix, _window, cx| {
+                let _ = w_toggle.update(cx, |this, cx| {
+                    if let Some(m) = this.pdoc_upgrade_modal.as_mut()
+                        && let Some(item) = m.plan.items.get_mut(row_ix)
+                        && item.proposed_asin.is_some()
+                    {
+                        item.enabled = !item.enabled;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_toggle_fill_metadata: Rc::new(move |_window, cx| {
+                let _ = w_fill.update(cx, |this, cx| {
+                    if let Some(m) = this.pdoc_upgrade_modal.as_mut() {
+                        m.plan.fill_missing_metadata = !m.plan.fill_missing_metadata;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_apply: Rc::new(move |window, cx| {
+                let _ = w_apply.update(cx, |this, cx| {
+                    this.apply_pdoc_upgrade_modal(cx);
+                    this.focus.focus(window, cx);
+                });
+            }),
+        };
+
+        metadata_modal::render_pdoc_upgrade_modal(modal, callbacks, cx)
     }
 }

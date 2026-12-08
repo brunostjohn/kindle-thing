@@ -52,6 +52,7 @@ impl KindleThing {
                 detected,
                 connected,
                 name,
+                serial,
                 released,
                 free_bytes,
                 total_bytes,
@@ -59,19 +60,44 @@ impl KindleThing {
             } => {
                 let was_online = self.is_device_online();
                 let model_changed = self.detected_kindle_model != detected_model;
+                let incoming_serial = if detected { serial } else { None };
+                let serial_changed =
+                    incoming_serial.is_some() && self.device_serial != incoming_serial;
                 self.device_detected = detected;
                 self.connected = connected;
                 self.device_name = name;
+                self.device_serial = incoming_serial.clone();
                 self.detected_kindle_model = detected_model;
                 self.device_action = None;
                 self.device_free_bytes = free_bytes;
                 self.device_total_bytes = total_bytes;
+                if !detected {
+                    self.active_profile_name = None;
+                } else if serial_changed && let Some(ref s) = incoming_serial {
+                    if let Some(profile_name) = self.settings.apply_device_profile(s) {
+                        self.active_profile_name = Some(profile_name.clone());
+                        self.sync_kindle_model_select(window, cx);
+                        self.persist_settings();
+                        self.invalidate_ready_comics();
+                        self.notice =
+                            Some(format!("Switched to Kindle profile \"{profile_name}\"."));
+                    } else {
+                        self.active_profile_name = None;
+                    }
+                } else if self.active_profile_name.is_none()
+                    && let Some(ref s) = incoming_serial
+                    && let Some(prof) = self.settings.find_profile_by_serial(s)
+                {
+                    self.active_profile_name = Some(prof.display_name.clone());
+                }
                 if !connected {
                     let had_device_books = !self.device_books.is_empty();
                     self.clear_remote_covers(cx);
                     self.selected_device_paths.clear();
                     self.device_books.clear();
                     self.device_loading = false;
+                    self.pdoc_upgrade_scanning = false;
+                    self.close_pdoc_upgrade_modal();
                     self.invalidate_device_cache();
                     if had_device_books {
                         self.invalidate_book_caches();
@@ -211,6 +237,14 @@ impl KindleThing {
                         if book.tags.is_empty() && !prefill.tags.is_empty() {
                             book.tags = prefill.tags;
                         }
+                        if let Some(dir) = prefill
+                            .direction
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|d| *d == "rtl" || *d == "ltr")
+                        {
+                            book.direction = dir.to_owned();
+                        }
                         if book.cover.is_none()
                             && let Some(cov) = prefill.cover_path
                         {
@@ -219,7 +253,10 @@ impl KindleThing {
                                 book.custom_cover = Some(cov);
                             }
                         }
-                        if !book.title.trim().is_empty()
+                        let skip_lookup_for_pulled =
+                            book.device_origin_path.is_some() && !book.asin.trim().is_empty();
+                        if !skip_lookup_for_pulled
+                            && !book.title.trim().is_empty()
                             && (book.isbn.trim().is_empty() || book.asin.trim().is_empty())
                             && (!lookup_started || enriched_for_lookup)
                         {
@@ -671,6 +708,7 @@ impl KindleThing {
                 page_index,
                 total_pages,
                 preview_jpeg,
+                stitched_with_page,
             } => {
                 if total_pages > 0
                     && let Some(book) = self.books.iter_mut().find(|b| b.id == book_id)
@@ -689,6 +727,7 @@ impl KindleThing {
                                 page_index,
                                 total_pages,
                                 preview_jpeg,
+                                stitched_with_page,
                                 cx,
                             );
                         });
@@ -809,6 +848,55 @@ impl KindleThing {
                     }
                 }
                 self.notice = Some(msg);
+            }
+            Event::PdocToEbokPlanReady { request_id, plan } => {
+                if request_id != self.pdoc_upgrade_req_gen {
+                    should_notify = false;
+                } else {
+                    self.pdoc_upgrade_scanning = false;
+                    if plan.items.is_empty() {
+                        self.notice = Some("All DRM-free KFX books here are already EBOK.".into());
+                    } else {
+                        self.notice = None;
+                        self.open_pdoc_upgrade_modal(plan, window, cx);
+                    }
+                }
+            }
+            Event::DeviceBookCoverSwapped {
+                documents_path,
+                cover_jpeg,
+                meta,
+            } => {
+                self.device_loading = false;
+                let mut matched_handle = None;
+                let mut display_title = meta.title.clone();
+                if let Some(entry) = self.device_books.iter_mut().find(|e| {
+                    e.documents_path.eq_ignore_ascii_case(&documents_path)
+                        || e.relative_path.eq_ignore_ascii_case(&documents_path)
+                        || e.filename.eq_ignore_ascii_case(&documents_path)
+                }) {
+                    matched_handle = Some(entry.handle);
+                    if display_title.trim().is_empty() {
+                        display_title = entry.title.clone();
+                    }
+                    if !meta.asin.trim().is_empty() && entry.asin.is_none() {
+                        entry.asin = Some(meta.asin);
+                    }
+                }
+                if let Some(handle) = matched_handle {
+                    if let Some(prev) = self.remote_cover_images.remove(&handle) {
+                        cx.drop_image(prev, None);
+                    }
+                    self.decode_remote_covers_for_batch(&[(handle, cover_jpeg)], cx);
+                }
+                self.notice = Some(if display_title.trim().is_empty() {
+                    "Updated cover & lockscreen thumbnail on your Kindle.".into()
+                } else {
+                    format!(
+                        "Updated cover & lockscreen thumbnail for \"{}\" on your Kindle.",
+                        display_title.trim()
+                    )
+                });
             }
             Event::DeviceBooksPulledForReprocess { books, errors } => {
                 self.device_loading = false;

@@ -109,6 +109,18 @@ pub struct ReprocessDeviceBookAction {
 
 #[derive(Action, Clone, PartialEq, Deserialize)]
 #[action(namespace = kindle_thing, no_json)]
+pub struct SwapDeviceBookCoverAction {
+    pub target: String,
+}
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
+pub struct UpgradePdocToEbokAction {
+    pub target: String,
+}
+
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = kindle_thing, no_json)]
 pub struct AddCalibreBookAction {
     pub book_dir: String,
 }

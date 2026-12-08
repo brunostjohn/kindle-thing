@@ -100,6 +100,7 @@ impl IonValue {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s),
+            Self::Annotated(_, inner) => inner.as_str(),
             _ => None,
         }
     }
@@ -122,6 +123,7 @@ impl IonValue {
                     None
                 }
             }
+            Self::Annotated(_, inner) => inner.as_i64(),
             _ => None,
         }
     }
@@ -129,6 +131,7 @@ impl IonValue {
     pub fn as_symbol(&self) -> Option<u32> {
         match self {
             Self::Symbol(s) => Some(*s),
+            Self::Annotated(_, inner) => inner.as_symbol(),
             _ => None,
         }
     }
@@ -136,6 +139,7 @@ impl IonValue {
     pub fn as_struct(&self) -> Option<&[(u32, IonValue)]> {
         match self {
             Self::Struct(fields) => Some(fields),
+            Self::Annotated(_, inner) => inner.as_struct(),
             _ => None,
         }
     }
@@ -143,6 +147,7 @@ impl IonValue {
     pub fn as_list(&self) -> Option<&[IonValue]> {
         match self {
             Self::List(items) => Some(items),
+            Self::Annotated(_, inner) => inner.as_list(),
             _ => None,
         }
     }
@@ -329,13 +334,21 @@ impl SymbolTable {
             }
         }
         let mut import_max_id: Option<u32> = None;
-        if let Some(IonValue::List(imports)) = inner.field(SID_IMPORTS) {
+        let mut import_sum: u32 = 0;
+        let mut import_count: usize = 0;
+        if let Some(imports) = inner.field(SID_IMPORTS).and_then(IonValue::as_list) {
             for imp in imports {
-                let name = imp.field(SID_NAME).and_then(IonValue::as_str);
-                if name == Some("YJ_symbols")
-                    && let Some(m) = imp.field(SID_MAX_ID).and_then(IonValue::as_i64)
+                if let Some(m) = imp
+                    .field(SID_MAX_ID)
+                    .and_then(IonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok())
                 {
-                    import_max_id = u32::try_from(m).ok();
+                    import_count += 1;
+                    import_sum = import_sum.saturating_add(m);
+                    let name = imp.field(SID_NAME).and_then(IonValue::as_str);
+                    if name == Some("YJ_symbols") {
+                        import_max_id = Some(m);
+                    }
                 }
             }
         }
@@ -343,10 +356,17 @@ impl SymbolTable {
             (Some(top), _) if top >= local_symbols.len() as i64 => {
                 (top as u32).saturating_sub(local_symbols.len() as u32)
             }
-            (_, Some(imp)) => {
+            (_, Some(imp)) if import_count == 1 => {
                 // If imp looks like pure shared-table count (<= 850) without system symbols,
                 // add SYSTEM_MAX_ID; otherwise keep as combined max_id.
                 if imp <= 850 { imp + SYSTEM_MAX_ID } else { imp }
+            }
+            _ if import_count > 0 => {
+                if import_sum <= 850 {
+                    import_sum + SYSTEM_MAX_ID
+                } else {
+                    import_sum
+                }
             }
             _ => YJ_SYMBOLS_MAX_ID,
         };
@@ -939,6 +959,8 @@ impl<'a> IonSymtabView<'a> {
         let mut seen_symbols = false;
         let mut top_max_id: Option<i64> = None;
         let mut import_max_id: Option<u32> = None;
+        let mut import_sum: u32 = 0;
+        let mut import_count: usize = 0;
         let mut syms_slice: &'a [u8] = &[];
         let mut sym_count: usize = 0;
 
@@ -966,15 +988,21 @@ impl<'a> IonSymtabView<'a> {
                 }
                 SID_IMPORTS if !seen_imports => {
                     seen_imports = true;
-                    if let Some(IonValue::List(imports)) =
-                        decode_value_or_nop(struct_slice, &mut spos)?
+                    if let Some(val) = decode_value_or_nop(struct_slice, &mut spos)?
+                        && let Some(imports) = val.as_list()
                     {
-                        for imp in &imports {
-                            let name = imp.field(SID_NAME).and_then(IonValue::as_str);
-                            if name == Some("YJ_symbols")
-                                && let Some(m) = imp.field(SID_MAX_ID).and_then(IonValue::as_i64)
+                        for imp in imports {
+                            if let Some(m) = imp
+                                .field(SID_MAX_ID)
+                                .and_then(IonValue::as_i64)
+                                .and_then(|v| u32::try_from(v).ok())
                             {
-                                import_max_id = u32::try_from(m).ok();
+                                import_count += 1;
+                                import_sum = import_sum.saturating_add(m);
+                                let name = imp.field(SID_NAME).and_then(IonValue::as_str);
+                                if name == Some("YJ_symbols") {
+                                    import_max_id = Some(m);
+                                }
                             }
                         }
                     }
@@ -1008,11 +1036,18 @@ impl<'a> IonSymtabView<'a> {
             (Some(top), _) if top >= sym_count as i64 => {
                 (top as u32).saturating_sub(sym_count as u32)
             }
-            (_, Some(imp)) => {
+            (_, Some(imp)) if import_count == 1 => {
                 if imp <= 850 {
                     imp + SYSTEM_MAX_ID
                 } else {
                     imp
+                }
+            }
+            _ if import_count > 0 => {
+                if import_sum <= 850 {
+                    import_sum + SYSTEM_MAX_ID
+                } else {
+                    import_sum
                 }
             }
             _ => YJ_SYMBOLS_MAX_ID,

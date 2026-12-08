@@ -3866,11 +3866,8 @@ where
 
     let id_uuid = Uuid::parse_str(identity).context("Invalid PDF book identity")?;
     let synthetic_id = id_uuid.simple().to_string().to_uppercase();
-    let real_asin = asin.and_then(crate::engine::metadata::normalize_asin);
-    let (effective_id, cde_content_type) = match real_asin {
-        Some(real) => (real, "EBOK"),
-        None => (synthetic_id, "PDOC"),
-    };
+    let (effective_id, cde_content_type) =
+        crate::engine::kfx::resolve_asin_and_cde(asin, synthetic_id, "EBOK", "PDOC");
     let container_id = make_container_id(&format!("pdf:{identity}"));
 
     let mut symtab = SymbolTable::new();

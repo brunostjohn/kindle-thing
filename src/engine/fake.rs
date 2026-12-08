@@ -1407,7 +1407,12 @@ fn seed_fake_device_books() -> Vec<RemoteBookEntry> {
             tags: vec!["Sci-Fi".into()],
             format: "KFX".into(),
             asin: Some("B08FHBV4ZX".into()),
+            cde_content_type: "EBOK".into(),
             hash_prefix: Some("9a8b7c6d01234567".into()),
+            reading_progress_pct: Some(100),
+            is_finished: true,
+            has_opened: true,
+            has_sdr: true,
             cover_jpeg: generate_fake_cover_jpeg(5),
             ..Default::default()
         },
@@ -1426,9 +1431,14 @@ fn seed_fake_device_books() -> Vec<RemoteBookEntry> {
             tags: vec!["Manga".into(), "Cyberpunk".into()],
             format: "KFX".into(),
             asin: None,
+            cde_content_type: "PDOC".into(),
             hash_prefix: Some("4f3e2d1c89abcdef".into()),
             is_comic: true,
             direction: "rtl".into(),
+            reading_progress_pct: Some(38),
+            is_finished: false,
+            has_opened: true,
+            has_sdr: true,
             cover_jpeg: generate_fake_cover_jpeg(0),
             ..Default::default()
         },
@@ -1447,7 +1457,12 @@ fn seed_fake_device_books() -> Vec<RemoteBookEntry> {
             tags: vec!["Sci-Fi".into(), "Classic".into()],
             format: "KFX".into(),
             asin: Some("B00B7NPRY8".into()),
+            cde_content_type: "EBOK".into(),
             hash_prefix: Some("1a2b3c4d5e6f7081".into()),
+            reading_progress_pct: Some(64),
+            is_finished: false,
+            has_opened: true,
+            has_sdr: true,
             cover_jpeg: generate_fake_cover_jpeg(4),
             ..Default::default()
         },
@@ -1465,7 +1480,12 @@ fn seed_fake_device_books() -> Vec<RemoteBookEntry> {
             author: "Ursula K. Le Guin".into(),
             format: "KFX".into(),
             asin: Some("B00YBA7PGW".into()),
+            cde_content_type: "EBOK".into(),
             hash_prefix: Some("778899aabbccddee".into()),
+            reading_progress_pct: Some(100),
+            is_finished: true,
+            has_opened: true,
+            has_sdr: true,
             cover_jpeg: generate_fake_cover_jpeg(1),
             ..Default::default()
         },
@@ -1479,9 +1499,43 @@ fn seed_fake_device_books() -> Vec<RemoteBookEntry> {
             title: "Berserk Vol 01".into(),
             author: "Kentaro Miura".into(),
             format: "KFX".into(),
+            cde_content_type: "PDOC".into(),
             is_comic: true,
             direction: "rtl".into(),
             cover_jpeg: generate_fake_cover_jpeg(2),
+            ..Default::default()
+        },
+        RemoteBookEntry {
+            handle: 106,
+            filename: "Berserk Vol 02.kfx".into(),
+            size: 86_120_448,
+            relative_path: "Downloads/Berserk Vol 02.kfx".into(),
+            documents_path: "Downloads/Berserk Vol 02.kfx".into(),
+            in_kindle_thing: false,
+            title: "Berserk Vol 02".into(),
+            author: "Kentaro Miura".into(),
+            format: "KFX".into(),
+            cde_content_type: "PDOC".into(),
+            is_comic: true,
+            direction: "rtl".into(),
+            cover_jpeg: generate_fake_cover_jpeg(3),
+            ..Default::default()
+        },
+        RemoteBookEntry {
+            handle: 107,
+            filename: "Bakemonogatari Vol. 1.mobi".into(),
+            size: 2_610_400,
+            relative_path: "Downloads/Bakemonogatari Vol. 1.mobi".into(),
+            documents_path: "Downloads/Bakemonogatari Vol. 1.mobi".into(),
+            in_kindle_thing: false,
+            title: "Bakemonogatari Vol. 1".into(),
+            author: "Nisio Isin".into(),
+            format: "MOBI".into(),
+            asin: Some("B01N25I983".into()),
+            reading_progress_pct: Some(22),
+            has_opened: true,
+            has_sdr: true,
+            cover_jpeg: generate_fake_cover_jpeg(3),
             ..Default::default()
         },
     ]
@@ -1701,6 +1755,7 @@ impl FakeWorkerState {
                 } else {
                     "Your Kindle".into()
                 },
+                serial: self.detected.then(|| "G0920X0123456789".to_owned()),
                 released,
                 free_bytes: self.connected.then_some(11_400_000_000),
                 total_bytes: self.connected.then_some(14_500_000_000),
@@ -2269,6 +2324,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                                 page_index: out.page_index,
                                 total_pages: out.total_pages,
                                 preview_jpeg: out.preview_jpeg,
+                                stitched_with_page: out.stitched_with_page,
                             },
                         ),
                         Err(err) => emit(
@@ -2309,6 +2365,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                                 page_index,
                                 total_pages,
                                 preview_jpeg,
+                                stitched_with_page: None,
                             },
                         );
                     } else {
@@ -2459,6 +2516,47 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     },
                 );
             }
+            Request::CleanUpFinishedDeviceBooks { filenames } => {
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Device,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                let before = state.device_books.len();
+                state.device_books.retain(|b| {
+                    !filenames.iter().any(|f| {
+                        b.documents_path.eq_ignore_ascii_case(f)
+                            || b.relative_path.eq_ignore_ascii_case(f)
+                            || b.filename.eq_ignore_ascii_case(f)
+                    })
+                });
+                let removed = before.saturating_sub(state.device_books.len());
+                emit(
+                    &events,
+                    Event::DeviceBooksBatch {
+                        books: state.device_books.clone(),
+                        free_bytes: Some(11_550_000_000),
+                        total_bytes: Some(14_500_000_000),
+                        reset: true,
+                        done: true,
+                    },
+                );
+                emit(
+                    &events,
+                    Event::DeviceActionDone {
+                        message: format!(
+                            "Backed up .sdr notes & removed {removed} finished book{} from Kindle (Fake).",
+                            if removed == 1 { "" } else { "s" }
+                        ),
+                    },
+                );
+            }
             Request::UpdateDeviceBooksMetadata { options } => {
                 if !state.detected {
                     emit(
@@ -2504,7 +2602,11 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                             book.language = l.trim().to_owned();
                         }
                         if let Some(ref asin) = options.patch.asin {
-                            book.asin = normalize_asin(asin);
+                            let normalized = normalize_asin(asin);
+                            if normalized.is_some() {
+                                book.cde_content_type = "EBOK".into();
+                            }
+                            book.asin = normalized;
                         }
                         report.updated += 1;
                     } else {
@@ -2522,6 +2624,155 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     },
                 );
                 emit(&events, Event::DeviceMetadataUpdated { report });
+            }
+            Request::UpdateDeviceBooksMetadataBatch { patches } => {
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Device,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                let mut report = super::device::DeviceMetadataUpdateReport::default();
+                for (target, patch) in &patches {
+                    if let Some(book) = state.device_books.iter_mut().find(|b| {
+                        b.documents_path.eq_ignore_ascii_case(target)
+                            || b.relative_path.eq_ignore_ascii_case(target)
+                            || b.filename.eq_ignore_ascii_case(target)
+                    }) {
+                        if let Some(ref s) = patch.series {
+                            book.series = s.trim().to_owned();
+                        }
+                        if let Some(ref idx) = patch.series_index {
+                            book.series_index = idx.trim().to_owned();
+                        }
+                        if let Some(ref t) = patch.title {
+                            book.title = t.trim().to_owned();
+                        }
+                        if let Some(ref a) = patch.author {
+                            book.author = a.trim().to_owned();
+                        }
+                        if let Some(ref p) = patch.publisher {
+                            book.publisher = p.trim().to_owned();
+                        }
+                        if let Some(ref asin) = patch.asin {
+                            let normalized = normalize_asin(asin);
+                            if normalized.is_some() {
+                                book.cde_content_type = "EBOK".into();
+                            }
+                            book.asin = normalized;
+                        }
+                        report.updated += 1;
+                    } else {
+                        report.skipped += 1;
+                    }
+                }
+                emit(
+                    &events,
+                    Event::DeviceBooksBatch {
+                        books: state.device_books.clone(),
+                        free_bytes: Some(11_470_000_000),
+                        total_bytes: Some(14_500_000_000),
+                        reset: true,
+                        done: true,
+                    },
+                );
+                emit(&events, Event::DeviceMetadataUpdated { report });
+            }
+            Request::PreparePdocToEbokUpgrade {
+                request_id,
+                books,
+                target_paths,
+                local_hints,
+            } => {
+                let mut plan = super::pdoc_upgrade::build_pdoc_upgrade_plan_with_base(
+                    &books,
+                    target_paths.as_deref(),
+                    &local_hints,
+                    None,
+                    None,
+                    |_, _, _| {},
+                );
+                for item in &mut plan.items {
+                    if item.proposed_asin.is_some() {
+                        continue;
+                    }
+                    let lower = item.title.to_ascii_lowercase();
+                    if lower.contains("berserk") && (lower.contains("01") || lower.ends_with(" 1"))
+                    {
+                        item.proposed_asin = Some("B073ZJV2VG".into());
+                        item.matched_title = "Berserk Volume 1".into();
+                        item.matched_author = "Kentaro Miura".into();
+                        item.matched_publisher = "Dark Horse Manga".into();
+                        item.source = "Open Library".into();
+                        item.confidence = super::pdoc_upgrade::PdocMatchConfidence::High;
+                        item.reason = "Kindle edition verified (volume 1 matched)".into();
+                    } else if lower.contains("berserk")
+                        && (lower.contains("02") || lower.ends_with(" 2"))
+                    {
+                        item.proposed_asin = Some("B073ZJJG45".into());
+                        item.matched_title = "Berserk Volume 2".into();
+                        item.matched_author = "Kentaro Miura".into();
+                        item.matched_publisher = "Dark Horse Manga".into();
+                        item.source = "Open Library".into();
+                        item.confidence = super::pdoc_upgrade::PdocMatchConfidence::High;
+                        item.reason = "Kindle edition verified (volume 2 matched)".into();
+                    } else if lower.contains("akira") && lower.contains('1') {
+                        item.proposed_asin = Some("B01N5M1K0W".into());
+                        item.matched_title = "Akira, Vol. 1".into();
+                        item.matched_author = "Katsuhiro Otomo".into();
+                        item.matched_publisher = "Kodansha Comics".into();
+                        item.source = "Open Library".into();
+                        item.confidence = super::pdoc_upgrade::PdocMatchConfidence::High;
+                        item.reason = "Kindle edition verified (volume 1 matched)".into();
+                    } else {
+                        item.confidence = super::pdoc_upgrade::PdocMatchConfidence::NoMatch;
+                        item.reason =
+                            "No Kindle B… ASIN matched — paste an ASIN or Amazon URL below".into();
+                    }
+                }
+                super::pdoc_upgrade::finalize_pdoc_upgrade_plan(&mut plan, true);
+                emit(&events, Event::PdocToEbokPlanReady { request_id, plan });
+            }
+            Request::SwapDeviceBookCover {
+                documents_path,
+                cover_bytes,
+            } => {
+                if !state.detected {
+                    emit(
+                        &events,
+                        Event::Error {
+                            id: None,
+                            scope: ErrorScope::Cover,
+                            message: "Connect your Kindle first.".into(),
+                        },
+                    );
+                    continue;
+                }
+                let norm = crate::engine::covers::normalize_cover_bytes_to_jpeg(&cover_bytes)
+                    .unwrap_or(cover_bytes);
+                let mut meta = crate::engine::kfx::KfxBookMetadata::default();
+                if let Some(book) = state.device_books.iter_mut().find(|b| {
+                    b.documents_path.eq_ignore_ascii_case(&documents_path)
+                        || b.relative_path.eq_ignore_ascii_case(&documents_path)
+                        || b.filename.eq_ignore_ascii_case(&documents_path)
+                }) {
+                    book.cover_jpeg = Some(norm.clone());
+                    meta.title = book.title.clone();
+                    meta.asin = book.asin.clone().unwrap_or_default();
+                }
+                emit(
+                    &events,
+                    Event::DeviceBookCoverSwapped {
+                        documents_path,
+                        cover_jpeg: norm,
+                        meta,
+                    },
+                );
             }
             Request::PullDeviceBooksForReprocess { targets } => {
                 if !state.detected {
@@ -3436,6 +3687,11 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                     language: job.language.clone(),
                     format: "KFX".into(),
                     asin: normalize_asin(&job.asin),
+                    cde_content_type: if normalize_asin(&job.asin).is_some() {
+                        "EBOK".into()
+                    } else {
+                        "PDOC".into()
+                    },
                     hash_prefix: Some(hash_prefix),
                     cover_jpeg,
                     ..Default::default()
