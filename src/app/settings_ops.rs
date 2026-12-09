@@ -90,12 +90,7 @@ impl KindleThing {
                 && self.active.as_deref() != Some(book.id.as_str())
                 && book.kind != "comic"
                 && book.custom_cover.is_none()
-                && !self
-                    .root
-                    .join("books")
-                    .join(&book.id)
-                    .join("cover-thumb.jpg")
-                    .is_file()
+                && book.cover.is_none()
             {
                 book.invalidate_output_on_edit();
                 changed = true;
@@ -269,6 +264,90 @@ impl KindleThing {
         cx.notify();
     }
 
+    pub(crate) fn toggle_four_bit_png(&mut self, cx: &mut Context<Self>) {
+        self.settings.four_bit_png = !self.settings.four_bit_png;
+        self.persist_settings();
+        self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_smart_bw_compression(&mut self, cx: &mut Context<Self>) {
+        self.settings.smart_bw_compression = !self.settings.smart_bw_compression;
+        self.persist_settings();
+        self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_smart_compression_profile(
+        &mut self,
+        profile: SmartCompressionProfile,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.smart_compression_profile != profile {
+            self.settings.smart_compression_profile = profile;
+            self.persist_settings();
+            self.invalidate_ready_comics();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_ink_weight(&mut self, weight: InkWeight, cx: &mut Context<Self>) {
+        if self.settings.ink_weight != weight {
+            self.settings.ink_weight = weight;
+            self.persist_settings();
+            self.invalidate_ready_comics();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_comic_upscale(&mut self, mode: ComicUpscale, cx: &mut Context<Self>) {
+        if self.settings.comic_upscale != mode {
+            self.settings.comic_upscale = mode;
+            self.persist_settings();
+            self.invalidate_ready_comics();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_color_profile(&mut self, profile: ColorProfile, cx: &mut Context<Self>) {
+        if self.settings.color_profile != profile {
+            self.settings.color_profile = profile;
+            self.persist_settings();
+            self.invalidate_all_ready_books();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_local_contrast(&mut self, cx: &mut Context<Self>) {
+        self.settings.local_contrast = !self.settings.local_contrast;
+        self.persist_settings();
+        self.invalidate_all_ready_books();
+        self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_deskew(&mut self, cx: &mut Context<Self>) {
+        self.settings.auto_deskew = !self.settings.auto_deskew;
+        self.persist_settings();
+        self.invalidate_ready_comics();
+        self.sync_book_window(false, cx);
+        self.sync_preview_window(cx);
+        cx.notify();
+    }
+
     pub(crate) fn toggle_auto_stitch_spreads(&mut self, cx: &mut Context<Self>) {
         self.settings.auto_stitch_spreads = !self.settings.auto_stitch_spreads;
         self.persist_settings();
@@ -276,6 +355,20 @@ impl KindleThing {
         self.sync_book_window(false, cx);
         self.sync_preview_window(cx);
         cx.notify();
+    }
+
+    pub(super) fn invalidate_all_ready_books(&mut self) {
+        let mut changed = false;
+        for book in &mut self.books {
+            if book.status == Status::Ready && self.active.as_deref() != Some(book.id.as_str()) {
+                book.invalidate_output_on_edit();
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_book_caches();
+            self.persist();
+        }
     }
 
     pub(super) fn invalidate_ready_non_comic_books(&mut self) {

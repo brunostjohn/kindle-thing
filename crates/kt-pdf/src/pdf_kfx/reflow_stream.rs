@@ -28,7 +28,7 @@ pub(super) fn extract_positioned_items_from_pdf_stream(
     let mut horiz_scale = 1.0_f64;
 
     let mut nums: Vec<f64> = Vec::with_capacity(8);
-    let mut last_name: Option<String> = None;
+    let mut last_name: Option<&str> = None;
     let mut pending_text = String::new();
     let mut pending_tj_kern = 0.0_f64;
     let mut hex_scratch: Vec<u8> = Vec::new();
@@ -53,7 +53,7 @@ pub(super) fn extract_positioned_items_from_pdf_stream(
                 i += 1;
             }
             if let Ok(name) = std::str::from_utf8(&stream[start..i]) {
-                last_name = Some(name.to_owned());
+                last_name = Some(name);
             }
             continue;
         }
@@ -188,7 +188,7 @@ pub(super) fn extract_positioned_items_from_pdf_stream(
                     ctm = mul_pdf_matrix(m, ctm);
                 }
                 "Do" => {
-                    if let Some(ref name) = last_name {
+                    if let Some(name) = last_name {
                         let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
                         let mut x0 = f64::INFINITY;
                         let mut y0 = f64::INFINITY;
@@ -205,7 +205,7 @@ pub(super) fn extract_positioned_items_from_pdf_stream(
                         }
                         if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
                             placed_images.push(PdfPlacedImage {
-                                xobj_name: name.clone(),
+                                xobj_name: name.to_owned(),
                                 x0,
                                 y0,
                                 x1,
@@ -229,7 +229,7 @@ pub(super) fn extract_positioned_items_from_pdf_stream(
                     {
                         cur_font_size = sz.abs();
                     }
-                    if let Some(ref name) = last_name {
+                    if let Some(name) = last_name {
                         cur_font_style = font_styles.get(name).copied().unwrap_or_default();
                     }
                 }

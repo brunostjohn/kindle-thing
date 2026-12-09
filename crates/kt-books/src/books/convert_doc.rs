@@ -10,6 +10,7 @@ use kt_core::{
     doc_format::detect_doc_format,
     fs_util::TempFileGuard,
     progress::{copy_file_with_progress, format_bytes_progress},
+    settings::ColorProfile,
 };
 use kt_doc_formats::{
     doc_formats::compile_doc_to_kfx_with_overrides, mobi_kfx::compile_mobi_to_kfx_with_overrides,
@@ -21,7 +22,7 @@ use kt_metadata::resolve_series_kfx_metadata;
 use kt_pdf::pdf_kfx::{
     compile_pdf_reflow_to_kfx_with_overrides, compile_pdf_to_kfx_with_overrides_and_cover,
 };
-use kt_sidecars::{KindleSidecarBundle, generate_sidecar_bundle};
+use kt_sidecars::KindleSidecarBundle;
 use std::fs;
 use uuid::Uuid;
 
@@ -70,6 +71,8 @@ where
         generate_xray: job.generate_xray,
         generate_wordwise: job.generate_wordwise,
         wordwise_difficulty: job.wordwise_difficulty.clamp(1, 5),
+        color_profile: job.color_profile.resolve(job.kindle_model),
+        local_contrast: job.local_contrast,
     };
 
     let mut pending_cover_bytes: Option<Vec<u8>> = None;
@@ -212,20 +215,25 @@ where
                                 "PDOC",
                             );
                             if custom_cov_bytes.is_some() {
-                                let (sidecars, ui_thumb) =
-                                    build_cover_thumbnails_once(cov_bytes, &eff_asin, eff_cde);
+                                let (sidecars, ui_thumb) = build_cover_thumbnails_once(
+                                    cov_bytes,
+                                    &eff_asin,
+                                    eff_cde,
+                                    overrides.color_profile,
+                                    overrides.local_contrast,
+                                );
                                 if let Some(thumb_jpg) = ui_thumb {
                                     pending_ui_cover_jpeg = Some(thumb_jpg);
                                     pending_cover_bytes = None;
                                 }
                                 pending_sidecars = Some(sidecars);
                             } else {
-                                let sidecars = generate_sidecar_bundle(
-                                    "book",
+                                let (sidecars, _) = build_cover_thumbnails_once(
+                                    cov_bytes,
                                     &eff_asin,
                                     eff_cde,
-                                    Some(cov_bytes),
-                                    &[],
+                                    overrides.color_profile,
+                                    overrides.local_contrast,
                                 );
                                 pending_sidecars = Some(sidecars);
                             }
@@ -256,12 +264,12 @@ where
                         } else {
                             &kfx_meta.cde_content_type
                         };
-                        let sidecars = generate_sidecar_bundle(
-                            "book",
+                        let (sidecars, _) = build_cover_thumbnails_once(
+                            cov_bytes,
                             &kfx_meta.asin,
                             cde,
-                            Some(cov_bytes),
-                            &[],
+                            ColorProfile::Standard,
+                            false,
                         );
                         pending_sidecars = Some(sidecars);
                     }
@@ -352,6 +360,18 @@ where
             }
         };
 
+    if final_output
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("kfx"))
+        && result_bytes >= kt_kfx::kfx::KINDLE_KFX_HARD_MAX_BYTES
+    {
+        bail!(
+            "This KFX file is {} (above Kindle's 2 GB 32-bit KFX limit). For large PDFs, switch PDF mode to Comic (which auto-splits into Kindle-safe volumes) or split the source first.",
+            kt_core::fs_util::human_bytes(result_bytes)
+        );
+    }
+
     Ok(ConversionOutcome {
         final_output,
         pending,
@@ -366,5 +386,7 @@ where
         pending_cover_bytes,
         pending_ui_cover_jpeg,
         pending_sidecars,
+        pending_extra_volumes: Vec::new(),
+        split_notice: None,
     })
 }

@@ -58,8 +58,8 @@ pub(super) fn shared_download_client() -> &'static Client {
     CLIENT.get_or_init(|| {
         Client::builder()
             .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(300))
-            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(20))
             .pool_max_idle_per_host(16)
             .pool_idle_timeout(Duration::from_secs(30))
             .tcp_nodelay(true)

@@ -2,7 +2,8 @@ use super::{
     COVER_TARGET_MAX_DIM, DEFAULT_PAGE_RECT, MAX_INDEXED_PAGES,
     content::analyze_page_node,
     hayro_render::{
-        normalize_cover_output, normalize_cover_rgb, parse_hayro_pdf, render_page_hayro_rgb,
+        PdfBackingBytes, load_pdf_backing_bytes, normalize_cover_output, normalize_cover_rgb,
+        parse_hayro_pdf, render_page_hayro_rgb,
     },
     tier1::{try_extract_largest_image_best_effort_output, try_extract_page_tier1_output},
     types::{ComicIndexSource, IndexedComicPage, PageNodeEntry, PdfPageOutput},
@@ -18,7 +19,7 @@ use kt_media::images::{
 };
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::File,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -43,7 +44,7 @@ struct PdfComicDocumentInner {
     page_nodes: Vec<PageNodeEntry>,
     pages: Vec<OnceLock<IndexedComicPage>>,
     chapters: HashMap<usize, String>,
-    raw_bytes: OnceLock<std::result::Result<Arc<Vec<u8>>, String>>,
+    raw_bytes: OnceLock<std::result::Result<Arc<PdfBackingBytes>, String>>,
     hayro_pdf: OnceLock<std::result::Result<Arc<Pdf>, String>>,
 }
 
@@ -104,7 +105,7 @@ impl PdfComicDocument {
             page_nodes_info.iter().map(PageNodeEntry::from).collect();
         let raw_bytes = OnceLock::new();
         if let Some(arc) = index.raw_bytes_arc() {
-            let _ = raw_bytes.set(Ok(arc));
+            let _ = raw_bytes.set(Ok(Arc::new(PdfBackingBytes::Owned(arc))));
         }
         let mut pages: Vec<OnceLock<IndexedComicPage>> =
             (0..page_nodes.len()).map(|_| OnceLock::new()).collect();
@@ -115,11 +116,7 @@ impl PdfComicDocument {
 
         if pages.is_empty() {
             let bytes_res = raw_bytes
-                .get_or_init(|| {
-                    fs::read(path)
-                        .map(Arc::new)
-                        .map_err(|e| format!("Couldn't read PDF {}: {e}", path.display()))
-                })
+                .get_or_init(|| load_pdf_backing_bytes(path))
                 .clone();
             if let Ok(arc_bytes) = bytes_res
                 && let Ok(pdf) = parse_hayro_pdf(arc_bytes)
@@ -301,14 +298,12 @@ impl PdfComicDocument {
         })
     }
 
-    fn get_raw_bytes(&self) -> Result<&Arc<Vec<u8>>> {
+    fn get_raw_bytes(&self) -> Result<&Arc<PdfBackingBytes>> {
         let entry = self.inner.raw_bytes.get_or_init(|| {
             if let Some(arc) = self.inner.index.raw_bytes_arc() {
-                return Ok(arc);
+                return Ok(Arc::new(PdfBackingBytes::Owned(arc)));
             }
-            fs::read(&self.inner.path)
-                .map(Arc::new)
-                .map_err(|e| format!("Couldn't read PDF {}: {e}", self.inner.path.display()))
+            load_pdf_backing_bytes(&self.inner.path)
         });
         match entry {
             Ok(bytes) => Ok(bytes),

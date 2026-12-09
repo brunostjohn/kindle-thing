@@ -120,7 +120,7 @@ impl KfxContainer {
         enty_prefix.extend_from_slice(&entity_header_len.to_le_bytes());
         enty_prefix.extend_from_slice(&entity_info);
 
-        const MAX_SPOOL_HANDLES: usize = 4;
+        const MAX_SPOOL_HANDLES: usize = 8;
         let mut spool_handles: Vec<(PathBuf, File, u64)> = Vec::with_capacity(MAX_SPOOL_HANDLES);
         let mut copy_buf: Vec<u8> = Vec::new();
 
@@ -193,7 +193,7 @@ impl KfxContainer {
                         len,
                     } => {
                         if copy_buf.is_empty() {
-                            copy_buf = vec![0u8; 256 * 1024];
+                            copy_buf = vec![0u8; 1024 * 1024];
                         }
                         let handle_idx = if let Some(idx) = spool_handles
                             .iter()
@@ -287,7 +287,7 @@ impl KfxContainer {
     {
         let file = File::create(output)
             .with_context(|| format!("Couldn't create KFX output {}", output.display()))?;
-        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+        let mut writer = BufWriter::with_capacity(2 * 1024 * 1024, file);
         let (expected_len, payload_sha1) =
             self.write_to_writer_with_progress(&mut writer, on_progress)?;
         writer.flush()?;

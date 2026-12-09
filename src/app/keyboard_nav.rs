@@ -3,7 +3,7 @@ use super::*;
 impl KindleThing {
     pub(super) fn handle_move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.command_palette.open {
-            let len = self.filtered_palette_items(cx).len();
+            let len = self.command_palette.filtered_len();
             if delta < 0 {
                 self.command_palette.move_up(len);
             } else if delta > 0 {
@@ -15,16 +15,14 @@ impl KindleThing {
         if let Some(ref mut modal) = self.metadata_modal {
             if modal.active_tab == MetadataModalTab::Metadata && !modal.candidates.is_empty() {
                 let len = modal.candidates.len();
-                modal.selected_candidate = if delta < 0 {
+                let next = if delta < 0 {
                     command_palette::step_selection_up(modal.selected_candidate, len)
                 } else if delta > 0 {
                     command_palette::step_selection_down(modal.selected_candidate, len)
                 } else {
                     modal.selected_candidate
                 };
-                modal
-                    .candidates_scroll
-                    .scroll_to_item(modal.selected_candidate);
+                modal.select_candidate(next);
                 cx.notify();
             }
             return;
@@ -41,10 +39,8 @@ impl KindleThing {
         }
         if self.reader_notes_view {
             let step = px(80.);
-            window_vlist::scroll_handle_by(
-                &self.reader_notes.scroll_handle,
-                if delta < 0 { step } else { -step },
-            );
+            self.reader_notes
+                .scroll_by(if delta < 0 { -step } else { step });
             cx.notify();
             return;
         }
@@ -113,7 +109,8 @@ impl KindleThing {
         } else if self.online_search_view {
             self.online_search.active_scroll_handle().scroll_page(down);
         } else if self.reader_notes_view {
-            window_vlist::scroll_handle_page(&self.reader_notes.scroll_handle, down);
+            self.reader_notes
+                .scroll_by(if down { px(360.) } else { px(-360.) });
         } else if self.device_view {
             self.device_scroll.scroll_page(down);
         } else if self.calibre_view {
@@ -145,9 +142,9 @@ impl KindleThing {
             }
         } else if self.reader_notes_view {
             if to_bottom {
-                window_vlist::scroll_handle_to_bottom(&self.reader_notes.scroll_handle);
+                self.reader_notes.scroll_to_bottom();
             } else {
-                window_vlist::scroll_handle_to_top(&self.reader_notes.scroll_handle);
+                self.reader_notes.scroll_to_top();
             }
         } else {
             let handle = if self.device_view {

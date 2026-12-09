@@ -1,6 +1,7 @@
 //! Book and comic inspection, KFX conversion orchestration, cover normalization, and bundle export.
 
 mod comic_info;
+mod comic_split;
 mod convert;
 mod convert_comic;
 mod convert_doc;
@@ -17,7 +18,7 @@ mod metadata;
 #[cfg(test)]
 mod tests;
 
-pub use convert::{ConversionResult, convert, convert_cancellable};
+pub use convert::{ConversionResult, ConvertedVolume, convert, convert_cancellable};
 pub use cover::apply_custom_cover_bytes;
 pub use export::export_book_bundle;
 pub use inspect::inspect_source;

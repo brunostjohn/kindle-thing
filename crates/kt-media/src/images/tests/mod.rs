@@ -1,4 +1,5 @@
 mod codecs;
+mod nextgen_compress;
 mod pipeline;
 
 use std::{fs, path::PathBuf};

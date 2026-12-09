@@ -2,7 +2,7 @@ use super::discovery::extract_chapter_markers;
 use super::page_decode::prepare_single_page_bytes;
 use super::page_rgb::prepare_single_page_rgb;
 use super::pipeline_io::{
-    WorkerPageInput, init_worker_reader, open_worker_seed, read_worker_entry,
+    CbzFastIndex, WorkerPageInput, init_worker_reader, open_worker_seed, read_worker_entry,
     run_auto_stitch_comic, run_single_threaded_comic,
 };
 use super::spool::{DecodeBudget, MediaSpool};
@@ -69,6 +69,9 @@ where
     };
     if raw_total == 0 {
         return Ok((Vec::new(), Vec::new()));
+    }
+    if options.compress {
+        crate::gpu::prewarm_async();
     }
     if options
         .trim_leading_pages
@@ -144,6 +147,20 @@ where
         return Ok((Vec::new(), Vec::new()));
     }
 
+    // Pre-index CBZ central directory & stored entry spans ONCE (O(N)) so workers never re-parse
+    // the ZIP central directory on multi-GB archives and get O(1) seek + zero-copy passthrough.
+    let (owned_cbz_index, mut preopened_cbz) = match inputs {
+        ComicPageInputs::Cbz {
+            archive_path,
+            entries,
+        } => {
+            let (idx, seed_zip) = CbzFastIndex::open(archive_path, entries)?;
+            (Some(idx), seed_zip)
+        }
+        _ => (None, None),
+    };
+    let cbz_index_ref: Option<&CbzFastIndex> = owned_cbz_index.as_ref();
+
     // Pre-index CBT TAR offsets once (O(N)) if caller didn't already supply an index.
     let owned_cbt_index = match inputs {
         ComicPageInputs::Cbt { archive_path, .. } => Some(CbtArchiveIndex::open(archive_path)?),
@@ -155,7 +172,15 @@ where
         _ => None,
     };
 
-    let budget = DecodeBudget::new(MAX_INFLIGHT_DECODE_BYTES);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16)
+        .min(total);
+
+    let budget_bytes = (workers.saturating_mul(64 * 1024 * 1024))
+        .clamp(MAX_INFLIGHT_DECODE_BYTES, 1536 * 1024 * 1024);
+    let budget = DecodeBudget::new(budget_bytes);
 
     if options.auto_stitch_spreads {
         return run_auto_stitch_comic(
@@ -163,6 +188,8 @@ where
             &chapters,
             total,
             trim_start,
+            cbz_index_ref,
+            preopened_cbz.take(),
             cbt_index_ref,
             options,
             &budget,
@@ -172,18 +199,14 @@ where
         );
     }
 
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 16)
-        .min(total);
-
     if workers <= 1 {
         return run_single_threaded_comic(
             &inputs,
             &chapters,
             total,
             trim_start,
+            cbz_index_ref,
+            preopened_cbz.take(),
             cbt_index_ref,
             options,
             &budget,
@@ -195,7 +218,11 @@ where
 
     check_cancelled(cancel)?;
     // Validate the archive opens cleanly before spawning worker threads; workers 1..N open in parallel.
-    let mut first_seed = Some(open_worker_seed(&inputs)?);
+    let mut first_seed = Some(open_worker_seed(
+        &inputs,
+        cbz_index_ref,
+        preopened_cbz.take(),
+    )?);
 
     let next_index = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -218,7 +245,7 @@ where
             scope.spawn(move || {
                 let seed = match seed_opt {
                     Some(s) => s,
-                    None => match open_worker_seed(inputs_ref) {
+                    None => match open_worker_seed(inputs_ref, cbz_index_ref, None) {
                         Ok(s) => s,
                         Err(err) => {
                             failed_ref.store(true, AtomicOrdering::Relaxed);
@@ -248,6 +275,7 @@ where
                                 &mut worker_reader,
                                 idx,
                                 trim_start,
+                                cbz_index_ref,
                                 cbt_index_ref,
                                 budget_ref,
                             )

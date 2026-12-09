@@ -8,7 +8,7 @@ use gpui_kit::{
 
 impl KindleThing {
     #[allow(clippy::too_many_arguments)]
-    fn setting_toggle_row(
+    pub(super) fn setting_toggle_row(
         &self,
         id: &'static str,
         title: &'static str,
@@ -33,66 +33,136 @@ impl KindleThing {
         if last { row.last() } else { row }
     }
 
+    fn setting_seg_pill(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+        on_click: impl Fn(&mut KindleThing, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let colors = cx.theme().colors;
+        let busy = self.active.is_some();
+        div()
+            .id(id.into())
+            .h(px(26.))
+            .px_3()
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .when(!busy, |el| el.cursor_pointer())
+            .when(active, |el| {
+                el.bg(colors.background).text_color(colors.foreground)
+            })
+            .when(!active, |el| {
+                el.text_color(colors.muted_foreground).when(!busy, |el| {
+                    el.hover(move |s| s.text_color(colors.foreground))
+                })
+            })
+            .when(!busy, |el| {
+                el.on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+            })
+            .child(label.into())
+    }
+
     pub(super) fn settings_comic_processing_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let busy = self.active.is_some();
-        let spread_option = |id: &'static str, label: &'static str, mode: SpreadMode| {
-            let active = self.settings.spread_mode == mode;
-            div()
-                .id(id)
-                .h(px(26.))
-                .px_3()
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .when(!busy, |el| el.cursor_pointer())
-                .when(active, |el| {
-                    el.bg(colors.background).text_color(colors.foreground)
-                })
-                .when(!active, |el| {
-                    el.text_color(colors.muted_foreground).when(!busy, |el| {
-                        el.hover(move |s| s.text_color(colors.foreground))
-                    })
-                })
-                .when(!busy, |el| {
-                    el.on_click(cx.listener(move |this, _, _, cx| this.set_spread_mode(mode, cx)))
-                })
-                .child(label)
-        };
+        let spread_pills = [
+            self.setting_seg_pill(
+                "spread-keep",
+                "Keep",
+                self.settings.spread_mode == SpreadMode::Keep,
+                |t, cx| t.set_spread_mode(SpreadMode::Keep, cx),
+                cx,
+            ),
+            self.setting_seg_pill(
+                "spread-split",
+                "Split",
+                self.settings.spread_mode == SpreadMode::Split,
+                |t, cx| t.set_spread_mode(SpreadMode::Split, cx),
+                cx,
+            ),
+            self.setting_seg_pill(
+                "spread-rotate",
+                "Rotate",
+                self.settings.spread_mode == SpreadMode::Rotate,
+                |t, cx| t.set_spread_mode(SpreadMode::Rotate, cx),
+                cx,
+            ),
+            self.setting_seg_pill(
+                "spread-both",
+                "Split + Full",
+                self.settings.spread_mode == SpreadMode::Both,
+                |t, cx| t.set_spread_mode(SpreadMode::Both, cx),
+                cx,
+            ),
+        ];
+        let smart_comp_pills: Vec<_> = SmartCompressionProfile::all()
+            .iter()
+            .copied()
+            .map(|profile| {
+                self.setting_seg_pill(
+                    SharedString::from(format!("setting-smart-comp-{}", profile.as_str())),
+                    profile.label(),
+                    self.settings.smart_compression_profile == profile,
+                    move |t, cx| t.set_smart_compression_profile(profile, cx),
+                    cx,
+                )
+            })
+            .collect();
+        let ink_weight_pills: Vec<_> = InkWeight::all()
+            .iter()
+            .copied()
+            .map(|weight| {
+                self.setting_seg_pill(
+                    SharedString::from(format!("setting-ink-weight-{}", weight.as_str())),
+                    weight.label(),
+                    self.settings.ink_weight == weight,
+                    move |t, cx| t.set_ink_weight(weight, cx),
+                    cx,
+                )
+            })
+            .collect();
+        let upscale_pills: Vec<_> = ComicUpscale::all()
+            .iter()
+            .copied()
+            .map(|mode| {
+                self.setting_seg_pill(
+                    SharedString::from(format!("setting-upscale-{}", mode.as_str())),
+                    mode.label(),
+                    self.settings.comic_upscale == mode,
+                    move |t, cx| t.set_comic_upscale(mode, cx),
+                    cx,
+                )
+            })
+            .collect();
+        let color_profile_pills: Vec<_> = ColorProfile::all()
+            .iter()
+            .copied()
+            .map(|profile| {
+                self.setting_seg_pill(
+                    SharedString::from(format!("setting-color-profile-{}", profile.as_str())),
+                    profile.label(),
+                    self.settings.color_profile == profile,
+                    move |t, cx| t.set_color_profile(profile, cx),
+                    cx,
+                )
+            })
+            .collect();
         let sharpen_pills: Vec<_> = ComicSharpen::all()
             .iter()
             .copied()
             .map(|sharpen| {
-                let active = self.settings.comic_sharpen == sharpen;
-                div()
-                    .id(SharedString::from(format!(
-                        "setting-sharpen-{}",
-                        sharpen.as_str()
-                    )))
-                    .h(px(26.))
-                    .px_3()
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(!busy, |el| el.cursor_pointer())
-                    .when(active, |el| {
-                        el.bg(colors.background).text_color(colors.foreground)
-                    })
-                    .when(!active, |el| {
-                        el.text_color(colors.muted_foreground).when(!busy, |el| {
-                            el.hover(move |s| s.text_color(colors.foreground))
-                        })
-                    })
-                    .when(!busy, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_comic_sharpen(sharpen, cx);
-                        }))
-                    })
-                    .child(sharpen.label())
+                self.setting_seg_pill(
+                    SharedString::from(format!("setting-sharpen-{}", sharpen.as_str())),
+                    sharpen.label(),
+                    self.settings.comic_sharpen == sharpen,
+                    move |t, cx| t.set_comic_sharpen(sharpen, cx),
+                    cx,
+                )
             })
             .collect();
         let gamma_pct = self.settings.comic_gamma_pct;
@@ -157,11 +227,30 @@ impl KindleThing {
                 .child(SettingRow::new(
                     "Double-page spreads",
                     "How wide two-page spreads are handled",
-                    SegmentedGroup::new([
-                        spread_option("spread-keep", "Keep", SpreadMode::Keep),
-                        spread_option("spread-split", "Split", SpreadMode::Split),
-                        spread_option("spread-rotate", "Rotate", SpreadMode::Rotate),
-                    ]),
+                    SegmentedGroup::new(spread_pills),
+                ))
+                .child(SettingRow::new(
+                    "Kaleido 3 color profile",
+                    "Oklab perceptual vibrance & chromatic shadow lift for Colorsoft covers and color pages (Auto = Vivid on Colorsoft)",
+                    SegmentedGroup::new(color_profile_pills),
+                ))
+                .child(self.setting_toggle_row(
+                    "setting-local-contrast",
+                    "Mid-radius Clarity",
+                    "Add subtle local contrast to painted covers, color comics, and shaded art without haloing line art",
+                    self.settings.local_contrast,
+                    false,
+                    KindleThing::toggle_local_contrast,
+                    cx,
+                ))
+                .child(self.setting_toggle_row(
+                    "setting-auto-deskew",
+                    "Auto-deskew scans",
+                    "Straighten crooked physical comic & manga scans (±0.35°–3°) before cropping and panel detection",
+                    self.settings.auto_deskew,
+                    false,
+                    KindleThing::toggle_auto_deskew,
+                    cx,
                 ))
                 .child(self.setting_toggle_row(
                     "setting-auto-stitch-spreads",
@@ -209,13 +298,46 @@ impl KindleThing {
                     cx,
                 ))
                 .child(self.setting_toggle_row(
+                    "setting-smart-bw",
+                    "Smart compression",
+                    "Pick crisp 1/2/4-bit custom-palette PNG, cel-shaded color PLTE PNG, or spatially-adaptive Trellis JPEG per page (Kaleido 3 aware)",
+                    self.settings.smart_bw_compression,
+                    false,
+                    KindleThing::toggle_smart_bw_compression,
+                    cx,
+                ))
+                .child(SettingRow::new(
+                    "Compression profile",
+                    "Default = tuned crisp + compact · Crisp = archival 4-bit PNG & higher edge PSNR · Compact = maximum storage savings",
+                    SegmentedGroup::new(smart_comp_pills),
+                ))
+                .child(self.setting_toggle_row(
                     "setting-one-bit-bw",
                     "1-bit B&W manga compression",
-                    "Encode B&W and grayscale manga pages as Atkinson-dithered 1-bit PNG (~60–70% smaller); preserves covers, color pages, and continuous-tone shading",
+                    "Force Atkinson-dithered 1-bit PNG on B&W manga (~60–70% smaller); preserves covers, color pages, and continuous-tone shading",
                     self.settings.one_bit_bw,
                     false,
                     KindleThing::toggle_one_bit_bw,
                     cx,
+                ))
+                .child(self.setting_toggle_row(
+                    "setting-four-bit-png",
+                    "4-bit lossless E-Ink manga PNG",
+                    "Force 16-level E-Ink-native PNG with gradient-smart blue-noise dithering — eliminates JPEG mosquito noise around speech-bubble text",
+                    self.settings.four_bit_png,
+                    false,
+                    KindleThing::toggle_four_bit_png,
+                    cx,
+                ))
+                .child(SettingRow::new(
+                    "Ink & text weight",
+                    "Reinforce thin ink strokes & small Latin/CJK lettering on B&W pages while protecting periodic halftone screentones",
+                    SegmentedGroup::new(ink_weight_pills),
+                ))
+                .child(SettingRow::new(
+                    "Low-res upscaling",
+                    "Enhance low-res scans (< 85% screen size) with GPU deblock + stroke tightening or pre-trained ONNX AI 2× super-resolution",
+                    SegmentedGroup::new(upscale_pills),
                 ))
                 .child(SettingRow::new(
                     "Page sharpening",
@@ -323,101 +445,6 @@ impl KindleThing {
                     self.settings.auto_contrast,
                     true,
                     KindleThing::toggle_auto_contrast,
-                    cx,
-                )),
-        )
-        .into_any_element()
-    }
-
-    pub(super) fn settings_books_pdf_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
-        let busy = self.active.is_some();
-        let ww_diff_pills: Vec<_> = (MIN_WORDWISE_DIFFICULTY..=MAX_WORDWISE_DIFFICULTY)
-            .map(|level| {
-                let active = self.settings.wordwise_difficulty == level;
-                div()
-                    .id(SharedString::from(format!("setting-ww-diff-{level}")))
-                    .h(px(26.))
-                    .px_2p5()
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(!busy, |el| el.cursor_pointer())
-                    .when(active, |el| {
-                        el.bg(colors.background).text_color(colors.foreground)
-                    })
-                    .when(!active, |el| {
-                        el.text_color(colors.muted_foreground).when(!busy, |el| {
-                            el.hover(move |s| s.text_color(colors.foreground))
-                        })
-                    })
-                    .when(!busy, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_wordwise_difficulty(level, cx);
-                        }))
-                    })
-                    .child(level.to_string())
-            })
-            .collect();
-        SectionCard::new(
-            "Books, sidecars & PDF",
-            div()
-                .rounded_lg()
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.background)
-                .flex()
-                .flex_col()
-                .child(self.setting_toggle_row(
-                    "setting-generate-xray",
-                    "Offline X-Ray (.asc)",
-                    "Generate local character & term index sidecars for reflowable books with an ASIN (works fully offline on Kindle)",
-                    self.settings.generate_xray,
-                    false,
-                    KindleThing::toggle_generate_xray,
-                    cx,
-                ))
-                .child(self.setting_toggle_row(
-                    "setting-generate-wordwise",
-                    "Offline Word Wise (.kll)",
-                    "Generate inline vocabulary glosses & auto-install offline English companion dictionaries to Kindle /system/kll/",
-                    self.settings.generate_wordwise,
-                    false,
-                    KindleThing::toggle_generate_wordwise,
-                    cx,
-                ))
-                .child(SettingRow::new(
-                    "Word Wise hint density",
-                    "1 = fewest hints (hardest words only) · 5 = most hints",
-                    SegmentedGroup::new(ww_diff_pills),
-                ))
-                .child(self.setting_toggle_row(
-                    "setting-pdf-reflow",
-                    "Reflowable PDF mode",
-                    "Default for PDFs: extract text & chapters into reflowable KFX instead of Print Replica (can also be toggled per PDF)",
-                    self.settings.pdf_reflow,
-                    false,
-                    KindleThing::toggle_pdf_reflow,
-                    cx,
-                ))
-                .child(self.setting_toggle_row(
-                    "setting-auto-detect-pdf-comics",
-                    "Auto-detect comic PDFs",
-                    "Treat image-based PDF comics (such as Humble Bundle) as comics automatically",
-                    self.settings.auto_detect_pdf_comics,
-                    false,
-                    KindleThing::toggle_auto_detect_pdf_comics,
-                    cx,
-                ))
-                .child(self.setting_toggle_row(
-                    "setting-auto-covers",
-                    "Auto-generate covers",
-                    "Create clean typographic covers for coverless Markdown, TXT, LaTeX, Org, AsciiDoc, and PDF files",
-                    self.settings.auto_generate_covers,
-                    true,
-                    KindleThing::toggle_auto_generate_covers,
                     cx,
                 )),
         )

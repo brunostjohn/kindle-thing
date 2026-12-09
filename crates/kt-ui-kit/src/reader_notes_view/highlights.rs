@@ -1,12 +1,12 @@
-use super::ReaderNotesState;
+use super::{HighlightRow, ReaderNotesState};
 use crate::components::{EmptyState, MutedText};
 use gpui_kit::{
     assets::IconName as I,
-    component::{Icon, ThemeColor},
+    component::{Icon, ThemeColor, scroll::Scrollbar},
     prelude::FluentBuilder,
     *,
 };
-use kt_device::clippings::{BookClippings, ClippingEntry, ClippingKind, filter_clippings};
+use kt_device::clippings::{BookClippings, ClippingEntry, ClippingKind};
 
 pub(super) fn format_clipping_location(entry: &ClippingEntry) -> String {
     let mut parts = Vec::new();
@@ -21,16 +21,15 @@ pub(super) fn format_clipping_location(entry: &ClippingEntry) -> String {
 
 pub(super) fn render_highlights_tab(
     state: &ReaderNotesState,
-    query: &str,
     device_online: bool,
     colors: ThemeColor,
 ) -> AnyElement {
     if state.loading && state.clippings.is_empty() {
-        return empty_card(
+        return centered_box(empty_card(
             I::Highlighter,
             "Reading My Clippings.txt from Kindle…",
             colors,
-        );
+        ));
     }
     if state.clippings.is_empty() {
         let empty_icon = if !state.loaded_once && !device_online {
@@ -45,32 +44,89 @@ pub(super) fn render_highlights_tab(
         } else {
             "No highlights found in My Clippings.txt"
         };
-        return empty_card(empty_icon, empty_title, colors);
+        return centered_box(empty_card(empty_icon, empty_title, colors));
     }
 
-    let filtered_books = filter_clippings(&state.clippings, query);
-    if filtered_books.is_empty() {
-        return div()
-            .w_full()
-            .rounded_lg()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.background)
-            .p_4()
-            .child(MutedText::new("No highlights or notes match your search."))
-            .into_any_element();
+    if state.filtered_highlight_rows.is_empty() {
+        return centered_box(
+            div()
+                .w_full()
+                .rounded_lg()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.background)
+                .p_4()
+                .child(MutedText::new("No highlights or notes match your search."))
+                .into_any_element(),
+        );
     }
+
+    let clippings = state.clippings.clone();
+    let rows = state.filtered_highlight_rows.clone();
+    let total_rows = rows.len();
 
     div()
+        .relative()
+        .flex_1()
+        .min_h_0()
         .w_full()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .children(
-            filtered_books
-                .into_iter()
-                .map(|book| render_book_clippings_card(book, colors)),
+        .overflow_hidden()
+        .child(
+            list(state.highlights_list.clone(), move |row_ix, _, _| {
+                let Some(&row) = rows.get(row_ix) else {
+                    return div().into_any_element();
+                };
+                let is_very_last = row_ix + 1 == total_rows;
+                let inner = match row {
+                    HighlightRow::BookHeader {
+                        book_ix,
+                        match_count,
+                        is_first,
+                    } => {
+                        let Some(book) = clippings.get(book_ix) else {
+                            return div().into_any_element();
+                        };
+                        render_book_header_row(book, match_count, is_first, colors)
+                    }
+                    HighlightRow::Clipping {
+                        book_ix,
+                        entry_ix,
+                        is_first_in_book,
+                        is_last_in_book,
+                    } => {
+                        let Some(entry) =
+                            clippings.get(book_ix).and_then(|b| b.entries.get(entry_ix))
+                        else {
+                            return div().into_any_element();
+                        };
+                        render_clipping_row(entry, is_first_in_book, is_last_in_book, colors)
+                    }
+                };
+                div()
+                    .w_full()
+                    .px_6()
+                    .when(is_very_last, |el| el.pb_6())
+                    .child(div().w_full().max_w(px(860.)).mx_auto().child(inner))
+                    .into_any_element()
+            })
+            .size_full(),
         )
+        .child(
+            div().absolute().inset_0().child(
+                Scrollbar::vertical(&state.highlights_list)
+                    .id("reader-notes-highlights-scrollbar")
+                    .viewport_from_layout(),
+            ),
+        )
+        .into_any_element()
+}
+
+fn centered_box(child: AnyElement) -> AnyElement {
+    div()
+        .w_full()
+        .px_6()
+        .pb_6()
+        .child(div().w_full().max_w(px(860.)).mx_auto().child(child))
         .into_any_element()
 }
 
@@ -89,8 +145,12 @@ fn empty_card(icon: I, title: &'static str, colors: ThemeColor) -> AnyElement {
         .into_any_element()
 }
 
-fn render_book_clippings_card(book: BookClippings, colors: ThemeColor) -> Div {
-    let entry_count = book.entries.len();
+fn render_book_header_row(
+    book: &BookClippings,
+    entry_count: usize,
+    is_first: bool,
+    colors: ThemeColor,
+) -> Div {
     let count_badge = if entry_count == 1 {
         "1 clipping".to_owned()
     } else {
@@ -99,88 +159,77 @@ fn render_book_clippings_card(book: BookClippings, colors: ThemeColor) -> Div {
 
     div()
         .w_full()
-        .rounded_lg()
+        .when(!is_first, |el| el.mt_4())
+        .px_4()
+        .py_3()
+        .rounded_t_lg()
         .border_1()
         .border_color(colors.border)
-        .bg(colors.background)
-        .overflow_hidden()
+        .bg(colors.secondary)
         .flex()
-        .flex_col()
+        .items_center()
+        .justify_between()
+        .gap_3()
         .child(
             div()
-                .px_4()
-                .py_3()
-                .border_b_1()
-                .border_color(colors.border)
-                .bg(colors.secondary)
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap_3()
+                .gap_2p5()
+                .child(
+                    Icon::new(I::BookOpen)
+                        .size_4()
+                        .text_color(colors.muted_foreground),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
-                        .items_center()
-                        .gap_2p5()
-                        .child(
-                            Icon::new(I::BookOpen)
-                                .size_4()
-                                .text_color(colors.muted_foreground),
-                        )
+                        .flex_col()
+                        .gap_0p5()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.foreground)
-                                        .truncate()
-                                        .child(book.title),
-                                )
-                                .when(!book.author.trim().is_empty(), |c| {
-                                    c.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .truncate()
-                                            .child(book.author),
-                                    )
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px_2()
-                        .py(px(2.))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.background)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.muted_foreground)
-                        .child(count_badge),
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.foreground)
+                                .truncate()
+                                .child(book.title.clone()),
+                        )
+                        .when(!book.author.trim().is_empty(), |c| {
+                            c.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .truncate()
+                                    .child(book.author.clone()),
+                            )
+                        }),
                 ),
         )
         .child(
-            div().w_full().flex().flex_col().children(
-                book.entries
-                    .into_iter()
-                    .enumerate()
-                    .map(|(e_idx, entry)| render_clipping_row(e_idx, entry, colors)),
-            ),
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py(px(2.))
+                .rounded_sm()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.background)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors.muted_foreground)
+                .child(count_badge),
         )
 }
 
-fn render_clipping_row(e_idx: usize, entry: ClippingEntry, colors: ThemeColor) -> Div {
+fn render_clipping_row(
+    entry: &ClippingEntry,
+    is_first_in_book: bool,
+    is_last_in_book: bool,
+    colors: ThemeColor,
+) -> Div {
     let kind_label = match entry.kind {
         ClippingKind::Highlight => "Highlight",
         ClippingKind::Note => "Note",
@@ -191,15 +240,17 @@ fn render_clipping_row(e_idx: usize, entry: ClippingEntry, colors: ThemeColor) -
         ClippingKind::Note => colors.warning,
         ClippingKind::Bookmark => colors.border,
     };
-    let loc_text = format_clipping_location(&entry);
+    let loc_text = format_clipping_location(entry);
 
     div()
         .w_full()
         .px_4()
         .py_3()
-        .when(e_idx > 0, |row| {
-            row.border_t_1().border_color(colors.border)
-        })
+        .border_x_1()
+        .border_color(colors.border)
+        .bg(colors.background)
+        .when(!is_first_in_book, |row| row.border_t_1())
+        .when(is_last_in_book, |row| row.border_b_1().rounded_b_lg())
         .flex()
         .flex_col()
         .gap_2()
@@ -240,7 +291,7 @@ fn render_clipping_row(e_idx: usize, entry: ClippingEntry, colors: ThemeColor) -
                             )
                         }),
                 )
-                .when_some(entry.added_on, |meta, added| {
+                .when_some(entry.added_on.clone(), |meta, added| {
                     meta.child(
                         div()
                             .text_xs()
@@ -268,7 +319,7 @@ fn render_clipping_row(e_idx: usize, entry: ClippingEntry, colors: ThemeColor) -
                             .min_w_0()
                             .text_sm()
                             .text_color(colors.foreground)
-                            .child(entry.body),
+                            .child(entry.body.clone()),
                     ),
             )
         })

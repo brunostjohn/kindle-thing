@@ -14,24 +14,23 @@ use kt_core::text::collapse_whitespace;
 use kt_epub::typography::{CustomCssOverrides, TypographyConfig};
 use kt_ion::IonValue;
 use kt_kfx::kfx::KfxContainer;
-use std::{fs, path::Path};
+use std::path::Path;
 
 pub(super) fn open_kfx_preview(path: &Path, fallback_title: &str) -> Result<CachedBookSource> {
-    let data = fs::read(path).with_context(|| format!("Couldn't read {}", path.display()))?;
-    let container = KfxContainer::deserialize(&data)
-        .with_context(|| format!("Couldn't parse KFX container {}", path.display()))?;
-    let meta = container.extract_metadata();
+    // O(1)-RAM streaming KFX inspection: never reads multi-GB `$417` media payloads into RAM!
+    let (meta, cover) = KfxContainer::inspect_file(path)
+        .with_context(|| format!("Couldn't inspect KFX container {}", path.display()))?;
     let book_title = if meta.title.trim().is_empty() {
         fallback_title.to_owned()
     } else {
         meta.title.trim().to_owned()
     };
-    let cover_bytes = container.extract_cover_bytes().map(|(_, bytes)| bytes);
+    let cover_bytes = cover.map(|(_, bytes)| bytes);
 
-    // Extract readable paragraphs from KFX $145 content entities if present
+    // Extract readable paragraphs from KFX `$145` content entity directly from file (bounded 8 MiB).
     let mut paragraphs = Vec::new();
-    if let Some(ion) = container.root_ion(145) {
-        collect_kfx_strings(ion, &mut paragraphs);
+    if let Ok(Some(ion)) = KfxContainer::read_root_entity_ion_file(path, 145, 8 * 1024 * 1024) {
+        collect_kfx_strings(&ion, &mut paragraphs);
     }
     let author_display = if meta.authors.is_empty() {
         "Unknown author".to_owned()

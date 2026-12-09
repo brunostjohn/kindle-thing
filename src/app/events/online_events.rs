@@ -2,6 +2,7 @@ use super::super::*;
 use super::EventOutcome;
 
 impl KindleThing {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_calibre_library_batch(
         &mut self,
         scan_id: u64,
@@ -10,6 +11,7 @@ impl KindleThing {
         total_candidates: usize,
         reset: bool,
         done: bool,
+        cx: &mut Context<Self>,
     ) -> EventOutcome {
         if scan_id != self.calibre_scan_gen || self.calibre_root.as_ref() != Some(&root) {
             // Stale batch from an earlier library scan.
@@ -21,9 +23,7 @@ impl KindleThing {
         }
         self.calibre_total_candidates = total_candidates;
         self.calibre_books.extend(books);
-        self.calibre_loading = !done;
         if done {
-            crate::engine::calibre::sort_calibre_books(&mut self.calibre_books);
             let count = self.calibre_books.len();
             #[cfg(not(feature = "fake-ui"))]
             if count > 0 && self.settings.calibre_library_path.as_ref() != Some(&root) {
@@ -31,9 +31,38 @@ impl KindleThing {
                 self.persist_settings();
             }
             if count == 0 {
+                self.calibre_loading = false;
                 self.notice =
                     Some("No convertible books were found in that Calibre folder.".into());
+            } else if count > 200 {
+                // Sort large Calibre libraries off the 120Hz GPUI main thread.
+                self.calibre_loading = true;
+                let mut to_sort = std::mem::take(&mut self.calibre_books);
+                cx.spawn(async move |this, cx| {
+                    let sorted = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::engine::calibre::sort_calibre_books(&mut to_sort);
+                            to_sort
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.calibre_scan_gen == scan_id {
+                            app.calibre_books = sorted;
+                            app.calibre_loading = false;
+                            app.invalidate_calibre_cache();
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                return EventOutcome::default();
+            } else {
+                crate::engine::calibre::sort_calibre_books(&mut self.calibre_books);
+                self.calibre_loading = false;
             }
+        } else {
+            self.calibre_loading = true;
         }
         self.invalidate_calibre_cache();
         EventOutcome::default()
@@ -191,7 +220,11 @@ impl KindleThing {
             (snapshot.aggregate_progress * 50.0).round() as u32,
         );
         self.online_search.downloads = snapshot;
-        self.online_search.rebuild_downloads_kinds();
+        if self.online_search_view {
+            self.online_search.rebuild_downloads_kinds();
+        } else {
+            self.online_search.downloads_index_dirty = true;
+        }
         let notify = !(!self.online_search_view && (self.settings_view || prev_pill == next_pill));
         EventOutcome {
             notify,

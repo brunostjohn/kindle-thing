@@ -126,11 +126,12 @@ impl KindleThing {
             self.close_bulk_modal();
             self.close_device_metadata_modal();
             self.command_palette.open_and_focus(window, cx);
+            self.rebuild_command_palette_items(cx);
         }
         cx.notify();
     }
 
-    pub(super) fn filtered_palette_items(&self, cx: &App) -> Vec<PaletteItem> {
+    pub(super) fn rebuild_command_palette_items(&mut self, cx: &App) {
         let selected_editable_count = if !self.on_queue_view() || self.selected_queue_ids.is_empty()
         {
             0
@@ -154,7 +155,7 @@ impl KindleThing {
             selected_editable_count,
         );
         let query = self.command_palette.search_input.read(cx).value();
-        filter_palette_items(&items, &query)
+        self.command_palette.set_items(items, &query);
     }
 
     pub(super) fn execute_palette_action(

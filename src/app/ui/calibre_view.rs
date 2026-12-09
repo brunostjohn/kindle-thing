@@ -168,8 +168,11 @@ impl KindleThing {
                     .clone()
                     .filter_map(|row_ix| {
                         let entry_ix = *indices.get(row_ix)?;
-                        let cover_path = this.calibre_books.get(entry_ix)?.cover_path.clone();
-                        let cover_img = this.cover_thumb_for(cover_path.as_deref(), cx);
+                        let cover_img = {
+                            let cover_path =
+                                this.calibre_books.get(entry_ix)?.cover_path.as_deref();
+                            cover_path.and_then(|p| this.cover_cache.get_or_request(p, cx))
+                        };
                         let entry = this.calibre_books.get(entry_ix)?;
                         Some(this.calibre_book_row(
                             entry,
@@ -192,9 +195,9 @@ impl KindleThing {
                         && let Some(cover_path) = this
                             .calibre_books
                             .get(entry_ix)
-                            .and_then(|b| b.cover_path.clone())
+                            .and_then(|b| b.cover_path.as_deref())
                     {
-                        this.prefetch_cover_thumb(Some(cover_path.as_path()), cx);
+                        this.cover_cache.prefetch(cover_path, cx);
                     }
                 }
                 rendered

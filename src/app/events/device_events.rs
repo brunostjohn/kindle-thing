@@ -90,11 +90,12 @@ impl KindleThing {
         &mut self,
         clippings: Vec<crate::engine::clippings::BookClippings>,
         vocab: Vec<crate::engine::vocab::VocabEntry>,
+        cx: &App,
     ) -> EventOutcome {
         self.reader_notes.loading = false;
         self.reader_notes.loaded_once = true;
-        self.reader_notes.clippings = clippings;
-        self.reader_notes.vocab = vocab;
+        let query = self.reader_notes.search_input.read(cx).value();
+        self.reader_notes.set_data(clippings, vocab, &query);
         EventOutcome::default()
     }
 
@@ -159,9 +160,10 @@ impl KindleThing {
         self.device_free_bytes = free_bytes;
         self.device_total_bytes = total_bytes;
         self.device_loading = !done;
-        self.invalidate_device_cache();
         if done {
-            self.invalidate_book_caches();
+            self.invalidate_device_cache();
+        } else {
+            self.invalidate_device_list_only();
         }
         EventOutcome::default()
     }

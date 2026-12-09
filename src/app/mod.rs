@@ -53,10 +53,11 @@ use crate::{
     },
     model::{Book, BookOverrides, Status},
     settings::{
-        ComicPanelMode, ComicSharpen, DeviceFolderLayout, KindleModel, MAX_COMIC_GAMMA_PCT,
-        MAX_PARALLEL_DOWNLOADS, MAX_WORDWISE_DIFFICULTY, MIN_COMIC_GAMMA_PCT,
-        MIN_PARALLEL_DOWNLOADS, MIN_WORDWISE_DIFFICULTY, PdfMode, SavedTypographyPreset,
-        SeriesTitleFormat, Settings, SpreadMode,
+        ColorProfile, ComicPanelMode, ComicSharpen, ComicUpscale, DeviceFolderLayout, InkWeight,
+        KindleModel, MAX_COMIC_GAMMA_PCT, MAX_PARALLEL_DOWNLOADS, MAX_WORDWISE_DIFFICULTY,
+        MIN_COMIC_GAMMA_PCT, MIN_PARALLEL_DOWNLOADS, MIN_WORDWISE_DIFFICULTY, PdfMode,
+        PreviewSoftProof, SavedTypographyPreset, SeriesTitleFormat, Settings,
+        SmartCompressionProfile, SpreadMode,
     },
     updater::{self, UpdateEvent, UpdateState},
 };
@@ -64,9 +65,7 @@ use crate::{
 use crate::{model::restore_books, platform::InstanceIpcGuard};
 use book_preview_window::{BookPreviewInit, BookPreviewWindow};
 use book_window::{BookDetailsSnapshot, BookDetailsWindow, BookMetadataEdit};
-use command_palette::{
-    CommandPaletteState, PaletteAction, PaletteItem, build_palette_items, filter_palette_items,
-};
+use command_palette::{CommandPaletteState, PaletteAction, build_palette_items};
 use components::{CachedSettingsHeaderView, CachedTitleBarView, SettingsKindleModelItem};
 use cover_cache::CoverThumbCache;
 use gpui_kit::{
@@ -98,8 +97,8 @@ use search_index::{DeviceBookMatch, LocalLibraryIndex, RemoteDeviceIndex};
 #[cfg(feature = "fake-ui")]
 use state::FakeSandboxGuard;
 use state::{
-    BookTocCacheEntry, DeviceAction, DeviceProgressFilter, EngineState, MAX_IN_FLIGHT_INSPECTS,
-    MAX_REMOTE_COVER_CACHE, SELECTION_BAR_ENTER_MS, SELECTION_BAR_EXIT_MS,
+    BookTocCacheEntry, DeviceAction, DeviceBooksStats, DeviceProgressFilter, EngineState,
+    MAX_IN_FLIGHT_INSPECTS, MAX_REMOTE_COVER_CACHE, SELECTION_BAR_ENTER_MS, SELECTION_BAR_EXIT_MS,
     SELECTION_BAR_EXIT_UNMOUNT_MS, SelectionBarAnimState, SelectionBarSnapshot, VirtualListCache,
     coalesce_engine_events, is_device_book_reprocessable,
 };
@@ -140,8 +139,13 @@ pub struct KindleThing {
     device_free_bytes: Option<u64>,
     device_total_bytes: Option<u64>,
     device_books: Vec<crate::engine::device::RemoteBookEntry>,
+    device_stats: DeviceBooksStats,
     device_index: RemoteDeviceIndex,
     local_library_index: LocalLibraryIndex,
+    book_on_kindle: Vec<Option<DeviceBookMatch>>,
+    book_is_duplicate: Vec<bool>,
+    calibre_on_kindle: Vec<Option<DeviceBookMatch>>,
+    calibre_on_kindle_dirty: bool,
     device_progress_filter: DeviceProgressFilter,
     device_loading: bool,
     device_search_input: Entity<InputState>,
@@ -212,6 +216,8 @@ pub struct KindleThing {
     pending_download_prefills: HashMap<PathBuf, DownloadedBookPrefill>,
     pending_lookup_counts: HashMap<String, u8>,
     persist_worker: PersistWorker,
+    persist_dirty: bool,
+    persist_gen: u64,
     sdr_backups: Vec<crate::engine::sdr_backup::SdrBackupSummary>,
     sdr_busy: bool,
     book_toc_cache: HashMap<String, BookTocCacheEntry>,
@@ -225,6 +231,7 @@ pub struct KindleThing {
     selection_bar_anim: SelectionBarAnimState,
     notice: Option<String>,
     active: Option<String>,
+    active_progress: f32,
     last_progress_notify: Option<std::time::Instant>,
     cancelling_id: Option<String>,
     splitting_id: Option<String>,

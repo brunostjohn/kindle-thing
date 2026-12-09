@@ -170,7 +170,7 @@ impl KindleThing {
             });
         }
         self.finish_inspect(&id);
-        self.invalidate_book_caches();
+        out.invalidate_books = true;
         self.sync_book_window_for(Some(&id), true, cx);
         self.sync_preview_window(cx);
         out
@@ -243,7 +243,7 @@ impl KindleThing {
             }
         }
         if updated_author.is_some() || updated_isbn.is_some() || updated_asin.is_some() {
-            self.invalidate_book_caches();
+            out.invalidate_books = true;
         }
         self.sync_book_window_lookup(&id, updated_author, updated_isbn, updated_asin, cx);
         out
@@ -314,9 +314,7 @@ impl KindleThing {
             && modal.book_id == id
         {
             modal.loading_meta = false;
-            modal.candidates = candidates;
-            modal.selected_candidate = 0;
-            window_vlist::scroll_handle_to_top(&modal.candidates_scroll);
+            modal.set_candidates(candidates);
         }
         EventOutcome::default()
     }
@@ -332,7 +330,7 @@ impl KindleThing {
             && modal.book_id == id
         {
             modal.loading_covers = false;
-            modal.cover_candidates = candidates;
+            modal.set_cover_candidates(candidates);
         }
         EventOutcome::default()
     }

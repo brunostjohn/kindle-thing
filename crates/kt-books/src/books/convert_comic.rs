@@ -5,23 +5,17 @@ use super::{
         parse_comic_info_xml, read_comic_info_folder, read_comic_info_from_zip,
         read_sibling_comic_info, with_sibling_comic_info_fallback,
     },
+    comic_split::{ComicWriteArgs, write_single_or_split_comic_kfx},
     convert::{ConversionOutcome, ConvertContext},
-    cover::build_cover_thumbnails_once,
+    cover::load_enhanced_custom_cover,
 };
 use anyhow::{Context, Result, bail};
-use kt_core::{fs_util::TempFileGuard, progress::ProgressThrottler, settings::ComicPanelMode};
-use kt_kfx::{
-    kfx::resolve_asin_and_cde,
-    kfx_comic::{
-        ComicExtraMetadata, ComicKfxOptions, ComicPageAnnotations, SpreadSide,
-        write_comic_kfx_with_options_cancellable,
-    },
-};
+use kt_core::{progress::ProgressThrottler, settings::ComicPanelMode};
+use kt_kfx::kfx_comic::{ComicExtraMetadata, ComicKfxOptions, ComicPageAnnotations, SpreadSide};
 use kt_media::{
     archives::{
         CbtArchiveIndex, ComicArchiveKind, PreparedArchiveStream, detect_comic_archive_kind,
     },
-    covers::load_custom_cover_jpeg,
     images::{
         ComicPageInputs, DerivedAssetRequest, ImageOptions, MediaSpool, PrepareStats, PreparedPage,
         cbz_scan_central_dir, check_cancelled, prepare_comic_with_derived_cancellable,
@@ -36,7 +30,6 @@ use std::{
     path::PathBuf,
     sync::{Mutex, mpsc},
 };
-use uuid::Uuid;
 
 pub(super) fn convert_comic_source<F>(
     ctx: &ConvertContext<'_>,
@@ -154,6 +147,14 @@ where
         rainbow_eraser: job.rainbow_eraser,
         clean_scans: job.clean_scans,
         one_bit_bw: job.one_bit_bw,
+        four_bit_png: job.four_bit_png,
+        smart_bw_compression: job.smart_bw_compression,
+        smart_compression_profile: job.smart_compression_profile,
+        ink_weight: job.ink_weight,
+        comic_upscale: job.comic_upscale,
+        color_profile: job.color_profile.resolve(job.kindle_model),
+        local_contrast: job.local_contrast,
+        auto_deskew: job.auto_deskew,
         auto_stitch_spreads: job.auto_stitch_spreads,
         chapter_starts: pre_comic_info_chapters,
         comic_sharpen: job.comic_sharpen,
@@ -303,35 +304,14 @@ where
         }
     };
 
-    // Stage UI cover thumbnail + Kindle system/thumbnails sidecar in ONE cover decode
-    let cover_path = folder.join("cover.jpg");
-    let custom_cov_bytes = ctx
-        .effective_custom_cover
-        .and_then(|p| load_custom_cover_jpeg(p).ok());
-    let cover_bytes = match custom_cov_bytes.as_ref() {
-        Some(bytes) => bytes.clone(),
-        None => pages[0].blob.read_bytes()?,
-    };
+    // Stage optional custom cover once (avoiding double-boosting).
+    let custom_cov_bytes = load_enhanced_custom_cover(
+        ctx.effective_custom_cover,
+        job.color_profile.resolve(job.kindle_model),
+        job.local_contrast,
+    );
     let img_src = Some(pages.iter().map(|p| p.source_bytes).sum());
     let img_out = Some(pages.iter().map(|p| p.bytes).sum());
-
-    let job_uuid = Uuid::parse_str(&job.id).context("Invalid book identity")?;
-    let identity = Uuid::new_v5(&job_uuid, ctx.fingerprint.as_bytes()).to_string();
-    let synthetic_comic_id = Uuid::parse_str(&identity)
-        .unwrap_or(job_uuid)
-        .simple()
-        .to_string()
-        .to_uppercase();
-    let (eff_asin, eff_cde) =
-        resolve_asin_and_cde(ctx.normalized_asin, synthetic_comic_id, "EBOK", "PDOC");
-    check_cancelled(cancel)?;
-    progress("converting", "Preparing cover & Kindle thumbnail…", 0.70);
-    let (sidecar_bundle, ui_thumb) = build_cover_thumbnails_once(&cover_bytes, &eff_asin, eff_cde);
-    let (pending_ui_cover_jpeg, pending_cover_bytes) = if let Some(thumb_jpg) = ui_thumb {
-        (Some(thumb_jpg), None)
-    } else {
-        (None, Some(cover_bytes))
-    };
 
     let mut page_annotations: Vec<ComicPageAnnotations> = pages
         .iter()
@@ -435,47 +415,27 @@ where
             tags: eff_tags,
             ..Default::default()
         },
-        custom_cover_jpeg: custom_cov_bytes,
+        custom_cover_jpeg: custom_cov_bytes.clone(),
         ..Default::default()
     };
 
     check_cancelled(cancel)?;
-    let final_output = folder.join("book.kfx");
-    let pending = folder.join("book.pending.kfx");
-    let pending_guard = TempFileGuard::new(pending.clone());
-    let summary = write_comic_kfx_with_options_cancellable(
-        &mut pages,
-        &pending,
-        &eff_title,
-        &job.author,
-        &job.direction,
-        &identity,
-        ctx.normalized_asin,
-        &comic_opts,
-        Some(&mut precomputed),
-        Some(&spool),
-        cancel,
-        |msg, frac| {
-            progress("converting", msg, 0.70 + 0.28 * frac.clamp(0.0, 1.0));
+    let outcome = write_single_or_split_comic_kfx(
+        ComicWriteArgs {
+            ctx,
+            pages: &mut pages,
+            precomputed: &mut precomputed,
+            spool: &spool,
+            eff_title,
+            comic_opts,
+            custom_cov_bytes,
+            img_src,
+            img_out,
         },
+        progress,
     )?;
     drop(precomputed);
     drop(pages);
     drop(spool);
-
-    Ok(ConversionOutcome {
-        final_output,
-        pending,
-        pending_guard,
-        result_hash: summary.content_hash,
-        result_bytes: summary.bytes,
-        result_pages: summary.pages,
-        result_title: eff_title,
-        cover: Some(cover_path.to_string_lossy().into_owned()),
-        img_src,
-        img_out,
-        pending_cover_bytes,
-        pending_ui_cover_jpeg,
-        pending_sidecars: Some(sidecar_bundle),
-    })
+    Ok(outcome)
 }

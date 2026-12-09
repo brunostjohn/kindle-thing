@@ -17,6 +17,101 @@ use std::{
 };
 
 impl KfxContainer {
+    /// Lightweight O(1)-RAM reader for a single root Ion entity (e.g. `$145` content for preview)
+    /// without loading `$417` raw media payloads into RAM.
+    pub fn read_root_entity_ion_file(
+        path: &Path,
+        target_ftype: u32,
+        max_entity_bytes: usize,
+    ) -> Result<Option<IonValue>> {
+        let mut file = File::open(path)
+            .with_context(|| format!("Couldn't open KFX file {}", path.display()))?;
+        let file_len = file.metadata()?.len();
+        if file_len < 18 {
+            return Ok(None);
+        }
+        let mut fixed = [0u8; 18];
+        file.read_exact(&mut fixed)?;
+        if &fixed[0..4] != b"CONT" {
+            return Ok(None);
+        }
+        let header_len = u32::from_le_bytes([fixed[6], fixed[7], fixed[8], fixed[9]]) as u64;
+        if header_len < 18
+            || header_len > file_len
+            || header_len as usize > MAX_INSPECT_HEADER_BYTES
+        {
+            return Ok(None);
+        }
+        let ci_offset = u32::from_le_bytes([fixed[10], fixed[11], fixed[12], fixed[13]]) as u64;
+        let ci_len = u32::from_le_bytes([fixed[14], fixed[15], fixed[16], fixed[17]]) as usize;
+        if ci_offset.saturating_add(ci_len as u64) > header_len {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(ci_offset))?;
+        let mut ci_bytes = vec![0u8; ci_len];
+        file.read_exact(&mut ci_bytes)?;
+        let ci = decode_single(&ci_bytes)?;
+        let idx_off = ci
+            .field(SID_INDEX_OFFSET)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0) as u64;
+        let idx_len = ci
+            .field(SID_INDEX_LEN)
+            .and_then(IonValue::as_i64)
+            .unwrap_or(0) as usize;
+        if idx_len == 0
+            || !idx_len.is_multiple_of(24)
+            || idx_off.saturating_add(idx_len as u64) > header_len
+        {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(idx_off))?;
+        let mut idx_bytes = vec![0u8; idx_len];
+        file.read_exact(&mut idx_bytes)?;
+        for chunk in idx_bytes.as_chunks::<24>().0 {
+            let fid = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let ftype = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            if ftype != target_ftype || !is_root_entity_fid(fid, target_ftype) {
+                continue;
+            }
+            let rel_off = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            let len = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+            let Some(start) = header_len.checked_add(rel_off) else {
+                continue;
+            };
+            if len < 10 || len as usize > max_entity_bytes || start.saturating_add(len) > file_len {
+                continue;
+            }
+            file.seek(SeekFrom::Start(start))?;
+            let mut raw = vec![0u8; len as usize];
+            file.read_exact(&mut raw)?;
+            if &raw[0..4] != b"ENTY" {
+                continue;
+            }
+            let e_hlen = u32::from_le_bytes(raw[6..10].try_into().unwrap()) as usize;
+            if e_hlen < 10 || e_hlen > raw.len() {
+                continue;
+            }
+            if e_hlen > 10
+                && let Ok(einfo) = decode_single(&raw[10..e_hlen])
+                && (einfo
+                    .field(SID_DRM_SCHEME)
+                    .and_then(IonValue::as_i64)
+                    .unwrap_or(0)
+                    != 0
+                    || einfo
+                        .field(SID_COMPR_TYPE)
+                        .and_then(IonValue::as_i64)
+                        .unwrap_or(0)
+                        != 0)
+            {
+                continue;
+            }
+            return Ok(decode_single(&raw[e_hlen..]).ok());
+        }
+        Ok(None)
+    }
+
     /// Lightweight O(1)-RAM KFX inspector: reads only the CONT header, symbol table, index bounds,
     /// `$490` metadata entity, `$585` content features (for comic/RTL detection), and optional
     /// cover image entity without loading the full book into RAM.

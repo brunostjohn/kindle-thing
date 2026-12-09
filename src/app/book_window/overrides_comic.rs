@@ -1,7 +1,10 @@
 use super::{BookDetailsWindow, BoolOverrideSpec, GAMMA_STEP_PCT, spread_mode_label};
 use crate::{
     app::components::{MutedText, SegmentedGroup, SettingRow},
-    settings::{ComicSharpen, MAX_COMIC_GAMMA_PCT, MIN_COMIC_GAMMA_PCT, SpreadMode},
+    settings::{
+        ColorProfile, ComicSharpen, MAX_COMIC_GAMMA_PCT, MIN_COMIC_GAMMA_PCT,
+        SmartCompressionProfile, SpreadMode,
+    },
 };
 use gpui_kit::{
     assets::IconName as I,
@@ -23,46 +26,83 @@ impl BookDetailsWindow {
         let snap = &self.snapshot;
         let overrides = &snap.book.overrides;
 
-        let spread_pills = [
-            Self::render_pill(
-                "book-win-ovr-spread-global",
-                "Global",
-                overrides.spread_mode.is_none(),
+        let mut spread_pills = vec![Self::render_pill(
+            "book-win-ovr-spread-global",
+            "Global",
+            overrides.spread_mode.is_none(),
+            editable,
+            Box::new(|this, cx| this.update_overrides(cx, |o| o.spread_mode = None)),
+            cx,
+        )];
+        for (pid, mode, label) in [
+            ("book-win-ovr-spread-keep", SpreadMode::Keep, "Keep"),
+            ("book-win-ovr-spread-split", SpreadMode::Split, "Split"),
+            ("book-win-ovr-spread-rotate", SpreadMode::Rotate, "Rotate"),
+            ("book-win-ovr-spread-both", SpreadMode::Both, "Split + Full"),
+        ] {
+            spread_pills.push(Self::render_pill(
+                pid,
+                label,
+                overrides.spread_mode == Some(mode),
                 editable,
-                Box::new(|this, cx| this.update_overrides(cx, |o| o.spread_mode = None)),
+                Box::new(move |this, cx| this.update_overrides(cx, |o| o.spread_mode = Some(mode))),
                 cx,
-            ),
-            Self::render_pill(
-                "book-win-ovr-spread-keep",
-                "Keep",
-                overrides.spread_mode == Some(SpreadMode::Keep),
+            ));
+        }
+
+        let mut comp_pills = vec![Self::render_pill(
+            "book-win-ovr-comp-global",
+            "Global",
+            overrides.smart_compression_profile.is_none(),
+            editable,
+            Box::new(|this, cx| this.update_overrides(cx, |o| o.smart_compression_profile = None)),
+            cx,
+        )];
+        for &p in SmartCompressionProfile::all() {
+            let pid = match p {
+                SmartCompressionProfile::Default => "book-win-ovr-comp-default",
+                SmartCompressionProfile::Crisp => "book-win-ovr-comp-crisp",
+                SmartCompressionProfile::Compact => "book-win-ovr-comp-compact",
+            };
+            comp_pills.push(Self::render_pill(
+                pid,
+                p.label(),
+                overrides.smart_compression_profile == Some(p),
                 editable,
-                Box::new(|this, cx| {
-                    this.update_overrides(cx, |o| o.spread_mode = Some(SpreadMode::Keep))
+                Box::new(move |this, cx| {
+                    this.update_overrides(cx, |o| o.smart_compression_profile = Some(p))
                 }),
                 cx,
-            ),
-            Self::render_pill(
-                "book-win-ovr-spread-split",
-                "Split",
-                overrides.spread_mode == Some(SpreadMode::Split),
+            ));
+        }
+
+        let mut color_pills = Vec::with_capacity(ColorProfile::all().len() + 1);
+        color_pills.push(Self::render_pill(
+            "book-win-ovr-color-global",
+            "Global",
+            overrides.color_profile.is_none(),
+            editable,
+            Box::new(|this, cx| this.update_overrides(cx, |o| o.color_profile = None)),
+            cx,
+        ));
+        for &profile in ColorProfile::all() {
+            let pid = match profile {
+                ColorProfile::Auto => "book-win-ovr-color-auto",
+                ColorProfile::Standard => "book-win-ovr-color-standard",
+                ColorProfile::Vivid => "book-win-ovr-color-vivid",
+                ColorProfile::Hyper => "book-win-ovr-color-hyper",
+            };
+            color_pills.push(Self::render_pill(
+                pid,
+                profile.label(),
+                overrides.color_profile == Some(profile),
                 editable,
-                Box::new(|this, cx| {
-                    this.update_overrides(cx, |o| o.spread_mode = Some(SpreadMode::Split))
+                Box::new(move |this, cx| {
+                    this.update_overrides(cx, |o| o.color_profile = Some(profile))
                 }),
                 cx,
-            ),
-            Self::render_pill(
-                "book-win-ovr-spread-rotate",
-                "Rotate",
-                overrides.spread_mode == Some(SpreadMode::Rotate),
-                editable,
-                Box::new(|this, cx| {
-                    this.update_overrides(cx, |o| o.spread_mode = Some(SpreadMode::Rotate))
-                }),
-                cx,
-            ),
-        ];
+            ));
+        }
 
         let mut sharpen_pills = Vec::with_capacity(ComicSharpen::all().len() + 1);
         sharpen_pills.push(Self::render_pill(
@@ -231,6 +271,21 @@ impl BookDetailsWindow {
             },
             BoolOverrideSpec {
                 ids: [
+                    "book-win-ovr-smart-bw-def",
+                    "book-win-ovr-smart-bw-on",
+                    "book-win-ovr-smart-bw-off",
+                ],
+                title: "Smart compression",
+                description: Some(
+                    "Auto 1/2/4-bit & color PLTE PNG or adaptive Trellis JPEG per page",
+                ),
+                global_val: snap.settings.smart_bw_compression,
+                current: overrides.smart_bw_compression,
+                last: false,
+                setter: |o, v| o.smart_bw_compression = v,
+            },
+            BoolOverrideSpec {
+                ids: [
                     "book-win-ovr-one-bit-bw-def",
                     "book-win-ovr-one-bit-bw-on",
                     "book-win-ovr-one-bit-bw-off",
@@ -243,6 +298,47 @@ impl BookDetailsWindow {
                 current: overrides.one_bit_bw,
                 last: false,
                 setter: |o, v| o.one_bit_bw = v,
+            },
+            BoolOverrideSpec {
+                ids: [
+                    "book-win-ovr-four-bit-png-def",
+                    "book-win-ovr-four-bit-png-on",
+                    "book-win-ovr-four-bit-png-off",
+                ],
+                title: "4-bit lossless E-Ink PNG",
+                description: Some(
+                    "16-level blue-noise PNG with zero JPEG speech-bubble mosquito noise",
+                ),
+                global_val: snap.settings.four_bit_png,
+                current: overrides.four_bit_png,
+                last: false,
+                setter: |o, v| o.four_bit_png = v,
+            },
+            BoolOverrideSpec {
+                ids: [
+                    "book-win-ovr-clarity-def",
+                    "book-win-ovr-clarity-on",
+                    "book-win-ovr-clarity-off",
+                ],
+                title: "Mid-radius Clarity",
+                description: Some("Subtle local contrast on covers and color/shaded art"),
+                global_val: snap.settings.local_contrast,
+                current: overrides.local_contrast,
+                last: false,
+                setter: |o, v| o.local_contrast = v,
+            },
+            BoolOverrideSpec {
+                ids: [
+                    "book-win-ovr-deskew-def",
+                    "book-win-ovr-deskew-on",
+                    "book-win-ovr-deskew-off",
+                ],
+                title: "Auto-deskew scans",
+                description: Some("Straighten crooked physical scans (±0.35°–3°)"),
+                global_val: snap.settings.auto_deskew,
+                current: overrides.auto_deskew,
+                last: false,
+                setter: |o, v| o.auto_deskew = v,
             },
             BoolOverrideSpec {
                 ids: [
@@ -333,6 +429,19 @@ impl BookDetailsWindow {
                 spread_mode_label(snap.settings.spread_mode)
             ),
             SegmentedGroup::new(spread_pills),
+        ))
+        .child(SettingRow::new(
+            "Compression profile",
+            format!(
+                "Global default: {}",
+                snap.settings.smart_compression_profile.label()
+            ),
+            SegmentedGroup::new(comp_pills),
+        ))
+        .child(SettingRow::new(
+            "Kaleido 3 color profile",
+            format!("Global default: {}", snap.settings.color_profile.label()),
+            SegmentedGroup::new(color_pills),
         ))
         .child(
             div()

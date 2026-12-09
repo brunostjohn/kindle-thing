@@ -1,6 +1,5 @@
 use super::{
-    MetadataDiffRow, MetadataMatchModalState, ModalActionCallback, ModalFieldToggleCallback,
-    ModalIndexCallback, build_diff_rows,
+    MetadataMatchModalState, ModalActionCallback, ModalFieldToggleCallback, ModalIndexCallback,
 };
 use crate::components::{EmptyState, MutedText};
 use gpui_kit::{
@@ -47,6 +46,8 @@ pub(super) fn render_metadata_tab(
             ))
             .into_any_element()
     } else {
+        let candidates_rc = state.candidates.clone();
+        let total_cands = candidates_rc.len();
         div()
             .relative()
             .flex_1()
@@ -54,118 +55,127 @@ pub(super) fn render_metadata_tab(
             .w_full()
             .overflow_hidden()
             .child(
-                div()
-                    .id("meta-candidates-scroll")
-                    .size_full()
-                    .p_2()
-                    .pr_4()
-                    .overflow_y_scroll()
-                    .track_scroll(&state.candidates_scroll)
-                    .children(state.candidates.iter().enumerate().map(|(idx, cand)| {
-                        let is_selected = idx == selected_idx;
-                        let on_select = on_select_candidate.clone();
-                        let score_pct = cand.score.min(100);
-                        let meta_line = match (
-                            cand.pub_date.trim().is_empty(),
-                            cand.edition_note.trim().is_empty(),
-                        ) {
-                            (false, false) => {
-                                format!("{} · {}", cand.pub_date.trim(), cand.edition_note.trim())
-                            }
-                            (false, true) => cand.pub_date.trim().to_owned(),
-                            (true, false) => cand.edition_note.trim().to_owned(),
-                            (true, true) => String::new(),
-                        };
+                list(state.candidates_list.clone(), move |idx, _, _| {
+                    let Some(cand) = candidates_rc.get(idx) else {
+                        return div().into_any_element();
+                    };
+                    let is_selected = idx == selected_idx;
+                    let on_select = on_select_candidate.clone();
+                    let score_pct = cand.score.min(100);
+                    let meta_line = match (
+                        cand.pub_date.trim().is_empty(),
+                        cand.edition_note.trim().is_empty(),
+                    ) {
+                        (false, false) => {
+                            format!("{} · {}", cand.pub_date.trim(), cand.edition_note.trim())
+                        }
+                        (false, true) => cand.pub_date.trim().to_owned(),
+                        (true, false) => cand.edition_note.trim().to_owned(),
+                        (true, true) => String::new(),
+                    };
 
-                        div()
-                            .id(SharedString::from(format!("meta-cand-{idx}")))
-                            .w_full()
-                            .mb_1p5()
-                            .p_2p5()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if is_selected {
-                                colors.ring
-                            } else {
-                                colors.border
-                            })
-                            .bg(if is_selected {
-                                colors.accent
-                            } else {
-                                colors.background
-                            })
-                            .cursor_pointer()
-                            .when(!is_selected, |el| el.hover(move |s| s.bg(colors.secondary)))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .on_click(move |_, window, cx| on_select(idx, window, cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
+                    div()
+                        .w_full()
+                        .pl_2()
+                        .pr_4()
+                        .when(idx == 0, |el| el.pt_2())
+                        .pb(if idx + 1 == total_cands {
+                            px(8.)
+                        } else {
+                            px(6.)
+                        })
+                        .child(
+                            div()
+                                .id(("meta-cand", idx))
+                                .w_full()
+                                .p_2p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if is_selected {
+                                    colors.ring
+                                } else {
+                                    colors.border
+                                })
+                                .bg(if is_selected {
+                                    colors.accent
+                                } else {
+                                    colors.background
+                                })
+                                .cursor_pointer()
+                                .when(!is_selected, |el| el.hover(move |s| s.bg(colors.secondary)))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .on_click(move |_, window, cx| on_select(idx, window, cx))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .bg(if is_selected {
+                                                    colors.background
+                                                } else {
+                                                    colors.secondary
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.muted_foreground)
+                                                .child(cand.source.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if score_pct >= 80 {
+                                                    colors.success
+                                                } else {
+                                                    colors.muted_foreground
+                                                })
+                                                .child(format!("{score_pct}%")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors.foreground)
+                                        .truncate()
+                                        .child(cand.title.clone()),
+                                )
+                                .when(!cand.author.trim().is_empty(), |card| {
+                                    card.child(
                                         div()
-                                            .px(px(6.))
-                                            .py(px(1.))
-                                            .rounded_sm()
-                                            .border_1()
-                                            .border_color(colors.border)
-                                            .bg(if is_selected {
-                                                colors.background
-                                            } else {
-                                                colors.secondary
-                                            })
                                             .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(colors.muted_foreground)
-                                            .child(cand.source.clone()),
+                                            .truncate()
+                                            .child(cand.author.clone()),
                                     )
-                                    .child(
+                                })
+                                .when(!meta_line.is_empty(), |card| {
+                                    card.child(
                                         div()
                                             .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if score_pct >= 80 {
-                                                colors.success
-                                            } else {
-                                                colors.muted_foreground
-                                            })
-                                            .child(format!("{score_pct}%")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors.foreground)
-                                    .truncate()
-                                    .child(cand.title.clone()),
-                            )
-                            .when(!cand.author.trim().is_empty(), |card| {
-                                card.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(colors.muted_foreground)
-                                        .truncate()
-                                        .child(cand.author.clone()),
-                                )
-                            })
-                            .when(!meta_line.is_empty(), |card| {
-                                card.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(colors.muted_foreground)
-                                        .truncate()
-                                        .child(meta_line),
-                                )
-                            })
-                    })),
+                                            .text_color(colors.muted_foreground)
+                                            .truncate()
+                                            .child(meta_line),
+                                    )
+                                }),
+                        )
+                        .into_any_element()
+                })
+                .size_full(),
             )
             .child(
                 div().absolute().inset_0().child(
-                    Scrollbar::vertical(&state.candidates_scroll)
+                    Scrollbar::vertical(&state.candidates_list)
                         .id("meta-candidates-scrollbar")
                         .viewport_from_layout(),
                 ),
@@ -174,11 +184,7 @@ pub(super) fn render_metadata_tab(
     };
 
     let right_pane: AnyElement = if let Some(cand) = selected_cand {
-        let diff_rows = build_diff_rows(&state.current_book, cand);
-        let visible_rows: Vec<MetadataDiffRow> = diff_rows
-            .into_iter()
-            .filter(|row| row.before != "—" || row.after != "—")
-            .collect();
+        let visible_rows = &state.cached_diff_rows;
         let can_apply = visible_rows
             .iter()
             .any(|row| row.changed && state.fields.is_selected(row.field_key));
@@ -227,13 +233,13 @@ pub(super) fn render_metadata_tab(
                                             .child("Click fields to toggle"),
                                     ),
                             )
-                            .children(visible_rows.into_iter().map(|row| {
+                            .children(visible_rows.iter().enumerate().map(|(row_ix, row)| {
                                 let checked = state.fields.is_selected(row.field_key);
                                 let key = row.field_key;
                                 let on_toggle = on_toggle_field.clone();
                                 let highlight = row.changed && checked;
                                 div()
-                                    .id(SharedString::from(format!("meta-diff-row-{key}")))
+                                    .id(("meta-diff-row", row_ix))
                                     .w_full()
                                     .overflow_hidden()
                                     .p_2p5()
@@ -310,7 +316,7 @@ pub(super) fn render_metadata_tab(
                                                             .min_w_0()
                                                             .truncate()
                                                             .text_color(colors.muted_foreground)
-                                                            .child(row.before),
+                                                            .child(row.before.clone()),
                                                     )
                                                     .child(
                                                         div()
@@ -331,7 +337,7 @@ pub(super) fn render_metadata_tab(
                                                             } else {
                                                                 colors.muted_foreground
                                                             })
-                                                            .child(row.after),
+                                                            .child(row.after.clone()),
                                                     ),
                                             ),
                                     )

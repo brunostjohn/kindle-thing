@@ -1,14 +1,18 @@
 //! Application settings, device profiles, and persistence.
 
 mod enums;
+mod image_enums;
 #[cfg(test)]
 mod tests;
 
 pub use enums::{
-    ComicPanelMode, ComicSharpen, DEFAULT_MAX_PARALLEL_DOWNLOADS, DeviceFolderLayout,
-    KindleDeviceProfile, KindleModel, MAX_COMIC_GAMMA_PCT, MAX_PARALLEL_DOWNLOADS,
-    MAX_WORDWISE_DIFFICULTY, MIN_COMIC_GAMMA_PCT, MIN_PARALLEL_DOWNLOADS, MIN_WORDWISE_DIFFICULTY,
-    PdfMode, SavedTypographyPreset, SeriesTitleFormat, SpreadMode,
+    ComicPanelMode, DEFAULT_MAX_PARALLEL_DOWNLOADS, DeviceFolderLayout, KindleDeviceProfile,
+    KindleModel, MAX_COMIC_GAMMA_PCT, MAX_PARALLEL_DOWNLOADS, MAX_WORDWISE_DIFFICULTY,
+    MIN_COMIC_GAMMA_PCT, MIN_PARALLEL_DOWNLOADS, MIN_WORDWISE_DIFFICULTY, PdfMode,
+    SavedTypographyPreset, SeriesTitleFormat, SpreadMode,
+};
+pub use image_enums::{
+    ColorProfile, ComicSharpen, ComicUpscale, InkWeight, PreviewSoftProof, SmartCompressionProfile,
 };
 
 use crate::{
@@ -19,10 +23,14 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub(crate) const CURRENT_SETTINGS_VERSION: u32 = 2;
+pub(crate) const CURRENT_SETTINGS_VERSION: u32 = 3;
 
 fn default_max_parallel_downloads() -> usize {
     DEFAULT_MAX_PARALLEL_DOWNLOADS
+}
+
+fn default_ink_weight() -> InkWeight {
+    InkWeight::Subtle
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -41,6 +49,22 @@ pub struct Settings {
     pub clean_scans: bool,
     #[serde(default)]
     pub one_bit_bw: bool,
+    #[serde(default)]
+    pub four_bit_png: bool,
+    #[serde(default = "default_true")]
+    pub smart_bw_compression: bool,
+    #[serde(default)]
+    pub smart_compression_profile: SmartCompressionProfile,
+    #[serde(default = "default_ink_weight")]
+    pub ink_weight: InkWeight,
+    #[serde(default)]
+    pub comic_upscale: ComicUpscale,
+    #[serde(default)]
+    pub color_profile: ColorProfile,
+    #[serde(default = "default_true")]
+    pub local_contrast: bool,
+    #[serde(default = "default_true")]
+    pub auto_deskew: bool,
     #[serde(default)]
     pub auto_stitch_spreads: bool,
     #[serde(default)]
@@ -103,6 +127,14 @@ impl Default for Settings {
             rainbow_eraser: true,
             clean_scans: true,
             one_bit_bw: false,
+            four_bit_png: false,
+            smart_bw_compression: true,
+            smart_compression_profile: SmartCompressionProfile::Default,
+            ink_weight: InkWeight::Subtle,
+            comic_upscale: ComicUpscale::Fast,
+            color_profile: ColorProfile::Auto,
+            local_contrast: true,
+            auto_deskew: true,
             auto_stitch_spreads: false,
             panel_mode: ComicPanelMode::VirtualPanels,
             facing_pages: true,
@@ -187,6 +219,8 @@ impl Settings {
             existing.folder_layout = self.device_folder_layout;
             existing.rainbow_eraser = self.rainbow_eraser;
             existing.one_bit_bw = self.one_bit_bw;
+            existing.four_bit_png = self.four_bit_png;
+            existing.color_profile = self.color_profile;
             existing.auto_stitch_spreads = self.auto_stitch_spreads;
             existing.series_title_format = self.series_title_format;
             existing.last_seen_epoch_ms = now_ms;
@@ -201,6 +235,8 @@ impl Settings {
             compress: true,
             rainbow_eraser: self.rainbow_eraser,
             one_bit_bw: self.one_bit_bw,
+            four_bit_png: self.four_bit_png,
+            color_profile: self.color_profile,
             auto_stitch_spreads: self.auto_stitch_spreads,
             series_title_format: self.series_title_format,
             last_seen_epoch_ms: now_ms,
@@ -230,6 +266,8 @@ impl Settings {
         self.device_folder_layout = profile.folder_layout;
         self.rainbow_eraser = profile.rainbow_eraser;
         self.one_bit_bw = profile.one_bit_bw;
+        self.four_bit_png = profile.four_bit_png;
+        self.color_profile = profile.color_profile;
         self.auto_stitch_spreads = profile.auto_stitch_spreads;
         self.series_title_format = profile.series_title_format;
         Some(profile.display_name)
@@ -255,10 +293,12 @@ impl Settings {
             return Ok(Self::default());
         }
         let mut settings: Self = serde_json::from_slice(&std::fs::read(path)?)?;
-        if settings.settings_version < CURRENT_SETTINGS_VERSION {
+        if settings.settings_version < 2 {
             settings.webtoon_scroll = true;
             settings.hdv_tiles = true;
             settings.auto_contrast = true;
+        }
+        if settings.settings_version < CURRENT_SETTINGS_VERSION {
             settings.settings_version = CURRENT_SETTINGS_VERSION;
         }
         Ok(settings)

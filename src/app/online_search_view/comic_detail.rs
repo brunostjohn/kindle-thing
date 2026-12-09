@@ -243,8 +243,7 @@ impl KindleThing {
                 let colors = cx.theme().colors;
                 let mut rendered = Vec::with_capacity(range.len());
                 for row_ix in range.clone() {
-                    let Some(row) = this.online_search.comic_detail_rows.get(row_ix).cloned()
-                    else {
+                    let Some(&row) = this.online_search.comic_detail_rows.get(row_ix) else {
                         continue;
                     };
                     match row {
@@ -332,8 +331,8 @@ impl KindleThing {
                         .min(total_rows);
                 let above = range.start.saturating_sub(IMAGE_OVERSCAN_ROWS)..range.start;
                 for row_ix in below.chain(above.rev()) {
-                    let Some(ComicDetailRow::Volume { vol_idx, .. }) =
-                        this.online_search.comic_detail_rows.get(row_ix).cloned()
+                    let Some(&ComicDetailRow::Volume { vol_idx, .. }) =
+                        this.online_search.comic_detail_rows.get(row_ix)
                     else {
                         continue;
                     };

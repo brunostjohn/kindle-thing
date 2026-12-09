@@ -1,7 +1,10 @@
 use crate::archives::CbtArchiveIndex;
 use anyhow::{Result, bail};
 use image::RgbImage;
-use kt_core::settings::{ComicSharpen, KindleModel, SpreadMode};
+use kt_core::settings::{
+    ColorProfile, ComicSharpen, ComicUpscale, InkWeight, KindleModel, SmartCompressionProfile,
+    SpreadMode,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -98,6 +101,14 @@ pub struct ImageOptions {
     pub rainbow_eraser: bool,
     pub clean_scans: bool,
     pub one_bit_bw: bool,
+    pub four_bit_png: bool,
+    pub smart_bw_compression: bool,
+    pub smart_compression_profile: SmartCompressionProfile,
+    pub ink_weight: InkWeight,
+    pub comic_upscale: ComicUpscale,
+    pub color_profile: ColorProfile,
+    pub local_contrast: bool,
+    pub auto_deskew: bool,
     pub comic_sharpen: ComicSharpen,
     pub comic_gamma_pct: u16,
     pub kindle_model: KindleModel,
@@ -119,6 +130,14 @@ impl Default for ImageOptions {
             rainbow_eraser: false,
             clean_scans: true,
             one_bit_bw: false,
+            four_bit_png: false,
+            smart_bw_compression: false,
+            smart_compression_profile: SmartCompressionProfile::Default,
+            ink_weight: InkWeight::Off,
+            comic_upscale: ComicUpscale::Off,
+            color_profile: ColorProfile::Standard,
+            local_contrast: false,
+            auto_deskew: false,
             comic_sharpen: ComicSharpen::Off,
             comic_gamma_pct: 100,
             kindle_model: KindleModel::Auto,
@@ -281,5 +300,33 @@ pub fn target_dimensions_for_model(w: u32, h: u32, model: KindleModel) -> Option
         None
     } else {
         Some((nw, nh))
+    }
+}
+
+/// Compute aspect-preserving upscale target dimensions (capped at 2× native pixels) when a page
+/// is genuinely low-resolution relative to `model` (skipping ultra-tall unsliced webtoon strips).
+pub fn target_upscale_dimensions_for_model(
+    w: u32,
+    h: u32,
+    model: KindleModel,
+) -> Option<(u32, u32)> {
+    if w < 64 || h < 64 || (h as f32) / (w as f32) >= 2.5 {
+        return None;
+    }
+    let (max_w, max_h) = model.dimensions();
+    let is_spread = (w as f32) / (h as f32) >= 1.25;
+    let (box_w, box_h) = if is_spread {
+        (max_w.saturating_mul(2), max_h)
+    } else {
+        (max_w, max_h)
+    };
+    let (fit_w, fit_h) = fit_dimensions(w, h, box_w, box_h);
+    let cap_w = fit_w.min(w.saturating_mul(2));
+    let cap_h = fit_h.min(h.saturating_mul(2));
+    let (uw, uh) = fit_dimensions(w, h, cap_w, cap_h);
+    if crate::filters::needs_comic_upscale(w, h, uw, uh) {
+        Some((uw, uh))
+    } else {
+        None
     }
 }

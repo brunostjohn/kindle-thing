@@ -172,7 +172,28 @@ impl KindleThing {
     }
 
     pub(super) fn persist(&mut self) {
+        self.persist_dirty = false;
+        self.persist_gen = self.persist_gen.wrapping_add(1);
         self.persist_worker.schedule_queue(self.books.clone());
+    }
+
+    /// Coalesce rapid queue persistence requests (e.g., burst inspection/lookup events)
+    /// into a single `books.clone()` + disk write after 250ms of quiet.
+    pub(super) fn schedule_persist(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        self.persist_dirty = true;
+        self.persist_gen = self.persist_gen.wrapping_add(1);
+        let generation = self.persist_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |view, _| {
+                if view.persist_dirty && view.persist_gen == generation {
+                    view.persist();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn persist_settings(&mut self) {

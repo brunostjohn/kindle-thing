@@ -251,6 +251,7 @@ impl KindleThing {
             };
             if self.send(request) {
                 self.active = Some(identity);
+                self.active_progress = 0.0;
                 self.cancelling_id = None;
             } else {
                 if let Some(book) = self.books.iter_mut().find(|book| book.id == identity) {

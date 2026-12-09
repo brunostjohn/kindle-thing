@@ -44,7 +44,7 @@ pub enum OnlineSearchRow {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub enum ComicDetailRow {
     /// Height class `0` (`COMIC_VOL_ROW_H`).
     Volume {
@@ -92,6 +92,7 @@ pub struct OnlineSearchState {
     pub detail: Option<OnlineDetailView>,
     pub downloads: DownloadQueueSnapshot,
     pub downloads_by_key: Rc<HashMap<String, DownloadTaskSnapshot>>,
+    pub downloads_index_dirty: bool,
     pub results_scroll: StickyScrollHandle,
     pub detail_scroll: StickyScrollHandle,
     pub downloads_scroll: StickyScrollHandle,
@@ -121,6 +122,7 @@ impl OnlineSearchState {
             detail: None,
             downloads: DownloadQueueSnapshot::default(),
             downloads_by_key: Rc::new(HashMap::new()),
+            downloads_index_dirty: false,
             results_scroll: StickyScrollHandle::new(),
             detail_scroll: StickyScrollHandle::new(),
             downloads_scroll: StickyScrollHandle::new(),
@@ -275,6 +277,7 @@ impl OnlineSearchState {
     }
 
     pub fn rebuild_downloads_kinds(&mut self) {
+        self.downloads_index_dirty = false;
         self.downloads_by_key = Rc::new(index_downloads_by_key(&self.downloads));
         let kinds: Vec<u8> = self
             .downloads
@@ -286,6 +289,12 @@ impl OnlineSearchState {
         // `Rc::ptr_eq` fast path skips layout recomputation on every progress tick!
         if *self.downloads_kinds != kinds {
             self.downloads_kinds = Rc::new(kinds);
+        }
+    }
+
+    pub fn ensure_downloads_index(&mut self) {
+        if self.downloads_index_dirty {
+            self.rebuild_downloads_kinds();
         }
     }
 

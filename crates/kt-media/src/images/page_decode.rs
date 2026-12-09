@@ -1,10 +1,11 @@
-use super::analyze::rgb_to_luma;
+use super::analyze::{is_bw_page_for_model, is_bw_raw_for_model, rgb_to_luma};
 use super::covers::peek_simple_jpeg_no_exif;
 use super::jpeg_inspect::{into_flatten_to_rgb, is_baseline_jpeg};
 use super::page_luma::prepare_decoded_luma_pages;
 use super::page_rgb::prepare_decoded_rgb_pages;
 use super::spool::{DecodeBudget, MediaBlob, MediaSpool, store_or_passthrough_blob};
 use super::types::{DerivedAssetRequest, ImageOptions, PassthroughSourceRef, PreparedPage};
+use crate::filters::convert_icc_to_srgb_in_place;
 use crate::panels::detect_panels_from_luma;
 use crate::tiles::{
     PrecomputedPageAssets, generate_hdv_tiles_from_luma, generate_hdv_tiles_from_rgb,
@@ -76,8 +77,7 @@ pub(super) fn compute_derived_from_rgb(
         None
     };
     let panels = if derived.guided_view {
-        let luma = rgb_to_luma(rgb);
-        Some(detect_panels_from_luma(&luma, width, height, derived.rtl))
+        Some(crate::panels::detect_panels_from_rgb(rgb, derived.rtl))
     } else {
         None
     };
@@ -122,7 +122,7 @@ pub(super) fn prepare_single_page_bytes(
         }
         let estimated_bytes = (peek_w as usize)
             .saturating_mul(peek_h as usize)
-            .saturating_mul(if comps == 1 && index > 0 { 3 } else { 8 });
+            .saturating_mul(if comps == 1 && index > 0 { 2 } else { 4 });
         let _permit = budget.acquire(estimated_bytes);
 
         let want_luma = comps == 1 && index > 0;
@@ -136,40 +136,109 @@ pub(super) fn prepare_single_page_bytes(
             .set_max_width(u16::MAX as usize)
             .set_max_height(u16::MAX as usize);
         let mut zdec = JpegDecoder::new_with_options(ZCursor::new(&original), opts);
-        let decoded_res = zdec.decode();
-        if let Ok(pixels) = decoded_res {
-            let expected = (peek_w as usize)
-                .saturating_mul(peek_h as usize)
-                .saturating_mul(if want_luma { 1 } else { 3 });
-            if pixels.len() == expected {
-                if want_luma {
-                    if let Some(gray) = GrayImage::from_raw(peek_w, peek_h, pixels) {
+        let expected = (peek_w as usize)
+            .saturating_mul(peek_h as usize)
+            .saturating_mul(if want_luma { 1 } else { 3 });
+        // Reuse the worker's warm decode buffer (`decode_into`) so 16 cores never contend on
+        // OS `mmap`/`munmap` kernel page locks for 15–23 MB decoded page frames!
+        let decoded_ok = if expected > 0 && expected <= 96 * 1024 * 1024 {
+            if decode_buf.len() < expected {
+                decode_buf.resize(expected, 0);
+            }
+            zdec.decode_into(&mut decode_buf[..expected]).is_ok()
+        } else {
+            false
+        };
+        if decoded_ok {
+            if want_luma {
+                // Move `decode_buf` directly into `GrayImage` (zero 2–8 MB `.to_vec()` clone!).
+                let mut moved = std::mem::take(decode_buf);
+                moved.truncate(expected);
+                if let Some(gray) = GrayImage::from_raw(peek_w, peek_h, moved) {
+                    return prepare_decoded_luma_pages(
+                        index,
+                        label,
+                        gray,
+                        false,
+                        source_bytes,
+                        Some(ImageFormat::Jpeg),
+                        Some(original),
+                        passthrough_ref,
+                        chapter,
+                        options,
+                        spool,
+                        decode_buf,
+                    );
+                }
+            } else {
+                let raw_slice = &decode_buf[..expected];
+                // Early NEON B&W handoff straight from the warm `decode_buf` (ZERO 23 MB RGB alloc
+                // or `munmap` on RGB-encoded manga pages!).
+                let has_icc =
+                    comps == 3 && crate::filters::extract_icc_profile(&original).is_some();
+                if index > 0
+                    && !has_icc
+                    && is_bw_raw_for_model(raw_slice, options.kindle_model.is_color())
+                {
+                    let px_count = (peek_w as usize).saturating_mul(peek_h as usize);
+                    let mut luma_vec = vec![0u8; px_count];
+                    crate::simd::rgb_to_luma_simd(raw_slice, &mut luma_vec);
+                    if let Some(gray) = GrayImage::from_raw(peek_w, peek_h, luma_vec) {
                         return prepare_decoded_luma_pages(
                             index,
                             label,
                             gray,
-                            false,
+                            true,
                             source_bytes,
                             Some(ImageFormat::Jpeg),
-                            Some(original),
-                            passthrough_ref,
+                            None,
+                            None,
                             chapter,
                             options,
                             spool,
                             decode_buf,
                         );
                     }
-                } else if let Some(rgb) = RgbImage::from_raw(peek_w, peek_h, pixels) {
+                }
+                let mut owned = std::mem::take(decode_buf);
+                owned.truncate(expected);
+                if let Some(mut rgb) = RgbImage::from_raw(peek_w, peek_h, owned) {
                     let orig_color = if comps == 1 {
                         ImgColorType::L8
                     } else {
                         ImgColorType::Rgb8
                     };
+                    let icc_converted =
+                        comps == 3 && convert_icc_to_srgb_in_place(&mut rgb, &original);
+                    if index > 0
+                        && icc_converted
+                        && is_bw_raw_for_model(rgb.as_raw(), options.kindle_model.is_color())
+                        && let Some(gray) = GrayImage::from_raw(peek_w, peek_h, rgb_to_luma(&rgb))
+                    {
+                        let old = rgb.into_raw();
+                        if old.capacity() <= 64 * 1024 * 1024 {
+                            *decode_buf = old;
+                        }
+                        return prepare_decoded_luma_pages(
+                            index,
+                            label,
+                            gray,
+                            true,
+                            source_bytes,
+                            Some(ImageFormat::Jpeg),
+                            None,
+                            None,
+                            chapter,
+                            options,
+                            spool,
+                            decode_buf,
+                        );
+                    }
                     return prepare_decoded_rgb_pages(
                         index,
                         label,
                         rgb,
-                        false,
+                        icc_converted,
                         Some(source_bytes),
                         Some(ImageFormat::Jpeg),
                         orig_color,
@@ -332,12 +401,34 @@ pub(super) fn prepare_single_page_bytes(
         );
     }
 
-    let rgb = into_flatten_to_rgb(decoded);
+    let mut rgb = into_flatten_to_rgb(decoded);
+    let icc_converted = convert_icc_to_srgb_in_place(&mut rgb, &original);
+    if options.compress
+        && index > 0
+        && is_bw_page_for_model(&rgb, options.kindle_model.is_color())
+        && let Some(gray) = GrayImage::from_raw(rgb.width(), rgb.height(), rgb_to_luma(&rgb))
+    {
+        drop(rgb);
+        return prepare_decoded_luma_pages(
+            index,
+            label,
+            gray,
+            true,
+            source_bytes,
+            src_format,
+            None,
+            None,
+            chapter,
+            options,
+            spool,
+            decode_buf,
+        );
+    }
     prepare_decoded_rgb_pages(
         index,
         label,
         rgb,
-        transformed,
+        transformed || icc_converted,
         Some(source_bytes),
         src_format,
         orig_color,

@@ -17,7 +17,9 @@ pub fn open_folder(path: &Path) {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = Command::new("xdg-open").arg(&target).spawn();
+        let mut cmd = Command::new("xdg-open");
+        kt_core::fs_util::restore_host_library_env(&mut cmd);
+        let _ = cmd.arg(&target).spawn();
     }
 }
 
@@ -47,6 +49,8 @@ pub fn reveal_path(path: &Path) {
         } else {
             target.parent().unwrap_or(target.as_path())
         };
-        let _ = Command::new("xdg-open").arg(dir).spawn();
+        let mut cmd = Command::new("xdg-open");
+        kt_core::fs_util::restore_host_library_env(&mut cmd);
+        let _ = cmd.arg(dir).spawn();
     }
 }

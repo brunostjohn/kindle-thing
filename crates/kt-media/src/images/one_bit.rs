@@ -1,107 +1,18 @@
 use anyhow::Result;
-use flate2::{Compression, write::ZlibEncoder};
 use image::RgbImage;
-use std::io::Write;
 
 // ============================================================================
 // Compact 1-Bit B&W / 4-Bit Grayscale PNG Encoders (for Pure B&W Manga Pages)
 // ============================================================================
 
-fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
-    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (n, slot) in t.iter_mut().enumerate() {
-            let mut c = n as u32;
-            for _ in 0..8 {
-                c = if (c & 1) != 0 {
-                    0xEDB8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-            }
-            *slot = c;
-        }
-        t
-    });
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in chunk_type.iter().chain(data.iter()) {
-        crc = table[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let crc = png_crc32(chunk_type, data);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn encode_packed_gray_png(
+pub(super) fn encode_packed_gray_png(
     width: u32,
     height: u32,
     bit_depth: u8,
     packed_rows: &[u8],
     row_bytes: usize,
 ) -> Result<Vec<u8>> {
-    let h = height as usize;
-    let mut encoder = ZlibEncoder::new(
-        Vec::with_capacity(packed_rows.len() / 4),
-        Compression::new(6),
-    );
-    let mut prev_row = vec![0u8; row_bytes];
-    let mut filtered_up = vec![0u8; row_bytes];
-    let mut filtered_sub = vec![0u8; row_bytes];
-
-    for y in 0..h {
-        let cur = &packed_rows[y * row_bytes..(y + 1) * row_bytes];
-        // Pick the best PNG filter per scanline among None (0), Sub (1), and Up (2) using
-        // minimum signed-byte magnitude heuristic (super fast and huge win on manga borders/bubbles).
-        let mut score_none: u64 = 0;
-        let mut score_sub: u64 = 0;
-        let mut score_up: u64 = 0;
-        let mut left = 0u8;
-        for x in 0..row_bytes {
-            let b = cur[x];
-            let s = b.wrapping_sub(left);
-            let u = b.wrapping_sub(prev_row[x]);
-            filtered_sub[x] = s;
-            filtered_up[x] = u;
-            left = b;
-            score_none += u64::from((b as i8).unsigned_abs());
-            score_sub += u64::from((s as i8).unsigned_abs());
-            score_up += u64::from((u as i8).unsigned_abs());
-        }
-        if score_up <= score_none && score_up <= score_sub {
-            encoder.write_all(&[2u8])?;
-            encoder.write_all(&filtered_up)?;
-        } else if score_sub <= score_none {
-            encoder.write_all(&[1u8])?;
-            encoder.write_all(&filtered_sub)?;
-        } else {
-            encoder.write_all(&[0u8])?;
-            encoder.write_all(cur)?;
-        }
-        prev_row.copy_from_slice(cur);
-    }
-    let idat = encoder.finish()?;
-
-    let mut out = Vec::with_capacity(8 + 25 + idat.len() + 24);
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = bit_depth;
-    ihdr[9] = 0; // Color type 0 = Grayscale
-    ihdr[10] = 0; // Deflate
-    ihdr[11] = 0; // Adaptive filter
-    ihdr[12] = 0; // Non-interlaced
-    write_png_chunk(&mut out, b"IHDR", &ihdr);
-    write_png_chunk(&mut out, b"IDAT", &idat);
-    write_png_chunk(&mut out, b"IEND", &[]);
-    Ok(out)
+    super::png_enc::encode_packed_png(width, height, bit_depth, None, packed_rows, row_bytes)
 }
 
 /// Encode 8-bit grayscale `luma` into a 1-bit Grayscale PNG (`color_type=0, bit_depth=1`)

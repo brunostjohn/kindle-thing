@@ -195,11 +195,7 @@ pub(super) fn finalize_draft_chapter(
         )
     };
 
-    let plain_text = draft.plain_text_buf;
-    let ch_title = draft
-        .chapter_heading
-        .unwrap_or_else(|| format!("Chapter {done}"));
-
+    let _ = done;
     // Skip duplicate cover-only spine page if we already emitted a dedicated cover section
     // (including when a custom/auto-generated cover replaced the EPUB's original cover image).
     let is_orig_cover_image = |res_name: &str| {
@@ -225,10 +221,6 @@ pub(super) fn finalize_draft_chapter(
 
     if items.is_empty() {
         return;
-    }
-
-    if !plain_text.trim().is_empty() {
-        builder.chapter_plain_texts.push((ch_title, plain_text));
     }
 
     let tpl_eid = builder.alloc_eid();

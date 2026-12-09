@@ -106,6 +106,7 @@ fn spread_mode_label(mode: SpreadMode) -> &'static str {
         SpreadMode::Keep => "Keep",
         SpreadMode::Split => "Split",
         SpreadMode::Rotate => "Rotate",
+        SpreadMode::Both => "Split + Full",
     }
 }
 

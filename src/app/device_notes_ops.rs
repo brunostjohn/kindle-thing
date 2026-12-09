@@ -42,7 +42,7 @@ impl KindleThing {
         }
         let query = self.reader_notes.search_input.read(cx).value();
         let books = if query.trim().is_empty() {
-            self.reader_notes.clippings.clone()
+            (*self.reader_notes.clippings).clone()
         } else {
             crate::engine::clippings::filter_clippings(&self.reader_notes.clippings, &query)
         };
@@ -76,14 +76,11 @@ impl KindleThing {
             return;
         }
         let query = self.reader_notes.search_input.read(cx).value();
-        let indices = reader_notes_view::filtered_vocab_indices(
-            &self.reader_notes.vocab,
-            &query,
-            self.reader_notes.vocab_filter,
-        );
-        let entries: Vec<crate::engine::vocab::VocabEntry> = indices
-            .into_iter()
-            .filter_map(|ix| self.reader_notes.vocab.get(ix).cloned())
+        let entries: Vec<crate::engine::vocab::VocabEntry> = self
+            .reader_notes
+            .filtered_vocab
+            .iter()
+            .filter_map(|&ix| self.reader_notes.vocab.get(ix).cloned())
             .collect();
         if entries.is_empty() {
             self.notice = Some(

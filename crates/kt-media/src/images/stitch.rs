@@ -159,8 +159,14 @@ impl AutoStitchPipeline {
                     analyze_spread_seam_luma(g1, g2, rtl).should_stitch
                 }
                 _ => {
-                    let r1 = first.img.to_rgb8();
-                    let r2 = second.img.to_rgb8();
+                    let r1: std::borrow::Cow<'_, RgbImage> = match &first.img {
+                        DynamicImage::ImageRgb8(r) => std::borrow::Cow::Borrowed(r),
+                        other => std::borrow::Cow::Owned(other.to_rgb8()),
+                    };
+                    let r2: std::borrow::Cow<'_, RgbImage> = match &second.img {
+                        DynamicImage::ImageRgb8(r) => std::borrow::Cow::Borrowed(r),
+                        other => std::borrow::Cow::Owned(other.to_rgb8()),
+                    };
                     analyze_spread_seam_rgb(&r1, &r2, rtl).should_stitch
                 }
             }

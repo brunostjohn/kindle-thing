@@ -10,6 +10,7 @@ mod model;
 mod platform;
 mod settings;
 mod updater;
+mod updater_windows;
 
 use gpui_kit::{component::TitleBar, *};
 use std::path::PathBuf;
@@ -75,7 +76,7 @@ fn main() {
         (root, instance_lock, incoming_tx, incoming_rx, ipc_guard)
     };
 
-    updater::cleanup_leftovers();
+    updater::cleanup_leftovers(&root);
 
     let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     application.on_open_urls(move |urls| {

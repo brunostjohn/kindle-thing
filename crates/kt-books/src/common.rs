@@ -5,7 +5,7 @@ use kt_media::images::encode_opaque_jpeg_rgb;
 use kt_pdf::pdf_comic::{PdfComicDocument, PdfPageOutput, PdfWorkerSession};
 use std::{fs, path::PathBuf};
 
-pub(crate) const COPY_BUF_BYTES: usize = 256 * 1024;
+pub(crate) const COPY_BUF_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_CBT_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_COMIC_INFO_BYTES: u64 = 1024 * 1024;
 pub(crate) const PDF_ARCHIVE_TARGET_MAX_EDGE: u32 = 2400;

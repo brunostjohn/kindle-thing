@@ -268,7 +268,9 @@ impl KindleThing {
             source,
             request: req,
         });
-        cx.notify();
+        if !sent {
+            cx.notify();
+        }
         sent
     }
 }

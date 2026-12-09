@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail};
 use kt_core::comic_info::{ComicInfoSpec, build_comic_info_xml as render_comic_info_xml};
 use kt_ion::IonValue;
 use std::{
+    borrow::Cow,
     fs::{self, File},
     io::{BufWriter, Write},
     path::Path,
@@ -204,19 +205,24 @@ fn reconstruct_hdv_tiled_image(
         Ok(Some(("jpg", jpg)))
     } else {
         let mut canvas = image::RgbImage::from_pixel(full_w, full_h, image::Rgb([255, 255, 255]));
+        let full_stride = (full_w as usize) * 3;
+        let dst_raw = canvas.as_mut();
         for (dst_x, dst_y, left_pad, top_pad, tile_img) in decoded_tiles {
-            let tile_rgb = tile_img.to_rgb8();
+            let tile_rgb = tile_img.into_rgb8();
             let copy_w = tile_w
                 .min(full_w - dst_x)
-                .min(tile_rgb.width().saturating_sub(left_pad));
+                .min(tile_rgb.width().saturating_sub(left_pad)) as usize;
             let copy_h = tile_h
                 .min(full_h - dst_y)
-                .min(tile_rgb.height().saturating_sub(top_pad));
+                .min(tile_rgb.height().saturating_sub(top_pad)) as usize;
+            let src_stride = (tile_rgb.width() as usize) * 3;
+            let src_raw = tile_rgb.as_raw();
+            let row_bytes = copy_w * 3;
             for y in 0..copy_h {
-                for x in 0..copy_w {
-                    let px = *tile_rgb.get_pixel(left_pad + x, top_pad + y);
-                    canvas.put_pixel(dst_x + x, dst_y + y, px);
-                }
+                let s_off = (top_pad as usize + y) * src_stride + (left_pad as usize) * 3;
+                let d_off = (dst_y as usize + y) * full_stride + (dst_x as usize) * 3;
+                dst_raw[d_off..d_off + row_bytes]
+                    .copy_from_slice(&src_raw[s_off..s_off + row_bytes]);
             }
         }
         let jpg = kt_media::images::encode_opaque_jpeg_rgb(&canvas, 95)?;
@@ -308,7 +314,8 @@ pub fn extract_kfx_comic_to_cbz(kfx_bytes: &[u8], out_cbz: &Path) -> Result<Extr
     let tmp_path = out_cbz.with_extension("cbz.tmp");
     let file = File::create(&tmp_path)
         .with_context(|| format!("Couldn't create {}", tmp_path.display()))?;
-    let mut zip = zip::ZipWriter::new(BufWriter::new(file));
+    let mut zip =
+        zip::ZipWriter::new(BufWriter::with_capacity(1024 * 1024, file)).set_auto_large_file();
     let store_opts =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
 
@@ -318,12 +325,12 @@ pub fn extract_kfx_comic_to_cbz(kfx_bytes: &[u8], out_cbz: &Path) -> Result<Extr
             continue;
         };
         // Prefer direct `$636` tiled image or the highest-resolution `$635` HDV variant;
-        // otherwise extract lossless raw `$165` media directly.
-        let mut page_img: Option<(&'static str, Vec<u8>)> = None;
+        // otherwise extract lossless raw `$165` media directly without copying.
+        let mut page_img: Option<(&'static str, Cow<'_, [u8]>)> = None;
         if res.field(636).is_some()
-            && let Ok(Some(rebuilt)) = reconstruct_hdv_tiled_image(&container, res)
+            && let Ok(Some((ext, bytes))) = reconstruct_hdv_tiled_image(&container, res)
         {
-            page_img = Some(rebuilt);
+            page_img = Some((ext, Cow::Owned(bytes)));
         }
         if page_img.is_none()
             && let Some(variants) = res.field(635).and_then(IonValue::as_list)
@@ -339,8 +346,8 @@ pub fn extract_kfx_comic_to_cbz(kfx_bytes: &[u8], out_cbz: &Path) -> Result<Extr
                 .collect();
             hd_candidates.sort_by_key(|b| std::cmp::Reverse(b.0));
             for (_, hd_res) in hd_candidates {
-                if let Ok(Some(rebuilt)) = reconstruct_hdv_tiled_image(&container, hd_res) {
-                    page_img = Some(rebuilt);
+                if let Ok(Some((ext, bytes))) = reconstruct_hdv_tiled_image(&container, hd_res) {
+                    page_img = Some((ext, Cow::Owned(bytes)));
                     break;
                 }
             }
@@ -351,7 +358,7 @@ pub fn extract_kfx_comic_to_cbz(kfx_bytes: &[u8], out_cbz: &Path) -> Result<Extr
             && let Some(raw) = container.entity_raw(SID_RAW_MEDIA, raw_sid)
         {
             let ext = detect_image_ext(raw, res.field(161).and_then(IonValue::as_symbol));
-            page_img = Some((ext, raw.to_vec()));
+            page_img = Some((ext, Cow::Borrowed(raw)));
         }
         if let Some((ext, bytes)) = page_img {
             extracted_count += 1;

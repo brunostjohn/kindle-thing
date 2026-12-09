@@ -95,7 +95,10 @@ pub fn patch_kfx_metadata(kfx_bytes: &[u8], patch: &KfxMetadataPatch) -> Result<
         .0;
 
     let mut new_index = Vec::with_capacity(index_len);
-    let mut new_payload = Vec::with_capacity(kfx_bytes.len().saturating_sub(header_len) + 512);
+    // Write entities directly after the reserved header into a single `out` buffer (zero
+    // `new_payload` triple-buffering and zero 1.8 GB memcpy on large KFX comics!).
+    let mut out = Vec::with_capacity(kfx_bytes.len().saturating_add(512));
+    out.extend_from_slice(&kfx_bytes[..header_len]);
     let mut patched_meta: Option<KfxBookMetadata> = None;
     let mut features_ion: Option<IonValue> = None;
     let mut doc_data_ion: Option<IonValue> = None;
@@ -145,7 +148,7 @@ pub fn patch_kfx_metadata(kfx_bytes: &[u8], patch: &KfxMetadataPatch) -> Result<
             }
         }
 
-        let new_rel_off = new_payload.len() as u64;
+        let new_rel_off = (out.len() - header_len) as u64;
         if ftype == 490 && is_root_entity_fid(fid_sid, 490) {
             let md = decode_single(&raw_entity[e_hlen..])
                 .context("Failed to decode KFX $490 metadata.")?;
@@ -154,8 +157,8 @@ pub fn patch_kfx_metadata(kfx_bytes: &[u8], patch: &KfxMetadataPatch) -> Result<
             let encoded_body = enc.encode_doc(&updated_ion);
 
             // Preserve original ENTY header (typically 10 bytes, zero compression/DRM)
-            new_payload.extend_from_slice(&raw_entity[..e_hlen]);
-            new_payload.extend_from_slice(&encoded_body);
+            out.extend_from_slice(&raw_entity[..e_hlen]);
+            out.extend_from_slice(&encoded_body);
             let new_len = (e_hlen + encoded_body.len()) as u64;
             new_index.extend_from_slice(&fid_sid.to_le_bytes());
             new_index.extend_from_slice(&ftype.to_le_bytes());
@@ -168,7 +171,7 @@ pub fn patch_kfx_metadata(kfx_bytes: &[u8], patch: &KfxMetadataPatch) -> Result<
             } else if ftype == 585 && is_root_entity_fid(fid_sid, 585) && features_ion.is_none() {
                 features_ion = decode_single(&raw_entity[e_hlen..]).ok();
             }
-            new_payload.extend_from_slice(raw_entity);
+            out.extend_from_slice(raw_entity);
             new_index.extend_from_slice(&fid_sid.to_le_bytes());
             new_index.extend_from_slice(&ftype.to_le_bytes());
             new_index.extend_from_slice(&new_rel_off.to_le_bytes());
@@ -185,24 +188,18 @@ pub fn patch_kfx_metadata(kfx_bytes: &[u8], patch: &KfxMetadataPatch) -> Result<
         apply_content_features_to_metadata(cf, &mut meta);
     }
 
-    // Recompute payload SHA-1 and splice into the trailer (preserving exact header_len so every
-    // header offset in `ci` stays 100% valid!).
+    // Recompute payload SHA-1 and splice directly into `out[..header_len]`!
     let payload_sha1 = {
         let mut hasher = Sha1::new();
-        hasher.update(&new_payload);
+        hasher.update(&out[header_len..]);
         hex::encode(hasher.finalize())
     };
-    let mut new_header = kfx_bytes[..header_len].to_vec();
-    new_header[index_offset..index_offset + index_len].copy_from_slice(&new_index);
+    out[index_offset..index_offset + index_len].copy_from_slice(&new_index);
 
     let trailer_start = ci_offset + ci_len;
     if trailer_start < header_len {
-        splice_trailer_sha1(&mut new_header[trailer_start..header_len], &payload_sha1);
+        splice_trailer_sha1(&mut out[trailer_start..header_len], &payload_sha1);
     }
-
-    let mut out = Vec::with_capacity(new_header.len() + new_payload.len());
-    out.extend_from_slice(&new_header);
-    out.extend_from_slice(&new_payload);
 
     Ok(PatchedKfxResult { bytes: out, meta })
 }

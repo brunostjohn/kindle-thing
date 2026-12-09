@@ -12,6 +12,7 @@ impl KindleThing {
     pub(super) fn book_row(
         &self,
         book: &Book,
+        book_ix: usize,
         row_ix: usize,
         total_matched: usize,
         cover_img: Option<Arc<RenderImage>>,
@@ -27,10 +28,6 @@ impl KindleThing {
             self.selected_queue_ids.contains(&book.id)
         };
         let is_focused = self.focused_row_index == Some(row_ix);
-        let id = book.id.clone();
-        let id_check = id.clone();
-        let id_click = id.clone();
-        let id_ctx = id.clone();
         let color = match book.status {
             Status::Complete => colors.success,
             Status::Failed => colors.warning,
@@ -68,7 +65,7 @@ impl KindleThing {
         // (1px top border + 11px top padding == 12px top padding) so virtualized
         // row heights stay pixel-exact with zero hairline gaps or overlaps.
         div()
-            .id(SharedString::from(id.clone()))
+            .id(("book-row", book_ix))
             .relative()
             .overflow_hidden()
             .w_full()
@@ -96,19 +93,25 @@ impl KindleThing {
                 })
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                let Some(id) = this.books.get(book_ix).map(|b| b.id.clone()) else {
+                    return;
+                };
                 let mods = ev.modifiers();
                 if mods.shift || mods.platform || mods.control {
-                    this.toggle_queue_selection(row_ix, id_click.clone(), mods, completed, cx);
+                    this.toggle_queue_selection(row_ix, id, mods, completed, cx);
                 } else {
                     this.focused_row_index = Some(row_ix);
-                    this.open_book_details_window(id_click.clone(), cx);
+                    this.open_book_details_window(id, cx);
                     cx.notify();
                 }
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.show_book_context_menu(&id_ctx, event.position, window, cx);
+                    let Some(id) = this.books.get(book_ix).map(|b| b.id.clone()) else {
+                        return;
+                    };
+                    this.show_book_context_menu(&id, event.position, window, cx);
                 }),
             )
             .child(
@@ -118,7 +121,7 @@ impl KindleThing {
                     .gap_3()
                     .child(
                         div()
-                            .id(SharedString::from(format!("book-check-{id}")))
+                            .id(("book-check", book_ix))
                             .size_6()
                             .flex_shrink_0()
                             .rounded_sm()
@@ -136,9 +139,13 @@ impl KindleThing {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
+                                    let Some(id) = this.books.get(book_ix).map(|b| b.id.clone())
+                                    else {
+                                        return;
+                                    };
                                     this.toggle_queue_selection(
                                         row_ix,
-                                        id_check.clone(),
+                                        id,
                                         ev.modifiers,
                                         completed,
                                         cx,
@@ -167,7 +174,7 @@ impl KindleThing {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(self.book_row_title_line(book, completed, cx))
+                            .child(self.book_row_title_line(book, book_ix, completed, cx))
                             .child(
                                 div()
                                     .text_sm()
@@ -199,7 +206,7 @@ impl KindleThing {
                                 self.cancelling_id.as_deref() == Some(book.id.as_str());
                             view.child(
                                 div()
-                                    .id(SharedString::from(format!("cancel-book-wrap-{}", book.id)))
+                                    .id(("cancel-book-wrap", book_ix))
                                     .flex()
                                     .items_center()
                                     .gap_2()
@@ -216,25 +223,20 @@ impl KindleThing {
                                             .child(format!("{pct}%")),
                                     )
                                     .child(
-                                        Button::new(SharedString::from(format!(
-                                            "cancel-book-{}",
-                                            book.id
-                                        )))
-                                        .outline()
-                                        .small()
-                                        .icon(I::X)
-                                        .label(if cancelling {
-                                            "Cancelling…"
-                                        } else {
-                                            "Cancel"
-                                        })
-                                        .disabled(cancelling)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
+                                        Button::new(("cancel-book", book_ix))
+                                            .outline()
+                                            .small()
+                                            .icon(I::X)
+                                            .label(if cancelling {
+                                                "Cancelling…"
+                                            } else {
+                                                "Cancel"
+                                            })
+                                            .disabled(cancelling)
+                                            .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.cancel_active_job(cx);
-                                            }),
-                                        ),
+                                            })),
                                     ),
                             )
                         },

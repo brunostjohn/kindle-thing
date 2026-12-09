@@ -105,6 +105,25 @@ impl BookDetailsWindow {
         cx.notify();
     }
 
+    /// Lightweight progress-only update path (~33Hz during active conversion) that avoids
+    /// cloning `Book`, `Settings`, and `Vec<TocEntry>` or churning input/select entities.
+    pub fn sync_progress(
+        &mut self,
+        status: crate::model::Status,
+        progress: f32,
+        message: String,
+        is_active: bool,
+        any_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.snapshot.book.status = status;
+        self.snapshot.book.progress = progress;
+        self.snapshot.book.message = message;
+        self.snapshot.is_active = is_active;
+        self.snapshot.any_active = any_active;
+        cx.notify();
+    }
+
     pub fn sync_from_parent(
         &mut self,
         snapshot: Option<BookDetailsSnapshot>,

@@ -55,7 +55,8 @@ impl KindleThing {
             let indices = self.device_cache.indices.clone();
             for &ix in indices.iter() {
                 if let Some(entry) = self.device_books.get(ix) {
-                    self.selected_device_paths.insert(device_entry_key(entry));
+                    self.selected_device_paths
+                        .insert(device_entry_key(entry).to_owned());
                 }
             }
         } else if self.calibre_view {
@@ -147,7 +148,7 @@ impl KindleThing {
                 if let Some(&entry_ix) = self.device_cache.indices.get(row_ix)
                     && let Some(entry) = self.device_books.get(entry_ix)
                 {
-                    let key = device_entry_key(entry);
+                    let key = device_entry_key(entry).to_owned();
                     self.delete_device_book(key, cx);
                 }
             }

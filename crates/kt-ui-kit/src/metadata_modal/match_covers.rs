@@ -8,13 +8,13 @@ use gpui_kit::{
     component::{
         Disableable as _, Icon, Sizable as _, ThemeColor,
         button::{Button, ButtonVariants as _},
-        scroll::ScrollableElement as _,
+        scroll::Scrollbar,
         switch::Switch,
     },
     *,
 };
 
-fn cover_url_caption(raw_url: &str) -> String {
+pub(super) fn cover_url_caption(raw_url: &str) -> String {
     if let Ok(parsed) = url::Url::parse(raw_url.trim())
         && let Some(host) = parsed.host_str()
     {
@@ -40,7 +40,9 @@ pub(super) fn render_covers_tab(
     let crop_enabled = state.crop_cover_to_kindle;
     let covers_body: AnyElement = if state.loading_covers {
         div()
-            .h(px(240.))
+            .flex_1()
+            .min_h_0()
+            .p_4()
             .flex()
             .items_center()
             .justify_center()
@@ -50,116 +52,161 @@ pub(super) fn render_covers_tab(
             .into_any_element()
     } else if state.cover_candidates.is_empty() {
         div()
-            .h(px(240.))
+            .flex_1()
+            .min_h_0()
+            .p_4()
             .flex()
             .items_center()
             .justify_center()
             .child(EmptyState::new(I::Image, "No cover candidates found"))
             .into_any_element()
     } else {
+        let covers_rc = state.cover_candidates.clone();
+        let captions_rc = state.cover_captions.clone();
+        let count = covers_rc.len();
         div()
+            .relative()
+            .flex_1()
+            .min_h_0()
             .w_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .children(state.cover_candidates.iter().enumerate().map(|(idx, cov)| {
-                let url = cov.url.clone();
-                let on_apply = on_apply_cover_url.clone();
-                let caption = cover_url_caption(&cov.url);
-                div()
-                    .id(SharedString::from(format!("cover-cand-{idx}")))
-                    .w_full()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.background)
-                    .hover(move |s| s.bg(colors.secondary))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
+            .overflow_hidden()
+            .child(
+                uniform_list("cover-gallery-list", count, move |range, _, _| {
+                    range
+                        .filter_map(|idx| {
+                            let cov = covers_rc.get(idx)?;
+                            let url = cov.url.clone();
+                            let on_apply = on_apply_cover_url.clone();
+                            let caption = captions_rc
+                                .get(idx)
+                                .cloned()
+                                .unwrap_or_else(|| cover_url_caption(&cov.url));
+                            Some(
                                 div()
-                                    .w(px(40.))
-                                    .h(px(56.))
-                                    .flex_shrink_0()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(colors.border)
-                                    .bg(colors.secondary)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                    .id(("cover-cand", idx))
+                                    .w_full()
+                                    .h(px(90.))
+                                    .pb_2()
                                     .child(
-                                        Icon::new(I::Image)
-                                            .size_5()
-                                            .text_color(colors.muted_foreground),
-                                    ),
+                                    div()
+                                        .size_full()
+                                        .p_3()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(colors.border)
+                                        .bg(colors.background)
+                                        .hover(move |s| s.bg(colors.secondary))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_3()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .w(px(40.))
+                                                        .h(px(56.))
+                                                        .flex_shrink_0()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(colors.border)
+                                                        .bg(colors.secondary)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            Icon::new(I::Image)
+                                                                .size_5()
+                                                                .text_color(
+                                                                    colors.muted_foreground,
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .min_w_0()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .px(px(6.))
+                                                                        .py(px(1.))
+                                                                        .rounded_sm()
+                                                                        .border_1()
+                                                                        .border_color(colors.border)
+                                                                        .bg(colors.secondary)
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            colors.muted_foreground,
+                                                                        )
+                                                                        .child(cov.source.clone()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            colors.foreground,
+                                                                        )
+                                                                        .truncate()
+                                                                        .child(cov.label.clone()),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(colors.muted_foreground)
+                                                                .truncate()
+                                                                .child(caption),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(("apply-cover-btn", idx))
+                                                .primary()
+                                                .small()
+                                                .icon(I::Download)
+                                                .label("Apply Cover")
+                                                .on_click(move |_, window, cx| {
+                                                    on_apply(url.clone(), crop_enabled, window, cx)
+                                                }),
+                                        ),
+                                ),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(6.))
-                                                    .py(px(1.))
-                                                    .rounded_sm()
-                                                    .border_1()
-                                                    .border_color(colors.border)
-                                                    .bg(colors.secondary)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(colors.muted_foreground)
-                                                    .child(cov.source.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(colors.foreground)
-                                                    .truncate()
-                                                    .child(cov.label.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .truncate()
-                                            .child(caption),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("apply-cover-btn-{idx}")))
-                            .primary()
-                            .small()
-                            .icon(I::Download)
-                            .label("Apply Cover")
-                            .on_click(move |_, window, cx| {
-                                on_apply(url.clone(), crop_enabled, window, cx)
-                            }),
-                    )
-            }))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .size_full()
+                .p_4()
+                .pr_5()
+                .track_scroll(&state.covers_scroll),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&state.covers_scroll)
+                        .id("cover-gallery-scrollbar")
+                        .viewport_from_layout(),
+                ),
+            )
             .into_any_element()
     };
 
@@ -220,14 +267,6 @@ pub(super) fn render_covers_tab(
                         .on_click(move |_, window, cx| on_search_covers(window, cx)),
                 ),
         )
-        .child(
-            div()
-                .id("cover-gallery-scroll")
-                .flex_1()
-                .min_h_0()
-                .p_4()
-                .overflow_y_scrollbar()
-                .child(covers_body),
-        )
+        .child(covers_body)
         .into_any_element()
 }

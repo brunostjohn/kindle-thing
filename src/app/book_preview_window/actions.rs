@@ -11,10 +11,7 @@ use crate::{
     },
 };
 use gpui_kit::*;
-use std::{
-    hash::{Hash, Hasher},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 impl BookPreviewWindow {
     pub(super) fn request_section(
@@ -117,8 +114,6 @@ impl BookPreviewWindow {
             return;
         };
 
-        let mut css_hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{effective_css:?}").hash(&mut css_hasher);
         let key = PaginationKey {
             request_gen: self.request_gen,
             section_index: output.section_index,
@@ -130,7 +125,7 @@ impl BookPreviewWindow {
             } else {
                 String::new()
             },
-            css_hash: css_hasher.finish(),
+            css_hash: self.loaded_css_hash,
         };
 
         if self.paginated_key.as_ref() != Some(&key) {

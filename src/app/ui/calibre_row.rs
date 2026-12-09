@@ -21,11 +21,12 @@ impl KindleThing {
         let is_first = row_ix == 0;
         let is_last = row_ix + 1 == total_matched;
         let already = self.is_calibre_entry_in_queue(entry);
-        let kindle_match = self.match_calibre_entry_on_kindle(entry).cloned();
+        let kindle_match = self
+            .calibre_on_kindle
+            .get(entry_ix)
+            .and_then(Option::as_ref);
         let is_selected = self.selected_calibre_dirs.contains(&entry.book_dir);
         let is_focused = self.focused_row_index == Some(row_ix);
-        let book_dir_check = entry.book_dir.clone();
-        let book_dir_click = entry.book_dir.clone();
         let series_badge = entry.series.as_deref().and_then(|series| {
             crate::engine::metadata::format_series_badge(
                 series,
@@ -43,9 +44,8 @@ impl KindleThing {
         {
             sub_parts.push("★".repeat(stars.min(5) as usize));
         }
-        let book_dir_ctx = entry.book_dir.to_string_lossy().into_owned();
         div()
-            .id(SharedString::from(format!("calibre-row-{entry_ix}")))
+            .id(("calibre-row", entry_ix))
             .relative()
             .overflow_hidden()
             .w_full()
@@ -73,11 +73,21 @@ impl KindleThing {
                 })
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                this.toggle_calibre_selection(row_ix, book_dir_click.clone(), ev.modifiers(), cx);
+                let Some(dir) = this.calibre_books.get(entry_ix).map(|e| e.book_dir.clone()) else {
+                    return;
+                };
+                this.toggle_calibre_selection(row_ix, dir, ev.modifiers(), cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    let Some(book_dir_ctx) = this
+                        .calibre_books
+                        .get(entry_ix)
+                        .map(|e| e.book_dir.to_string_lossy().into_owned())
+                    else {
+                        return;
+                    };
                     this.focus.focus(window, cx);
                     NativeMenu::new()
                         .menu_with_icon_disabled(
@@ -96,7 +106,7 @@ impl KindleThing {
                             "Show folder",
                             Icon::new(I::FolderOpen),
                             Box::new(RevealCalibreBookAction {
-                                book_dir: book_dir_ctx.clone(),
+                                book_dir: book_dir_ctx,
                             }),
                         )
                         .show(ev.position, window, cx);
@@ -115,7 +125,7 @@ impl KindleThing {
                     .min_w_0()
                     .child(
                         div()
-                            .id(SharedString::from(format!("calibre-check-{entry_ix}")))
+                            .id(("calibre-check", entry_ix))
                             .size_6()
                             .flex_shrink_0()
                             .rounded_sm()
@@ -133,12 +143,14 @@ impl KindleThing {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.toggle_calibre_selection(
-                                        row_ix,
-                                        book_dir_check.clone(),
-                                        ev.modifiers,
-                                        cx,
-                                    );
+                                    let Some(dir) = this
+                                        .calibre_books
+                                        .get(entry_ix)
+                                        .map(|e| e.book_dir.clone())
+                                    else {
+                                        return;
+                                    };
+                                    this.toggle_calibre_selection(row_ix, dir, ev.modifiers, cx);
                                 }),
                             )
                             .on_click(|_, _, cx| cx.stop_propagation())
@@ -246,12 +258,12 @@ impl KindleThing {
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("calibre-add-wrap-{entry_ix}")))
+                    .id(("calibre-add-wrap", entry_ix))
                     .flex_shrink_0()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
-                        Button::new(SharedString::from(format!("calibre-add-{entry_ix}")))
+                        Button::new(("calibre-add", entry_ix))
                             .outline()
                             .small()
                             .label(if already { "In queue" } else { "Add" })

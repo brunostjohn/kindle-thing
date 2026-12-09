@@ -65,6 +65,8 @@ pub enum Event {
         output: PathBuf,
         bytes: u64,
         cover: Option<PathBuf>,
+        volume_count: usize,
+        split_notice: Option<String>,
     },
     Finished {
         id: String,

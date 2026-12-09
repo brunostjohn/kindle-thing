@@ -61,17 +61,15 @@ impl BookPreviewWindow {
         };
         let chrome_rule_color = rgb_to_hsla(mix_rgb(palette.border, palette.paper, 0.65));
 
-        let page = self
+        let page_items = self
             .paginated_pages
             .get(self.page_in_section)
-            .cloned()
-            .unwrap_or_default();
+            .map_or(&[][..], |p| p.items.as_slice());
         let total_pages_in_sec = self.paginated_pages.len().max(1);
 
         let is_technical =
             self.apply_processing && self.typography.preset == ReadingPreset::Technical;
-        let mut body_children: Vec<AnyElement> = page
-            .items
+        let mut body_children: Vec<AnyElement> = page_items
             .iter()
             .map(|item| {
                 render_page_item(

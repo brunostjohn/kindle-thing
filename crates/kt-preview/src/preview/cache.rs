@@ -7,7 +7,9 @@ use super::{
 };
 use anyhow::{Result, bail};
 use image::RgbImage;
-use kt_core::settings::{ComicPanelMode, ComicSharpen, KindleModel};
+use kt_core::settings::{
+    ColorProfile, ComicPanelMode, ComicSharpen, InkWeight, KindleModel, PreviewSoftProof,
+};
 use kt_media::{archives::read_cbr_or_cb7_sample_page, panels::PanelRect};
 use kt_online::calibre::{is_calibre_book_folder, parse_calibre_book_folder};
 use kt_pdf::pdf_comic::PdfComicDocument;
@@ -38,6 +40,13 @@ pub(super) struct PreviewFilterKey {
     rtl_for_stitch: bool,
     clean_scans: bool,
     one_bit_bw: bool,
+    four_bit_png: bool,
+    smart_bw_compression: bool,
+    ink_weight: InkWeight,
+    color_profile: ColorProfile,
+    local_contrast: bool,
+    auto_deskew: bool,
+    soft_proof: PreviewSoftProof,
     rainbow_eraser: bool,
     auto_contrast: bool,
     comic_sharpen: ComicSharpen,
@@ -56,6 +65,13 @@ impl PreviewFilterKey {
             rtl_for_stitch: req.auto_stitch_spreads && req.rtl,
             clean_scans: req.clean_scans,
             one_bit_bw: req.one_bit_bw,
+            four_bit_png: req.four_bit_png,
+            smart_bw_compression: req.smart_bw_compression,
+            ink_weight: req.ink_weight,
+            color_profile: req.color_profile.resolve(req.kindle_model),
+            local_contrast: req.local_contrast,
+            auto_deskew: req.auto_deskew,
+            soft_proof: req.soft_proof,
             rainbow_eraser: req.rainbow_eraser,
             auto_contrast: req.auto_contrast,
             comic_sharpen: req.comic_sharpen,

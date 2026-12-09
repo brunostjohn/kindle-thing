@@ -173,10 +173,18 @@ impl KindleDevice {
                 }
 
                 // Best-effort refresh lockscreen thumbnail if ASIN changed and book has an embedded cover
+                // (O(1)-RAM range inspect instead of `KfxContainer::deserialize` cloning every `$417`!).
                 if per_patch.asin.is_some()
                     && !patched.meta.asin.trim().is_empty()
-                    && let Ok(container) = KfxContainer::deserialize(&patched.bytes)
-                    && let Some((_, cov_bytes)) = container.extract_cover_bytes()
+                    && let Ok(inspected) = KfxContainer::inspect_from_range(
+                        patched.bytes.len() as u64,
+                        &mut |off, len| {
+                            let s = off as usize;
+                            let e = s.saturating_add(len).min(patched.bytes.len());
+                            Ok(patched.bytes[s..e].to_vec())
+                        },
+                    )
+                    && let Some((_, cov_bytes)) = inspected.cover
                     && let Some(norm_jpg) = normalize_cover_jpeg(cov_bytes)
                     && let Ok(Some(thumbs_folder)) = session.ensure_system_thumbnails_folder()
                 {
@@ -282,11 +290,18 @@ impl KindleDevice {
                     continue;
                 }
                 // Refresh Kindle lockscreen cover thumbnail when ASIN / CDE type changed
-                // (e.g. PDOC -> EBOK upgrades need `thumbnail_<ASIN>_EBOK_portrait.jpg`).
+                // (O(1)-RAM range inspect instead of `KfxContainer::deserialize` cloning every `$417`!).
                 if patch.asin.is_some()
                     && !patched.meta.asin.trim().is_empty()
-                    && let Ok(container) = KfxContainer::deserialize(&patched.bytes)
-                    && let Some((_, cov_bytes)) = container.extract_cover_bytes()
+                    && let Ok(inspected) = KfxContainer::inspect_from_range(
+                        patched.bytes.len() as u64,
+                        &mut |off, len| {
+                            let s = off as usize;
+                            let e = s.saturating_add(len).min(patched.bytes.len());
+                            Ok(patched.bytes[s..e].to_vec())
+                        },
+                    )
+                    && let Some((_, cov_bytes)) = inspected.cover
                     && let Ok(Some(thumbs_folder)) = session.ensure_system_thumbnails_folder()
                 {
                     let thumb_jpg = generate_kindle_cover_thumbnail(&cov_bytes)

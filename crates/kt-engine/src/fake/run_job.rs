@@ -148,6 +148,8 @@ pub(super) fn handle_run_job(
             output,
             bytes: fake_bytes,
             cover: None,
+            volume_count: 1,
+            split_notice: None,
         },
     );
 

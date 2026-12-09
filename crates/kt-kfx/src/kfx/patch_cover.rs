@@ -290,17 +290,18 @@ pub fn patch_kfx_cover(kfx_bytes: &[u8], new_cover_bytes: &[u8]) -> Result<Patch
     });
 
     let mut new_index = Vec::with_capacity(index_len + 48);
-    let mut new_payload = Vec::with_capacity(
-        kfx_bytes
-            .len()
-            .saturating_sub(header_len)
-            .saturating_add(jpeg_bytes.len())
-            .saturating_add(1024),
-    );
     let mut updated_meta = existing_meta;
 
     if let Some((cover_res_sid, cover_raw_sid, cover_loc)) = case_a_targets {
-        // Case A: replace dedicated cover `$164` and `$417` in-place (header offsets unchanged!).
+        // Case A: write entities directly after the reserved header into a single `out` buffer
+        // (eliminates `new_payload` triple-buffering + 1.8 GB memcpy on large KFX files!).
+        let mut out = Vec::with_capacity(
+            kfx_bytes
+                .len()
+                .saturating_add(jpeg_bytes.len())
+                .saturating_add(1024),
+        );
+        out.extend_from_slice(&kfx_bytes[..header_len]);
         let updated_res_body = enc.encode_doc(&build_cover_resource_ion(
             cover_res_sid,
             &cover_loc,
@@ -308,25 +309,25 @@ pub fn patch_kfx_cover(kfx_bytes: &[u8], new_cover_bytes: &[u8]) -> Result<Patch
             cover_h,
         ));
         for ent in &parsed_entities {
-            let new_rel_off = new_payload.len() as u64;
+            let new_rel_off = (out.len() - header_len) as u64;
             if ent.ftype == 164 && ent.fid_sid == cover_res_sid {
-                new_payload.extend_from_slice(&ent.raw[..ent.e_hlen]);
-                new_payload.extend_from_slice(&updated_res_body);
+                out.extend_from_slice(&ent.raw[..ent.e_hlen]);
+                out.extend_from_slice(&updated_res_body);
                 let new_len = (ent.e_hlen + updated_res_body.len()) as u64;
                 new_index.extend_from_slice(&ent.fid_sid.to_le_bytes());
                 new_index.extend_from_slice(&ent.ftype.to_le_bytes());
                 new_index.extend_from_slice(&new_rel_off.to_le_bytes());
                 new_index.extend_from_slice(&new_len.to_le_bytes());
             } else if ent.ftype == SID_RAW_MEDIA && ent.fid_sid == cover_raw_sid {
-                new_payload.extend_from_slice(&ent.raw[..ent.e_hlen]);
-                new_payload.extend_from_slice(&jpeg_bytes);
+                out.extend_from_slice(&ent.raw[..ent.e_hlen]);
+                out.extend_from_slice(&jpeg_bytes);
                 let new_len = (ent.e_hlen + jpeg_bytes.len()) as u64;
                 new_index.extend_from_slice(&ent.fid_sid.to_le_bytes());
                 new_index.extend_from_slice(&ent.ftype.to_le_bytes());
                 new_index.extend_from_slice(&new_rel_off.to_le_bytes());
                 new_index.extend_from_slice(&new_len.to_le_bytes());
             } else {
-                new_payload.extend_from_slice(ent.raw);
+                out.extend_from_slice(ent.raw);
                 new_index.extend_from_slice(&ent.fid_sid.to_le_bytes());
                 new_index.extend_from_slice(&ent.ftype.to_le_bytes());
                 new_index.extend_from_slice(&new_rel_off.to_le_bytes());
@@ -343,24 +344,28 @@ pub fn patch_kfx_cover(kfx_bytes: &[u8], new_cover_bytes: &[u8]) -> Result<Patch
 
         let payload_sha1 = {
             let mut hasher = Sha1::new();
-            hasher.update(&new_payload);
+            hasher.update(&out[header_len..]);
             hex::encode(hasher.finalize())
         };
-        let mut new_header = kfx_bytes[..header_len].to_vec();
-        new_header[index_offset..index_offset + index_len].copy_from_slice(&new_index);
+        out[index_offset..index_offset + index_len].copy_from_slice(&new_index);
         let trailer_start = ci_offset + ci_len;
         if trailer_start < header_len {
-            splice_trailer_sha1(&mut new_header[trailer_start..header_len], &payload_sha1);
+            splice_trailer_sha1(&mut out[trailer_start..header_len], &payload_sha1);
         }
-        let mut out = Vec::with_capacity(new_header.len() + new_payload.len());
-        out.extend_from_slice(&new_header);
-        out.extend_from_slice(&new_payload);
         return Ok(PatchedKfxCover {
             bytes: out,
             meta: updated_meta,
             normalized_cover_jpeg: jpeg_bytes,
         });
     }
+
+    let new_payload = Vec::with_capacity(
+        kfx_bytes
+            .len()
+            .saturating_sub(header_len)
+            .saturating_add(jpeg_bytes.len())
+            .saturating_add(1024),
+    );
 
     patch_cover_case_b(
         CoverPatchContext {

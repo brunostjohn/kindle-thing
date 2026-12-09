@@ -5,16 +5,17 @@ mod draw;
 mod tests;
 
 use crate::{
-    filters::downsample_2x_triangle_rgb_exact,
-    images::{encode_opaque_jpeg_rgb, into_flatten_to_rgb},
+    filters::{downsample_2x_triangle_rgb_exact, resize_rgb_linear_fast, sharpen_rgb},
+    images::{decode_cover_to_rgb, encode_opaque_jpeg_rgb_444, trim_cover_borders},
 };
 use anyhow::{Context, Result, bail};
 use draw::{
     draw_centered_text, draw_diamond, draw_hline, draw_rect_outline, normalize_cover_text,
     wrap_words,
 };
-use image::{ImageDecoder as _, ImageReader, Rgb, RgbImage, imageops::FilterType};
+use image::{ImageReader, Rgb, RgbImage};
 use kt_core::ids::normalize_isbn;
+use pic_scale::ResamplingFunction;
 use std::{
     fs,
     io::{Cursor, Read as _},
@@ -202,11 +203,12 @@ pub fn generate_typographic_cover_jpeg(
     }
 
     let final_img = downsample_2x_triangle_rgb_exact(&img);
-    encode_opaque_jpeg_rgb(&final_img, 88)
+    encode_opaque_jpeg_rgb_444(&final_img, 90)
 }
 
-/// Load a user-selected custom cover image (JPEG/PNG/WebP/GIF), apply EXIF orientation,
-/// flatten transparency onto white, fit within 1200×1800, and return opaque baseline JPEG bytes.
+/// Load a user-selected custom cover image (JPEG/PNG/WebP/GIF), apply EXIF orientation and ICC
+/// profile conversion, flatten transparency onto white, fit within 1200×1800 in linear light,
+/// and return crisp `4:4:4` opaque baseline JPEG bytes.
 pub fn load_custom_cover_jpeg(path: &Path) -> Result<Vec<u8>> {
     let meta = fs::metadata(path)
         .with_context(|| format!("Couldn't inspect cover image {}", path.display()))?;
@@ -226,18 +228,8 @@ pub fn normalize_cover_bytes_to_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn normalize_cover_bytes_to_jpeg_with_dims(raw: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
-    let reader = ImageReader::new(Cursor::new(raw))
-        .with_guessed_format()
-        .context("Unsupported cover image format.")?;
-    let mut decoder = reader.into_decoder().context("Invalid cover image.")?;
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = image::DynamicImage::from_decoder(decoder)?;
-    if orientation != image::metadata::Orientation::NoTransforms {
-        img.apply_orientation(orientation);
-    }
-    let mut rgb = into_flatten_to_rgb(img);
+    let decoded = decode_cover_to_rgb(raw).context("Unsupported or invalid cover image.")?;
+    let (mut rgb, _) = trim_cover_borders(&decoded);
     if rgb.width() == 0 || rgb.height() == 0 {
         bail!("Cover image has zero dimensions.");
     }
@@ -247,29 +239,21 @@ pub fn normalize_cover_bytes_to_jpeg_with_dims(raw: &[u8]) -> Result<(Vec<u8>, u
         let scale = sx.min(sy);
         let nw = ((rgb.width() as f64 * scale).round() as u32).max(1);
         let nh = ((rgb.height() as f64 * scale).round() as u32).max(1);
-        rgb = image::imageops::resize(&rgb, nw, nh, FilterType::Lanczos3);
+        rgb = resize_rgb_linear_fast(&rgb, nw, nh, ResamplingFunction::Lanczos3);
+        sharpen_rgb(&mut rgb, 0.24);
     }
     let (w, h) = rgb.dimensions();
-    let jpeg = encode_opaque_jpeg_rgb(&rgb, 88)?;
+    let jpeg = encode_opaque_jpeg_rgb_444(&rgb, 90)?;
     Ok((jpeg, w, h))
 }
 
-/// Decode a cover image, flatten transparency onto white RGB, center-crop to the exact 2:3
-/// Kindle lockscreen aspect ratio when the aspect ratio deviates by more than 3%, downscale
-/// to at most `1200×1800` with Lanczos3, and encode as a crisp quality-90 baseline JPEG.
+/// Decode a cover image (EXIF + ICC → sRGB), flatten transparency onto white RGB, trim any thin
+/// scanner margin, center-crop to the exact 2:3 Kindle lockscreen aspect ratio when the aspect
+/// ratio deviates by more than 3%, downscale in linear light to at most `1200×1800` with Lanczos3,
+/// and encode as a crisp quality-90 `4:4:4` baseline JPEG.
 pub fn crop_cover_to_kindle_ratio(raw: &[u8]) -> Result<Vec<u8>> {
-    let reader = ImageReader::new(Cursor::new(raw))
-        .with_guessed_format()
-        .context("Unsupported cover image format.")?;
-    let mut decoder = reader.into_decoder().context("Invalid cover image.")?;
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = image::DynamicImage::from_decoder(decoder)?;
-    if orientation != image::metadata::Orientation::NoTransforms {
-        img.apply_orientation(orientation);
-    }
-    let mut rgb = into_flatten_to_rgb(img);
+    let decoded = decode_cover_to_rgb(raw).context("Unsupported or invalid cover image.")?;
+    let (mut rgb, _) = trim_cover_borders(&decoded);
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         bail!("Cover image has zero dimensions.");
@@ -295,10 +279,11 @@ pub fn crop_cover_to_kindle_ratio(raw: &[u8]) -> Result<Vec<u8>> {
         let scale = sx.min(sy);
         let nw = ((rgb.width() as f64 * scale).round() as u32).max(1);
         let nh = ((rgb.height() as f64 * scale).round() as u32).max(1);
-        rgb = image::imageops::resize(&rgb, nw, nh, FilterType::Lanczos3);
+        rgb = resize_rgb_linear_fast(&rgb, nw, nh, ResamplingFunction::Lanczos3);
+        sharpen_rgb(&mut rgb, 0.24);
     }
 
-    encode_opaque_jpeg_rgb(&rgb, 90)
+    encode_opaque_jpeg_rgb_444(&rgb, 90)
 }
 
 /// Fetch high-resolution cover art from Open Library Covers API by ISBN.

@@ -9,7 +9,9 @@ pub use render::{extract_comic_page_as_cover_jpeg, render_comic_page_preview};
 
 use kt_core::{
     serde_util::default_true,
-    settings::{ComicPanelMode, ComicSharpen, KindleModel},
+    settings::{
+        ColorProfile, ComicPanelMode, ComicSharpen, InkWeight, KindleModel, PreviewSoftProof,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +30,20 @@ pub struct ComicPreviewRequest {
     pub clean_scans: bool,
     #[serde(default)]
     pub one_bit_bw: bool,
+    #[serde(default)]
+    pub four_bit_png: bool,
+    #[serde(default)]
+    pub smart_bw_compression: bool,
+    #[serde(default)]
+    pub ink_weight: InkWeight,
+    #[serde(default)]
+    pub color_profile: ColorProfile,
+    #[serde(default)]
+    pub local_contrast: bool,
+    #[serde(default)]
+    pub auto_deskew: bool,
+    #[serde(default)]
+    pub soft_proof: PreviewSoftProof,
     pub auto_contrast: bool,
     pub comic_sharpen: ComicSharpen,
     pub comic_gamma_pct: u16,
@@ -48,6 +64,13 @@ impl Default for ComicPreviewRequest {
             rainbow_eraser: false,
             clean_scans: true,
             one_bit_bw: false,
+            four_bit_png: false,
+            smart_bw_compression: false,
+            ink_weight: InkWeight::Off,
+            color_profile: ColorProfile::Standard,
+            local_contrast: false,
+            auto_deskew: false,
+            soft_proof: PreviewSoftProof::Off,
             auto_contrast: false,
             comic_sharpen: ComicSharpen::Off,
             comic_gamma_pct: 100,

@@ -76,11 +76,19 @@ pub(super) const SELECTION_BAR_ENTER_MS: u64 = 180;
 pub(super) const SELECTION_BAR_EXIT_MS: u64 = 150;
 pub(super) const SELECTION_BAR_EXIT_UNMOUNT_MS: u64 = 165;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DeviceBooksStats {
+    pub(super) reprocessable_total: usize,
+    pub(super) finished_total: usize,
+    pub(super) finished_bytes: u64,
+    pub(super) kfx_editable_total: usize,
+    pub(super) pdoc_total: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) enum SelectionBarSnapshot {
     Queue {
         count: usize,
-        ids: Vec<String>,
         eligible_copy: bool,
         needs_convert: bool,
         editable_count: usize,
@@ -114,10 +122,13 @@ pub(super) struct SelectionBarAnimState {
 pub(super) fn is_device_book_reprocessable(entry: &crate::engine::device::RemoteBookEntry) -> bool {
     !entry.is_drm_protected
         && (entry.is_comic
-            || matches!(
-                entry.format.to_ascii_uppercase().as_str(),
-                "EPUB" | "PDF" | "AZW3" | "MOBI" | "AZW" | "PRC" | "TXT"
-            ))
+            || entry.format.eq_ignore_ascii_case("EPUB")
+            || entry.format.eq_ignore_ascii_case("PDF")
+            || entry.format.eq_ignore_ascii_case("AZW3")
+            || entry.format.eq_ignore_ascii_case("MOBI")
+            || entry.format.eq_ignore_ascii_case("AZW")
+            || entry.format.eq_ignore_ascii_case("PRC")
+            || entry.format.eq_ignore_ascii_case("TXT"))
 }
 
 pub(super) fn coalesce_engine_events(
@@ -130,6 +141,9 @@ pub(super) fn coalesce_engine_events(
     let last_dl_idx = events
         .iter()
         .rposition(|e| matches!(e, Event::DownloadQueueUpdated { .. }));
+    let last_task_progress_idx = events
+        .iter()
+        .rposition(|e| matches!(e, Event::TaskProgress { .. }));
     let mut last_search_idx: HashMap<u64, usize> = HashMap::new();
     for (i, ev) in events.iter().enumerate() {
         if let Event::OnlineSearchReady { results } = ev {
@@ -165,6 +179,9 @@ pub(super) fn coalesce_engine_events(
             continue;
         }
         if matches!(ev, Event::DownloadQueueUpdated { .. }) && Some(i) != last_dl_idx {
+            continue;
+        }
+        if matches!(ev, Event::TaskProgress { .. }) && Some(i) != last_task_progress_idx {
             continue;
         }
         if let Event::OnlineSearchReady { ref results } = ev

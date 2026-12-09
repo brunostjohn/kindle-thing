@@ -10,36 +10,18 @@ pub fn is_bw_page(rgb: &RgbImage) -> bool {
 /// Model-aware B&W detector. On color Kindle screens (`color_device = true`, e.g. Colorsoft),
 /// uses tighter chroma and paper-tint thresholds so subtle sepia/pastel/watercolor pages remain RGB.
 pub fn is_bw_page_for_model(rgb: &RgbImage, color_device: bool) -> bool {
-    let total = (rgb.width() as u64) * (rgb.height() as u64);
+    is_bw_raw_for_model(rgb.as_raw(), color_device)
+}
+
+pub(super) fn is_bw_raw_for_model(raw: &[u8], color_device: bool) -> bool {
+    let pixels = raw.as_chunks::<3>().0;
+    let total = pixels.len() as u64;
     if total == 0 {
         return true;
     }
 
-    let pixels = rgb.as_raw().as_chunks::<3>().0;
-
-    // Pass 1: chunked `u32` channel sums (SIMD-vectorizable) + global max raw chroma.
-    let mut sum_r: u64 = 0;
-    let mut sum_g: u64 = 0;
-    let mut sum_b: u64 = 0;
-    let mut max_raw_chroma: u8 = 0;
-    for chunk in pixels.chunks(16_384) {
-        let mut cr: u32 = 0;
-        let mut cg: u32 = 0;
-        let mut cb: u32 = 0;
-        let mut cmax: u8 = 0;
-        for &[r, g, b] in chunk {
-            cr += r as u32;
-            cg += g as u32;
-            cb += b as u32;
-            let hi = r.max(g).max(b);
-            let lo = r.min(g).min(b);
-            cmax = cmax.max(hi - lo);
-        }
-        sum_r += cr as u64;
-        sum_g += cg as u64;
-        sum_b += cb as u64;
-        max_raw_chroma = max_raw_chroma.max(cmax);
-    }
+    // Pass 1: hardware SIMD channel sums + global max raw chroma.
+    let (sum_r, sum_g, sum_b, max_raw_chroma) = crate::simd::is_bw_pass1_simd(raw);
     let avg_rg = ((sum_r as i64 - sum_g as i64) / total as i64) as i32;
     let avg_bg = ((sum_b as i64 - sum_g as i64) / total as i64) as i32;
     let avg_rb = avg_rg - avg_bg;
@@ -99,12 +81,9 @@ pub fn is_bw_page_for_model(rgb: &RgbImage, color_device: bool) -> bool {
 }
 
 pub(super) fn rgb_to_luma(rgb: &RgbImage) -> Vec<u8> {
-    let pixels = rgb.as_raw().as_chunks::<3>().0;
-    let mut luma = vec![0u8; pixels.len()];
-    for (dst, &[r, g, b]) in luma.iter_mut().zip(pixels.iter()) {
-        // 77 + 150 + 29 == 256 so neutral gray (r == g == b) maps identically without branching.
-        *dst = ((77u16 * r as u16 + 150u16 * g as u16 + 29u16 * b as u16 + 128) >> 8) as u8;
-    }
+    let px_count = (rgb.width() as usize).saturating_mul(rgb.height() as usize);
+    let mut luma = vec![0u8; px_count];
+    crate::simd::rgb_to_luma_simd(rgb.as_raw(), &mut luma);
     luma
 }
 

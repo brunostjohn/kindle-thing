@@ -6,14 +6,57 @@ use hayro::{
     hayro_syntax::{LoadPdfError, Pdf},
     vello_cpu::color::palette::css::WHITE,
 };
-use image::{
-    ImageFormat, ImageReader, RgbImage,
-    imageops::{self, FilterType},
+use image::{ImageFormat, ImageReader, RgbImage};
+use kt_media::{filters::resize_rgb_fast, images::encode_opaque_jpeg_rgb};
+use pic_scale::ResamplingFunction;
+use std::{
+    fs::{self, File},
+    io::Cursor,
+    path::Path,
+    sync::Arc,
 };
-use kt_media::images::encode_opaque_jpeg_rgb;
-use std::{io::Cursor, sync::Arc};
 
-pub(super) fn parse_hayro_pdf(bytes: Arc<Vec<u8>>) -> std::result::Result<Arc<Pdf>, String> {
+const PDF_MMAP_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Backing byte storage for Tier-2 `hayro` PDF rasterization: keeps small PDFs in RAM
+/// (`Owned`) and memory-maps large PDFs (`>= 8 MiB`) so multi-GB files don't OOM when a page
+/// falls back to Tier-2 rendering.
+pub(super) enum PdfBackingBytes {
+    Owned(Arc<Vec<u8>>),
+    Mmap(memmap2::Mmap),
+}
+
+impl AsRef<[u8]> for PdfBackingBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes.as_slice(),
+            Self::Mmap(mmap) => mmap.as_ref(),
+        }
+    }
+}
+
+pub(super) fn load_pdf_backing_bytes(
+    path: &Path,
+) -> std::result::Result<Arc<PdfBackingBytes>, String> {
+    if let Ok(meta) = fs::metadata(path)
+        && meta.len() >= PDF_MMAP_THRESHOLD_BYTES
+        && let Ok(file) = File::open(path)
+    {
+        // SAFETY: The source PDF file is opened read-only for conversion/preview; if mmap fails
+        // on a virtual/network filesystem we fall back to `fs::read`.
+        if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) } {
+            return Ok(Arc::new(PdfBackingBytes::Mmap(mmap)));
+        }
+    }
+    fs::read(path)
+        .map(|bytes| Arc::new(PdfBackingBytes::Owned(Arc::new(bytes))))
+        .map_err(|e| format!("Couldn't read PDF {}: {e}", path.display()))
+}
+
+pub(super) fn parse_hayro_pdf(
+    bytes: Arc<PdfBackingBytes>,
+) -> std::result::Result<Arc<Pdf>, String> {
     Pdf::new(bytes).map(Arc::new).map_err(|err| match err {
         LoadPdfError::Decryption(_) => {
             "Encrypted or DRM-protected PDFs are not supported.".to_owned()
@@ -120,7 +163,7 @@ pub(super) fn render_page_hayro_rgb<'a>(
 
 pub(super) fn normalize_cover_output(output: PdfPageOutput, max_dim: u32) -> Option<Vec<u8>> {
     match output {
-        PdfPageOutput::RawJpeg(bytes) => normalize_cover_jpeg(&bytes, max_dim),
+        PdfPageOutput::RawJpeg(bytes) => normalize_cover_jpeg(bytes, max_dim),
         PdfPageOutput::Rgb(rgb) => normalize_cover_rgb(rgb, max_dim),
     }
 }
@@ -134,15 +177,15 @@ pub(super) fn normalize_cover_rgb(img: RgbImage, max_dim: u32) -> Option<Vec<u8>
         let scale = max_dim as f64 / w.max(h) as f64;
         let nw = ((w as f64 * scale).round() as u32).clamp(1, max_dim);
         let nh = ((h as f64 * scale).round() as u32).clamp(1, max_dim);
-        imageops::resize(&img, nw, nh, FilterType::CatmullRom)
+        resize_rgb_fast(&img, nw, nh, ResamplingFunction::CatmullRom)
     } else {
         img
     };
     encode_opaque_jpeg_rgb(&resized, 90).ok()
 }
 
-fn normalize_cover_jpeg(bytes: &[u8], max_dim: u32) -> Option<Vec<u8>> {
-    let reader = ImageReader::new(Cursor::new(bytes))
+fn normalize_cover_jpeg(bytes: Vec<u8>, max_dim: u32) -> Option<Vec<u8>> {
+    let reader = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .ok()?;
     let fmt = reader.format();
@@ -151,8 +194,8 @@ fn normalize_cover_jpeg(bytes: &[u8], max_dim: u32) -> Option<Vec<u8>> {
         return None;
     }
     if fmt == Some(ImageFormat::Jpeg) && w.max(h) <= max_dim.saturating_add(240) {
-        return Some(bytes.to_vec());
+        return Some(bytes);
     }
-    let img = image::load_from_memory(bytes).ok()?.to_rgb8();
+    let img = image::load_from_memory(&bytes).ok()?.into_rgb8();
     normalize_cover_rgb(img, max_dim)
 }

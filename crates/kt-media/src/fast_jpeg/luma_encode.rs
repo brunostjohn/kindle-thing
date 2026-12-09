@@ -4,11 +4,14 @@ use super::{
     huffman::{
         FastBitWriter, HuffTable, default_huff_tables, get_num_bits, write_dht, write_jfif_and_sof,
     },
+    idct::zune_idct_1block,
     luma_psnr::{
-        LUMA_FAST_SCRATCH, LumaFastScratch, compute_all_luma_fdct, estimate_q_from_fdct,
-        eval_luma_sq_sum_from_fdct, max_sq_for_psnr, psnr_from_sq_sum,
+        LUMA_FAST_SCRATCH, LumaFastScratch, compute_all_luma_fdct, eval_luma_sq_sum_from_fdct,
+        max_sq_for_psnr, psnr_from_sq_sum,
     },
-    tables::{chroma_qtable, luma_qtable, quantize_coeff, quantize_zigzag_tracked},
+    tables::{
+        chroma_qtable, luma_qtable, psycho_luma_qtable, quantize_coeff, quantize_zigzag_tracked,
+    },
 };
 use anyhow::{Context, Result};
 
@@ -226,6 +229,215 @@ pub fn encode_luma_jpeg_with_guard_fast(
     }))
 }
 
+/// Fast sampled exact-`zune_idct_1block` quality predictor operating directly on already-computed
+/// `fdct` blocks (samples up to 384 interior 8×8 blocks in ~0.08 ms).
+pub(super) fn estimate_q_from_fdct(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    fdct_blocks: &[[i16; 64]],
+    const_vals: &[i16],
+) -> u8 {
+    estimate_q_core(luma, w, h, fdct_blocks, const_vals, false, 58, 84, 34.5)
+}
+
+pub(super) fn estimate_psycho_q_from_fdct(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    fdct_blocks: &[[i16; 64]],
+    const_vals: &[i16],
+    q_lo: u8,
+    target_db: f64,
+) -> u8 {
+    estimate_q_core(
+        luma,
+        w,
+        h,
+        fdct_blocks,
+        const_vals,
+        true,
+        q_lo,
+        86,
+        target_db,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_q_core(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    fdct_blocks: &[[i16; 64]],
+    const_vals: &[i16],
+    use_psycho: bool,
+    q_lo: u8,
+    q_hi: u8,
+    target_db: f64,
+) -> u8 {
+    let bw = w.div_ceil(8);
+    let full_bw = w / 8;
+    let full_bh = h / 8;
+    let n_full = full_bw * full_bh;
+    if n_full == 0 {
+        return 71;
+    }
+    const TARGET_SAMPLES: usize = 384;
+    let step = (n_full / TARGET_SAMPLES).max(1);
+    let mut lo = q_lo;
+    let mut hi = q_hi;
+    let mut est = q_hi;
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let qt = if use_psycho {
+            psycho_luma_qtable(mid)
+        } else {
+            luma_qtable(mid)
+        };
+        let dc_recip = qt.recip[0];
+        let dc_corr = qt.corr[0];
+        let dc_step = i32::from(qt.raw[0]);
+
+        let mut sq_err = 0u64;
+        let mut sampled = 0usize;
+        let mut idx = 0usize;
+        while idx < n_full && sampled < TARGET_SAMPLES {
+            let by_i = idx / full_bw;
+            let bx_i = idx % full_bw;
+            let b_idx = by_i * bw + bx_i;
+            let cv = const_vals[b_idx];
+            let blk = &fdct_blocks[b_idx];
+            if cv >= 0 {
+                let dc = ((i32::from(quantize_coeff(i32::from(blk[0]), dc_recip, dc_corr))
+                    * dc_step
+                    + 1028)
+                    >> 3)
+                    .clamp(0, 255) as u8;
+                let d = (cv as u8).abs_diff(dc) as u64;
+                sq_err += 64 * d * d;
+            } else {
+                let mut deq = [0i32; 64];
+                for k in 0..64 {
+                    deq[k] = i32::from(quantize_coeff(i32::from(blk[k]), qt.recip[k], qt.corr[k]))
+                        * i32::from(qt.raw[k]);
+                }
+                let mut rec_px = [0u8; 64];
+                zune_idct_1block(&mut deq, &mut rec_px);
+                let bx = bx_i * 8;
+                let by = by_i * 8;
+                let mut b_sq = 0u32;
+                for r in 0..8 {
+                    let src_row = &luma[(by + r) * w + bx..(by + r) * w + bx + 8];
+                    let rec_row = &rec_px[r * 8..r * 8 + 8];
+                    for c in 0..8 {
+                        let d = src_row[c].abs_diff(rec_row[c]) as u32;
+                        b_sq += d * d;
+                    }
+                }
+                sq_err += u64::from(b_sq);
+            }
+            sampled += 1;
+            idx += step;
+        }
+        let psnr = psnr_from_sq_sum(sq_err, sampled * 64);
+        if psnr >= target_db {
+            est = mid;
+            hi = mid.saturating_sub(1);
+        } else {
+            lo = mid + 1;
+        }
+    }
+    est
+}
+
+/// Shared exact-IDCT adaptive quality search returning `(q, exact_sq_sum, floor_max_sq)`.
+pub(super) fn find_adaptive_luma_quality(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    fdct_blocks: &[[i16; 64]],
+    const_vals: &[i16],
+) -> Option<(u8, u64, u64)> {
+    let count = luma.len();
+    let max_sq_345 = max_sq_for_psnr(count, 34.5);
+    let max_sq_330 = max_sq_for_psnr(count, 33.0);
+
+    let q_est = estimate_q_from_fdct(luma, w, h, fdct_blocks, const_vals);
+    let est_sq = eval_luma_sq_sum_from_fdct(luma, w, h, fdct_blocks, const_vals, q_est, max_sq_345);
+    let mut best_q: Option<(u8, u64)> = None;
+
+    if psnr_from_sq_sum(est_sq, count) >= 34.5 {
+        best_q = Some((q_est, est_sq));
+        let mut lo: u8 = 58;
+        let mut hi: u8 = q_est.saturating_sub(1);
+        for _ in 0..2 {
+            if hi < lo {
+                break;
+            }
+            let sq =
+                eval_luma_sq_sum_from_fdct(luma, w, h, fdct_blocks, const_vals, hi, max_sq_345);
+            if psnr_from_sq_sum(sq, count) >= 34.5 {
+                best_q = Some((hi, sq));
+                hi = hi.saturating_sub(1);
+            } else {
+                lo = hi + 1;
+                break;
+            }
+        }
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let sq =
+                eval_luma_sq_sum_from_fdct(luma, w, h, fdct_blocks, const_vals, mid, max_sq_345);
+            if psnr_from_sq_sum(sq, count) >= 34.5 {
+                best_q = Some((mid, sq));
+                hi = mid.saturating_sub(1);
+            } else {
+                lo = mid + 1;
+            }
+        }
+    } else {
+        let mut lo: u8 = q_est.saturating_add(1);
+        let mut hi: u8 = 84;
+        for _ in 0..2 {
+            if lo > hi {
+                break;
+            }
+            let sq =
+                eval_luma_sq_sum_from_fdct(luma, w, h, fdct_blocks, const_vals, lo, max_sq_345);
+            if psnr_from_sq_sum(sq, count) >= 34.5 {
+                best_q = Some((lo, sq));
+                hi = lo.saturating_sub(1);
+                break;
+            }
+            lo = lo.saturating_add(1);
+        }
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let sq =
+                eval_luma_sq_sum_from_fdct(luma, w, h, fdct_blocks, const_vals, mid, max_sq_345);
+            if psnr_from_sq_sum(sq, count) >= 34.5 {
+                best_q = Some((mid, sq));
+                hi = mid.saturating_sub(1);
+            } else {
+                lo = mid + 1;
+            }
+        }
+    }
+
+    if let Some((q, sq)) = best_q {
+        return Some((q, sq, max_sq_345));
+    }
+
+    for q in [86u8, 90, 95, 100] {
+        let sq = eval_luma_sq_sum_from_fdct(luma, w, h, fdct_blocks, const_vals, q, max_sq_330);
+        if psnr_from_sq_sum(sq, count) >= 33.0 {
+            return Some((q, sq, max_sq_330));
+        }
+    }
+    None
+}
+
 /// Zero-Huffman adaptive grayscale JPEG encoder:
 /// Computes exact integer FDCT ONCE (with O(1) constant-block skipping), binary-searches the exact
 /// minimum quality `q` using 4-block SoA exact `zune-jpeg` integer IDCT + early-exit squared-error
@@ -243,12 +455,7 @@ pub fn encode_adaptive_luma_jpeg_fast(
     let w = width as usize;
     let h = height as usize;
     let count = luma.len();
-    let max_sq_345 = max_sq_for_psnr(count, 34.5);
-    let max_sq_330 = max_sq_for_psnr(count, 33.0);
 
-    // Single-FDCT CPU path with constant-block skip + early-exit 4-block SoA IDCT + zero-re-FDCT
-    // bounded Huffman encode. Leaves 100% of the Metal/Vulkan/DX12 GPU queue free for the 10x+
-    // GPU-accelerated 2D Radix-4 FFT rainbow eraser without command-queue contention.
     Ok(LUMA_FAST_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let LumaFastScratch {
@@ -258,131 +465,17 @@ pub fn encode_adaptive_luma_jpeg_fast(
             last_nz,
         } = &mut *scratch;
         compute_all_luma_fdct(luma, w, h, fdct_blocks, const_vals);
-
-        // Sampled exact-IDCT quality predictor (~0.08 ms) so full-page verification almost always
-        // finishes in 1 passing probe + 1 early-exiting failing probe (the 2-probe lower bound).
-        let q_est = estimate_q_from_fdct(luma, w, h, fdct_blocks, const_vals);
-        let est_score = psnr_from_sq_sum(
-            eval_luma_sq_sum_from_fdct(luma, w, h, fdct_blocks, const_vals, q_est, max_sq_345),
-            count,
+        let (q, sq, _) = find_adaptive_luma_quality(luma, w, h, fdct_blocks, const_vals)?;
+        let bytes = write_luma_jpeg_from_fdct(
+            fdct_blocks,
+            const_vals,
+            zz_blocks,
+            last_nz,
+            w16,
+            h16,
+            q,
+            true,
         );
-        let mut best_q: Option<(u8, f64)> = None;
-
-        if est_score >= 34.5 {
-            best_q = Some((q_est, est_score));
-            let mut lo: u8 = 58;
-            let mut hi: u8 = q_est.saturating_sub(1);
-            for _ in 0..2 {
-                if hi < lo {
-                    break;
-                }
-                let s = psnr_from_sq_sum(
-                    eval_luma_sq_sum_from_fdct(luma, w, h, fdct_blocks, const_vals, hi, max_sq_345),
-                    count,
-                );
-                if s >= 34.5 {
-                    best_q = Some((hi, s));
-                    hi = hi.saturating_sub(1);
-                } else {
-                    lo = hi + 1;
-                    break;
-                }
-            }
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                let s = psnr_from_sq_sum(
-                    eval_luma_sq_sum_from_fdct(
-                        luma,
-                        w,
-                        h,
-                        fdct_blocks,
-                        const_vals,
-                        mid,
-                        max_sq_345,
-                    ),
-                    count,
-                );
-                if s >= 34.5 {
-                    best_q = Some((mid, s));
-                    hi = mid.saturating_sub(1);
-                } else {
-                    lo = mid + 1;
-                }
-            }
-        } else {
-            let mut lo: u8 = q_est.saturating_add(1);
-            let mut hi: u8 = 84;
-            for _ in 0..2 {
-                if lo > hi {
-                    break;
-                }
-                let s = psnr_from_sq_sum(
-                    eval_luma_sq_sum_from_fdct(luma, w, h, fdct_blocks, const_vals, lo, max_sq_345),
-                    count,
-                );
-                if s >= 34.5 {
-                    best_q = Some((lo, s));
-                    hi = lo.saturating_sub(1);
-                    break;
-                }
-                lo = lo.saturating_add(1);
-            }
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                let s = psnr_from_sq_sum(
-                    eval_luma_sq_sum_from_fdct(
-                        luma,
-                        w,
-                        h,
-                        fdct_blocks,
-                        const_vals,
-                        mid,
-                        max_sq_345,
-                    ),
-                    count,
-                );
-                if s >= 34.5 {
-                    best_q = Some((mid, s));
-                    hi = mid.saturating_sub(1);
-                } else {
-                    lo = mid + 1;
-                }
-            }
-        }
-
-        if let Some((q, score)) = best_q {
-            let bytes = write_luma_jpeg_from_fdct(
-                fdct_blocks,
-                const_vals,
-                zz_blocks,
-                last_nz,
-                w16,
-                h16,
-                q,
-                true,
-            );
-            return Some((bytes, score));
-        }
-
-        for q in [86u8, 90, 95, 100] {
-            let s = psnr_from_sq_sum(
-                eval_luma_sq_sum_from_fdct(luma, w, h, fdct_blocks, const_vals, q, max_sq_330),
-                count,
-            );
-            if s >= 33.0 {
-                let bytes = write_luma_jpeg_from_fdct(
-                    fdct_blocks,
-                    const_vals,
-                    zz_blocks,
-                    last_nz,
-                    w16,
-                    h16,
-                    q,
-                    true,
-                );
-                return Some((bytes, s));
-            }
-        }
-        None
+        Some((bytes, psnr_from_sq_sum(sq, count)))
     }))
 }

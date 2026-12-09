@@ -22,11 +22,7 @@ impl KindleThing {
         let colors = cx.theme().colors;
         let queue = &self.online_search.downloads;
         let active_total = queue.active_count + queue.queued_count;
-        let finished_total = queue
-            .tasks
-            .iter()
-            .filter(|t| t.status.is_finished())
-            .count();
+        let finished_total = queue.finished_count;
 
         let mut agg_right_parts = Vec::new();
         if queue.aggregate_speed_bps > 0 {
@@ -201,18 +197,16 @@ impl KindleThing {
                 let total = this.online_search.downloads.tasks.len();
                 let mut rendered = Vec::with_capacity(range.len());
                 for idx in range.clone() {
-                    let (cover_url, fallback_isbn) = this
-                        .online_search
-                        .downloads
-                        .tasks
-                        .get(idx)
-                        .map(|t| (t.cover_url.clone(), t.fallback_isbn.clone()))
-                        .unwrap_or((None, None));
-                    let cover_img = this.online_search.cover_cache.get_or_request(
-                        cover_url.as_deref(),
-                        fallback_isbn.as_deref(),
-                        cx,
-                    );
+                    let cover_img = {
+                        let online = &mut this.online_search;
+                        let (url, isbn) = online
+                            .downloads
+                            .tasks
+                            .get(idx)
+                            .map(|t| (t.cover_url.as_deref(), t.fallback_isbn.as_deref()))
+                            .unwrap_or((None, None));
+                        online.cover_cache.get_or_request(url, isbn, cx)
+                    };
                     let Some(task) = this.online_search.downloads.tasks.get(idx) else {
                         continue;
                     };
@@ -228,19 +222,14 @@ impl KindleThing {
                 let below = range.end..range.end.saturating_add(IMAGE_OVERSCAN_ROWS).min(total);
                 let above = range.start.saturating_sub(IMAGE_OVERSCAN_ROWS)..range.start;
                 for idx in below.chain(above.rev()) {
-                    let (url, isbn) = this
-                        .online_search
+                    let online = &mut this.online_search;
+                    let (url, isbn) = online
                         .downloads
                         .tasks
                         .get(idx)
-                        .map(|t| (t.cover_url.clone(), t.fallback_isbn.clone()))
+                        .map(|t| (t.cover_url.as_deref(), t.fallback_isbn.as_deref()))
                         .unwrap_or((None, None));
-                    this.online_search.cover_cache.prefetch(
-                        url.as_deref(),
-                        None,
-                        isbn.as_deref(),
-                        cx,
-                    );
+                    online.cover_cache.prefetch(url, None, isbn, cx);
                 }
                 rendered
             },

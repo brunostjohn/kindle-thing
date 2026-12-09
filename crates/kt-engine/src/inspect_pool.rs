@@ -24,6 +24,10 @@ pub(crate) struct MetadataLookupJob {
     pub(crate) author: String,
     pub(crate) isbn: String,
     pub(crate) asin: String,
+    /// When `true` (automatic background inspect on comics), keep `asin` unset so sideloaded
+    /// comics stay `PDOC` and Kindle's `kfxextractor` extracts their cover directly from inside
+    /// the `.kfx` even over MTP where Amazon hides `/system/thumbnails/`.
+    pub(crate) skip_auto_asin: bool,
 }
 
 pub(crate) fn spawn_metadata_lookup_worker(events: Sender<Event>) -> Sender<MetadataLookupJob> {
@@ -45,7 +49,7 @@ pub(crate) fn spawn_metadata_lookup_worker(events: Sender<Event>) -> Sender<Meta
                     Event::MetadataLookedUp {
                         id: job.id,
                         isbn: found.isbn,
-                        asin: found.asin,
+                        asin: if job.skip_auto_asin { None } else { found.asin },
                         author: found.author,
                     },
                 );
@@ -109,11 +113,11 @@ pub(crate) fn spawn_inspect_pool(
     log_lock: Arc<Mutex<()>>,
 ) -> Sender<(String, PathBuf)> {
     let (tx, rx) = unbounded::<(String, PathBuf)>();
-    let workers = std::thread::available_parallelism()
+    let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
-        .unwrap_or(2)
-        .clamp(1, 2);
-    let large_sem = Arc::new(LightweightSemaphore::new(1));
+        .unwrap_or(2);
+    let workers = (cores / 2).clamp(2, 4);
+    let large_sem = Arc::new(LightweightSemaphore::new((cores / 4).clamp(2, 4)));
 
     for worker_idx in 0..workers {
         let rx_w = rx.clone();
@@ -145,6 +149,7 @@ pub(crate) fn spawn_inspect_pool(
                             author: info.author.clone(),
                             isbn: info.isbn.clone(),
                             asin: info.asin.clone(),
+                            skip_auto_asin: info.kind == "comic",
                         });
                         // Emit `Event::Inspected` before dispatching lookup so
                         // `Event::MetadataLookedUp` can never overtake `Event::Inspected`.

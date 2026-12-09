@@ -168,7 +168,6 @@ impl KindleThing {
                 .into_any_element(),
             SelectionBarSnapshot::Queue {
                 count,
-                ids,
                 eligible_copy,
                 needs_convert,
                 editable_count,
@@ -178,8 +177,6 @@ impl KindleThing {
                 removable_count,
             } => {
                 let busy = self.active.is_some() || !self.engine_ready();
-                let ids_copy = ids.clone();
-                let ids_conv = ids.clone();
                 div()
                     .w_full()
                     .flex()
@@ -224,8 +221,9 @@ impl KindleThing {
                                     .label("Convert & copy")
                                     .disabled(busy || !*eligible_copy)
                                     .when(!closing, |b| {
-                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.start_batch_for_ids(ids_copy.clone(), true, cx);
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            let ids = this.selected_active_book_ids();
+                                            this.start_batch_for_ids(ids, true, cx);
                                         }))
                                     }),
                             )
@@ -236,8 +234,9 @@ impl KindleThing {
                                     .label("Convert")
                                     .disabled(busy || !*needs_convert)
                                     .when(!closing, |b| {
-                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.start_batch_for_ids(ids_conv.clone(), false, cx);
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            let ids = this.selected_active_book_ids();
+                                            this.start_batch_for_ids(ids, false, cx);
                                         }))
                                     }),
                             )

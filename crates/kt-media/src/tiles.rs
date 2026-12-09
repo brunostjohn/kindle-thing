@@ -2,10 +2,13 @@
 //! (`images`) and Stage 2 (`kt-kfx`).
 
 use crate::{
+    fast_jpeg::{
+        encode_luma_jpeg_fast, encode_smart_luma_tile_jpeg_strided, encode_smart_rgb_jpeg_strided,
+    },
     filters::{resize_gray_slice_fast, resize_rgb_fast},
     images::{
-        MediaBlob, MediaSpool, encode_opaque_jpeg_luma, encode_opaque_jpeg_rgb, fit_dimensions,
-        flatten_to_rgb, into_flatten_to_rgb,
+        MediaBlob, MediaSpool, encode_opaque_jpeg_rgb, fit_dimensions, flatten_to_rgb,
+        into_flatten_to_rgb,
     },
     panels::PagePanelAnalysis,
 };
@@ -106,12 +109,11 @@ pub fn generate_hdv_tiles_from_rgb(
 
     let src_raw = rgb.as_raw();
     let src_stride = (img_w as usize) * 3;
-    let total_tiles = (nrows as usize).saturating_mul(ncols as usize);
-    let max_tile_bytes = ((tile_w + 2 * padding) as usize)
-        .saturating_mul((tile_h + 2 * padding) as usize)
-        .saturating_mul(3);
 
-    let encode_one_tile = |y: u32, x: u32, tile_scratch: &mut Vec<u8>| -> Option<Vec<u8>> {
+    // Zero-copy strided tile encode: reads directly from `rgb` at `(y0 * src_stride + x0 * 3)`
+    // with zero tile buffer copies and zero nested thread-pool oversubscription (page workers
+    // already saturate all CPU cores across pages).
+    let encode_one_tile = |y: u32, x: u32| -> Option<Vec<u8>> {
         let top_pad = if y == 0 { 0 } else { padding };
         let bottom_pad = (padding as i64).min(img_h as i64 - (tile_h as i64) * (y as i64 + 1));
         let left_pad = if x == 0 { 0 } else { padding };
@@ -127,87 +129,26 @@ pub fn generate_hdv_tiles_from_rgb(
         let cw = cw.min(img_w.saturating_sub(x0));
         let ch = ch.min(img_h.saturating_sub(y0));
 
-        let row_bytes = (cw as usize) * 3;
-        tile_scratch.clear();
-        tile_scratch.reserve(row_bytes * (ch as usize));
-        let x0_bytes = (x0 as usize) * 3;
-        for dy in 0..(ch as usize) {
-            let src_off = ((y0 as usize) + dy) * src_stride + x0_bytes;
-            tile_scratch.extend_from_slice(&src_raw[src_off..src_off + row_bytes]);
-        }
-        let sub = RgbImage::from_raw(cw, ch, std::mem::take(tile_scratch))?;
-        let encoded = encode_opaque_jpeg_rgb(&sub, 88).ok()?;
-        *tile_scratch = sub.into_raw();
-        Some(encoded)
+        let start_off = (y0 as usize) * src_stride + (x0 as usize) * 3;
+        encode_smart_rgb_jpeg_strided(&src_raw[start_off..], src_stride, cw, ch, 88).ok()
     };
 
     let (sd_w, sd_h) = fit_dimensions(img_w, img_h, HDV_SD_MAX_EDGE, HDV_SD_MAX_EDGE);
-    let encode_sd_fallback = || -> Option<Vec<u8>> {
-        if sd_w == img_w && sd_h == img_h {
-            encode_opaque_jpeg_rgb(rgb, 88).ok()
-        } else {
-            let sd_rgb = resize_rgb_fast(rgb, sd_w, sd_h, ResamplingFunction::CatmullRom);
-            encode_opaque_jpeg_rgb(&sd_rgb, 88).ok()
-        }
-    };
-
-    let (encoded_rows, sd_bytes) = if total_tiles >= 8 {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 4)
-            .min(total_tiles / 2)
-            .max(2);
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let tile_slots: Vec<Mutex<Option<Vec<u8>>>> =
-            (0..total_tiles).map(|_| Mutex::new(None)).collect();
-        let mut sd_result: Option<Vec<u8>> = None;
-
-        std::thread::scope(|s| {
-            let next_ref = &next_idx;
-            let slots_ref = &tile_slots;
-            let enc_tile_ref = &encode_one_tile;
-            for _ in 0..workers {
-                s.spawn(move || {
-                    let mut scratch = Vec::with_capacity(max_tile_bytes);
-                    loop {
-                        let flat = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if flat >= total_tiles {
-                            break;
-                        }
-                        let y = (flat / (ncols as usize)) as u32;
-                        let x = (flat % (ncols as usize)) as u32;
-                        let res = enc_tile_ref(y, x, &mut scratch);
-                        *slots_ref[flat].lock().unwrap() = res;
-                    }
-                });
-            }
-            sd_result = encode_sd_fallback();
-        });
-
-        let mut rows_out: Vec<Vec<Vec<u8>>> = Vec::with_capacity(nrows as usize);
-        let mut slot_iter = tile_slots.into_iter();
-        for _ in 0..nrows {
-            let mut row_vec = Vec::with_capacity(ncols as usize);
-            for _ in 0..ncols {
-                let bytes = slot_iter.next()?.into_inner().ok()??;
-                row_vec.push(bytes);
-            }
-            rows_out.push(row_vec);
-        }
-        (rows_out, sd_result?)
+    let sd_bytes = if sd_w == img_w && sd_h == img_h {
+        encode_smart_rgb_jpeg_strided(rgb.as_raw(), src_stride, img_w, img_h, 88).ok()?
     } else {
-        let mut tile_scratch: Vec<u8> = Vec::with_capacity(max_tile_bytes);
-        let mut encoded_rows: Vec<Vec<Vec<u8>>> = Vec::with_capacity(nrows as usize);
-        for y in 0..nrows {
-            let mut row_bytes_vec = Vec::with_capacity(ncols as usize);
-            for x in 0..ncols {
-                row_bytes_vec.push(encode_one_tile(y, x, &mut tile_scratch)?);
-            }
-            encoded_rows.push(row_bytes_vec);
-        }
-        (encoded_rows, encode_sd_fallback()?)
+        let sd_rgb = resize_rgb_fast(rgb, sd_w, sd_h, ResamplingFunction::CatmullRom);
+        encode_smart_rgb_jpeg_strided(sd_rgb.as_raw(), (sd_w as usize) * 3, sd_w, sd_h, 88).ok()?
     };
+
+    let mut encoded_rows: Vec<Vec<Vec<u8>>> = Vec::with_capacity(nrows as usize);
+    for y in 0..nrows {
+        let mut row_bytes_vec = Vec::with_capacity(ncols as usize);
+        for x in 0..ncols {
+            row_bytes_vec.push(encode_one_tile(y, x)?);
+        }
+        encoded_rows.push(row_bytes_vec);
+    }
 
     let rows = store_tile_rows(encoded_rows, spool)?;
     let sd_blob = store_blob(sd_bytes, spool)?;
@@ -244,9 +185,6 @@ pub fn generate_hdv_tiles_from_luma(
     }
 
     let src_stride = img_w as usize;
-    let max_tile_bytes =
-        ((tile_w + 2 * padding) as usize).saturating_mul((tile_h + 2 * padding) as usize);
-    let mut tile_scratch: Vec<u8> = Vec::with_capacity(max_tile_bytes);
     let mut encoded_rows: Vec<Vec<Vec<u8>>> = Vec::with_capacity(nrows as usize);
 
     for y in 0..nrows {
@@ -264,15 +202,10 @@ pub fn generate_hdv_tiles_from_luma(
             let cw = cw.min(img_w.saturating_sub(x0));
             let ch = ch.min(img_h.saturating_sub(y0));
 
-            let row_bytes = cw as usize;
-            tile_scratch.clear();
-            tile_scratch.reserve(row_bytes * (ch as usize));
-            let x0_bytes = x0 as usize;
-            for dy in 0..(ch as usize) {
-                let src_off = ((y0 as usize) + dy) * src_stride + x0_bytes;
-                tile_scratch.extend_from_slice(&luma[src_off..src_off + row_bytes]);
-            }
-            let encoded = encode_opaque_jpeg_luma(&tile_scratch, cw, ch, 88).ok()?;
+            let start_off = (y0 as usize) * src_stride + (x0 as usize);
+            let encoded =
+                encode_smart_luma_tile_jpeg_strided(&luma[start_off..], src_stride, cw, ch, 88)
+                    .ok()?;
             row_bytes_vec.push(encoded);
         }
         encoded_rows.push(row_bytes_vec);
@@ -282,7 +215,7 @@ pub fn generate_hdv_tiles_from_luma(
     // Mandatory SD fallback (`<= 1920px`) for primary `$164` (`$165`) while full-res tiles live on `$635` variant
     let (sd_w, sd_h) = fit_dimensions(img_w, img_h, HDV_SD_MAX_EDGE, HDV_SD_MAX_EDGE);
     let sd_bytes = if sd_w == img_w && sd_h == img_h {
-        encode_opaque_jpeg_luma(luma, img_w, img_h, 88).ok()?
+        encode_smart_luma_tile_jpeg_strided(luma, src_stride, img_w, img_h, 88).ok()?
     } else {
         let sd_gray = resize_gray_slice_fast(
             luma,
@@ -292,7 +225,7 @@ pub fn generate_hdv_tiles_from_luma(
             sd_h,
             ResamplingFunction::CatmullRom,
         );
-        encode_opaque_jpeg_luma(sd_gray.as_raw(), sd_w, sd_h, 88).ok()?
+        encode_smart_luma_tile_jpeg_strided(sd_gray.as_raw(), sd_w as usize, sd_w, sd_h, 88).ok()?
     };
     let sd_blob = store_blob(sd_bytes, spool)?;
     Some(HdvTiledPage {
@@ -355,12 +288,12 @@ pub fn generate_page_thumbnail_from_luma(
         let (tw, th) = fit_dimensions(w, h, THUMB_MAX_W, THUMB_MAX_H);
         let resized = resize_gray_slice_fast(luma, w, h, tw, th, ResamplingFunction::Bilinear);
         (
-            encode_opaque_jpeg_luma(resized.as_raw(), tw, th, 75).ok()?,
+            encode_luma_jpeg_fast(resized.as_raw(), tw, th, 62, true).ok()?,
             tw,
             th,
         )
     } else {
-        (encode_opaque_jpeg_luma(luma, w, h, 75).ok()?, w, h)
+        (encode_luma_jpeg_fast(luma, w, h, 62, true).ok()?, w, h)
     };
     let blob = store_blob(bytes, spool)?;
     Some((blob, tw, th))

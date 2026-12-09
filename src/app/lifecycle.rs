@@ -126,7 +126,7 @@ impl KindleThing {
             if need_persist_settings {
                 self.persist_settings();
             }
-            if need_persist_books {
+            if need_persist_books || self.persist_dirty {
                 self.persist();
             }
             self.persist_worker.flush();
@@ -185,6 +185,8 @@ impl KindleThing {
         }
         let receiver = updater::spawn_update(self.root.join("updates"), cancel);
         cx.spawn_in(window, async move |this, cx| {
+            let mut last_dl_notify: Option<std::time::Instant> = None;
+            let mut last_dl_pct: Option<u32> = None;
             while let Ok(event) = receiver.recv().await {
                 let mut stop = false;
                 let updated = this.update(cx, |view, cx| {
@@ -192,6 +194,7 @@ impl KindleThing {
                         stop = true;
                         return;
                     }
+                    let mut should_notify = true;
                     match event {
                         UpdateEvent::ManagedExternally { label, command } => {
                             view.update_cancel = None;
@@ -208,11 +211,35 @@ impl KindleThing {
                             done,
                             total,
                         } => {
+                            let was_downloading =
+                                matches!(view.update_state, UpdateState::Downloading { .. });
+                            let pct = total.and_then(|t| {
+                                (t > 0).then(|| (done.saturating_mul(100) / t).min(100) as u32)
+                            });
+                            let done_all = total.is_some_and(|t| done >= t);
                             view.update_state = UpdateState::Downloading {
                                 version,
                                 done,
                                 total,
                             };
+                            if !was_downloading {
+                                last_dl_notify = Some(std::time::Instant::now());
+                                last_dl_pct = pct;
+                            } else if view.settings_view {
+                                let due = done_all
+                                    || pct != last_dl_pct
+                                    || last_dl_notify.is_none_or(|prev| {
+                                        prev.elapsed() >= Duration::from_millis(100)
+                                    });
+                                if due {
+                                    last_dl_notify = Some(std::time::Instant::now());
+                                    last_dl_pct = pct;
+                                } else {
+                                    should_notify = false;
+                                }
+                            } else {
+                                should_notify = false;
+                            }
                         }
                         UpdateEvent::Installing { version } => {
                             view.update_cancel = None;
@@ -237,7 +264,9 @@ impl KindleThing {
                             stop = true;
                         }
                     }
-                    cx.notify();
+                    if should_notify {
+                        cx.notify();
+                    }
                 });
                 if updated.is_err() || stop {
                     break;
@@ -374,10 +403,7 @@ impl KindleThing {
         self.calibre_total_candidates = 0;
         self.calibre_loading = false;
         self.pending_calibre_scan = None;
-        self.reader_notes.loading = false;
-        self.reader_notes.loaded_once = false;
-        self.reader_notes.clippings.clear();
-        self.reader_notes.vocab.clear();
+        self.reader_notes.clear_data();
         self.sdr_backups.clear();
         self.sdr_busy = false;
         self.book_toc_cache.clear();

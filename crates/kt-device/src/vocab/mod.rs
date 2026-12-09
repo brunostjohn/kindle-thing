@@ -267,20 +267,14 @@ pub fn filter_vocab_indices(entries: &[VocabEntry], query: &str) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
-            let word = entry.word.to_lowercase();
-            let stem = entry.stem.to_lowercase();
-            let usage = entry.usage.to_lowercase();
-            let book_title = entry.book_title.to_lowercase();
-            let authors = entry.authors.to_lowercase();
-            let lang = entry.lang.to_lowercase();
             tokens.iter().all(|tok| {
                 let needle = tok.as_str();
-                word.contains(needle)
-                    || stem.contains(needle)
-                    || usage.contains(needle)
-                    || book_title.contains(needle)
-                    || authors.contains(needle)
-                    || lang.contains(needle)
+                kt_core::text::contains_ci(&entry.word, needle)
+                    || kt_core::text::contains_ci(&entry.stem, needle)
+                    || kt_core::text::contains_ci(&entry.usage, needle)
+                    || kt_core::text::contains_ci(&entry.book_title, needle)
+                    || kt_core::text::contains_ci(&entry.authors, needle)
+                    || kt_core::text::contains_ci(&entry.lang, needle)
             })
         })
         .map(|(idx, _)| idx)

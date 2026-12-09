@@ -27,7 +27,7 @@ pub fn read_zip_entry<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     path: &str,
 ) -> Option<Vec<u8>> {
-    read_zip_entry_bounded(archive, path, 64 * 1024 * 1024)
+    read_zip_entry_bounded(archive, path, 512 * 1024 * 1024)
 }
 
 /// Read a ZIP entry up to `max_bytes` (returning `None` if missing or exceeding `max_bytes`),

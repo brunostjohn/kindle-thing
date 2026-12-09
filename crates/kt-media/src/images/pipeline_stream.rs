@@ -1,6 +1,6 @@
 use super::discovery::extract_chapter_markers;
 use super::page_decode::prepare_single_page_bytes;
-use super::spool::{DecodeBudget, MediaSpool};
+use super::spool::{DecodeBudget, DecodePermit, MediaSpool};
 use super::stitch::AutoStitchPipeline;
 use super::types::{
     ImageOptions, MAX_INFLIGHT_DECODE_BYTES, PrepareStats, PreparedPage, check_cancelled,
@@ -87,7 +87,9 @@ where
         .min(total);
     let channel_cap = (workers * 2).clamp(4, 16);
 
-    let (tx, rx) = mpsc::sync_channel::<(usize, PathBuf, Vec<u8>)>(channel_cap);
+    const MAX_STREAM_CHANNEL_BYTES: usize = 256 * 1024 * 1024;
+    let raw_budget = DecodeBudget::new(MAX_STREAM_CHANNEL_BYTES);
+    let (tx, rx) = mpsc::sync_channel::<(usize, PathBuf, Vec<u8>, DecodePermit<'_>)>(channel_cap);
     let rx_slot = Mutex::new(Some(rx));
     let failed = AtomicBool::new(false);
     type SlotOutput = (Vec<PreparedPage>, Vec<PrecomputedPageAssets>);
@@ -123,7 +125,7 @@ where
                         };
                         rx_inner.recv().ok()
                     };
-                    let Some((idx, label, raw)) = item else {
+                    let Some((idx, label, raw, raw_permit)) = item else {
                         break;
                     };
                     let step = check_cancelled(cancel).and_then(|()| {
@@ -139,6 +141,7 @@ where
                             &mut decode_buf,
                         )
                     });
+                    drop(raw_permit);
                     match step {
                         Ok((batch, batch_pre)) => {
                             if is_cancelled(cancel) {
@@ -192,7 +195,16 @@ where
                     channel_closed_by_worker = true;
                     return Ok(());
                 }
-                if tx.send((page_idx, PathBuf::from(rel_path), bytes)).is_err() {
+                let raw_permit = raw_budget.acquire(bytes.len().max(1));
+                if failed_ref.load(AtomicOrdering::Relaxed) || is_cancelled(cancel) {
+                    drop(raw_permit);
+                    channel_closed_by_worker = true;
+                    return Ok(());
+                }
+                if tx
+                    .send((page_idx, PathBuf::from(rel_path), bytes, raw_permit))
+                    .is_err()
+                {
                     channel_closed_by_worker = true;
                 }
                 Ok(())

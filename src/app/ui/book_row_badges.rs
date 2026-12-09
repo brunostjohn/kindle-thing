@@ -10,18 +10,23 @@ impl KindleThing {
     pub(super) fn book_row_title_line(
         &self,
         book: &Book,
+        book_ix: usize,
         completed: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let colors = cx.theme().colors;
-        let id = &book.id;
         let kindle_match = if completed {
             None
         } else {
-            self.match_book_on_kindle(book).cloned()
+            self.book_on_kindle.get(book_ix).and_then(Option::as_ref)
         };
         let is_replaces_on_kindle = !completed && book.device_origin_path.is_some();
-        let is_duplicate = !completed && self.is_book_duplicate_in_queue(book);
+        let is_duplicate = !completed
+            && self
+                .book_is_duplicate
+                .get(book_ix)
+                .copied()
+                .unwrap_or(false);
         let can_toggle_upgrade =
             book.editable() && self.active.as_deref() != Some(book.id.as_str());
         let series_badge =
@@ -39,7 +44,6 @@ impl KindleThing {
         let pdf_is_reflow = book.overrides.pdf_mode == Some(PdfMode::Reflow)
             || (book.overrides.pdf_mode.is_none() && book.overrides.pdf_reflow == Some(true));
         let pdf_is_comic = book.overrides.pdf_mode == Some(PdfMode::Comic);
-        let id_pdf = id.clone();
 
         div()
             .h(px(20.))
@@ -75,11 +79,9 @@ impl KindleThing {
                 )
             })
             .when(is_replaces_on_kindle, |row| {
-                let id_rep = id.clone();
-                let cur_path = book.device_origin_path.clone();
                 row.child(
                     div()
-                        .id(SharedString::from(format!("replace-kindle-pill-{id}")))
+                        .id(("replace-kindle-pill", book_ix))
                         .flex_shrink_0()
                         .h(px(18.))
                         .px_1p5()
@@ -98,11 +100,14 @@ impl KindleThing {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.toggle_book_upgrade_replace(
-                                            &id_rep,
-                                            cur_path.clone(),
-                                            cx,
-                                        );
+                                        let Some((id, cur_path)) = this
+                                            .books
+                                            .get(book_ix)
+                                            .map(|b| (b.id.clone(), b.device_origin_path.clone()))
+                                        else {
+                                            return;
+                                        };
+                                        this.toggle_book_upgrade_replace(&id, cur_path, cx);
                                     }),
                                 )
                                 .on_click(|_, _, cx| cx.stop_propagation())
@@ -113,11 +118,9 @@ impl KindleThing {
             .when(!is_replaces_on_kindle, |row| {
                 row.when_some(kindle_match, |row, km| {
                     if km.is_upgradeable_to_kfx() {
-                        let id_upg = id.clone();
-                        let target_path = km.documents_path.clone();
                         row.child(
                             div()
-                                .id(SharedString::from(format!("upgrade-kindle-pill-{id}")))
+                                .id(("upgrade-kindle-pill", book_ix))
                                 .flex_shrink_0()
                                 .h(px(18.))
                                 .px_1p5()
@@ -137,11 +140,23 @@ impl KindleThing {
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.toggle_book_upgrade_replace(
-                                                    &id_upg,
-                                                    Some(target_path.clone()),
-                                                    cx,
-                                                );
+                                                let Some(id) =
+                                                    this.books.get(book_ix).map(|b| b.id.clone())
+                                                else {
+                                                    return;
+                                                };
+                                                let target_path = this
+                                                    .book_on_kindle
+                                                    .get(book_ix)
+                                                    .and_then(Option::as_ref)
+                                                    .map(|m| m.documents_path.clone());
+                                                if target_path.is_some() {
+                                                    this.toggle_book_upgrade_replace(
+                                                        &id,
+                                                        target_path,
+                                                        cx,
+                                                    );
+                                                }
                                             }),
                                         )
                                         .on_click(|_, _, cx| cx.stop_propagation())
@@ -207,9 +222,8 @@ impl KindleThing {
                     PdfMode::Reflow => "Reflowable",
                     PdfMode::Comic => "Comic PDF",
                 };
-                let id_pdf_menu = id_pdf.clone();
                 let pill = div()
-                    .id(SharedString::from(format!("pdf-mode-pill-{id}")))
+                    .id(("pdf-mode-pill", book_ix))
                     .flex_shrink_0()
                     .h(px(18.))
                     .px_1p5()
@@ -240,6 +254,11 @@ impl KindleThing {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
+                                    let Some(id_pdf_menu) =
+                                        this.books.get(book_ix).map(|b| b.id.clone())
+                                    else {
+                                        return;
+                                    };
                                     this.focus.focus(window, cx);
                                     NativeMenu::new()
                                         .menu_with_check(
@@ -271,7 +290,7 @@ impl KindleThing {
                                             "Comic (image panels)",
                                             pdf_is_comic,
                                             Box::new(SetBookPdfModeAction {
-                                                book_id: id_pdf_menu.clone(),
+                                                book_id: id_pdf_menu,
                                                 mode: Some(PdfMode::Comic),
                                             }),
                                         )

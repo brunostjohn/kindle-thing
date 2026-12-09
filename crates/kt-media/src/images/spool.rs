@@ -81,6 +81,41 @@ impl MediaBlob {
             Self::Spool { .. } => Ok(Cow::Owned(self.read_bytes_with_cache(cached_file)?)),
         }
     }
+
+    /// Compute SHA-256 of this blob without allocating a multi-MB buffer for spooled blobs
+    /// (streams chunks through the caller's reusable scratch buffer).
+    pub fn sha256_with_cache(
+        &self,
+        cached_file: &mut Option<(PathBuf, File)>,
+        scratch: &mut [u8],
+    ) -> Result<[u8; 32]> {
+        use sha2::Digest as _;
+        match self {
+            Self::Memory(b) => Ok(sha2::Sha256::digest(b).into()),
+            Self::Spool { path, offset, len } => {
+                let need_open = cached_file
+                    .as_ref()
+                    .is_none_or(|(p, _)| p.as_path() != path.as_path());
+                if need_open {
+                    let f = File::open(path)
+                        .with_context(|| format!("Couldn't read spool file {}", path.display()))?;
+                    *cached_file = Some((path.clone(), f));
+                }
+                let (_, f) = cached_file.as_mut().unwrap();
+                f.seek(SeekFrom::Start(*offset))?;
+                let mut hasher = sha2::Sha256::new();
+                let mut remaining = *len;
+                let chunk_cap = scratch.len().max(1);
+                while remaining > 0 {
+                    let take = (remaining as usize).min(chunk_cap);
+                    f.read_exact(&mut scratch[..take])?;
+                    hasher.update(&scratch[..take]);
+                    remaining -= take as u64;
+                }
+                Ok(hasher.finalize().into())
+            }
+        }
+    }
 }
 
 /// Automatically spills encoded media blobs to a temporary file once buffered RAM exceeds
@@ -124,7 +159,7 @@ impl MediaSpool {
                     self.path.display()
                 )
             })?;
-            self.file = Some(BufWriter::with_capacity(1024 * 1024, f));
+            self.file = Some(BufWriter::with_capacity(2 * 1024 * 1024, f));
         }
         let writer = self.file.as_mut().unwrap();
         let offset = self.written_offset;

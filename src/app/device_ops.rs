@@ -81,7 +81,7 @@ impl KindleThing {
             .device_books
             .iter()
             .filter(|e| e.is_finished)
-            .map(device_entry_key)
+            .map(|e| device_entry_key(e).to_owned())
             .collect();
         if finished.is_empty() {
             self.notice = Some("No finished books found on your Kindle.".into());
@@ -130,7 +130,8 @@ impl KindleThing {
             .iter()
             .filter(|entry| is_device_book_reprocessable(entry))
             .map(device_entry_key)
-            .filter(|k| self.selected_device_paths.contains(k))
+            .filter(|&k| self.selected_device_paths.contains(k))
+            .map(str::to_owned)
             .collect();
         self.selected_device_paths.clear();
         self.selection_anchor = None;
@@ -143,7 +144,7 @@ impl KindleThing {
             .device_books
             .iter()
             .filter(|entry| is_device_book_reprocessable(entry))
-            .map(device_entry_key)
+            .map(|entry| device_entry_key(entry).to_owned())
             .collect();
         self.selected_device_paths.clear();
         self.selection_anchor = None;

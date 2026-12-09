@@ -24,9 +24,9 @@ use std::{
 };
 
 pub(super) const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
-pub(super) const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
-pub(super) const MAX_ARCHIVE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-pub(super) const MAX_ARCHIVE_ENTRIES: usize = 20_000;
+pub(super) const MAX_ARCHIVE_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+pub(super) const MAX_ARCHIVE_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+pub(super) const MAX_ARCHIVE_ENTRIES: usize = 200_000;
 pub(super) const MAX_COMIC_INFO_BYTES: u64 = 1024 * 1024;
 pub(super) const MAX_7Z_MEM_LIMIT_KB: usize = 512 * 1024; // 512 MiB dictionary cap
 pub(super) const ARCHIVE_IO_BUF_BYTES: usize = 256 * 1024;

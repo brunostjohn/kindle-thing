@@ -12,11 +12,7 @@ impl KindleThing {
         self.close_device_metadata_modal();
         self.close_pdoc_upgrade_modal();
         self.command_palette.close_immediate();
-        self.auto_group_modal = Some(AutoGroupModalState {
-            plan,
-            format,
-            scroll_handle: ScrollHandle::new(),
-        });
+        self.auto_group_modal = Some(AutoGroupModalState::new(plan, format));
         cx.notify();
     }
 
@@ -104,7 +100,7 @@ impl KindleThing {
                     Some(paths) => {
                         let key = device_entry_key(entry);
                         paths.iter().any(|p| {
-                            p.eq_ignore_ascii_case(&key)
+                            p.eq_ignore_ascii_case(key)
                                 || p.eq_ignore_ascii_case(&entry.documents_path)
                                 || p.eq_ignore_ascii_case(&entry.relative_path)
                                 || p.eq_ignore_ascii_case(&entry.filename)
@@ -123,11 +119,7 @@ impl KindleThing {
         let books_light: Vec<crate::engine::device::RemoteBookEntry> = self
             .device_books
             .iter()
-            .map(|b| {
-                let mut cloned = b.clone();
-                cloned.cover_jpeg = None;
-                cloned
-            })
+            .map(crate::engine::device::RemoteBookEntry::clone_without_cover)
             .collect();
         let local_hints = self.collect_pdoc_local_hints();
         self.pdoc_upgrade_req_gen = self.pdoc_upgrade_req_gen.wrapping_add(1);
@@ -157,10 +149,10 @@ impl KindleThing {
             .device_books
             .iter()
             .filter(|e| {
-                self.selected_device_paths.contains(&device_entry_key(e))
+                self.selected_device_paths.contains(device_entry_key(e))
                     && crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(e)
             })
-            .map(device_entry_key)
+            .map(|e| device_entry_key(e).to_owned())
             .collect();
         if targets.is_empty() {
             self.notice = Some("None of the selected books are DRM-free PDOC KFX files.".into());
@@ -195,10 +187,11 @@ impl KindleThing {
                         let raw = entity.read(cx).value().to_string();
                         if let Some(modal) = this.pdoc_upgrade_modal.as_mut() {
                             crate::engine::pdoc_upgrade::apply_manual_asin_override(
-                                &mut modal.plan,
+                                modal.plan_mut(),
                                 ix,
                                 &raw,
                             );
+                            modal.refresh_counts();
                             cx.notify();
                         }
                     }
@@ -214,11 +207,7 @@ impl KindleThing {
         self.close_pdoc_upgrade_modal();
         self.command_palette.close_immediate();
         self.pdoc_upgrade_modal_subs = subs;
-        self.pdoc_upgrade_modal = Some(PdocUpgradeModalState {
-            plan,
-            asin_inputs,
-            scroll_handle: ScrollHandle::new(),
-        });
+        self.pdoc_upgrade_modal = Some(PdocUpgradeModalState::new(plan, asin_inputs));
         cx.notify();
     }
 

@@ -1,3 +1,4 @@
+mod blob_dedup;
 mod media_pack;
 mod metadata;
 mod navigation;
@@ -17,7 +18,7 @@ pub use writer::{write_comic_kfx_with_options, write_comic_kfx_with_options_canc
 
 use crate::kfx::KfxEntity;
 use kt_core::settings::{ComicPanelMode, Settings};
-use kt_ion::{IonValue, SID_VERSION, SymbolTable};
+use kt_ion::{IonEncoder, IonValue, SID_VERSION, SymbolTable};
 use kt_media::{
     images::MediaBlob,
     panels::{DetectedPanel, PanelRect},
@@ -218,6 +219,7 @@ pub(super) struct ComicBuildCtx {
     pub(super) backdrop_style_map: FxHashMap<(u32, u8), u32>,
     pub(super) next_eid: i64,
     pub(super) has_jpeg_rst_marker: bool,
+    pub(super) ion_enc: IonEncoder,
 }
 
 impl ComicBuildCtx {
@@ -225,6 +227,17 @@ impl ComicBuildCtx {
         let e = self.next_eid;
         self.next_eid += 1;
         e
+    }
+
+    /// Pre-encode a finished Ion entity to compact binary bytes immediately so multi-thousand-page
+    /// comics never hold tens of thousands of boxed `IonValue` ASTs in RAM simultaneously.
+    pub(super) fn push_encoded_ion(&mut self, ftype: u32, fid: Option<u32>, value: &IonValue) {
+        let encoded = self.ion_enc.encode_doc(value);
+        self.entities.push(KfxEntity {
+            ftype,
+            fid,
+            payload: crate::kfx::EntityPayload::EncodedIon(encoded),
+        });
     }
 }
 

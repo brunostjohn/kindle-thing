@@ -51,7 +51,8 @@ pub(super) fn spawn_streaming_cbz_writer(
         .spawn(move || -> Result<(usize, Vec<usize>)> {
             let file = File::create(&pending_path)
                 .with_context(|| format!("Couldn't create CBZ {}", pending_path.display()))?;
-            let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(1024 * 1024, file));
+            let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(1024 * 1024, file))
+                .set_auto_large_file();
             let stored = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
             let deflated = zip::write::SimpleFileOptions::default()

@@ -1,6 +1,6 @@
 use super::state::{
     CommandPaletteState, PALETTE_ENTER_DURATION_MS, PALETTE_EXIT_DURATION_MS, PaletteCloseCallback,
-    PaletteExecuteCallback, PaletteItem, ease_out_cubic,
+    PaletteExecuteCallback, ease_out_cubic,
 };
 use crate::components::MutedText;
 use gpui_kit::{
@@ -11,23 +11,23 @@ use gpui_kit::{
 };
 use std::time::Duration;
 
-/// Render the centered `Cmd+K` command palette overlay using the already-filtered `items`.
+/// Render the centered `Cmd+K` command palette overlay using its cached & virtualized items.
 pub fn render_command_palette(
     state: &CommandPaletteState,
-    items: &[PaletteItem],
     on_close: PaletteCloseCallback,
     on_execute: PaletteExecuteCallback,
     cx: &mut App,
 ) -> AnyElement {
     let colors = cx.theme().colors;
     let query = state.search_input.read(cx).value();
-    let selected = state.clamped_selection(items.len());
+    let item_count = state.filtered_indices.len();
+    let selected = state.clamped_selection(item_count);
     let on_close_backdrop = on_close.clone();
     let on_close_esc = on_close;
     let anim_gen = state.anim_generation;
     let closing = state.closing;
 
-    let list_scroll: AnyElement = if items.is_empty() {
+    let list_scroll: AnyElement = if item_count == 0 {
         div()
             .id("command-palette-list")
             .w_full()
@@ -50,117 +50,141 @@ pub fn render_command_palette(
             }))
             .into_any_element()
     } else {
+        let all_items = state.all_items.clone();
+        let filtered_indices = state.filtered_indices.clone();
         div()
             .relative()
             .w_full()
             .max_h(px(360.))
             .overflow_hidden()
             .child(
-                div()
-                    .id("command-palette-list")
-                    .w_full()
-                    .max_h(px(360.))
-                    .p_2()
-                    .pr_4()
-                    .overflow_y_scroll()
-                    .track_scroll(&state.scroll_handle)
-                    .children(items.iter().enumerate().map(|(idx, item)| {
-                        let is_selected = idx == selected;
-                        let action = item.action.clone();
-                        let on_exec = on_execute.clone();
-                        div()
-                            .id(SharedString::from(format!("palette-item-{idx}")))
-                            .w_full()
-                            .mb_0p5()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(is_selected, |el| el.bg(colors.accent))
-                            .when(!is_selected, |el| {
-                                el.hover(move |style| style.bg(colors.secondary))
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .when(!closing, |el| {
-                                el.on_click(move |_, window, cx| {
-                                    on_exec(action.clone(), window, cx)
-                                })
-                            })
-                            .child(
+                uniform_list("command-palette-list", item_count, move |range, _, _| {
+                    range
+                        .filter_map(|idx| {
+                            let item_idx = *filtered_indices.get(idx)?;
+                            let item = all_items.get(item_idx)?;
+                            let is_selected = idx == selected;
+                            let action = item.action.clone();
+                            let on_exec = on_execute.clone();
+                            Some(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2p5()
+                                    .id(("palette-item", idx))
+                                    .w_full()
+                                    .h(px(52.))
+                                    .pb(px(2.))
+                                    .when(!closing, |el| {
+                                        el.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                on_exec(action.clone(), window, cx)
+                                            },
+                                        )
+                                    })
                                     .child(
                                         div()
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .py(px(2.))
-                                            .rounded_sm()
-                                            .border_1()
-                                            .border_color(colors.border)
-                                            .bg(if is_selected {
-                                                colors.background
-                                            } else {
-                                                colors.secondary
+                                            .size_full()
+                                            .px_3()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .when(is_selected, |el| el.bg(colors.accent))
+                                            .when(!is_selected, |el| {
+                                                el.hover(move |style| style.bg(colors.secondary))
                                             })
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(colors.muted_foreground)
-                                            .child(item.category),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
                                             .flex()
-                                            .flex_col()
-                                            .gap_0p5()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
                                             .child(
                                                 div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(colors.foreground)
-                                                    .truncate()
-                                                    .child(item.title.clone()),
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2p5()
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px_2()
+                                                            .py(px(2.))
+                                                            .rounded_sm()
+                                                            .border_1()
+                                                            .border_color(colors.border)
+                                                            .bg(if is_selected {
+                                                                colors.background
+                                                            } else {
+                                                                colors.secondary
+                                                            })
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(colors.muted_foreground)
+                                                            .child(item.category),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(colors.foreground)
+                                                                    .truncate()
+                                                                    .child(item.title.clone()),
+                                                            )
+                                                            .when(
+                                                                !item.subtitle.is_empty(),
+                                                                |col| {
+                                                                    col.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            colors.muted_foreground,
+                                                                        )
+                                                                        .truncate()
+                                                                        .child(
+                                                                            item.subtitle.clone(),
+                                                                        ),
+                                                                )
+                                                                },
+                                                            ),
+                                                    ),
                                             )
-                                            .when(!item.subtitle.is_empty(), |col| {
-                                                col.child(
+                                            .when_some(item.shortcut, |row, shortcut| {
+                                                row.child(
                                                     div()
+                                                        .flex_shrink_0()
+                                                        .px_2()
+                                                        .py(px(2.))
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(colors.border)
+                                                        .bg(if is_selected {
+                                                            colors.background
+                                                        } else {
+                                                            colors.secondary
+                                                        })
                                                         .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
                                                         .text_color(colors.muted_foreground)
-                                                        .truncate()
-                                                        .child(item.subtitle.clone()),
+                                                        .child(shortcut),
                                                 )
                                             }),
                                     ),
                             )
-                            .when_some(item.shortcut, |row, shortcut| {
-                                row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_2()
-                                        .py(px(2.))
-                                        .rounded_sm()
-                                        .border_1()
-                                        .border_color(colors.border)
-                                        .bg(if is_selected {
-                                            colors.background
-                                        } else {
-                                            colors.secondary
-                                        })
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors.muted_foreground)
-                                        .child(shortcut),
-                                )
-                            })
-                    })),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .with_sizing_behavior(ListSizingBehavior::Infer)
+                .w_full()
+                .max_h(px(360.))
+                .p_2()
+                .pr_4()
+                .track_scroll(&state.scroll_handle),
             )
             .child(
                 div().absolute().inset_0().child(

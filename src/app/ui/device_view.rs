@@ -17,51 +17,34 @@ impl KindleThing {
             (Some(_), Some(total)) if total > 0
         );
         let total_books = self.device_books.len();
-        let reprocessable_total = self
-            .device_books
-            .iter()
-            .filter(|e| is_device_book_reprocessable(e))
-            .count();
+        let stats = self.device_stats;
+        let reprocessable_total = stats.reprocessable_total;
+        let finished_total = stats.finished_total;
+        let kfx_editable_total = stats.kfx_editable_total;
+        let pdoc_total = stats.pdoc_total;
         let indices = self.device_cache.indices.clone();
         let item_kinds = self.device_cache.item_kinds.clone();
         let matched_count = indices.len();
         let selected_count = self.selected_device_paths.len();
-        let selected_reprocessable = if selected_count > 0 {
-            self.device_books
-                .iter()
-                .filter(|e| {
-                    is_device_book_reprocessable(e)
-                        && self.selected_device_paths.contains(&device_entry_key(e))
-                })
-                .count()
+        let (selected_reprocessable, selected_pdoc) = if selected_count > 0 {
+            let mut reproc = 0usize;
+            let mut pdoc = 0usize;
+            for e in &self.device_books {
+                if self.selected_device_paths.contains(device_entry_key(e)) {
+                    if is_device_book_reprocessable(e) {
+                        reproc += 1;
+                    }
+                    if crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(e) {
+                        pdoc += 1;
+                    }
+                }
+            }
+            (reproc, pdoc)
         } else {
-            0
-        };
-        let selected_pdoc = if selected_count > 0 {
-            self.device_books
-                .iter()
-                .filter(|e| {
-                    crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(e)
-                        && self.selected_device_paths.contains(&device_entry_key(e))
-                })
-                .count()
-        } else {
-            0
+            (0, 0)
         };
         let query = self.device_search_input.read(cx).value();
         let filtering = !query.trim().is_empty();
-
-        let finished_total = self.device_books.iter().filter(|e| e.is_finished).count();
-        let kfx_editable_total = self
-            .device_books
-            .iter()
-            .filter(|e| e.format.eq_ignore_ascii_case("KFX") && !e.is_drm_protected)
-            .count();
-        let pdoc_total = self
-            .device_books
-            .iter()
-            .filter(|e| crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(e))
-            .count();
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         has_storage_bar.hash(&mut hasher);

@@ -43,6 +43,7 @@ pub struct PresetEditorWindow {
     dirty: bool,
     discarding: bool,
     saved_once: bool,
+    css_preview_gen: u64,
     last_window_title: String,
     title_bar_view: Entity<CachedWindowTitleBar>,
     name_input: Entity<InputState>,
@@ -162,16 +163,35 @@ impl PresetEditorWindow {
                 if this.syncing_inputs {
                     return;
                 }
+                let is_blur = matches!(event, InputEvent::Blur);
                 if matches!(event, InputEvent::Change | InputEvent::Blur) {
                     let raw = this.css_editor.read(cx).value().to_string();
                     if this.config.custom_css != raw {
                         let was_noop = this.config.is_noop();
                         this.config.custom_css = raw;
                         this.dirty = true;
-                        this.refresh_preview(cx);
+                        this.css_preview_gen = this.css_preview_gen.wrapping_add(1);
+                        if is_blur {
+                            this.refresh_preview(cx);
+                        } else {
+                            let gen_id = this.css_preview_gen;
+                            cx.spawn(async move |weak, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(120))
+                                    .await;
+                                let _ = weak.update(cx, |win, cx| {
+                                    if win.css_preview_gen == gen_id {
+                                        win.refresh_preview(cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
                         if was_noop != this.config.is_noop() {
                             cx.notify();
                         }
+                    } else if is_blur {
+                        this.refresh_preview(cx);
                     }
                 }
             }),
@@ -219,6 +239,7 @@ impl PresetEditorWindow {
             dirty: false,
             discarding: false,
             saved_once: false,
+            css_preview_gen: 0,
             last_window_title: initial_title,
             title_bar_view,
             name_input,

@@ -1,0 +1,99 @@
+#!/bin/sh
+# Kindle Thing AppImage launcher.
+# Preserves host GPU drivers (Vulkan ICDs, Mesa/NVIDIA/EGL/DRM/Wayland/X11) and only
+# exposes bundled fallback libraries when the host does not already provide them.
+set -eu
+
+HERE="$(dirname "$(readlink -f "$0")")"
+
+# Save the caller's original LD_LIBRARY_PATH so child processes (e.g. xdg-open)
+# launched by Kindle Thing can restore a clean host environment.
+if [ "${LD_LIBRARY_PATH+set}" = "set" ]; then
+  export KINDLE_THING_ORIG_LD_LIBRARY_PATH_SET=1
+  export KINDLE_THING_ORIG_LD_LIBRARY_PATH="$LD_LIBRARY_PATH"
+else
+  unset KINDLE_THING_ORIG_LD_LIBRARY_PATH_SET 2>/dev/null || true
+  unset KINDLE_THING_ORIG_LD_LIBRARY_PATH 2>/dev/null || true
+fi
+
+append_path_var() {
+  var_name="$1"
+  dir="$2"
+  [ -d "$dir" ] || return 0
+  eval "cur=\${$var_name:-}"
+  case ":$cur:" in
+    *":$dir:"*) ;;
+    *)
+      if [ -n "$cur" ]; then
+        eval "export $var_name=\"\$cur:\$dir\""
+      else
+        eval "export $var_name=\"\$dir\""
+      fi
+      ;;
+  esac
+}
+
+# Keep standard host Freedesktop data directories in XDG_DATA_DIRS so the host
+# Vulkan loader (libvulkan.so.1) always discovers /usr/share/vulkan/icd.d and
+# /usr/local/share/vulkan/icd.d even when launched from wrappers that override it.
+append_path_var XDG_DATA_DIRS "/usr/local/share"
+append_path_var XDG_DATA_DIRS "/usr/share"
+
+# On NixOS and similar immutable distros, host Mesa/NVIDIA Vulkan ICDs and
+# libvulkan/libEGL live under /run/opengl-driver rather than /usr.
+if [ -d "/run/opengl-driver/share/vulkan/icd.d" ]; then
+  append_path_var XDG_DATA_DIRS "/run/opengl-driver/share"
+fi
+if [ -d "/run/opengl-driver/lib" ]; then
+  append_path_var LD_LIBRARY_PATH "/run/opengl-driver/lib"
+fi
+
+host_has_soname() {
+  soname="$1"
+  arch_tag=""
+  multiarch_dirs=""
+  case "$(uname -m 2>/dev/null || true)" in
+    x86_64|amd64)
+      arch_tag="x86-64"
+      multiarch_dirs="/usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu"
+      ;;
+    aarch64|arm64)
+      arch_tag="AArch64"
+      multiarch_dirs="/usr/lib/aarch64-linux-gnu /lib/aarch64-linux-gnu"
+      ;;
+  esac
+  if command -v ldconfig >/dev/null 2>&1; then
+    if [ -n "$arch_tag" ]; then
+      if ldconfig -p 2>/dev/null | awk -v name="$soname" -v arch="$arch_tag" '$1 == name && index($0, arch) > 0 { found = 1; exit } END { exit(found ? 0 : 1) }'; then
+        return 0
+      fi
+    elif ldconfig -p 2>/dev/null | awk -v name="$soname" '$1 == name { found = 1; exit } END { exit(found ? 0 : 1) }'; then
+      return 0
+    fi
+  fi
+  for sysdir in $multiarch_dirs /usr/lib64 /lib64 /usr/lib /lib /run/current-system/sw/lib; do
+    if [ -e "$sysdir/$soname" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Only expose bundled fallback libraries (libxkbcommon*) when the host lacks one,
+# so host system libraries and GPU driver dependencies are never shadowed.
+if [ -d "$HERE/usr/lib" ]; then
+  need_fallback=0
+  for lib_path in "$HERE/usr/lib"/*.so*; do
+    [ -e "$lib_path" ] || continue
+    lib_name="$(basename "$lib_path")"
+    if ! host_has_soname "$lib_name"; then
+      need_fallback=1
+      break
+    fi
+  done
+  if [ "$need_fallback" -eq 1 ]; then
+    append_path_var LD_LIBRARY_PATH "$HERE/usr/lib"
+  fi
+fi
+
+exec "$HERE/usr/bin/kindle-thing" "$@"

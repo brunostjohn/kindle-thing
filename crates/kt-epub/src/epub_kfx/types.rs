@@ -278,8 +278,6 @@ pub(super) struct DraftChapter {
     pub(super) referenced_images: Vec<String>,
     pub(super) local_paths: PathBundleBuilder,
     pub(super) font_specs: Vec<FontFaceSpec>,
-    pub(super) plain_text_buf: String,
-    pub(super) chapter_heading: Option<String>,
     pub(super) has_vertical_writing: bool,
     pub(super) has_horizontal_writing: bool,
     pub(super) body_writing_mode_sid: Option<u32>,
@@ -294,8 +292,6 @@ pub(super) struct DraftWalkState<'a> {
     pub(super) items: Vec<DraftItem>,
     pub(super) referenced_images: Vec<String>,
     pub(super) local_paths: PathBundleBuilder,
-    pub(super) plain_text_buf: String,
-    pub(super) chapter_heading: Option<String>,
     pub(super) auto_drop_caps: bool,
     pub(super) just_saw_heading: bool,
     pub(super) has_vertical_writing: bool,
@@ -307,16 +303,5 @@ pub(super) struct DraftWalkState<'a> {
 }
 
 impl<'a> DraftWalkState<'a> {
-    pub(super) fn note_plain_text(&mut self, text: &str, heading_level: Option<u8>) {
-        if heading_level.is_some() && self.chapter_heading.is_none() && !text.trim().is_empty() {
-            self.chapter_heading = Some(text.trim().chars().take(80).collect());
-        }
-        // Keep sidecar text extraction fast & bounded (~120 KB per chapter is plenty for X-Ray/Word Wise)
-        if self.plain_text_buf.len() < 120_000 {
-            if !self.plain_text_buf.is_empty() {
-                self.plain_text_buf.push('\n');
-            }
-            self.plain_text_buf.push_str(text);
-        }
-    }
+    pub(super) fn note_plain_text(&mut self, _text: &str, _heading_level: Option<u8>) {}
 }

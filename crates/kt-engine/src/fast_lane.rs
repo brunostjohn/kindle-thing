@@ -77,6 +77,7 @@ impl FastLane {
                         author,
                         isbn,
                         asin,
+                        skip_auto_asin: false,
                     })
                     .is_err()
                 {

@@ -58,7 +58,8 @@ where
     let chapter_count = {
         let file = File::create(&pending_path)
             .with_context(|| format!("Couldn't create merged EPUB {}", output_epub.display()))?;
-        let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
+        let mut zip =
+            zip::ZipWriter::new(BufWriter::with_capacity(1024 * 1024, file)).set_auto_large_file();
         let stored = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
         let deflated = zip::write::SimpleFileOptions::default()

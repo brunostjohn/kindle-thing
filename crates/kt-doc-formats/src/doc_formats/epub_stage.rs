@@ -74,7 +74,7 @@ pub(super) fn write_normalized_book_as_epub_inner(
     on_progress: &mut dyn FnMut(&str, f32),
 ) -> Result<()> {
     let file = BufWriter::with_capacity(256 * 1024, File::create(epub_path)?);
-    let mut zip = zip::ZipWriter::new(file);
+    let mut zip = zip::ZipWriter::new(file).set_auto_large_file();
     let stored =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let deflated = if compress_text {

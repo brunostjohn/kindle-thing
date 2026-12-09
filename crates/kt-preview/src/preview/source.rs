@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use image::{DynamicImage, ImageDecoder as _, ImageReader, RgbImage, metadata::Orientation};
 use kt_media::{
     archives::{CbtArchiveIndex, ComicArchiveKind, detect_comic_archive_kind, inspect_cbr_or_cb7},
+    filters::convert_icc_to_srgb_in_place,
     images::{
         cbz_scan_central_dir, image_paths, into_flatten_to_rgb, is_pdf_path,
         try_decode_simple_jpeg_rgb,
@@ -61,10 +62,11 @@ pub(super) fn file_stamp(path: &Path) -> Result<(u64, u128)> {
 }
 
 pub(super) fn decode_image_bytes_to_rgb(raw_bytes: &[u8]) -> Result<RgbImage> {
-    if let Some(rgb) = try_decode_simple_jpeg_rgb(raw_bytes)
+    if let Some(mut rgb) = try_decode_simple_jpeg_rgb(raw_bytes)
         && rgb.width() > 0
         && rgb.height() > 0
     {
+        convert_icc_to_srgb_in_place(&mut rgb, raw_bytes);
         return Ok(rgb);
     }
     let reader = ImageReader::new(Cursor::new(raw_bytes))
@@ -78,10 +80,11 @@ pub(super) fn decode_image_bytes_to_rgb(raw_bytes: &[u8]) -> Result<RgbImage> {
     if orientation != Orientation::NoTransforms {
         decoded.apply_orientation(orientation);
     }
-    let rgb = into_flatten_to_rgb(decoded);
+    let mut rgb = into_flatten_to_rgb(decoded);
     if rgb.width() == 0 || rgb.height() == 0 {
         bail!("Comic page has zero dimensions.");
     }
+    convert_icc_to_srgb_in_place(&mut rgb, raw_bytes);
     Ok(rgb)
 }
 

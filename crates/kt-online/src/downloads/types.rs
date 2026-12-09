@@ -111,6 +111,8 @@ pub struct DownloadQueueSnapshot {
     pub completed_count: usize,
     pub failed_count: usize,
     #[serde(default)]
+    pub finished_count: usize,
+    #[serde(default)]
     pub aggregate_progress: f32,
     #[serde(default)]
     pub aggregate_speed_bps: u64,

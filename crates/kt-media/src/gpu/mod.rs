@@ -1,34 +1,150 @@
 //! Cross-platform `wgpu` + WGSL GPU compute accelerator (Metal on macOS, DX12/Vulkan on Windows,
-//! Vulkan on Linux) with automatic, silent CPU fallback when no GPU adapter is available or when
-//! all GPU command slots are currently saturated by other worker threads.
+//! Vulkan on Linux) with automatic, silent SIMD CPU fallback when no GPU adapter is available.
 //!
-//! Runs the Kaleido 3 / Colorsoft 2D Radix-4 FFT rainbow eraser (`try_erase_rainbow_luma_gpu`)
-//! with 0-LSB IEEE-754 bit-exact agreement with CPU `erase_rainbow_luma_cpu` (using the exact
-//! same `f64`-derived twiddle tables and FMA-free complex multiplications).
+//! Accelerates:
+//! - Hardware separable linear-light resizing (`CatmullRom` / `Lanczos3`, RGB & Grayscale)
+//! - Single-submission fused comic post-processing: Rainbow 2D Radix-4 FFT + Half-Res Clarity
+//!   + Oklab Kaleido 3 + Vintage Paper WB + Gamma + 3×3 Unsharp Mask (RGB & Grayscale)
 
+mod adapter;
 mod cache;
+mod enhance_shader;
+mod fft_screentone_shader;
+mod init;
+mod luma_polish_shader;
+mod mega_dispatch;
+mod mega_extra;
+mod mega_shader;
+mod mega_slot;
+mod palette_shader;
+mod resize_shader;
+mod resize_slot;
+mod screentone_shader;
 mod shader;
 mod slot;
+mod upscale_dispatch;
+mod upscale_shader;
 
-use cache::{
-    load_pipeline_cache_bytes, pipeline_cache_dir, pipeline_cache_filename,
-    save_pipeline_cache_bytes, shader_source_digest,
+pub use mega_extra::try_postprocess_luma_full_gpu;
+pub use palette_shader::try_palette_map_rgb_gpu;
+pub use screentone_shader::{
+    try_prefilter_screentones_gray_gpu, try_prefilter_screentones_rgb_gpu,
 };
-use shader::{
-    FFT_HALO, FFT_TILE, GpuRadix4Twiddle, MAX_BATCH_PAIRS, RAINBOW_FFT_WGSL,
-    build_radix4_twiddle_bytes, build_rainbow_mask_bytes,
+pub use upscale_dispatch::{
+    try_deblock_8x8_gray_gpu, try_deblock_8x8_rgb_gpu, try_edi_tighten_gray_gpu,
+    try_edi_tighten_rgb_gpu,
 };
+
+use crate::filters::clarity::RgbEnhanceParams;
+use image::{GrayImage, RgbImage};
+use mega_slot::MegaGpuSlot;
+use pic_scale::ResamplingFunction;
+use resize_slot::{ResizeGpuSlot, filter_kind_code};
+use shader::FFT_HALO;
 use slot::GpuSlot;
-use std::sync::{
-    Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering as AtomicOrdering},
+use std::{
+    ops::{Deref, DerefMut},
+    sync::{
+        Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
 };
 
-const MAX_GPU_SLOTS: usize = 8;
-/// Minimum pixel count before GPU dispatch overhead pays off over SIMD CPU for 2D FFT.
+/// 8 concurrent GPU slots saturate the GPU (~600 pages/sec on Apple Silicon) while cutting cold
+/// VRAM & buffer allocation overhead in half; a condvar free-list hands the very next returned
+/// slot immediately to any waiting worker with zero head-of-line blocking or CPU fallback.
+pub(super) const MAX_GPU_SLOTS: usize = 8;
+
+struct PoolState<T> {
+    free: Vec<T>,
+    in_flight: usize,
+}
+
+pub(super) struct GpuSlotPool<T> {
+    state: Mutex<PoolState<T>>,
+    cv: Condvar,
+    max_slots: usize,
+}
+
+struct SlotLease<'a, T> {
+    pool: &'a GpuSlotPool<T>,
+    slot: Option<T>,
+}
+
+impl<T> Deref for SlotLease<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.slot.as_ref().expect("slot lease active")
+    }
+}
+
+impl<T> DerefMut for SlotLease<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.slot.as_mut().expect("slot lease active")
+    }
+}
+
+impl<T> Drop for SlotLease<'_, T> {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.pool.state.lock() {
+            if let Some(slot) = self.slot.take() {
+                st.free.push(slot);
+            }
+            st.in_flight = st.in_flight.saturating_sub(1);
+            self.pool.cv.notify_one();
+        }
+    }
+}
+
+impl<T> GpuSlotPool<T> {
+    pub(super) fn new(max_slots: usize) -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                free: Vec::with_capacity(max_slots),
+                in_flight: 0,
+            }),
+            cv: Condvar::new(),
+            max_slots,
+        }
+    }
+
+    fn acquire(&self, create: impl FnOnce() -> T) -> Option<SlotLease<'_, T>> {
+        let mut st = self.state.lock().ok()?;
+        loop {
+            if let Some(slot) = st.free.pop() {
+                st.in_flight += 1;
+                return Some(SlotLease {
+                    pool: self,
+                    slot: Some(slot),
+                });
+            }
+            if st.in_flight < self.max_slots {
+                st.in_flight += 1;
+                drop(st);
+                let mut lease = SlotLease {
+                    pool: self,
+                    slot: None,
+                };
+                lease.slot = Some(create());
+                return Some(lease);
+            }
+            st = self.cv.wait(st).ok()?;
+        }
+    }
+
+    fn release_idle(&self) -> bool {
+        if let Ok(mut st) = self.state.lock() {
+            let had = !st.free.is_empty();
+            st.free.clear();
+            return had;
+        }
+        false
+    }
+}
 const GPU_MIN_PIXELS: usize = 512 * 512;
-/// Maximum packed luma page size allowed on GPU (128 MiB = 134M pixels) to prevent VRAM exhaustion.
-const MAX_GPU_SRC_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const GPU_ENHANCE_MIN_PIXELS: usize = 128 * 128;
+const GPU_RESIZE_MIN_PIXELS: usize = 256 * 256;
+pub(super) const MAX_GPU_SRC_BYTES: usize = 128 * 1024 * 1024;
 
 struct GpuCompute {
     device: wgpu::Device,
@@ -36,11 +152,37 @@ struct GpuCompute {
     bgl: wgpu::BindGroupLayout,
     mask_buf: wgpu::Buffer,
     twiddle_buf: wgpu::Buffer,
+    srgb_lut_buf: wgpu::Buffer,
     pass1: wgpu::ComputePipeline,
     pass2: wgpu::ComputePipeline,
     pass3: wgpu::ComputePipeline,
+    enhance_bgl: wgpu::BindGroupLayout,
+    enhance_p1_hblur: wgpu::ComputePipeline,
+    enhance_p1_luma_hblur: wgpu::ComputePipeline,
+    enhance_p2_vblur: wgpu::ComputePipeline,
+    enhance_p3_hblur: wgpu::ComputePipeline,
+    enhance_final: wgpu::ComputePipeline,
+    enhance_luma_final: wgpu::ComputePipeline,
+    resize_bgl: wgpu::BindGroupLayout,
+    resize_h_rgb: wgpu::ComputePipeline,
+    resize_v_rgb: wgpu::ComputePipeline,
+    resize_v_rgb_2d: wgpu::ComputePipeline,
+    resize_h_gray: wgpu::ComputePipeline,
+    resize_v_gray: wgpu::ComputePipeline,
+    resize_v_gray_2d: wgpu::ComputePipeline,
+    mega_bgl: wgpu::BindGroupLayout,
+    mega_rgb_to_luma: wgpu::ComputePipeline,
+    mega_luma_init: wgpu::ComputePipeline,
+    mega_scatter_tiles: wgpu::ComputePipeline,
+    mega_apply_rainbow_rgb: wgpu::ComputePipeline,
+    mega_pack_luma_filt: wgpu::ComputePipeline,
+    mega_unsharp_rgb: wgpu::ComputePipeline,
+    extra: mega_extra::ExtraPipelines,
     max_src_bytes: usize,
-    slots: Vec<Mutex<Option<GpuSlot>>>,
+    unified_memory: bool,
+    slots: GpuSlotPool<GpuSlot>,
+    resize_slots: GpuSlotPool<ResizeGpuSlot>,
+    mega_slots: GpuSlotPool<MegaGpuSlot>,
 }
 
 static GPU_INSTANCE: OnceLock<Option<GpuCompute>> = OnceLock::new();
@@ -50,233 +192,135 @@ impl GpuCompute {
         GPU_INSTANCE.get_or_init(Self::try_init).as_ref()
     }
 
-    fn try_init() -> Option<Self> {
-        if std::env::var_os("KINDLE_THING_DISABLE_GPU").is_some() {
-            return None;
+    pub(super) fn upload_bytes_to_buf(&self, buf: &wgpu::Buffer, src: &[u8]) -> bool {
+        let aligned = (src.len() + 3) & !3;
+        if aligned == 0 {
+            return true;
         }
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = smol::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .ok()?;
-
-        // Skip slow CPU software rasterizers — our SIMD CPU path is much faster than SwiftShader/WARP.
-        let adapter_info = adapter.get_info();
-        if adapter_info.device_type == wgpu::DeviceType::Cpu {
-            return None;
-        }
-
-        let adapter_limits = adapter.limits();
-        let min_buf_bytes = (MAX_BATCH_PAIRS * FFT_TILE * FFT_TILE * 8) as u64; // 16 MiB
-        if adapter_limits.max_compute_workgroup_size_x < 256
-            || adapter_limits.max_compute_invocations_per_workgroup < 256
-            || adapter_limits.max_compute_workgroups_per_dimension < 256
-            || adapter_limits.max_compute_workgroup_storage_size < 8192
-            || adapter_limits.max_storage_buffers_per_shader_stage < 7
-            || adapter_limits.max_storage_buffer_binding_size < min_buf_bytes
-            || adapter_limits.max_buffer_size < min_buf_bytes
-        {
-            return None;
-        }
-
-        let max_src_bytes = (MAX_GPU_SRC_BYTES as u64)
-            .min(adapter_limits.max_storage_buffer_binding_size)
-            .min(adapter_limits.max_buffer_size) as usize;
-        let mut required_limits =
-            wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits);
-        required_limits.max_storage_buffers_per_shader_stage =
-            required_limits.max_storage_buffers_per_shader_stage.max(7);
-        required_limits.max_storage_buffer_binding_size = max_src_bytes as u64;
-        required_limits.max_buffer_size = max_src_bytes as u64;
-        required_limits.max_compute_workgroup_size_x =
-            required_limits.max_compute_workgroup_size_x.max(256);
-        required_limits.max_compute_invocations_per_workgroup = required_limits
-            .max_compute_invocations_per_workgroup
-            .max(256);
-        required_limits.max_compute_workgroups_per_dimension = required_limits
-            .max_compute_workgroups_per_dimension
-            .max(256);
-        required_limits.max_compute_workgroup_storage_size =
-            required_limits.max_compute_workgroup_storage_size.max(8192);
-
-        let supports_pipeline_cache = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
-        let required_features = if supports_pipeline_cache {
-            wgpu::Features::PIPELINE_CACHE
-        } else {
-            wgpu::Features::empty()
-        };
-
-        let (device, queue) = smol::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("kindle-thing-compute"),
-            required_features,
-            required_limits,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            trace: wgpu::Trace::Off,
-        }))
-        .ok()?;
-
-        // Persistent on-disk compiled pipeline cache (active on Vulkan; Metal/DX12 also persist
-        // compiled shaders natively via OS driver caches, and will light up automatically here
-        // once wgpu enables `Features::PIPELINE_CACHE` on those backends).
-        let shader_digest = shader_source_digest();
-        let disk_cache_target = supports_pipeline_cache
-            .then(|| {
-                let key = wgpu::util::pipeline_cache_key(&adapter_info)?;
-                let dir = pipeline_cache_dir()?;
-                let path = dir.join(pipeline_cache_filename(&key, &shader_digest));
-                Some((dir, key, path))
-            })
-            .flatten();
-        let loaded_cache_bytes = disk_cache_target
-            .as_ref()
-            .and_then(|(_, _, path)| load_pipeline_cache_bytes(path, &shader_digest));
-        let pipeline_cache = supports_pipeline_cache.then(|| {
-            // SAFETY: `loaded_cache_bytes`, when `Some`, was produced by a prior call to
-            // `PipelineCache::get_data` for this exact `(adapter_key, shader_digest)` and passed
-            // our magic header + SHA-256 integrity verification (`decode_pipeline_cache_envelope`).
-            // `fallback: true` guarantees graceful rebuild if the GPU driver version changed.
-            unsafe {
-                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                    label: Some("kindle-thing-pipeline-cache"),
-                    data: loaded_cache_bytes.as_deref(),
-                    fallback: true,
-                })
+        if self.unified_memory {
+            let slice = buf.slice(..aligned as u64);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Write, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            let ready = match rx.try_recv() {
+                Ok(res) => res,
+                Err(_) => {
+                    if self
+                        .device
+                        .poll(wgpu::PollType::Wait {
+                            submission_index: None,
+                            timeout: Some(std::time::Duration::from_secs(10)),
+                        })
+                        .is_err()
+                    {
+                        buf.unmap();
+                        return false;
+                    }
+                    match rx.recv() {
+                        Ok(res) => res,
+                        Err(_) => return false,
+                    }
+                }
+            };
+            if ready.is_err() {
+                return false;
             }
+            {
+                let mut mapped = slice.get_mapped_range_mut();
+                mapped.slice(..src.len()).copy_from_slice(src);
+                if aligned > src.len() {
+                    mapped.slice(src.len()..aligned).fill(0);
+                }
+            }
+            buf.unmap();
+            true
+        } else {
+            let full = src.len() & !3;
+            if full > 0 {
+                self.queue.write_buffer(buf, 0, &src[..full]);
+            }
+            let rem = src.len() - full;
+            if rem > 0 {
+                let mut tail = [0u8; 4];
+                tail[..rem].copy_from_slice(&src[full..]);
+                self.queue.write_buffer(buf, full as u64, &tail);
+            }
+            true
+        }
+    }
+
+    pub(super) fn readback_bytes_from_buf(
+        &self,
+        buf: &wgpu::Buffer,
+        submission: wgpu::SubmissionIndex,
+        dst: &mut [u8],
+    ) -> bool {
+        let copy_bytes = ((dst.len() + 3) & !3) as u64;
+        let slice = buf.slice(..copy_bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
         });
-
-        // --- Pipeline 1: Rainbow 2D Radix-4 FFT ---
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rainbow-fft-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(RAINBOW_FFT_WGSL.into()),
-        });
-
-        let ro_storage = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let rw_storage = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let uniform = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rainbow-fft-bgl"),
-            entries: &[
-                uniform(0),
-                ro_storage(1),
-                ro_storage(2),
-                ro_storage(3),
-                rw_storage(4),
-                rw_storage(5),
-                rw_storage(6),
-                ro_storage(7),
-            ],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rainbow-fft-layout"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-
-        let cache_ref = pipeline_cache.as_ref();
-        let make_pipeline = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: cache_ref,
+        if self
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(30)),
             })
-        };
-
-        // Compile all 3 FFT compute pipelines concurrently across CPU cores so cold init is fast.
-        let (pass1, pass2, pass3) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| make_pipeline("pass1_row_fft"));
-            let h2 = s.spawn(|| make_pipeline("pass2_col_fft_mask_ifft"));
-            let p3 = make_pipeline("pass3_row_ifft_pack");
-            (h1.join().ok(), h2.join().ok(), p3)
-        });
-        let (pass1, pass2) = (pass1?, pass2?);
-
-        if let (Some(cache), Some((cache_dir, cache_key, cache_path))) =
-            (pipeline_cache.as_ref(), disk_cache_target.as_ref())
-            && let Some(new_data) = cache.get_data()
-            && loaded_cache_bytes.as_deref() != Some(new_data.as_slice())
+            .is_err()
         {
-            save_pipeline_cache_bytes(cache_dir, cache_key, cache_path, &shader_digest, &new_data);
+            buf.unmap();
+            return false;
         }
-
-        let mask = build_rainbow_mask_bytes();
-        let mask_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rainbow-mask"),
-            size: (mask.len() * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&mask_buf, 0, bytemuck::cast_slice(&mask));
-
-        let twiddles = build_radix4_twiddle_bytes();
-        let twiddle_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rainbow-twiddles"),
-            size: (twiddles.len() * std::mem::size_of::<GpuRadix4Twiddle>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&twiddle_buf, 0, bytemuck::cast_slice(&twiddles));
-
-        let mut slots = Vec::with_capacity(MAX_GPU_SLOTS);
-        for _ in 0..MAX_GPU_SLOTS {
-            slots.push(Mutex::new(None));
+        if !matches!(rx.recv(), Ok(Ok(()))) {
+            return false;
         }
+        {
+            let mapped = slice.get_mapped_range();
+            dst.copy_from_slice(&mapped[..dst.len()]);
+        }
+        buf.unmap();
+        true
+    }
 
-        Some(Self {
-            device,
-            queue,
-            bgl,
-            mask_buf,
-            twiddle_buf,
-            pass1,
-            pass2,
-            pass3,
-            max_src_bytes,
-            slots,
-        })
+    pub(super) fn readback_bytes_into_vec(
+        &self,
+        buf: &wgpu::Buffer,
+        submission: wgpu::SubmissionIndex,
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        let copy_bytes = ((len + 3) & !3) as u64;
+        let slice = buf.slice(..copy_bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        if self
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(30)),
+            })
+            .is_err()
+        {
+            buf.unmap();
+            return None;
+        }
+        if !matches!(rx.recv(), Ok(Ok(()))) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(len);
+        {
+            let mapped = slice.get_mapped_range();
+            out.extend_from_slice(&mapped[..len]);
+        }
+        buf.unmap();
+        Some(out)
     }
 }
 
-/// Attempt to run the Kaleido 3 / Colorsoft 2D FFT rainbow-eraser filter on the GPU using
-/// cross-platform `wgpu` compute shaders (exact 4-stage Radix-4 matching CPU `erase_rainbow_luma_cpu`).
-///
-/// Uses non-blocking `try_lock()` across the GPU slot pool so multi-core CPU workers never stall
-/// waiting on the GPU; returns `true` if the GPU processed all `active_tiles`, or `false` if the
-/// caller should run the SIMD CPU fallback.
 pub fn try_erase_rainbow_luma_gpu(
     src: &[u8],
     dst: &mut [u8],
@@ -297,38 +341,140 @@ pub fn try_erase_rainbow_luma_gpu(
     let Some(gpu) = GpuCompute::get() else {
         return false;
     };
-    for slot_mutex in &gpu.slots {
-        if let Ok(mut guard) = slot_mutex.try_lock() {
-            let slot = guard.get_or_insert_with(|| {
-                GpuCompute::create_slot(&gpu.device, &gpu.bgl, &gpu.mask_buf, &gpu.twiddle_buf)
-            });
-            return gpu.run_luma_in_slot(slot, src, dst, width, height, active_tiles);
-        }
-    }
-    false
+    let Some(mut slot) = gpu.slots.acquire(|| {
+        GpuCompute::create_slot(&gpu.device, &gpu.bgl, &gpu.mask_buf, &gpu.twiddle_buf)
+    }) else {
+        return false;
+    };
+    gpu.run_luma_in_slot(&mut slot, src, dst, width, height, active_tiles)
 }
 
-/// Release all idle per-slot GPU compute buffers (up to ~36 MiB per slot) once conversions
-/// finish so unified memory / VRAM is returned to the OS while the app is idle.
+pub fn try_postprocess_rgb_gpu(
+    rgb: &mut RgbImage,
+    apply_rainbow: bool,
+    enhance: RgbEnhanceParams,
+    sharpen_amount: f32,
+) -> bool {
+    let do_sharpen = sharpen_amount.is_finite() && sharpen_amount > 0.001;
+    if !apply_rainbow && enhance.is_noop() && !do_sharpen {
+        return true;
+    }
+    let (w, h) = rgb.dimensions();
+    let Some(pixels) = (w as usize).checked_mul(h as usize) else {
+        return false;
+    };
+    if pixels < GPU_ENHANCE_MIN_PIXELS
+        || rgb.as_raw().len() + 12 > MAX_GPU_SRC_BYTES
+        || (apply_rainbow && ((w as usize) < FFT_HALO || (h as usize) < FFT_HALO))
+    {
+        return false;
+    }
+    let Some(gpu) = GpuCompute::get() else {
+        return false;
+    };
+    let Some(mut slot) = gpu.mega_slots.acquire(|| gpu.create_mega_slot()) else {
+        return false;
+    };
+    gpu.run_postprocess_rgb_in_slot(&mut slot, rgb, apply_rainbow, enhance, sharpen_amount)
+}
+
+pub fn try_postprocess_luma_gpu(
+    luma: &mut [u8],
+    w: u32,
+    h: u32,
+    apply_rainbow: bool,
+    clarity_strength: f32,
+) -> bool {
+    let do_clarity = clarity_strength > 0.001 && w >= 32 && h >= 32;
+    if !apply_rainbow && !do_clarity {
+        return true;
+    }
+    let Some(pixels) = (w as usize).checked_mul(h as usize) else {
+        return false;
+    };
+    if pixels < GPU_ENHANCE_MIN_PIXELS
+        || luma.len() != pixels
+        || pixels.saturating_mul(4) > MAX_GPU_SRC_BYTES
+        || (apply_rainbow && ((w as usize) < FFT_HALO || (h as usize) < FFT_HALO))
+    {
+        return false;
+    }
+    let Some(gpu) = GpuCompute::get() else {
+        return false;
+    };
+    let Some(mut slot) = gpu.mega_slots.acquire(|| gpu.create_mega_slot()) else {
+        return false;
+    };
+    gpu.run_postprocess_luma_in_slot(&mut slot, luma, w, h, apply_rainbow, clarity_strength)
+}
+
+pub fn try_enhance_rgb_gpu(rgb: &mut RgbImage, params: RgbEnhanceParams) -> bool {
+    try_postprocess_rgb_gpu(rgb, false, params, 0.0)
+}
+
+pub fn try_clarity_luma_gpu(luma: &mut [u8], w: u32, h: u32, strength: f32) -> bool {
+    try_postprocess_luma_gpu(luma, w, h, false, strength)
+}
+
+pub fn try_resize_rgb_linear_gpu(
+    src: &RgbImage,
+    dst_w: u32,
+    dst_h: u32,
+    filter: ResamplingFunction,
+) -> Option<RgbImage> {
+    let filter_kind = filter_kind_code(filter)?;
+    let (src_w, src_h) = src.dimensions();
+    let src_px = (src_w as usize).checked_mul(src_h as usize)?;
+    let dst_px = (dst_w as usize).checked_mul(dst_h as usize)?;
+    if src_px.max(dst_px) < GPU_RESIZE_MIN_PIXELS {
+        return None;
+    }
+    let gpu = GpuCompute::get()?;
+    let mut slot = gpu.resize_slots.acquire(|| gpu.create_resize_slot())?;
+    let raw = gpu.run_resize_in_slot(
+        &mut slot,
+        src.as_raw(),
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        3,
+        filter_kind,
+    )?;
+    RgbImage::from_raw(dst_w, dst_h, raw)
+}
+
+pub fn try_resize_gray_linear_gpu(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    filter: ResamplingFunction,
+) -> Option<GrayImage> {
+    let filter_kind = filter_kind_code(filter)?;
+    let src_px = (src_w as usize).checked_mul(src_h as usize)?;
+    let dst_px = (dst_w as usize).checked_mul(dst_h as usize)?;
+    if src.len() != src_px || src_px.max(dst_px) < GPU_RESIZE_MIN_PIXELS {
+        return None;
+    }
+    let gpu = GpuCompute::get()?;
+    let mut slot = gpu.resize_slots.acquire(|| gpu.create_resize_slot())?;
+    let raw = gpu.run_resize_in_slot(&mut slot, src, src_w, src_h, dst_w, dst_h, 1, filter_kind)?;
+    GrayImage::from_raw(dst_w, dst_h, raw)
+}
+
 pub fn release_idle_buffers() {
     let Some(Some(gpu)) = GPU_INSTANCE.get() else {
         return;
     };
-    let mut freed = false;
-    for slot_mutex in &gpu.slots {
-        if let Ok(mut guard) = slot_mutex.try_lock()
-            && guard.take().is_some()
-        {
-            freed = true;
-        }
-    }
+    let freed =
+        gpu.slots.release_idle() | gpu.resize_slots.release_idle() | gpu.mega_slots.release_idle();
     if freed {
         let _ = gpu.device.poll(wgpu::PollType::Poll);
     }
 }
 
-/// Warm up the GPU device and compiled shader pipelines asynchronously. Left opt-in (called
-/// lazily on first rainbow-erased conversion) so startup idle RSS stays low.
 pub fn prewarm_async() {
     if std::env::var_os("KINDLE_THING_DISABLE_GPU").is_some() {
         return;
@@ -344,7 +490,6 @@ pub fn prewarm_async() {
         });
 }
 
-/// Returns `true` if a hardware `wgpu` compute adapter is available on this machine.
 pub fn is_gpu_compute_available() -> bool {
     GpuCompute::get().is_some()
 }

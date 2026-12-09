@@ -45,6 +45,9 @@ pub(super) struct StickyVirtualCache {
     pub(super) rem_size: Pixels,
     pub(super) normal_h: Option<Pixels>,
     pub(super) tall_h: Option<Pixels>,
+    pub(super) kinds_checked: Rc<Vec<u8>>,
+    pub(super) first_normal: Option<usize>,
+    pub(super) first_tall: Option<usize>,
     pub(super) before_layout_key: u64,
     pub(super) before_gap: Pixels,
     pub(super) before_margin_bottom: Pixels,
@@ -53,6 +56,35 @@ pub(super) struct StickyVirtualCache {
     pub(super) before_total_h: Pixels,
     pub(super) before_valid: bool,
     pub(super) mixed: MixedLayoutCache,
+}
+
+impl StickyVirtualCache {
+    /// Cache `(first_normal, first_tall)` keyed by `Rc::ptr_eq` on `item_kinds` so steady-state
+    /// 120fps scroll/hover frames do an O(1) pointer compare instead of scanning the full list.
+    pub(super) fn ensure_kind_endpoints(
+        &mut self,
+        kinds: &Rc<Vec<u8>>,
+    ) -> (Option<usize>, Option<usize>, bool) {
+        if Rc::ptr_eq(&self.kinds_checked, kinds) {
+            return (self.first_normal, self.first_tall, false);
+        }
+        let mut first_normal = None;
+        let mut first_tall = None;
+        for (ix, &k) in kinds.iter().enumerate() {
+            if k == 0 && first_normal.is_none() {
+                first_normal = Some(ix);
+            } else if k == 1 && first_tall.is_none() {
+                first_tall = Some(ix);
+            }
+            if first_normal.is_some() && first_tall.is_some() {
+                break;
+            }
+        }
+        self.kinds_checked = kinds.clone();
+        self.first_normal = first_normal;
+        self.first_tall = first_tall;
+        (first_normal, first_tall, true)
+    }
 }
 
 /// Compute CSS `position: sticky; top: 0` viewport Y offset for a header scoped between

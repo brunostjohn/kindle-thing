@@ -1,5 +1,6 @@
 use super::{
     ComicBuildCtx, ComicKfxOptions, ComicTextPopup, PageDerivedAssets, ResourceIds, SID_RAW_MEDIA,
+    blob_dedup::{BlobDedupState, dedup_or_emit_raw_blob},
     popup_cards::{crop_panel_popup_jpeg, render_popup_card_jpeg},
 };
 use crate::kfx::{EntityPayload, KfxEntity};
@@ -12,6 +13,42 @@ use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
 };
+
+fn emit_inline_jpeg_resource(
+    ctx: &mut ComicBuildCtx,
+    res_name: &str,
+    loc: String,
+    jpg_bytes: Vec<u8>,
+    w: u32,
+    h: u32,
+) -> u32 {
+    let res_sid = ctx.symtab.intern(res_name);
+    let raw_sid = ctx.symtab.intern(&loc);
+    ctx.entities.push(KfxEntity {
+        ftype: 164,
+        fid: Some(res_sid),
+        payload: EntityPayload::Ion(IonValue::Struct(vec![
+            (161, IonValue::Symbol(285)),
+            (162, IonValue::String("image/jpg".into())),
+            (165, IonValue::String(loc)),
+            (422, IonValue::dec_int(w as i128)),
+            (423, IonValue::dec_int(h as i128)),
+            (175, IonValue::Symbol(res_sid)),
+        ])),
+    });
+    ctx.entities.push(KfxEntity {
+        ftype: SID_RAW_MEDIA,
+        fid: Some(raw_sid),
+        payload: EntityPayload::RawBlob(MediaBlob::Memory(jpg_bytes)),
+    });
+    ctx.contains.push(IonValue::Symbol(res_sid));
+    ctx.contains.push(IonValue::Symbol(raw_sid));
+    ctx.dependencies.push(IonValue::Struct(vec![
+        (155, IonValue::Symbol(res_sid)),
+        (254, IonValue::List(vec![IonValue::Symbol(raw_sid)])),
+    ]));
+    res_sid
+}
 
 /// When `has_text_popups` is active (`PopupPanelReadingViewController`), pre-crop each image
 /// panel (`e_panel_{n}`) BEFORE `pages[index].blob` is moved into `$417` raw media so every
@@ -40,33 +77,15 @@ pub(super) fn pack_panel_crop_cards(
         let rgb = decoded.into_rgb8();
         for (panel_idx, panel) in d.panels.iter().enumerate() {
             if let Some((card_jpg, card_w, card_h)) = crop_panel_popup_jpeg(&rgb, panel.rect) {
-                let p_res_sid = ctx.symtab.intern(&format!("e_panel_{panel_res_counter}"));
-                let p_loc = format!("resource/rsrc_panel_{panel_res_counter}.jpg");
-                let p_raw_sid = ctx.symtab.intern(&p_loc);
+                let p_res_sid = emit_inline_jpeg_resource(
+                    ctx,
+                    &format!("e_panel_{panel_res_counter}"),
+                    format!("resource/rsrc_panel_{panel_res_counter}.jpg"),
+                    card_jpg,
+                    card_w,
+                    card_h,
+                );
                 panel_res_counter += 1;
-                ctx.entities.push(KfxEntity {
-                    ftype: 164,
-                    fid: Some(p_res_sid),
-                    payload: EntityPayload::Ion(IonValue::Struct(vec![
-                        (161, IonValue::Symbol(285)),
-                        (162, IonValue::String("image/jpg".into())),
-                        (165, IonValue::String(p_loc)),
-                        (422, IonValue::dec_int(card_w as i128)),
-                        (423, IonValue::dec_int(card_h as i128)),
-                        (175, IonValue::Symbol(p_res_sid)),
-                    ])),
-                });
-                ctx.entities.push(KfxEntity {
-                    ftype: SID_RAW_MEDIA,
-                    fid: Some(p_raw_sid),
-                    payload: EntityPayload::RawBlob(MediaBlob::Memory(card_jpg)),
-                });
-                ctx.contains.push(IonValue::Symbol(p_res_sid));
-                ctx.contains.push(IonValue::Symbol(p_raw_sid));
-                ctx.dependencies.push(IonValue::Struct(vec![
-                    (155, IonValue::Symbol(p_res_sid)),
-                    (254, IonValue::List(vec![IonValue::Symbol(p_raw_sid)])),
-                ]));
                 panel_card_resources.insert((page_idx, panel_idx), (p_res_sid, card_w, card_h));
             }
         }
@@ -92,6 +111,7 @@ where
 {
     let total_pages = pages.len();
     let mut pack_throttler = ProgressThrottler::default_cadence();
+    let mut dedup = BlobDedupState::new();
     for (index, page) in pages.iter_mut().enumerate() {
         check_cancelled(cancel)?;
         let w = page.width as i128;
@@ -106,38 +126,37 @@ where
         };
 
         // Optional thumbnail resource ($214: $164:: thumb_res_sid).
-        // Per Amazon's KFX entity_dependencies ($419) spec, a $164 resource ONLY lists
-        // $417 raw_media in its own $254 dependencies; the parent $260 section lists both
-        // the primary $164 resource and its $214 thumbnail $164 resource.
         let mut thumb_res_ref: Option<IonValue> = None;
         if let (Some((thumb_blob, tw, th)), Some(t_res), Some(t_raw)) = (
             derived[index].thumbnail_jpeg.take(),
             res_ids.thumb_res_ids[index],
             res_ids.thumb_raw_ids[index],
         ) {
-            let t_loc = format!("resource/rsrc{index}_thumb.jpg");
-            ctx.entities.push(KfxEntity {
-                ftype: 164,
-                fid: Some(t_res),
-                payload: EntityPayload::Ion(IonValue::Struct(vec![
+            let (t_loc, t_raw_sid) = dedup_or_emit_raw_blob(
+                ctx,
+                &mut dedup,
+                285,
+                thumb_blob,
+                index > 0,
+                || format!("resource/rsrc{index}_thumb.jpg"),
+                Some(t_raw),
+            );
+            ctx.push_encoded_ion(
+                164,
+                Some(t_res),
+                &IonValue::Struct(vec![
                     (161, IonValue::Symbol(285)),
                     (162, IonValue::String("image/jpg".into())),
                     (165, IonValue::String(t_loc)),
                     (422, IonValue::dec_int(tw as i128)),
                     (423, IonValue::dec_int(th as i128)),
                     (175, IonValue::Symbol(t_res)),
-                ])),
-            });
-            ctx.entities.push(KfxEntity {
-                ftype: SID_RAW_MEDIA,
-                fid: Some(t_raw),
-                payload: EntityPayload::RawBlob(thumb_blob),
-            });
+                ]),
+            );
             ctx.contains.push(IonValue::Symbol(t_res));
-            ctx.contains.push(IonValue::Symbol(t_raw));
             ctx.dependencies.push(IonValue::Struct(vec![
                 (155, IonValue::Symbol(t_res)),
-                (254, IonValue::List(vec![IonValue::Symbol(t_raw)])),
+                (254, IonValue::List(vec![IonValue::Symbol(t_raw_sid)])),
             ]));
             thumb_res_ref = Some(IonValue::Annotated(
                 vec![164],
@@ -148,15 +167,12 @@ where
         let mut res_fields: Vec<(u32, IonValue)>;
         let mut res_deps = Vec::new();
 
-        // HDV Tiled Image: Amazon `KindleImageProcessor` schema keeps a mandatory SD fallback
-        // (`<= 1920px` JPEG) on the primary `$164` (`eN` -> `$165: "resource/rsrcN"`), and attaches
-        // the full-resolution 512x512 tiled grid as a separate `$164` (`eN-hd`) via `$635 yj.variants`.
+        // HDV Tiled Image: mandatory SD fallback (`<= 1920px` JPEG) on primary `$164`, plus
+        // full-res 512×512 tiled grid on `$635` variant with cross-page & intra-page tile dedup.
         if let Some(tiled) = derived[index].hdv_tiles.take() {
             let (sd_blob, sd_w, sd_h) = tiled.sd_fallback;
             let hd_res = res_ids.hdv_res_ids[index]
                 .expect("HDV tiled page must have interned variant $164 symbol");
-            let sd_loc = format!("resource/rsrc{index}");
-
             if !ctx.has_jpeg_rst_marker
                 && matches!(
                     sd_blob,
@@ -165,13 +181,16 @@ where
             {
                 ctx.has_jpeg_rst_marker = true;
             }
-            ctx.entities.push(KfxEntity {
-                ftype: SID_RAW_MEDIA,
-                fid: Some(raw_id),
-                payload: EntityPayload::RawBlob(sd_blob),
-            });
-            ctx.contains.push(IonValue::Symbol(raw_id));
-            res_deps.push(IonValue::Symbol(raw_id));
+            let (sd_loc, sd_sid) = dedup_or_emit_raw_blob(
+                ctx,
+                &mut dedup,
+                285,
+                sd_blob,
+                index > 0,
+                || format!("resource/rsrc{index}"),
+                Some(raw_id),
+            );
+            res_deps.push(IonValue::Symbol(sd_sid));
 
             res_fields = vec![
                 (161, IonValue::Symbol(285)),
@@ -187,19 +206,24 @@ where
             res_fields.push((635, IonValue::List(vec![IonValue::Symbol(hd_res)])));
 
             let mut tile_rows_ion = Vec::with_capacity(tiled.rows.len());
-            let mut hd_tile_deps = Vec::new();
+            let mut hd_tile_deps: Vec<IonValue> = Vec::new();
+            let mut hd_dep_sids: Vec<u32> = Vec::new();
             for (ty, row) in tiled.rows.into_iter().enumerate() {
                 let mut row_ion = Vec::with_capacity(row.len());
                 for (tx, tile_blob) in row.into_iter().enumerate() {
-                    let loc = format!("resource/rsrc{index}-hd-tile-{tx}-{ty}");
-                    let tile_sid = ctx.symtab.intern(&loc);
-                    ctx.entities.push(KfxEntity {
-                        ftype: SID_RAW_MEDIA,
-                        fid: Some(tile_sid),
-                        payload: EntityPayload::RawBlob(tile_blob),
-                    });
-                    ctx.contains.push(IonValue::Symbol(tile_sid));
-                    hd_tile_deps.push(IonValue::Symbol(tile_sid));
+                    let (loc, tile_sid) = dedup_or_emit_raw_blob(
+                        ctx,
+                        &mut dedup,
+                        285,
+                        tile_blob,
+                        true,
+                        || format!("resource/rsrc{index}-hd-tile-{tx}-{ty}"),
+                        None,
+                    );
+                    if !hd_dep_sids.contains(&tile_sid) {
+                        hd_dep_sids.push(tile_sid);
+                        hd_tile_deps.push(IonValue::Symbol(tile_sid));
+                    }
                     row_ion.push(IonValue::String(loc));
                 }
                 tile_rows_ion.push(IonValue::List(row_ion));
@@ -217,18 +241,13 @@ where
                 hd_fields.push((797, IonValue::Int(tiled.padding as i128)));
             }
             hd_fields.push((636, IonValue::List(tile_rows_ion)));
-            ctx.entities.push(KfxEntity {
-                ftype: 164,
-                fid: Some(hd_res),
-                payload: EntityPayload::Ion(IonValue::Struct(hd_fields)),
-            });
+            ctx.push_encoded_ion(164, Some(hd_res), &IonValue::Struct(hd_fields));
             ctx.contains.push(IonValue::Symbol(hd_res));
             ctx.dependencies.push(IonValue::Struct(vec![
                 (155, IonValue::Symbol(hd_res)),
                 (254, IonValue::List(hd_tile_deps)),
             ]));
 
-            // Drop original page blob now that SD fallback + HD tiles are stored
             let _ = std::mem::take(&mut page.blob);
         } else {
             res_fields = vec![
@@ -241,7 +260,6 @@ where
             if let Some(t_ref) = thumb_res_ref {
                 res_fields.push((214, t_ref));
             }
-            res_fields.push((165, IonValue::String(format!("resource/rsrc{index}"))));
             let image_blob = std::mem::take(&mut page.blob);
             if image_blob.is_empty() {
                 bail!("A prepared page had no image data.");
@@ -256,20 +274,20 @@ where
             {
                 ctx.has_jpeg_rst_marker = true;
             }
-            ctx.entities.push(KfxEntity {
-                ftype: SID_RAW_MEDIA,
-                fid: Some(raw_id),
-                payload: EntityPayload::RawBlob(image_blob),
-            });
-            ctx.contains.push(IonValue::Symbol(raw_id));
-            res_deps.push(IonValue::Symbol(raw_id));
+            let (loc, sid) = dedup_or_emit_raw_blob(
+                ctx,
+                &mut dedup,
+                format_sid,
+                image_blob,
+                index > 0,
+                || format!("resource/rsrc{index}"),
+                Some(raw_id),
+            );
+            res_fields.push((165, IonValue::String(loc)));
+            res_deps.push(IonValue::Symbol(sid));
         }
 
-        ctx.entities.push(KfxEntity {
-            ftype: 164,
-            fid: Some(resource),
-            payload: EntityPayload::Ion(IonValue::Struct(res_fields)),
-        });
+        ctx.push_encoded_ion(164, Some(resource), &IonValue::Struct(res_fields));
         ctx.contains.push(IonValue::Symbol(resource));
         ctx.dependencies.push(IonValue::Struct(vec![
             (155, IonValue::Symbol(resource)),
@@ -301,35 +319,17 @@ pub(super) fn pack_custom_cover_resource(
         && cw > 0
         && ch > 0
     {
-        let cov_res_sid = ctx.symtab.intern("e_cover");
-        let cov_loc = "resource/rsrc_cover.jpg";
-        let cov_raw_sid = ctx.symtab.intern(cov_loc);
         if !ctx.has_jpeg_rst_marker && jpeg_scan_has_restart_marker(cov_bytes) {
             ctx.has_jpeg_rst_marker = true;
         }
-        ctx.entities.push(KfxEntity {
-            ftype: 164,
-            fid: Some(cov_res_sid),
-            payload: EntityPayload::Ion(IonValue::Struct(vec![
-                (161, IonValue::Symbol(285)),
-                (162, IonValue::String("image/jpg".into())),
-                (165, IonValue::String(cov_loc.into())),
-                (422, IonValue::dec_int(cw as i128)),
-                (423, IonValue::dec_int(ch as i128)),
-                (175, IonValue::Symbol(cov_res_sid)),
-            ])),
-        });
-        ctx.entities.push(KfxEntity {
-            ftype: SID_RAW_MEDIA,
-            fid: Some(cov_raw_sid),
-            payload: EntityPayload::RawBlob(MediaBlob::Memory(cov_bytes.clone())),
-        });
-        ctx.contains.push(IonValue::Symbol(cov_res_sid));
-        ctx.contains.push(IonValue::Symbol(cov_raw_sid));
-        ctx.dependencies.push(IonValue::Struct(vec![
-            (155, IonValue::Symbol(cov_res_sid)),
-            (254, IonValue::List(vec![IonValue::Symbol(cov_raw_sid)])),
-        ]));
+        emit_inline_jpeg_resource(
+            ctx,
+            "e_cover",
+            "resource/rsrc_cover.jpg".into(),
+            cov_bytes.clone(),
+            cw,
+            ch,
+        );
         "e_cover"
     } else {
         "e0"
@@ -430,33 +430,15 @@ where
     let mut popup_res_counter: usize = 0;
     for ((page_idx, popup_idx, _), rendered) in popup_tasks.into_iter().zip(rendered_popups) {
         if let Some((card_jpg, card_w, card_h)) = rendered {
-            let p_res_sid = ctx.symtab.intern(&format!("e_popup_{popup_res_counter}"));
-            let p_loc = format!("resource/rsrc_popup_{popup_res_counter}.jpg");
-            let p_raw_sid = ctx.symtab.intern(&p_loc);
+            let p_res_sid = emit_inline_jpeg_resource(
+                ctx,
+                &format!("e_popup_{popup_res_counter}"),
+                format!("resource/rsrc_popup_{popup_res_counter}.jpg"),
+                card_jpg,
+                card_w,
+                card_h,
+            );
             popup_res_counter += 1;
-            ctx.entities.push(KfxEntity {
-                ftype: 164,
-                fid: Some(p_res_sid),
-                payload: EntityPayload::Ion(IonValue::Struct(vec![
-                    (161, IonValue::Symbol(285)),
-                    (162, IonValue::String("image/jpg".into())),
-                    (165, IonValue::String(p_loc)),
-                    (422, IonValue::dec_int(card_w as i128)),
-                    (423, IonValue::dec_int(card_h as i128)),
-                    (175, IonValue::Symbol(p_res_sid)),
-                ])),
-            });
-            ctx.entities.push(KfxEntity {
-                ftype: SID_RAW_MEDIA,
-                fid: Some(p_raw_sid),
-                payload: EntityPayload::RawBlob(MediaBlob::Memory(card_jpg)),
-            });
-            ctx.contains.push(IonValue::Symbol(p_res_sid));
-            ctx.contains.push(IonValue::Symbol(p_raw_sid));
-            ctx.dependencies.push(IonValue::Struct(vec![
-                (155, IonValue::Symbol(p_res_sid)),
-                (254, IonValue::List(vec![IonValue::Symbol(p_raw_sid)])),
-            ]));
             popup_card_resources.insert((page_idx, popup_idx), (p_res_sid, card_w, card_h));
         }
     }

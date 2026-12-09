@@ -163,34 +163,7 @@ fn natural_cmp_ci(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Zero-allocation case-insensitive substring check for ASCII text (with full Unicode fallback).
-#[inline]
-fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if haystack.is_ascii() && needle_lower.is_ascii() {
-        let hb = haystack.as_bytes();
-        let nb = needle_lower.as_bytes();
-        if nb.len() > hb.len() {
-            return false;
-        }
-        let first = nb[0];
-        let last = hb.len() - nb.len();
-        for i in 0..=last {
-            if hb[i].to_ascii_lowercase() == first
-                && hb[i + 1..i + nb.len()]
-                    .iter()
-                    .zip(&nb[1..])
-                    .all(|(&h, &n)| h.to_ascii_lowercase() == n)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-    haystack.to_lowercase().contains(needle_lower)
-}
+use kt_core::text::contains_ci;
 
 fn book_matches_tokens(book: &CalibreBookEntry, tokens: &[(String, Option<String>)]) -> bool {
     tokens.iter().all(|(tok, compact_isbn)| {

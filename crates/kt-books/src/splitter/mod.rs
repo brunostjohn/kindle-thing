@@ -194,7 +194,8 @@ where
         {
             let file = File::create(&temp_path)
                 .with_context(|| format!("Couldn't create {}", temp_path.display()))?;
-            let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
+            let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(2 * 1024 * 1024, file))
+                .set_auto_large_file();
 
             if let Some(ref raw_xml) = comic_info_xml {
                 let updated_xml = update_comic_info_xml(

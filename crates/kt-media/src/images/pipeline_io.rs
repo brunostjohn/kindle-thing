@@ -11,22 +11,93 @@ use crate::tiles::PrecomputedPageAssets;
 use anyhow::{Context, Result};
 use image::RgbImage;
 use std::{
+    collections::HashMap,
     fs::{self, File},
-    io::Read,
-    path::PathBuf,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
     sync::{Mutex, atomic::AtomicBool},
 };
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CbzEntryIndex {
+    pub(super) zip_index: usize,
+    /// Exact `(data_offset, len)` inside the `.cbz` file when the entry is `Stored` and unencrypted,
+    /// enabling O(1) direct `File` seeks across all workers and zero-copy KFX passthrough.
+    pub(super) stored_span: Option<(u64, u64)>,
+}
+
+/// Single-parse CBZ central-directory index built ONCE before spawning image workers.
+pub(super) struct CbzFastIndex {
+    pub(super) entries: Vec<CbzEntryIndex>,
+    pub(super) has_compressed: bool,
+}
+
+impl CbzFastIndex {
+    pub(super) fn open(
+        archive_path: &Path,
+        entries: &[String],
+    ) -> Result<(Self, Option<zip::ZipArchive<File>>)> {
+        let file = File::open(archive_path)
+            .with_context(|| format!("Couldn't open CBZ archive {}", archive_path.display()))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .with_context(|| format!("Couldn't read CBZ archive {}", archive_path.display()))?;
+        let mut by_name: HashMap<String, usize> = HashMap::with_capacity(archive.len());
+        for i in 0..archive.len() {
+            if let Some(Ok(name)) = archive.name_for_index(i) {
+                by_name.entry(name.into_owned()).or_insert(i);
+            }
+        }
+        let mut indexed = Vec::with_capacity(entries.len());
+        let mut has_compressed = false;
+        for name in entries {
+            let &zip_index = by_name
+                .get(name)
+                .with_context(|| format!("Couldn't find {name} in CBZ archive"))?;
+            let is_stored = archive.by_index_data(zip_index).is_ok_and(|meta| {
+                meta.compression() == zip::CompressionMethod::Stored && !meta.encrypted()
+            });
+            let stored_span = if is_stored {
+                archive
+                    .by_index_raw(zip_index)
+                    .ok()
+                    .and_then(|raw| raw.data_start().map(|off| (off, raw.compressed_size())))
+            } else {
+                None
+            };
+            if stored_span.is_none() {
+                has_compressed = true;
+            }
+            indexed.push(CbzEntryIndex {
+                zip_index,
+                stored_span,
+            });
+        }
+        let seed_archive = has_compressed.then_some(archive);
+        Ok((
+            Self {
+                entries: indexed,
+                has_compressed,
+            },
+            seed_archive,
+        ))
+    }
+}
+
+pub(super) struct CbzWorkerState {
+    raw_file: File,
+    archive: Option<zip::ZipArchive<File>>,
+}
+
 pub(super) enum WorkerReaderSeed {
     Folder,
-    Cbz(zip::ZipArchive<File>),
+    Cbz(CbzWorkerState),
     Cbt(File),
     Custom,
 }
 
 pub(super) enum WorkerReader<'w> {
     Folder,
-    Cbz(zip::ZipArchive<File>),
+    Cbz(CbzWorkerState),
     Cbt(File),
     Custom(Box<dyn CustomPageSession + 'w>),
 }
@@ -43,15 +114,30 @@ pub(super) enum WorkerPageInput {
     },
 }
 
-pub(super) fn open_worker_seed(inputs: &ComicPageInputs<'_>) -> Result<WorkerReaderSeed> {
+pub(super) fn open_worker_seed(
+    inputs: &ComicPageInputs<'_>,
+    cbz_index: Option<&CbzFastIndex>,
+    preopened_cbz: Option<zip::ZipArchive<File>>,
+) -> Result<WorkerReaderSeed> {
     match inputs {
         ComicPageInputs::Folder { .. } => Ok(WorkerReaderSeed::Folder),
         ComicPageInputs::Cbz { archive_path, .. } => {
-            let file = File::open(archive_path)
+            let raw_file = File::open(archive_path)
                 .with_context(|| format!("Couldn't open CBZ archive {}", archive_path.display()))?;
-            let archive = zip::ZipArchive::new(file)
-                .with_context(|| format!("Couldn't read CBZ archive {}", archive_path.display()))?;
-            Ok(WorkerReaderSeed::Cbz(archive))
+            let need_zip = cbz_index.is_none_or(|idx| idx.has_compressed);
+            let archive = if let Some(existing) = preopened_cbz {
+                Some(existing)
+            } else if need_zip {
+                let zf = File::open(archive_path).with_context(|| {
+                    format!("Couldn't open CBZ archive {}", archive_path.display())
+                })?;
+                Some(zip::ZipArchive::new(zf).with_context(|| {
+                    format!("Couldn't read CBZ archive {}", archive_path.display())
+                })?)
+            } else {
+                None
+            };
+            Ok(WorkerReaderSeed::Cbz(CbzWorkerState { raw_file, archive }))
         }
         ComicPageInputs::Cbt { archive_path, .. }
         | ComicPageInputs::CbtIndexed { archive_path, .. } => {
@@ -69,7 +155,7 @@ pub(super) fn init_worker_reader<'a>(
 ) -> WorkerReader<'a> {
     match (seed, inputs) {
         (WorkerReaderSeed::Folder, _) => WorkerReader::Folder,
-        (WorkerReaderSeed::Cbz(archive), _) => WorkerReader::Cbz(archive),
+        (WorkerReaderSeed::Cbz(state), _) => WorkerReader::Cbz(state),
         (WorkerReaderSeed::Cbt(file), _) => WorkerReader::Cbt(file),
         (WorkerReaderSeed::Custom, ComicPageInputs::Custom { source, .. }) => {
             WorkerReader::Custom((*source).create_worker_session())
@@ -78,11 +164,13 @@ pub(super) fn init_worker_reader<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read_worker_entry<'a>(
     inputs: &ComicPageInputs<'a>,
     reader: &mut WorkerReader<'a>,
     idx: usize,
     trim_start: usize,
+    cbz_index_ref: Option<&CbzFastIndex>,
     cbt_index_ref: Option<&CbtArchiveIndex>,
     budget: &DecodeBudget,
 ) -> Result<WorkerPageInput> {
@@ -101,12 +189,54 @@ pub(super) fn read_worker_entry<'a>(
                 passthrough_ref,
             })
         }
-        (ComicPageInputs::Cbz { entries, .. }, WorkerReader::Cbz(archive)) => {
+        (
+            ComicPageInputs::Cbz {
+                archive_path,
+                entries,
+            },
+            WorkerReader::Cbz(state),
+        ) => {
             let name = &entries[idx];
+            if let Some(entry_meta) = cbz_index_ref.and_then(|ci| ci.entries.get(idx)) {
+                if let Some((offset, len)) = entry_meta.stored_span {
+                    let size =
+                        usize::try_from(len).context("CBZ page exceeds addressable memory")?;
+                    let mut buf = vec![0u8; size];
+                    state.raw_file.seek(SeekFrom::Start(offset))?;
+                    state.raw_file.read_exact(&mut buf)?;
+                    return Ok(WorkerPageInput::RawBytes {
+                        label: PathBuf::from(name),
+                        bytes: buf,
+                        passthrough_ref: Some(PassthroughSourceRef {
+                            path: archive_path.to_path_buf(),
+                            offset,
+                            len,
+                        }),
+                    });
+                }
+                let archive = state
+                    .archive
+                    .as_mut()
+                    .context("Missing ZipArchive handle for compressed CBZ entry")?;
+                let mut entry = archive
+                    .by_index(entry_meta.zip_index)
+                    .with_context(|| format!("Couldn't read {name} from CBZ archive"))?;
+                let mut buf = Vec::with_capacity(entry.size().min(128 * 1024 * 1024) as usize);
+                entry.read_to_end(&mut buf)?;
+                return Ok(WorkerPageInput::RawBytes {
+                    label: PathBuf::from(name),
+                    bytes: buf,
+                    passthrough_ref: None,
+                });
+            }
+            let archive = state
+                .archive
+                .as_mut()
+                .context("Missing ZipArchive handle for CBZ entry")?;
             let mut entry = archive
                 .by_name(name)
                 .with_context(|| format!("Couldn't read {name} from CBZ archive"))?;
-            let mut buf = Vec::with_capacity(entry.size().min(64 * 1024 * 1024) as usize);
+            let mut buf = Vec::with_capacity(entry.size().min(128 * 1024 * 1024) as usize);
             entry.read_to_end(&mut buf)?;
             Ok(WorkerPageInput::RawBytes {
                 label: PathBuf::from(name),
@@ -176,6 +306,8 @@ pub(super) fn run_auto_stitch_comic<'a, F>(
     chapters: &[Option<String>],
     total: usize,
     trim_start: usize,
+    cbz_index_ref: Option<&CbzFastIndex>,
+    preopened_cbz: Option<zip::ZipArchive<File>>,
     cbt_index_ref: Option<&CbtArchiveIndex>,
     options: &ImageOptions,
     budget: &DecodeBudget,
@@ -186,7 +318,10 @@ pub(super) fn run_auto_stitch_comic<'a, F>(
 where
     F: FnMut(PrepareStats),
 {
-    let mut worker_reader = init_worker_reader(open_worker_seed(inputs)?, inputs);
+    let mut worker_reader = init_worker_reader(
+        open_worker_seed(inputs, cbz_index_ref, preopened_cbz)?,
+        inputs,
+    );
     let mut pipe = AutoStitchPipeline::new(total);
     for (idx, chapter) in chapters.iter().enumerate().take(total) {
         check_cancelled(cancel)?;
@@ -195,6 +330,7 @@ where
             &mut worker_reader,
             idx,
             trim_start,
+            cbz_index_ref,
             cbt_index_ref,
             budget,
         )?;
@@ -250,6 +386,8 @@ pub(super) fn run_single_threaded_comic<'a, F>(
     chapters: &[Option<String>],
     total: usize,
     trim_start: usize,
+    cbz_index_ref: Option<&CbzFastIndex>,
+    preopened_cbz: Option<zip::ZipArchive<File>>,
     cbt_index_ref: Option<&CbtArchiveIndex>,
     options: &ImageOptions,
     budget: &DecodeBudget,
@@ -260,7 +398,10 @@ pub(super) fn run_single_threaded_comic<'a, F>(
 where
     F: FnMut(PrepareStats),
 {
-    let mut worker_reader = init_worker_reader(open_worker_seed(inputs)?, inputs);
+    let mut worker_reader = init_worker_reader(
+        open_worker_seed(inputs, cbz_index_ref, preopened_cbz)?,
+        inputs,
+    );
     let mut decode_buf = Vec::new();
     let mut pages = Vec::with_capacity(total);
     let mut precomputed = Vec::with_capacity(total);
@@ -273,6 +414,7 @@ where
             &mut worker_reader,
             idx,
             trim_start,
+            cbz_index_ref,
             cbt_index_ref,
             budget,
         )?;

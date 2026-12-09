@@ -114,18 +114,17 @@ pub(super) fn build_init_ui_controls(
         window,
         |this, _, event, window, cx| match event {
             InputEvent::Change => {
-                this.command_palette.selected_index = 0;
-                window_vlist::scroll_handle_to_top(&this.command_palette.scroll_handle);
-                cx.notify();
+                if this.command_palette.open {
+                    let query = this.command_palette.search_input.read(cx).value();
+                    this.command_palette.refilter(&query);
+                    cx.notify();
+                }
             }
             InputEvent::PressEnter { .. } => {
-                if this.command_palette.open {
-                    let items = this.filtered_palette_items(cx);
-                    if !items.is_empty() {
-                        let idx = this.command_palette.clamped_selection(items.len());
-                        let action = items[idx].action.clone();
-                        this.execute_palette_action(action, window, cx);
-                    }
+                if this.command_palette.open
+                    && let Some(action) = this.command_palette.selected_action()
+                {
+                    this.execute_palette_action(action, window, cx);
                 }
             }
             InputEvent::Focus | InputEvent::Blur => {}
@@ -233,7 +232,9 @@ pub(super) fn build_init_ui_controls(
         window,
         |this, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
-                window_vlist::scroll_handle_to_top(&this.reader_notes.scroll_handle);
+                let query = this.reader_notes.search_input.read(cx).value();
+                this.reader_notes.rebuild_filtered(&query);
+                this.reader_notes.scroll_to_top();
                 cx.notify();
             }
         },

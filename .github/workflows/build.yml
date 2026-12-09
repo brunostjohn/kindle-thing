@@ -39,14 +39,14 @@ jobs:
             arch: amd64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: dist/Kindle-Thing-windows-amd64.exe
+            artifact: dist/Kindle-Thing-windows-amd64.*
 
           - name: Windows aarch64
             os: windows
             arch: aarch64
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
-            artifact: dist/Kindle-Thing-windows-aarch64.exe
+            artifact: dist/Kindle-Thing-windows-aarch64.*
 
           - name: Linux amd64 (AppImage)
             os: linux
@@ -85,6 +85,29 @@ jobs:
             desktop-file-utils \
             file
 
+      - name: Setup .NET SDK for WiX Toolset
+        if: matrix.os == 'windows'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install WiX Toolset v5
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $toolsDir = Join-Path $env:USERPROFILE ".dotnet\tools"
+          Add-Content -Path $env:GITHUB_PATH -Value $toolsDir
+          $env:PATH = "$toolsDir;$env:PATH"
+
+          & dotnet tool update --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install WiX Toolset 5.0.2" }
+          & wix --version
+          & wix extension add -g WixToolset.UI.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "Failed to add WixToolset.UI.wixext" }
+          & wix extension add -g WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "Failed to add WixToolset.Util.wixext" }
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -95,6 +118,12 @@ jobs:
         with:
           shared-key: ${{ inputs.cache_prefix }}-${{ matrix.os }}-${{ matrix.arch }}
           cache-on-failure: true
+
+      - name: Cache bundled ONNX models
+        uses: actions/cache@v4
+        with:
+          path: target/bundled-models
+          key: bundled-models-${{ hashFiles('assets/models/manifest.json') }}
 
       - name: Cache appimagetool
         if: matrix.os == 'linux'
@@ -114,8 +143,10 @@ jobs:
           export MACOSX_DEPLOYMENT_TARGET=12.0
           export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=. --remap-path-prefix=$HOME=~"
 
-          cargo build --locked --profile release --target aarch64-apple-darwin
-          cargo build --locked --profile release --target x86_64-apple-darwin
+          python3 scripts/fetch_models.py --out-dir "$PWD/target/bundled-models"
+
+          cargo build --locked --profile release --target aarch64-apple-darwin --bin kindle-thing
+          cargo build --locked --profile release --target x86_64-apple-darwin --bin kindle-thing
 
           version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
           if [[ -z "$version" ]]; then
@@ -158,7 +189,7 @@ jobs:
             bundle_root="$PWD/target/macos-bundle-${arch}"
             bundle_path="${bundle_root}/Kindle Thing.app"
             rm -rf "$bundle_root"
-            mkdir -p "$bundle_path/Contents/MacOS" "$bundle_path/Contents/Resources"
+            mkdir -p "$bundle_path/Contents/MacOS" "$bundle_path/Contents/Resources/models"
             cp "$binary_path" "$bundle_path/Contents/MacOS/kindle-thing"
             cp assets/Info.plist "$bundle_path/Contents/Info.plist"
             /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$bundle_path/Contents/Info.plist"
@@ -168,7 +199,8 @@ jobs:
             else
               /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$bundle_path/Contents/Info.plist" 2>/dev/null || true
             fi
-            ls -lh "$bundle_path/Contents/Resources"
+            cp -R "$PWD/target/bundled-models/." "$bundle_path/Contents/Resources/models/"
+            ls -lh "$bundle_path/Contents/Resources" "$bundle_path/Contents/Resources/models"
             codesign --force --deep --sign - "$bundle_path"
             codesign --verify --deep --strict "$bundle_path"
 
@@ -199,7 +231,7 @@ jobs:
 
           ls -lh "$PWD/dist"/Kindle-Thing-macos-*.dmg
 
-      - name: Package Windows executable
+      - name: Package Windows MSI installer and legacy migration bootstrapper
         if: matrix.os == 'windows'
         shell: pwsh
         env:
@@ -233,6 +265,19 @@ jobs:
             }
           }
 
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { $python = Get-Command python3 -ErrorAction SilentlyContinue }
+          if (-not $python) { throw "Python is required to fetch models and embed Windows resources" }
+
+          $ModelsDir = Join-Path $RepoRoot "target\bundled-models"
+          $ModelsFragment = Join-Path $RepoRoot "target\ModelsFragment.wxs"
+          & $python.Source (Join-Path $RepoRoot "scripts\fetch_models.py") `
+            --out-dir $ModelsDir `
+            --wix-fragment $ModelsFragment
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to fetch bundled ONNX models"
+          }
+
           $remapFlags = "--remap-path-prefix=$RepoRoot=. --remap-path-prefix=$env:USERPROFILE=~"
           if ($env:RUSTFLAGS) {
             $env:RUSTFLAGS = "$env:RUSTFLAGS $remapFlags"
@@ -240,72 +285,95 @@ jobs:
             $env:RUSTFLAGS = $remapFlags
           }
 
-          & cargo build --locked --profile release --target $Target
+          & cargo build --locked --profile release --target $Target -p kindle-thing -p kt-win-migrator --bin kindle-thing --bin kindle-thing-migrator
           if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
           }
 
-          $BinaryPath = Join-Path $RepoRoot "target\$Target\release\kindle-thing.exe"
+          $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
+          if ($CargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not read package version from Cargo.toml"
+          }
+          $PackageVersion = $Matches[1]
+          $CoreVersion = ($PackageVersion -split '[-+]')[0]
+          $VerParts = @($CoreVersion -split '\.')
+          while ($VerParts.Count -lt 4) { $VerParts += "0" }
+          $MsiVersion = ($VerParts[0..3] -join '.')
+
+          $ReleaseDir = Join-Path $RepoRoot "target\$Target\release"
+          $BinaryPath = Join-Path $ReleaseDir "kindle-thing.exe"
+          $MigratorPath = Join-Path $ReleaseDir "kindle-thing-migrator.exe"
+          $DirectMlSrc = Join-Path $ReleaseDir "DirectML.dll"
+          if (-not (Test-Path $DirectMlSrc)) {
+            throw "Expected DirectML.dll alongside release binary at $DirectMlSrc"
+          }
+
+          $StageDir = Join-Path $RepoRoot "target\windows-stage-$Arch"
+          if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+
+          $StagedExe = Join-Path $StageDir "kindle-thing.exe"
+          $StagedDirectMl = Join-Path $StageDir "DirectML.dll"
+          Copy-Item $BinaryPath $StagedExe -Force
+          # Dereference symlink if ort-sys symlinked DirectML.dll from its cache.
+          $DirectMlItem = Get-Item $DirectMlSrc
+          $DirectMlReal = if ($DirectMlItem.LinkType -and $DirectMlItem.ResolvedTarget) {
+            $DirectMlItem.ResolvedTarget
+          } else {
+            $DirectMlItem.FullName
+          }
+          Copy-Item -LiteralPath $DirectMlReal -Destination $StagedDirectMl -Force
+
           $DistDir = Join-Path $RepoRoot "dist"
           New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
-          $OutputExe = Join-Path $DistDir "Kindle-Thing-windows-$Arch.exe"
-          Copy-Item $BinaryPath $OutputExe -Force
+          $OutputMsi = Join-Path $DistDir "Kindle-Thing-windows-$Arch.msi"
+          $OutputMigratorExe = Join-Path $DistDir "Kindle-Thing-windows-$Arch.exe"
+          Copy-Item $MigratorPath $OutputMigratorExe -Force
 
-          # Embed AppIcon.ico as RT_GROUP_ICON #1 without disturbing gpui-pre's RT_MANIFEST #1.
-          $embedScript = @'
-          import ctypes, struct, sys
-          from pathlib import Path
+          $IconPath = Join-Path $RepoRoot "assets\AppIcon.ico"
+          $EmbedScript = Join-Path $RepoRoot "scripts\windows\embed_resources.py"
+          & $python.Source $EmbedScript `
+            --exe $StagedExe `
+            --ico $IconPath `
+            --version $PackageVersion `
+            --product-name "Kindle Thing" `
+            --description "Kindle Thing" `
+            --original-filename "kindle-thing.exe" `
+            --internal-name "kindle-thing"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to embed Windows resources in kindle-thing.exe" }
 
-          RT_ICON, RT_GROUP_ICON, LANG_EN_US = 3, 14, 0x0409
-          exe_path, ico_path = Path(sys.argv[1]), Path(sys.argv[2])
-          ico_bytes = ico_path.read_bytes()
-          reserved, ico_type, count = struct.unpack_from("<HHH", ico_bytes, 0)
-          if reserved != 0 or ico_type != 1 or count == 0:
-              raise ValueError("Invalid ICO header")
-          frames, grp_entries = [], bytearray()
-          for idx in range(count):
-              w, h, cc, res, planes, bpp, size, img_off = struct.unpack_from("<BBBBHHII", ico_bytes, 6 + idx * 16)
-              data = ico_bytes[img_off : img_off + size]
-              if len(data) != size:
-                  raise ValueError(f"Truncated ICO frame {idx}")
-              icon_id = idx + 1
-              frames.append((icon_id, data))
-              grp_entries += struct.pack("<BBBBHHIH", w, h, cc, res, planes or 1, bpp or 32, size, icon_id)
-          grp_blob = struct.pack("<HHH", 0, 1, count) + bytes(grp_entries)
+          & $python.Source $EmbedScript `
+            --exe $OutputMigratorExe `
+            --ico $IconPath `
+            --version $PackageVersion `
+            --product-name "Kindle Thing Installer" `
+            --description "Kindle Thing Windows Installer Bootstrapper" `
+            --original-filename "Kindle-Thing-windows-$Arch.exe" `
+            --internal-name "kindle-thing-migrator"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to embed Windows resources in migrator .exe" }
 
-          k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-          k32.BeginUpdateResourceW.argtypes = [ctypes.c_wchar_p, ctypes.c_int]
-          k32.BeginUpdateResourceW.restype = ctypes.c_void_p
-          k32.UpdateResourceW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint16, ctypes.c_void_p, ctypes.c_uint32]
-          k32.UpdateResourceW.restype = ctypes.c_int
-          k32.EndUpdateResourceW.argtypes = [ctypes.c_void_p, ctypes.c_int]
-          k32.EndUpdateResourceW.restype = ctypes.c_int
+          $WixArch = if ($Arch -eq "aarch64") { "arm64" } else { "x64" }
+          $LicenseRtf = Join-Path $RepoRoot "assets\windows\License.rtf"
+          $WxsFile = Join-Path $RepoRoot "assets\windows\KindleThing.wxs"
+          if (Test-Path $OutputMsi) { Remove-Item $OutputMsi -Force }
 
-          handle = k32.BeginUpdateResourceW(str(exe_path), 0)
-          if not handle:
-              raise OSError(ctypes.get_last_error(), "BeginUpdateResourceW failed")
-          ok = False
-          try:
-              for icon_id, data in frames:
-                  buf = ctypes.create_string_buffer(data, len(data))
-                  if not k32.UpdateResourceW(handle, ctypes.c_void_p(RT_ICON), ctypes.c_void_p(icon_id), LANG_EN_US, buf, len(data)):
-                      raise OSError(ctypes.get_last_error(), f"UpdateResourceW RT_ICON #{icon_id} failed")
-              grp_buf = ctypes.create_string_buffer(grp_blob, len(grp_blob))
-              if not k32.UpdateResourceW(handle, ctypes.c_void_p(RT_GROUP_ICON), ctypes.c_void_p(1), LANG_EN_US, grp_buf, len(grp_blob)):
-                  raise OSError(ctypes.get_last_error(), "UpdateResourceW RT_GROUP_ICON #1 failed")
-              ok = True
-          finally:
-              if not k32.EndUpdateResourceW(handle, 0 if ok else 1) and ok:
-                  raise OSError(ctypes.get_last_error(), "EndUpdateResourceW failed")
-          '@
-          $python = Get-Command python -ErrorAction SilentlyContinue
-          if (-not $python) { $python = Get-Command python3 -ErrorAction SilentlyContinue }
-          if ($python) {
-            $embedScript | & $python.Source - $OutputExe (Join-Path $RepoRoot "assets\AppIcon.ico")
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed to embed Windows icon"
-            }
+          & wix build `
+            -arch $WixArch `
+            -ext WixToolset.UI.wixext `
+            -ext WixToolset.Util.wixext `
+            -d "Version=$MsiVersion" `
+            -d "ExePath=$StagedExe" `
+            -d "DirectMlPath=$StagedDirectMl" `
+            -d "IconPath=$IconPath" `
+            -d "LicenseRtf=$LicenseRtf" `
+            -o $OutputMsi `
+            $WxsFile `
+            $ModelsFragment
+          if ($LASTEXITCODE -ne 0) {
+            throw "wix build failed with exit code $LASTEXITCODE"
           }
+
+          Get-ChildItem $DistDir | Format-Table Name, Length -AutoSize
 
       - name: Package Linux AppImage
         if: matrix.os == 'linux'
@@ -318,7 +386,10 @@ jobs:
         run: |
           set -euo pipefail
           export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=. --remap-path-prefix=$HOME=~"
-          cargo build --locked --profile release --target "$TARGET"
+
+          python3 scripts/fetch_models.py --out-dir "$PWD/target/bundled-models"
+
+          cargo build --locked --profile release --target "$TARGET" --bin kindle-thing
 
           binary_path="target/$TARGET/release/kindle-thing"
           case "$TARGET" in
@@ -335,19 +406,37 @@ jobs:
             "$appdir/usr/share/applications" \
             "$appdir/usr/share/icons/hicolor/256x256/apps" \
             "$appdir/usr/share/icons/hicolor/512x512/apps" \
+            "$appdir/usr/share/kindle-thing/models" \
             "$appdir/usr/share/metainfo" \
             "$appdir/usr/share/doc/kindle-thing"
 
           cp "$binary_path" "$appdir/usr/bin/kindle-thing"
           chmod +x "$appdir/usr/bin/kindle-thing"
+          cp -R "$PWD/target/bundled-models/." "$appdir/usr/share/kindle-thing/models/"
 
           if command -v ldd >/dev/null 2>&1; then
+            echo "=== Linked libraries for kindle-thing ==="
+            ldd "$binary_path" || true
             while IFS= read -r lib; do
               if [[ -f "$lib" ]]; then
                 cp -L "$lib" "$appdir/usr/lib/"
               fi
             done < <(ldd "$binary_path" | awk '/libxkbcommon/ && $3 ~ /^\// { print $3 }')
           fi
+
+          # Guard: never bundle host GPU/graphics drivers, display loaders, or core C/C++
+          # runtimes inside the AppImage so host Vulkan/Mesa/NVIDIA/EGL/Wayland/X11 access works.
+          shopt -s nullglob
+          for bundled in "$appdir/usr/lib"/*; do
+            name="$(basename "$bundled")"
+            case "$name" in
+              libvulkan*|libGL*|libEGL*|libGLX*|libGLdispatch*|libdrm*|libgbm*|libwayland*|libxcb*|libX11*|libstdc++*|libgcc_s*|libc.so*|libm.so*|libdl.so*|libpthread*|libnvidia*|libcuda*)
+                echo "Error: forbidden host GPU/system library bundled in AppImage: $name" >&2
+                exit 1
+                ;;
+            esac
+          done
+          shopt -u nullglob
 
           cp assets/linux/com.kindlething.KindleThing.desktop "$appdir/com.kindlething.KindleThing.desktop"
           cp assets/linux/com.kindlething.KindleThing.desktop "$appdir/usr/share/applications/com.kindlething.KindleThing.desktop"
@@ -359,16 +448,12 @@ jobs:
           cp assets/AppIcon.iconset/icon_512x512.png "$appdir/usr/share/icons/hicolor/512x512/apps/com.kindlething.KindleThing.png"
           ln -sf com.kindlething.KindleThing.png "$appdir/.DirIcon"
 
-          cat > "$appdir/AppRun" <<'EOF'
-          #!/bin/sh
-          set -eu
-          HERE="$(dirname "$(readlink -f "$0")")"
-          export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          exec "$HERE/usr/bin/kindle-thing" "$@"
-          EOF
+          cp assets/linux/AppRun "$appdir/AppRun"
           chmod +x "$appdir/AppRun"
+          sh -n "$appdir/AppRun"
 
           desktop-file-validate "$appdir/com.kindlething.KindleThing.desktop"
+          ls -lh "$appdir/usr/lib" "$appdir/usr/share/kindle-thing/models"
 
           tool_cache="$HOME/.cache/appimagetool"
           mkdir -p "$tool_cache"
@@ -385,6 +470,7 @@ jobs:
           rm -f "$output_path"
           ARCH="$appimage_arch" APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool_bin" --no-appstream "$appdir" "$output_path"
           chmod +x "$output_path"
+          ls -lh "$output_path"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

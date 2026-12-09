@@ -34,13 +34,13 @@ pub(super) fn resolved_source_extension(source: &Path) -> String {
         .unwrap_or_default()
 }
 
-pub(super) fn device_entry_key(entry: &crate::engine::device::RemoteBookEntry) -> String {
+pub(super) fn device_entry_key(entry: &crate::engine::device::RemoteBookEntry) -> &str {
     if !entry.documents_path.is_empty() {
-        entry.documents_path.clone()
+        entry.documents_path.as_str()
     } else if !entry.relative_path.is_empty() {
-        entry.relative_path.clone()
+        entry.relative_path.as_str()
     } else {
-        entry.filename.clone()
+        entry.filename.as_str()
     }
 }
 
@@ -97,18 +97,12 @@ pub(super) fn book_matches_tokens(
     if tokens.is_empty() {
         return true;
     }
-    let title = book.title.to_lowercase();
-    let author = book.author.to_lowercase();
-    let series = book.series.to_lowercase();
-    let series_index =
-        crate::engine::metadata::normalize_series_index(&book.series_index).to_lowercase();
-    let isbn = book.isbn.to_lowercase();
-    let asin = book.asin.to_lowercase();
-    let publisher = book.publisher.to_lowercase();
-    let language = book.language.to_lowercase();
-    let tags: Vec<String> = book.tags.iter().map(|tag| tag.to_lowercase()).collect();
-    let status = book.status.label().to_lowercase();
-    let message = book.message.to_lowercase();
+    let series_index = if book.series_index.is_empty() {
+        String::new()
+    } else {
+        crate::engine::metadata::normalize_series_index(&book.series_index)
+    };
+    let status = book.status.label();
     let kind_label = if book.kind == "comic" {
         if book.direction == "rtl" {
             "manga comic"
@@ -118,33 +112,35 @@ pub(super) fn book_matches_tokens(
     } else {
         "book"
     };
-    let preset = preset_name.map(str::to_lowercase).unwrap_or_default();
+    let preset = preset_name.unwrap_or("");
     let source_name = book
         .source
         .file_name()
         .and_then(|n| n.to_str())
-        .map(str::to_lowercase)
-        .unwrap_or_default();
+        .unwrap_or("");
 
     tokens.iter().all(|tok| {
         let t = tok.as_str();
-        title.contains(t)
-            || author.contains(t)
-            || series.contains(t)
+        kt_core::text::contains_ci(&book.title, t)
+            || kt_core::text::contains_ci(&book.author, t)
+            || kt_core::text::contains_ci(&book.series, t)
             || (!series_index.is_empty() && {
                 let idx_tok = t.trim_start_matches('#');
-                !idx_tok.is_empty() && series_index.contains(idx_tok)
+                !idx_tok.is_empty() && kt_core::text::contains_ci(&series_index, idx_tok)
             })
-            || isbn.contains(t)
-            || asin.contains(t)
-            || publisher.contains(t)
-            || language.contains(t)
-            || tags.iter().any(|tag| tag.contains(t))
-            || kind_label.contains(t)
-            || status.contains(t)
-            || message.contains(t)
-            || preset.contains(t)
-            || source_name.contains(t)
+            || kt_core::text::contains_ci(&book.isbn, t)
+            || kt_core::text::contains_ci(&book.asin, t)
+            || kt_core::text::contains_ci(&book.publisher, t)
+            || kt_core::text::contains_ci(&book.language, t)
+            || book
+                .tags
+                .iter()
+                .any(|tag| kt_core::text::contains_ci(tag, t))
+            || kt_core::text::contains_ci(kind_label, t)
+            || kt_core::text::contains_ci(status, t)
+            || kt_core::text::contains_ci(&book.message, t)
+            || kt_core::text::contains_ci(preset, t)
+            || kt_core::text::contains_ci(source_name, t)
     })
 }
 
@@ -152,11 +148,12 @@ pub(super) fn preset_matches_tokens(preset: &SavedTypographyPreset, tokens: &[St
     if tokens.is_empty() {
         return true;
     }
-    let name = preset.name.to_lowercase();
-    let summary = preset.summary().to_lowercase();
-    let base = preset.typography.preset.label().to_lowercase();
+    let summary = preset.summary();
+    let base = preset.typography.preset.label();
     tokens.iter().all(|tok| {
         let t = tok.as_str();
-        name.contains(t) || summary.contains(t) || base.contains(t)
+        kt_core::text::contains_ci(&preset.name, t)
+            || kt_core::text::contains_ci(&summary, t)
+            || kt_core::text::contains_ci(base, t)
     })
 }

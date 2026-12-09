@@ -4,7 +4,10 @@
 use kt_core::settings::{DeviceFolderLayout, KindleModel};
 use kt_kfx::kfx::KfxMetadataPatch;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::atomic::AtomicBool};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeviceInfoState {
@@ -85,6 +88,42 @@ pub struct RemoteBookEntry {
     pub cover_jpeg: Option<Vec<u8>>,
 }
 
+impl RemoteBookEntry {
+    /// Clone metadata fields without duplicating the potentially large `cover_jpeg` payload.
+    pub fn clone_without_cover(&self) -> Self {
+        Self {
+            handle: self.handle,
+            filename: self.filename.clone(),
+            size: self.size,
+            relative_path: self.relative_path.clone(),
+            documents_path: self.documents_path.clone(),
+            in_kindle_thing: self.in_kindle_thing,
+            title: self.title.clone(),
+            author: self.author.clone(),
+            series: self.series.clone(),
+            series_index: self.series_index.clone(),
+            tags: self.tags.clone(),
+            publisher: self.publisher.clone(),
+            description: self.description.clone(),
+            pub_date: self.pub_date.clone(),
+            language: self.language.clone(),
+            format: self.format.clone(),
+            asin: self.asin.clone(),
+            cde_content_type: self.cde_content_type.clone(),
+            hash_prefix: self.hash_prefix.clone(),
+            is_comic: self.is_comic,
+            direction: self.direction.clone(),
+            is_drm_protected: self.is_drm_protected,
+            reading_progress_pct: self.reading_progress_pct,
+            is_finished: self.is_finished,
+            has_opened: self.has_opened,
+            last_read_epoch_ms: self.last_read_epoch_ms,
+            has_sdr: self.has_sdr,
+            cover_jpeg: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RemoteBookMeta {
     pub title: Option<String>,
@@ -137,6 +176,9 @@ pub struct CopyOptions<'a> {
     /// When set (e.g. after reprocessing an on-device book), replace the original file at this
     /// `documents/`-relative path in-place so its sibling `.sdr` reading progress is preserved.
     pub replace_documents_path: Option<&'a str>,
+    /// Optional explicit sidecar directory (used for auto-split companion volumes `sidecars_part_NN`);
+    /// when `None`, defaults to `output.parent()/sidecars`.
+    pub sidecars_dir: Option<&'a Path>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

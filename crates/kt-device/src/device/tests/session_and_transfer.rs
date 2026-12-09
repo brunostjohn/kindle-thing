@@ -91,8 +91,7 @@ fn copy_with_options_subfolders_inspect_metadata_and_nested_delete() {
                 folder_layout: DeviceFolderLayout::ByAuthorSeries,
                 author: "Frank Herbert",
                 series: "Dune Chronicles",
-                cancel: None,
-                replace_documents_path: None,
+                ..CopyOptions::default()
             },
             |_, _, _| {},
         )
@@ -122,8 +121,7 @@ fn copy_with_options_subfolders_inspect_metadata_and_nested_delete() {
                 folder_layout: DeviceFolderLayout::ByAuthor,
                 author: "Katsuhiro Otomo",
                 series: "",
-                cancel: None,
-                replace_documents_path: None,
+                ..CopyOptions::default()
             },
             |_, _, _| {},
         )

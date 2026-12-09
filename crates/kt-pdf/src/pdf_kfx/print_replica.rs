@@ -14,8 +14,8 @@ use kt_core::progress::format_bytes_progress;
 use kt_epub::epub_kfx::EpubCompileOverrides;
 use kt_ion::{IonValue, SymbolTable};
 use kt_kfx::kfx::{
-    EntityPayload, KfxContainer, KfxEntity, ValidationSummary, fragment_order, make_container_id,
-    resolve_asin_and_cde,
+    EntityPayload, KINDLE_KFX_HARD_MAX_BYTES, KfxContainer, KfxEntity, ValidationSummary,
+    fragment_order, make_container_id, resolve_asin_and_cde,
 };
 use kt_media::{covers::generate_typographic_cover_jpeg, images::MediaBlob};
 use std::{collections::HashMap, fs, path::Path};
@@ -91,6 +91,13 @@ where
     let pdf_len = fs::metadata(pdf_path)
         .with_context(|| format!("Couldn't stat PDF {}", pdf_path.display()))?
         .len();
+    if pdf_len >= KINDLE_KFX_HARD_MAX_BYTES {
+        bail!(
+            "This PDF is {:.2} GiB, which exceeds Kindle's 2 GiB Print Replica KFX limit. \
+             Use Comic / Image mode (which auto-splits large files into multi-part volumes) or split the PDF first.",
+            pdf_len as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
     let index = PdfFileIndex::open(pdf_path)?;
     if index.is_encrypted() {
         bail!("Encrypted or DRM-protected PDFs are not supported.");

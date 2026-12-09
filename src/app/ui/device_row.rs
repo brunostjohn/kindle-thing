@@ -22,20 +22,8 @@ impl KindleThing {
         let is_first = row_ix == 0;
         let is_last = row_ix + 1 == total_matched;
         let key = device_entry_key(entry);
-        let is_selected = self.selected_device_paths.contains(&key);
+        let is_selected = self.selected_device_paths.contains(key);
         let is_focused = self.focused_row_index == Some(row_ix);
-        let key_check = key.clone();
-        let key_click = key.clone();
-        let key_ctx_edit = key.clone();
-        let key_ctx_cover = key.clone();
-        let key_ctx_pdoc = key.clone();
-        let key_ctx_reproc = key.clone();
-        let key_ctx_del = key.clone();
-        let key_edit = key.clone();
-        let key_cover = key.clone();
-        let key_pdoc = key.clone();
-        let key_reproc = key.clone();
-        let key_del = key;
 
         let is_kfx = entry.format.eq_ignore_ascii_case("KFX");
         let can_edit_in_place = is_kfx && !entry.is_drm_protected;
@@ -90,7 +78,7 @@ impl KindleThing {
         let subtitle = sub_parts.join(" · ");
 
         div()
-            .id(SharedString::from(format!("dev-book-row-{entry_ix}")))
+            .id(("dev-book-row", entry_ix))
             .relative()
             .overflow_hidden()
             .w_full()
@@ -118,11 +106,25 @@ impl KindleThing {
                 })
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                this.toggle_device_selection(row_ix, key_click.clone(), ev.modifiers(), cx);
+                let Some(key) = this
+                    .device_books
+                    .get(entry_ix)
+                    .map(|e| device_entry_key(e).to_owned())
+                else {
+                    return;
+                };
+                this.toggle_device_selection(row_ix, key, ev.modifiers(), cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    let Some(key) = this
+                        .device_books
+                        .get(entry_ix)
+                        .map(|e| device_entry_key(e).to_owned())
+                    else {
+                        return;
+                    };
                     this.focus.focus(window, cx);
                     NativeMenu::new()
                         .menu_with_icon_disabled(
@@ -130,7 +132,7 @@ impl KindleThing {
                             Icon::new(I::Pencil),
                             busy || !can_edit_in_place,
                             Box::new(EditDeviceBookMetadataAction {
-                                target: key_ctx_edit.clone(),
+                                target: key.clone(),
                             }),
                         )
                         .menu_with_icon_disabled(
@@ -138,7 +140,7 @@ impl KindleThing {
                             Icon::new(I::Image),
                             busy || !can_edit_in_place,
                             Box::new(SwapDeviceBookCoverAction {
-                                target: key_ctx_cover.clone(),
+                                target: key.clone(),
                             }),
                         )
                         .menu_with_icon_disabled(
@@ -146,7 +148,7 @@ impl KindleThing {
                             Icon::new(I::Sparkles),
                             busy || scanning_pdoc || !is_pdoc_kfx,
                             Box::new(UpgradePdocToEbokAction {
-                                target: key_ctx_pdoc.clone(),
+                                target: key.clone(),
                             }),
                         )
                         .menu_with_icon_disabled(
@@ -154,7 +156,7 @@ impl KindleThing {
                             Icon::new(I::RotateCw),
                             busy || !can_reprocess,
                             Box::new(ReprocessDeviceBookAction {
-                                target: key_ctx_reproc.clone(),
+                                target: key.clone(),
                             }),
                         )
                         .separator()
@@ -162,9 +164,7 @@ impl KindleThing {
                             "Delete from Kindle",
                             Icon::new(I::Trash),
                             busy,
-                            Box::new(DeleteDeviceBookAction {
-                                filename: key_ctx_del.clone(),
-                            }),
+                            Box::new(DeleteDeviceBookAction { filename: key }),
                         )
                         .show(ev.position, window, cx);
                 }),
@@ -182,7 +182,7 @@ impl KindleThing {
                     .min_w_0()
                     .child(
                         div()
-                            .id(SharedString::from(format!("dev-book-check-{entry_ix}")))
+                            .id(("dev-book-check", entry_ix))
                             .size_6()
                             .flex_shrink_0()
                             .rounded_sm()
@@ -200,12 +200,14 @@ impl KindleThing {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.toggle_device_selection(
-                                        row_ix,
-                                        key_check.clone(),
-                                        ev.modifiers,
-                                        cx,
-                                    );
+                                    let Some(key) = this
+                                        .device_books
+                                        .get(entry_ix)
+                                        .map(|e| device_entry_key(e).to_owned())
+                                    else {
+                                        return;
+                                    };
+                                    this.toggle_device_selection(row_ix, key, ev.modifiers, cx);
                                 }),
                             )
                             .on_click(|_, _, cx| cx.stop_propagation())
@@ -365,7 +367,7 @@ impl KindleThing {
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("del-dev-book-wrap-{entry_ix}")))
+                    .id(("del-dev-book-wrap", entry_ix))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -374,7 +376,7 @@ impl KindleThing {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .when(can_edit_in_place, |bar| {
                         bar.child(
-                            Button::new(SharedString::from(format!("edit-dev-book-{entry_ix}")))
+                            Button::new(("edit-dev-book", entry_ix))
                                 .outline()
                                 .small()
                                 .icon(I::Pencil)
@@ -382,15 +384,17 @@ impl KindleThing {
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.open_device_metadata_modal_for(
-                                        vec![key_edit.clone()],
-                                        window,
-                                        cx,
-                                    );
+                                    if let Some(key) = this
+                                        .device_books
+                                        .get(entry_ix)
+                                        .map(|e| device_entry_key(e).to_owned())
+                                    {
+                                        this.open_device_metadata_modal_for(vec![key], window, cx);
+                                    }
                                 })),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("cover-dev-book-{entry_ix}")))
+                            Button::new(("cover-dev-book", entry_ix))
                                 .outline()
                                 .small()
                                 .icon(I::Image)
@@ -398,13 +402,19 @@ impl KindleThing {
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.pick_swap_device_cover(key_cover.clone(), window, cx);
+                                    if let Some(key) = this
+                                        .device_books
+                                        .get(entry_ix)
+                                        .map(|e| device_entry_key(e).to_owned())
+                                    {
+                                        this.pick_swap_device_cover(key, window, cx);
+                                    }
                                 })),
                         )
                     })
                     .when(is_pdoc_kfx, |bar| {
                         bar.child(
-                            Button::new(SharedString::from(format!("pdoc-dev-book-{entry_ix}")))
+                            Button::new(("pdoc-dev-book", entry_ix))
                                 .outline()
                                 .small()
                                 .icon(I::Sparkles)
@@ -414,16 +424,19 @@ impl KindleThing {
                                 .disabled(busy || scanning_pdoc)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.start_pdoc_to_ebok_upgrade(
-                                        Some(vec![key_pdoc.clone()]),
-                                        cx,
-                                    );
+                                    if let Some(key) = this
+                                        .device_books
+                                        .get(entry_ix)
+                                        .map(|e| device_entry_key(e).to_owned())
+                                    {
+                                        this.start_pdoc_to_ebok_upgrade(Some(vec![key]), cx);
+                                    }
                                 })),
                         )
                     })
                     .when(can_reprocess, |bar| {
                         bar.child(
-                            Button::new(SharedString::from(format!("reproc-dev-book-{entry_ix}")))
+                            Button::new(("reproc-dev-book", entry_ix))
                                 .outline()
                                 .small()
                                 .icon(I::RotateCw)
@@ -431,12 +444,18 @@ impl KindleThing {
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.reprocess_device_books(vec![key_reproc.clone()], cx);
+                                    if let Some(key) = this
+                                        .device_books
+                                        .get(entry_ix)
+                                        .map(|e| device_entry_key(e).to_owned())
+                                    {
+                                        this.reprocess_device_books(vec![key], cx);
+                                    }
                                 })),
                         )
                     })
                     .child(
-                        Button::new(SharedString::from(format!("del-dev-book-{entry_ix}")))
+                        Button::new(("del-dev-book", entry_ix))
                             .outline()
                             .small()
                             .icon(I::Trash)
@@ -444,7 +463,13 @@ impl KindleThing {
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.delete_device_book(key_del.clone(), cx);
+                                if let Some(key) = this
+                                    .device_books
+                                    .get(entry_ix)
+                                    .map(|e| device_entry_key(e).to_owned())
+                                {
+                                    this.delete_device_book(key, cx);
+                                }
                             })),
                     ),
             )

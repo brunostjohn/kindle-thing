@@ -1,5 +1,4 @@
 use super::{ComicBuildCtx, GvStyleKey};
-use crate::kfx::{EntityPayload, KfxEntity};
 use kt_ion::IonValue;
 
 /// Build a dimensioned pixel struct (`{ $307: v, $306: $319 px }`) matching Amazon
@@ -37,11 +36,7 @@ pub(super) fn intern_gv_style(ctx: &mut ComicBuildCtx, key: GvStyleKey) -> u32 {
         };
         style_fields.push((72, opacity_val));
     }
-    ctx.entities.push(KfxEntity {
-        ftype: 157,
-        fid: Some(sid),
-        payload: EntityPayload::Ion(IonValue::Struct(style_fields)),
-    });
+    ctx.push_encoded_ion(157, Some(sid), &IonValue::Struct(style_fields));
     ctx.contains.push(IonValue::Symbol(sid));
     ctx.gv_style_map.insert(key, sid);
     sid
@@ -70,11 +65,7 @@ pub(super) fn intern_backdrop_style(ctx: &mut ComicBuildCtx, bg_argb: u32, opaci
         (70, IonValue::Int(opaque_bg as i128)),
         (72, IonValue::dec_from_f64(opacity_f)),
     ];
-    ctx.entities.push(KfxEntity {
-        ftype: 157,
-        fid: Some(sid),
-        payload: EntityPayload::Ion(IonValue::Struct(style_fields)),
-    });
+    ctx.push_encoded_ion(157, Some(sid), &IonValue::Struct(style_fields));
     ctx.contains.push(IonValue::Symbol(sid));
     ctx.backdrop_style_map.insert(key, sid);
     sid

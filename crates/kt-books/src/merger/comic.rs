@@ -68,7 +68,8 @@ where
     let total_pages = {
         let file = File::create(&pending_path)
             .with_context(|| format!("Couldn't create merged CBZ {}", output_cbz.display()))?;
-        let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
+        let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(2 * 1024 * 1024, file))
+            .set_auto_large_file();
         let stored = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
         let deflated = zip::write::SimpleFileOptions::default()

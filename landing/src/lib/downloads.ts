@@ -17,7 +17,7 @@ export interface DownloadTarget {
   osLabel: string
   arch: 'aarch64' | 'amd64'
   archLabel: string
-  format: '.dmg' | '.exe' | '.AppImage'
+  format: '.dmg' | '.msi' | '.AppImage'
   filename: string
   url: string
 }
@@ -51,9 +51,9 @@ export const DOWNLOAD_TARGETS: readonly DownloadTarget[] = [
     osLabel: 'Windows',
     arch: 'amd64',
     archLabel: 'x64',
-    format: '.exe',
-    filename: 'Kindle-Thing-windows-amd64.exe',
-    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-windows-amd64.exe`,
+    format: '.msi',
+    filename: 'Kindle-Thing-windows-amd64.msi',
+    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-windows-amd64.msi`,
   },
   {
     id: 'windows-aarch64',
@@ -61,9 +61,9 @@ export const DOWNLOAD_TARGETS: readonly DownloadTarget[] = [
     osLabel: 'Windows',
     arch: 'aarch64',
     archLabel: 'ARM64',
-    format: '.exe',
-    filename: 'Kindle-Thing-windows-aarch64.exe',
-    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-windows-aarch64.exe`,
+    format: '.msi',
+    filename: 'Kindle-Thing-windows-aarch64.msi',
+    url: `${LATEST_DOWNLOAD_BASE}/Kindle-Thing-windows-aarch64.msi`,
   },
   {
     id: 'linux-amd64',

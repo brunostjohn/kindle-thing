@@ -76,6 +76,7 @@ impl WorkerDispatch<'_> {
                     author: info.author.clone(),
                     isbn: info.isbn.clone(),
                     asin: info.asin.clone(),
+                    skip_auto_asin: info.kind == "comic",
                 });
                 emit(
                     self.events,
@@ -115,6 +116,7 @@ impl WorkerDispatch<'_> {
                         author,
                         isbn,
                         asin,
+                        skip_auto_asin: false,
                     })
                     .is_err()
                 {

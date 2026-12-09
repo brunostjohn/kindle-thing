@@ -155,7 +155,10 @@ where
         let cookie = cookie.map(str::to_owned);
         let seg0_limit = seg1_start;
         join_set.spawn(async move {
+            const FLUSH_THRESHOLD: usize = 512 * 1024;
             let mut offset = 0u64;
+            let mut pending_off = 0u64;
+            let mut pending: Vec<u8> = Vec::with_capacity(FLUSH_THRESHOLD);
             let mut stream = original_resp.bytes_stream();
             while offset < seg0_limit {
                 if cancel_shared.load(Ordering::Relaxed) {
@@ -165,23 +168,42 @@ where
                     Some(Ok(chunk)) => {
                         let take = ((seg0_limit - offset) as usize).min(chunk.len());
                         if take > 0 {
-                            let f = Arc::clone(&file);
-                            let slice = chunk.slice(..take);
-                            let write_off = offset;
-                            tokio::task::spawn_blocking(move || {
-                                write_all_at_offset(&f, &slice, write_off)
-                            })
-                            .await
-                            .map_err(|e| {
-                                ZlibError::Network(format!("Download write task failed: {e}"))
-                            })?
-                            .map_err(|e| ZlibError::Network(format!("Failed writing file: {e}")))?;
+                            if pending.is_empty() {
+                                pending_off = offset;
+                            }
+                            pending.extend_from_slice(&chunk[..take]);
                             offset += take as u64;
                             bytes_written.fetch_add(take as u64, Ordering::Relaxed);
+                            if pending.len() >= FLUSH_THRESHOLD {
+                                let buf = std::mem::replace(
+                                    &mut pending,
+                                    Vec::with_capacity(FLUSH_THRESHOLD),
+                                );
+                                let f = Arc::clone(&file);
+                                let write_off = pending_off;
+                                tokio::task::spawn_blocking(move || {
+                                    write_all_at_offset(&f, &buf, write_off)
+                                })
+                                .await
+                                .map_err(|e| {
+                                    ZlibError::Network(format!("Download write task failed: {e}"))
+                                })?
+                                .map_err(|e| {
+                                    ZlibError::Network(format!("Failed writing file: {e}"))
+                                })?;
+                            }
                         }
                     }
                     Some(Err(_)) | None => break,
                 }
+            }
+            if !pending.is_empty() {
+                let f = Arc::clone(&file);
+                let write_off = pending_off;
+                tokio::task::spawn_blocking(move || write_all_at_offset(&f, &pending, write_off))
+                    .await
+                    .map_err(|e| ZlibError::Network(format!("Download write task failed: {e}")))?
+                    .map_err(|e| ZlibError::Network(format!("Failed writing file: {e}")))?;
             }
             if offset < seg0_limit {
                 return stream_range_segment(
@@ -390,8 +412,11 @@ async fn stream_range_segment(
             }
         };
 
+        const FLUSH_THRESHOLD: usize = 512 * 1024;
         let mut stream = resp.bytes_stream();
         let mut stream_ok = true;
+        let mut pending_off = pos;
+        let mut pending: Vec<u8> = Vec::with_capacity(FLUSH_THRESHOLD);
         while pos < target_end_exclusive {
             if cancel.load(Ordering::Relaxed) {
                 return Err(ZlibError::Cancelled);
@@ -400,19 +425,28 @@ async fn stream_range_segment(
                 Some(Ok(chunk)) => {
                     let take = ((target_end_exclusive - pos) as usize).min(chunk.len());
                     if take > 0 {
-                        let f = Arc::clone(file);
-                        let slice = chunk.slice(..take);
-                        let write_off = pos;
-                        tokio::task::spawn_blocking(move || {
-                            write_all_at_offset(&f, &slice, write_off)
-                        })
-                        .await
-                        .map_err(|e| {
-                            ZlibError::Network(format!("Download write task failed: {e}"))
-                        })?
-                        .map_err(|e| ZlibError::Network(format!("Failed writing file: {e}")))?;
+                        if pending.is_empty() {
+                            pending_off = pos;
+                        }
+                        pending.extend_from_slice(&chunk[..take]);
                         pos += take as u64;
                         bytes_written.fetch_add(take as u64, Ordering::Relaxed);
+                        if pending.len() >= FLUSH_THRESHOLD {
+                            let buf = std::mem::replace(
+                                &mut pending,
+                                Vec::with_capacity(FLUSH_THRESHOLD),
+                            );
+                            let f = Arc::clone(file);
+                            let write_off = pending_off;
+                            tokio::task::spawn_blocking(move || {
+                                write_all_at_offset(&f, &buf, write_off)
+                            })
+                            .await
+                            .map_err(|e| {
+                                ZlibError::Network(format!("Download write task failed: {e}"))
+                            })?
+                            .map_err(|e| ZlibError::Network(format!("Failed writing file: {e}")))?;
+                        }
                     }
                 }
                 Some(Err(err)) => {
@@ -424,6 +458,14 @@ async fn stream_range_segment(
                 }
                 None => break,
             }
+        }
+        if !pending.is_empty() {
+            let f = Arc::clone(file);
+            let write_off = pending_off;
+            tokio::task::spawn_blocking(move || write_all_at_offset(&f, &pending, write_off))
+                .await
+                .map_err(|e| ZlibError::Network(format!("Download write task failed: {e}")))?
+                .map_err(|e| ZlibError::Network(format!("Failed writing file: {e}")))?;
         }
         if stream_ok && pos >= target_end_exclusive {
             return Ok(());

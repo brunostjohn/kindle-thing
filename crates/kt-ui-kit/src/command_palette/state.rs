@@ -1,4 +1,4 @@
-use crate::window_vlist::scroll_handle_to_top;
+use super::items::filter_palette_indices;
 use gpui_kit::{component::input::InputState, *};
 use std::rc::Rc;
 
@@ -56,7 +56,9 @@ pub struct CommandPaletteState {
     pub anim_generation: u64,
     pub selected_index: usize,
     pub search_input: Entity<InputState>,
-    pub scroll_handle: ScrollHandle,
+    pub scroll_handle: UniformListScrollHandle,
+    pub all_items: Rc<Vec<PaletteItem>>,
+    pub filtered_indices: Rc<Vec<usize>>,
 }
 
 impl CommandPaletteState {
@@ -69,7 +71,9 @@ impl CommandPaletteState {
             anim_generation: 0,
             selected_index: 0,
             search_input,
-            scroll_handle: ScrollHandle::new(),
+            scroll_handle: UniformListScrollHandle::new(),
+            all_items: Rc::new(Vec::new()),
+            filtered_indices: Rc::new(Vec::new()),
         }
     }
 
@@ -77,12 +81,43 @@ impl CommandPaletteState {
         self.open || self.closing
     }
 
+    pub fn set_items(&mut self, items: Vec<PaletteItem>, query: &str) {
+        let indices = filter_palette_indices(&items, query);
+        self.all_items = Rc::new(items);
+        self.filtered_indices = Rc::new(indices);
+        self.selected_index = 0;
+        self.scroll_to_top();
+    }
+
+    pub fn refilter(&mut self, query: &str) {
+        self.filtered_indices = Rc::new(filter_palette_indices(&self.all_items, query));
+        self.selected_index = 0;
+        self.scroll_to_top();
+    }
+
+    pub fn filtered_len(&self) -> usize {
+        self.filtered_indices.len()
+    }
+
+    pub fn selected_action(&self) -> Option<PaletteAction> {
+        let len = self.filtered_indices.len();
+        if len == 0 {
+            return None;
+        }
+        let item_idx = *self.filtered_indices.get(self.clamped_selection(len))?;
+        self.all_items.get(item_idx).map(|item| item.action.clone())
+    }
+
+    pub fn scroll_to_top(&self) {
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
     pub fn open_and_focus(&mut self, window: &mut Window, cx: &mut App) {
         self.open = true;
         self.closing = false;
         self.anim_generation = self.anim_generation.wrapping_add(1);
         self.selected_index = 0;
-        scroll_handle_to_top(&self.scroll_handle);
+        self.scroll_to_top();
         self.search_input.update(cx, |input, cx| {
             input.set_value(String::new(), window, cx);
             input.focus(window, cx);
@@ -98,9 +133,11 @@ impl CommandPaletteState {
         }
         self.open = false;
         self.selected_index = 0;
-        scroll_handle_to_top(&self.scroll_handle);
+        self.scroll_to_top();
         if reduce_motion {
             self.closing = false;
+            self.all_items = Rc::new(Vec::new());
+            self.filtered_indices = Rc::new(Vec::new());
             None
         } else {
             self.closing = true;
@@ -113,6 +150,8 @@ impl CommandPaletteState {
     pub fn finish_close(&mut self, generation: u64) -> bool {
         if !self.open && self.closing && self.anim_generation == generation {
             self.closing = false;
+            self.all_items = Rc::new(Vec::new());
+            self.filtered_indices = Rc::new(Vec::new());
             true
         } else {
             false
@@ -125,20 +164,24 @@ impl CommandPaletteState {
         self.open = false;
         self.closing = false;
         self.selected_index = 0;
-        scroll_handle_to_top(&self.scroll_handle);
+        self.all_items = Rc::new(Vec::new());
+        self.filtered_indices = Rc::new(Vec::new());
+        self.scroll_to_top();
     }
 
     pub fn move_up(&mut self, len: usize) {
         self.selected_index = step_selection_up(self.selected_index, len);
         if len > 0 {
-            self.scroll_handle.scroll_to_item(self.selected_index);
+            self.scroll_handle
+                .scroll_to_item(self.selected_index, ScrollStrategy::Nearest);
         }
     }
 
     pub fn move_down(&mut self, len: usize) {
         self.selected_index = step_selection_down(self.selected_index, len);
         if len > 0 {
-            self.scroll_handle.scroll_to_item(self.selected_index);
+            self.scroll_handle
+                .scroll_to_item(self.selected_index, ScrollStrategy::Nearest);
         }
     }
 

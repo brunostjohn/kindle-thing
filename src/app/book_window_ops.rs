@@ -103,6 +103,41 @@ impl KindleThing {
         .detach();
     }
 
+    pub(super) fn sync_book_window_progress(
+        &mut self,
+        id: &str,
+        status: Status,
+        progress: f32,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.book_window_id.as_deref() != Some(id) {
+            return;
+        }
+        let Some((win_handle, view)) = self.book_window.clone() else {
+            return;
+        };
+        let is_active =
+            self.active.as_deref() == Some(id) || self.splitting_id.as_deref() == Some(id);
+        let any_active = self.active.is_some() || self.splitting_id.is_some();
+        cx.spawn(async move |this, cx| {
+            if win_handle
+                .update(cx, |_, _, cx| {
+                    view.update(cx, |win, cx| {
+                        win.sync_progress(status, progress, message, is_active, any_active, cx);
+                    });
+                })
+                .is_err()
+            {
+                let _ = this.update(cx, |app, _| {
+                    app.book_window = None;
+                    app.book_window_id = None;
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn sync_book_window(&mut self, sync_inputs: bool, cx: &mut Context<Self>) {
         self.sync_book_window_for(None, sync_inputs, cx);
     }

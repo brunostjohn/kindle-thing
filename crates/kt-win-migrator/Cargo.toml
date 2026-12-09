@@ -1,0 +1,18 @@
+[package]
+name = "kt-win-migrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "kindle-thing-migrator"
+path = "src/main.rs"
+
+[dependencies]
+directories = { workspace = true }
+gpui-updater-core = { workspace = true }
+ureq = { workspace = true }
+
+[lints]
+workspace = true

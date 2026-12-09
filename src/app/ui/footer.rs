@@ -230,19 +230,14 @@ impl KindleThing {
     }
 
     fn batch_progress(&self) -> Option<(usize, usize, f32)> {
-        let active_id = self.active.as_ref()?;
+        self.active.as_ref()?;
         let total = self
             .batch_total
             .max(self.batch_completed + self.pending.len() + 1);
         if total <= 1 {
             return None;
         }
-        let active_frac = self
-            .books
-            .iter()
-            .find(|b| &b.id == active_id)
-            .map(|b| b.progress.clamp(0.0, 1.0))
-            .unwrap_or(0.0);
+        let active_frac = self.active_progress.clamp(0.0, 1.0);
         let overall =
             ((self.batch_completed as f32 + active_frac) / (total as f32)).clamp(0.0, 1.0);
         Some((self.batch_completed, total, overall))
@@ -276,7 +271,7 @@ impl KindleThing {
                 let _ = w_tab.update(cx, |this, cx| {
                     if this.reader_notes.active_tab != tab {
                         this.reader_notes.active_tab = tab;
-                        window_vlist::scroll_handle_to_top(&this.reader_notes.scroll_handle);
+                        this.reader_notes.scroll_to_top();
                         cx.notify();
                     }
                 });
@@ -285,7 +280,9 @@ impl KindleThing {
                 let _ = w_vocab_filter.update(cx, |this, cx| {
                     if this.reader_notes.vocab_filter != filter {
                         this.reader_notes.vocab_filter = filter;
-                        window_vlist::scroll_handle_to_top(&this.reader_notes.scroll_handle);
+                        let query = this.reader_notes.search_input.read(cx).value();
+                        this.reader_notes.rebuild_vocab_filter(&query);
+                        this.reader_notes.scroll_to_top();
                         cx.notify();
                     }
                 });

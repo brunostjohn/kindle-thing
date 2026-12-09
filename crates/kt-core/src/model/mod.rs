@@ -10,8 +10,9 @@ pub use job::{ConvertJob, InspectedSource};
 use crate::{
     ids::normalize_asin,
     settings::{
-        ComicPanelMode, ComicSharpen, KindleModel, MAX_COMIC_GAMMA_PCT, MAX_WORDWISE_DIFFICULTY,
-        MIN_COMIC_GAMMA_PCT, MIN_WORDWISE_DIFFICULTY, PdfMode, Settings, SpreadMode,
+        ColorProfile, ComicPanelMode, ComicSharpen, ComicUpscale, InkWeight, KindleModel,
+        MAX_COMIC_GAMMA_PCT, MAX_WORDWISE_DIFFICULTY, MIN_COMIC_GAMMA_PCT, MIN_WORDWISE_DIFFICULTY,
+        PdfMode, Settings, SmartCompressionProfile, SpreadMode,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,22 @@ pub struct BookOverrides {
     pub clean_scans: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub one_bit_bw: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub four_bit_png: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_bw_compression: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_compression_profile: Option<SmartCompressionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink_weight: Option<InkWeight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comic_upscale: Option<ComicUpscale>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_profile: Option<ColorProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_contrast: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_deskew: Option<bool>,
     #[serde(default)]
     pub facing_pages: Option<bool>,
     #[serde(default)]
@@ -101,6 +118,14 @@ impl BookOverrides {
             && self.rainbow_eraser.is_none()
             && self.clean_scans.is_none()
             && self.one_bit_bw.is_none()
+            && self.four_bit_png.is_none()
+            && self.smart_bw_compression.is_none()
+            && self.smart_compression_profile.is_none()
+            && self.ink_weight.is_none()
+            && self.comic_upscale.is_none()
+            && self.color_profile.is_none()
+            && self.local_contrast.is_none()
+            && self.auto_deskew.is_none()
             && self.facing_pages.is_none()
             && self.webtoon_scroll.is_none()
             && self.hdv_tiles.is_none()
@@ -124,6 +149,14 @@ impl BookOverrides {
             + usize::from(self.rainbow_eraser.is_some())
             + usize::from(self.clean_scans.is_some())
             + usize::from(self.one_bit_bw.is_some())
+            + usize::from(self.four_bit_png.is_some())
+            + usize::from(self.smart_bw_compression.is_some())
+            + usize::from(self.smart_compression_profile.is_some())
+            + usize::from(self.ink_weight.is_some())
+            + usize::from(self.comic_upscale.is_some())
+            + usize::from(self.color_profile.is_some())
+            + usize::from(self.local_contrast.is_some())
+            + usize::from(self.auto_deskew.is_some())
             + usize::from(self.facing_pages.is_some())
             + usize::from(self.webtoon_scroll.is_some())
             + usize::from(self.hdv_tiles.is_some())
@@ -191,6 +224,8 @@ pub struct Book {
     pub source_bytes: u64,
     pub output_bytes: u64,
     pub output: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_volume_count: Option<usize>,
     pub cover: Option<PathBuf>,
     #[serde(default)]
     pub custom_cover: Option<PathBuf>,
@@ -254,6 +289,7 @@ impl Book {
             source_bytes: 0,
             output_bytes: 0,
             output: None,
+            split_volume_count: None,
             cover: None,
             custom_cover: None,
             device_origin_path: None,
@@ -283,6 +319,7 @@ impl Book {
         if self.output.is_some() || matches!(self.status, Status::Ready | Status::Failed) {
             self.output = None;
             self.output_bytes = 0;
+            self.split_volume_count = None;
             self.progress = 0.0;
             self.status = Status::Queued;
             self.message = "Settings updated · ready to convert".into();
@@ -353,6 +390,30 @@ impl Book {
                 .unwrap_or_else(|| settings.rainbow_eraser && effective_model.is_color()),
             clean_scans: self.overrides.clean_scans.unwrap_or(settings.clean_scans),
             one_bit_bw: self.overrides.one_bit_bw.unwrap_or(settings.one_bit_bw),
+            four_bit_png: self.overrides.four_bit_png.unwrap_or(settings.four_bit_png),
+            smart_bw_compression: self
+                .overrides
+                .smart_bw_compression
+                .unwrap_or(settings.smart_bw_compression),
+            smart_compression_profile: self
+                .overrides
+                .smart_compression_profile
+                .unwrap_or(settings.smart_compression_profile),
+            ink_weight: self.overrides.ink_weight.unwrap_or(settings.ink_weight),
+            comic_upscale: self
+                .overrides
+                .comic_upscale
+                .unwrap_or(settings.comic_upscale),
+            color_profile: self
+                .overrides
+                .color_profile
+                .unwrap_or(settings.color_profile)
+                .resolve(effective_model),
+            local_contrast: self
+                .overrides
+                .local_contrast
+                .unwrap_or(settings.local_contrast),
+            auto_deskew: self.overrides.auto_deskew.unwrap_or(settings.auto_deskew),
             auto_stitch_spreads: self
                 .overrides
                 .auto_stitch_spreads
@@ -399,6 +460,7 @@ impl Book {
                 .clamp(MIN_WORDWISE_DIFFICULTY, MAX_WORDWISE_DIFFICULTY),
             typography: settings.typography_for_preset(self.typography_preset_id.as_deref()),
             replace_documents_path: self.device_origin_path.clone(),
+            max_kfx_bytes: None,
         }
     }
 }

@@ -104,6 +104,7 @@ impl QueueState {
                 t.snapshot.clone()
             })
             .collect();
+        let finished_count = tasks.iter().filter(|t| t.status.is_finished()).count();
 
         let aggregate_progress = if batch_total == 0 {
             0.0
@@ -143,6 +144,7 @@ impl QueueState {
             queued_count,
             completed_count,
             failed_count,
+            finished_count,
             aggregate_progress,
             aggregate_speed_bps,
             aggregate_eta_secs,

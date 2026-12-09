@@ -1,10 +1,11 @@
 use super::{
     ModalActionCallback, ModalCoverApplyCallback, ModalFieldToggleCallback, ModalIndexCallback,
-    ModalTabCallback,
+    ModalTabCallback, build_diff_rows, match_covers::cover_url_caption,
 };
 use gpui_kit::{component::input::InputState, *};
 use kt_core::model::Book;
 use kt_metadata::{CoverCandidate, MetadataCandidate};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetadataModalTab {
@@ -120,10 +121,13 @@ pub struct MetadataMatchModalState {
     pub isbn_input: Entity<InputState>,
     pub loading_meta: bool,
     pub loading_covers: bool,
-    pub candidates: Vec<MetadataCandidate>,
+    pub candidates: Rc<Vec<MetadataCandidate>>,
     pub selected_candidate: usize,
-    pub candidates_scroll: ScrollHandle,
-    pub cover_candidates: Vec<CoverCandidate>,
+    pub cached_diff_rows: Vec<MetadataDiffRow>,
+    pub candidates_list: ListState,
+    pub cover_candidates: Rc<Vec<CoverCandidate>>,
+    pub cover_captions: Rc<Vec<String>>,
+    pub covers_scroll: UniformListScrollHandle,
     pub crop_cover_to_kindle: bool,
     pub fields: MetadataFieldSelection,
 }
@@ -166,12 +170,57 @@ impl MetadataMatchModalState {
             isbn_input,
             loading_meta: !start_on_covers,
             loading_covers: start_on_covers,
-            candidates: Vec::new(),
+            candidates: Rc::new(Vec::new()),
             selected_candidate: 0,
-            candidates_scroll: ScrollHandle::new(),
-            cover_candidates: Vec::new(),
+            cached_diff_rows: Vec::new(),
+            candidates_list: ListState::new(0, ListAlignment::Top, px(240.)),
+            cover_candidates: Rc::new(Vec::new()),
+            cover_captions: Rc::new(Vec::new()),
+            covers_scroll: UniformListScrollHandle::new(),
             crop_cover_to_kindle: true,
             fields: MetadataFieldSelection::default(),
+        }
+    }
+
+    pub fn set_candidates(&mut self, candidates: Vec<MetadataCandidate>) {
+        self.candidates_list.reset(candidates.len());
+        self.candidates = Rc::new(candidates);
+        self.selected_candidate = 0;
+        self.rebuild_diff_rows();
+    }
+
+    pub fn select_candidate(&mut self, idx: usize) {
+        if self.candidates.is_empty() {
+            self.selected_candidate = 0;
+            self.cached_diff_rows.clear();
+            return;
+        }
+        let clamped = idx.min(self.candidates.len() - 1);
+        if self.selected_candidate != clamped || self.cached_diff_rows.is_empty() {
+            self.selected_candidate = clamped;
+            self.rebuild_diff_rows();
+        }
+        self.candidates_list.scroll_to_reveal_item(clamped);
+    }
+
+    pub fn set_cover_candidates(&mut self, candidates: Vec<CoverCandidate>) {
+        let captions: Vec<String> = candidates
+            .iter()
+            .map(|c| cover_url_caption(&c.url))
+            .collect();
+        self.cover_candidates = Rc::new(candidates);
+        self.cover_captions = Rc::new(captions);
+        self.covers_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn rebuild_diff_rows(&mut self) {
+        if let Some(cand) = self.selected() {
+            self.cached_diff_rows = build_diff_rows(&self.current_book, cand)
+                .into_iter()
+                .filter(|row| row.before != "—" || row.after != "—")
+                .collect();
+        } else {
+            self.cached_diff_rows.clear();
         }
     }
 

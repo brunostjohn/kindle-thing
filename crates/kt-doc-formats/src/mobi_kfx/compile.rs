@@ -32,7 +32,7 @@ fn write_extracted_mobi_as_epub_inner(
     compress_text: bool,
 ) -> Result<()> {
     let file = BufWriter::with_capacity(256 * 1024, File::create(epub_dest)?);
-    let mut zip = zip::ZipWriter::new(file);
+    let mut zip = zip::ZipWriter::new(file).set_auto_large_file();
     let stored =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let text_opts = if compress_text {

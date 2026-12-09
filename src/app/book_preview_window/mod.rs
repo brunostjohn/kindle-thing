@@ -73,6 +73,7 @@ pub struct BookPreviewWindow {
     page_in_section: usize,
     pending_open_at_last_page: bool,
     loaded_output: Option<BookPreviewOutput>,
+    loaded_css_hash: u64,
 
     paginated_key: Option<PaginationKey>,
     paginated_pages: Vec<PaginatedPage>,
@@ -194,6 +195,7 @@ impl BookPreviewWindow {
             page_in_section: 0,
             pending_open_at_last_page: false,
             loaded_output: None,
+            loaded_css_hash: 0,
 
             paginated_key: None,
             paginated_pages: Vec::new(),
@@ -373,7 +375,7 @@ impl BookPreviewWindow {
         &mut self,
         book_id: &str,
         request_id: u64,
-        output: BookPreviewOutput,
+        mut output: BookPreviewOutput,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -384,7 +386,9 @@ impl BookPreviewWindow {
         self.section_index = output.section_index;
         self.total_sections = output.total_sections.max(1);
         let sections_changed = self.sections != output.sections;
-        self.sections = output.sections.clone();
+        if sections_changed {
+            self.sections = std::mem::take(&mut output.sections);
+        }
         if sections_changed
             || self.chapter_select.read(cx).selected_value() != Some(&self.section_index)
         {
@@ -396,11 +400,12 @@ impl BookPreviewWindow {
         self.paginated_pages.clear();
         self.clear_inline_images(cx);
 
-        match &output.content {
+        match &mut output.content {
             BookPreviewContent::RasterPage { jpeg_bytes, .. } => {
                 self.page_in_section = 0;
                 self.pending_open_at_last_page = false;
-                let bytes = jpeg_bytes.clone();
+                self.loaded_css_hash = 0;
+                let bytes = std::mem::take(jpeg_bytes);
                 self.loaded_output = Some(output);
                 self.decode_gen = self.decode_gen.wrapping_add(1);
                 let generation = self.decode_gen;
@@ -429,7 +434,11 @@ impl BookPreviewWindow {
                 })
                 .detach();
             }
-            BookPreviewContent::Reflow { .. } => {
+            BookPreviewContent::Reflow { effective_css, .. } => {
+                use std::hash::{Hash as _, Hasher as _};
+                let mut css_hasher = std::collections::hash_map::DefaultHasher::new();
+                format!("{effective_css:?}").hash(&mut css_hasher);
+                self.loaded_css_hash = css_hasher.finish();
                 if let Some(prev) = self.raster_image.take() {
                     cx.drop_image(prev, None);
                 }

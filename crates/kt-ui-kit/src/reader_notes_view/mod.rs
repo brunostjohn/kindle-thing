@@ -1,7 +1,15 @@
 mod highlights;
+mod state;
 #[cfg(test)]
 mod tests;
 mod vocab;
+
+pub use state::{
+    HighlightRow, NotesActionCallback, NotesTabCallback, NotesVocabFilterCallback,
+    ReaderNotesCallbacks, ReaderNotesState, ReaderNotesTab, VocabFilter,
+    build_filtered_highlight_rows, filtered_vocab_indices, total_clippings_count,
+    vocab_status_counts,
+};
 
 use crate::components::{MutedText, SegmentedGroup};
 use gpui_kit::{
@@ -9,102 +17,11 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputState},
-        scroll::Scrollbar,
+        input::Input,
     },
     prelude::FluentBuilder,
     *,
 };
-use kt_device::{
-    clippings::BookClippings,
-    vocab::{VocabEntry, filter_vocab_indices},
-};
-use std::rc::Rc;
-
-pub type NotesActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
-pub type NotesTabCallback = Rc<dyn Fn(ReaderNotesTab, &mut Window, &mut App)>;
-pub type NotesVocabFilterCallback = Rc<dyn Fn(VocabFilter, &mut Window, &mut App)>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReaderNotesTab {
-    Highlights,
-    Vocabulary,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VocabFilter {
-    All,
-    Learning,
-    Mastered,
-}
-
-pub struct ReaderNotesState {
-    pub active_tab: ReaderNotesTab,
-    pub vocab_filter: VocabFilter,
-    pub loading: bool,
-    pub loaded_once: bool,
-    pub clippings: Vec<BookClippings>,
-    pub vocab: Vec<VocabEntry>,
-    pub search_input: Entity<InputState>,
-    pub scroll_handle: ScrollHandle,
-}
-
-impl ReaderNotesState {
-    pub fn new(window: &mut Window, cx: &mut App) -> Self {
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search highlights, notes, vocabulary words, or books…")
-        });
-        Self {
-            active_tab: ReaderNotesTab::Highlights,
-            vocab_filter: VocabFilter::All,
-            loading: false,
-            loaded_once: false,
-            clippings: Vec::new(),
-            vocab: Vec::new(),
-            search_input,
-            scroll_handle: ScrollHandle::new(),
-        }
-    }
-}
-
-pub struct ReaderNotesCallbacks {
-    pub on_close: NotesActionCallback,
-    pub on_refresh: NotesActionCallback,
-    pub on_switch_tab: NotesTabCallback,
-    pub on_set_vocab_filter: NotesVocabFilterCallback,
-    pub on_export_clippings: NotesActionCallback,
-    pub on_export_vocab: NotesActionCallback,
-}
-
-/// Filter vocabulary entries by multi-token search query and mastery status,
-/// preserving original entry order.
-pub fn filtered_vocab_indices(
-    entries: &[VocabEntry],
-    query: &str,
-    filter: VocabFilter,
-) -> Vec<usize> {
-    filter_vocab_indices(entries, query)
-        .into_iter()
-        .filter(|&idx| match filter {
-            VocabFilter::All => true,
-            VocabFilter::Learning => !entries[idx].mastered,
-            VocabFilter::Mastered => entries[idx].mastered,
-        })
-        .collect()
-}
-
-/// Return the total number of clippings across all parsed books.
-pub fn total_clippings_count(books: &[BookClippings]) -> usize {
-    books.iter().map(|book| book.entries.len()).sum()
-}
-
-/// Return `(all, learning, mastered)` counts across vocabulary entries.
-pub fn vocab_status_counts(entries: &[VocabEntry]) -> (usize, usize, usize) {
-    let mastered = entries.iter().filter(|entry| entry.mastered).count();
-    let all = entries.len();
-    (all, all - mastered, mastered)
-}
 
 fn notes_subtitle_text(
     state: &ReaderNotesState,
@@ -150,8 +67,8 @@ pub fn render_reader_notes_view(
 ) -> AnyElement {
     let colors = cx.theme().colors;
     let query = state.search_input.read(cx).value();
-    let total_clippings = total_clippings_count(&state.clippings);
-    let (vocab_all, vocab_learning, vocab_mastered) = vocab_status_counts(&state.vocab);
+    let total_clippings = state.total_clippings;
+    let (vocab_all, vocab_learning, vocab_mastered) = state.vocab_counts;
 
     let on_close = callbacks.on_close;
     let on_refresh = callbacks.on_refresh;
@@ -212,7 +129,7 @@ pub fn render_reader_notes_view(
 
     let tab_content: AnyElement = match state.active_tab {
         ReaderNotesTab::Highlights => {
-            highlights::render_highlights_tab(state, &query, device_online, colors)
+            highlights::render_highlights_tab(state, device_online, colors)
         }
         ReaderNotesTab::Vocabulary => vocab::render_vocab_tab(
             state,
@@ -351,37 +268,34 @@ pub fn render_reader_notes_view(
         );
 
     div()
-        .relative()
         .flex_1()
         .min_w_0()
         .h_full()
         .overflow_hidden()
+        .flex()
+        .flex_col()
         .child(
-            div()
-                .id("reader-notes-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&state.scroll_handle)
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(860.))
-                        .mx_auto()
-                        .p_6()
-                        .flex()
-                        .flex_col()
-                        .gap_5()
-                        .child(header_card)
-                        .child(toolbar)
-                        .child(tab_content),
-                ),
+            div().w_full().flex_shrink_0().px_6().pt_6().pb_4().child(
+                div()
+                    .w_full()
+                    .max_w(px(860.))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(header_card)
+                    .child(toolbar),
+            ),
         )
         .child(
-            div().absolute().inset_0().child(
-                Scrollbar::vertical(&state.scroll_handle)
-                    .id("reader-notes-scrollbar")
-                    .viewport_from_layout(),
-            ),
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(tab_content),
         )
         .into_any_element()
 }

@@ -5,7 +5,7 @@ use super::{
     scan_flatten::{apply_levels_color_rgb, flatten_uneven_paper_luma},
     scan_hist::{
         ScanCleanReport, build_levels_lut, compute_luma_hists, detect_scan_levels,
-        histogram_percentile, rgb_luma,
+        histogram_percentile,
     },
 };
 use image::RgbImage;
@@ -65,13 +65,8 @@ fn clean_comic_scan_rgb_core(
             None
         };
 
-        let mut luma: Vec<u8> = rgb
-            .as_raw()
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|&[r, g, b]| rgb_luma(r, g, b))
-            .collect();
+        let mut luma = vec![0u8; pixel_count];
+        crate::simd::rgb_to_luma_simd(rgb.as_raw(), &mut luma);
 
         let (flattened, black_point, white_point) = if let Some((bp, wp)) = precomputed_levels {
             (false, bp, wp)

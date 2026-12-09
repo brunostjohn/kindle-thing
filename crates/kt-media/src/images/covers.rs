@@ -1,11 +1,9 @@
-use super::encode::encode_rgb_jpeg;
+use super::cover_enhance::encode_cover_thumbnail_enhanced_from_rgb;
 use super::jpeg_inspect::into_flatten_to_rgb;
-use super::types::fit_dimensions;
-use crate::filters::resize_rgb_fast;
+use crate::filters::convert_icc_to_srgb_in_place;
 use anyhow::{Context, Result};
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage, metadata::Orientation};
-use kt_core::fs_util::replace_file;
-use pic_scale::ResamplingFunction;
+use kt_core::{fs_util::replace_file, settings::ColorProfile};
 use std::{fs, io::Cursor, path::Path};
 use zune_jpeg::{
     JpegDecoder,
@@ -92,9 +90,10 @@ pub fn try_decode_simple_jpeg_rgb(raw: &[u8]) -> Option<RgbImage> {
     RgbImage::from_raw(w, h, pixels)
 }
 
-/// Decode cover bytes once into an orientation-corrected opaque `RgbImage`.
+/// Decode cover bytes once into an orientation-corrected, ICC-to-sRGB-normalized opaque `RgbImage`.
 pub fn decode_cover_to_rgb(raw: &[u8]) -> Result<RgbImage> {
-    if let Some(rgb) = try_decode_simple_jpeg_rgb(raw) {
+    if let Some(mut rgb) = try_decode_simple_jpeg_rgb(raw) {
+        convert_icc_to_srgb_in_place(&mut rgb, raw);
         return Ok(rgb);
     }
     let reader = ImageReader::new(Cursor::new(raw))
@@ -108,25 +107,27 @@ pub fn decode_cover_to_rgb(raw: &[u8]) -> Result<RgbImage> {
     if orientation != Orientation::NoTransforms {
         decoded.apply_orientation(orientation);
     }
-    Ok(into_flatten_to_rgb(decoded))
+    let mut rgb = into_flatten_to_rgb(decoded);
+    convert_icc_to_srgb_in_place(&mut rgb, raw);
+    Ok(rgb)
 }
 
-/// Resize an already-decoded cover `RgbImage` to fit within `(max_w, max_h)` using SIMD Bilinear
-/// and encode as an opaque baseline JPEG at `quality`.
+/// Resize an already-decoded cover `RgbImage` to fit within `(max_w, max_h)` using linear-light
+/// SIMD `Lanczos3` + subtle post-resize unsharp crispness and encode as a `4:4:4` baseline JPEG.
 pub fn encode_cover_thumbnail_from_rgb(
     rgb: &RgbImage,
     max_w: u32,
     max_h: u32,
     quality: u8,
 ) -> Result<Vec<u8>> {
-    let (w, h) = rgb.dimensions();
-    if w > max_w || h > max_h {
-        let (tw, th) = fit_dimensions(w, h, max_w, max_h);
-        let resized = resize_rgb_fast(rgb, tw, th, ResamplingFunction::Bilinear);
-        encode_rgb_jpeg(&resized, false, quality)
-    } else {
-        encode_rgb_jpeg(rgb, false, quality)
-    }
+    encode_cover_thumbnail_enhanced_from_rgb(
+        rgb,
+        max_w,
+        max_h,
+        quality,
+        ColorProfile::Standard,
+        false,
+    )
 }
 
 /// Write a lightweight RGB JPEG thumbnail (max 280×400 px) directly from an already-decoded

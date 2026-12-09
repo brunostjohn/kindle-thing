@@ -1,0 +1,1600 @@
+{
+  "schema_version": 1,
+  "generated_date": "2026-12-09",
+  "metadata": {
+    "baseline_commit": "e7c20f8",
+    "hardware": {
+      "cpu": "Apple M4 Max",
+      "cores": 16,
+      "memory_gb": 48,
+      "gpu": "Apple M4 Max (Metal via wgpu)",
+      "os": "macOS (Apple Silicon)"
+    },
+    "toolchain": {
+      "rust": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+      "build_profile": "release",
+      "kcc_version": "13.0.4",
+      "kcc_commit": "25413b6",
+      "kcc_packager": "Kindle Previewer 3 kindlegen (MOBI/KF8)",
+      "kindle_thing_format": "Native KFX (Comic/Manga)"
+    },
+    "mode_definitions": {
+      "kcc_pw12_mobi": "kcc-c2e.py -p KPW6 -m -f MOBI",
+      "kcc_pw12_moz": "kcc-c2e.py -p KPW6 -m -f MOBI --mozjpeg",
+      "kcc_cs_moz": "kcc-c2e.py -p KCS -m -f MOBI --mozjpeg",
+      "before_pw12": "Kindle Thing main (e7c20f8), Paperwhite 12, legacy JPEG",
+      "before_colorsoft": "Kindle Thing main (e7c20f8), Colorsoft, legacy JPEG",
+      "before_scribe_cs": "Kindle Thing main (e7c20f8), Scribe Colorsoft, legacy JPEG",
+      "pw12_default": "Kindle Thing, Paperwhite 12, Smart Compression = Default, Ink Weight = Subtle",
+      "pw12_crisp": "Kindle Thing, Paperwhite 12, Smart Compression = Crisp, Ink Weight = Subtle",
+      "pw12_compact": "Kindle Thing, Paperwhite 12, Smart Compression = Compact, Ink Weight = Subtle",
+      "cs_default": "Kindle Thing, Colorsoft, Kaleido Vivid + Rainbow Eraser, Smart Compression = Default, Ink Weight = Subtle",
+      "cs_crisp": "Kindle Thing, Colorsoft, Kaleido Vivid + Rainbow Eraser, Smart Compression = Crisp, Ink Weight = Subtle",
+      "cs_compact": "Kindle Thing, Colorsoft, Kaleido Vivid + Rainbow Eraser, Smart Compression = Compact, Ink Weight = Subtle",
+      "scribe_cs_default": "Kindle Thing, Scribe Colorsoft HDV tiles, Kaleido Vivid + Rainbow Eraser, Smart Compression = Default"
+    }
+  },
+  "corpus": {
+    "volume_count": 5,
+    "bw_volume_count": 4,
+    "color_volume_count": 1,
+    "total_pages": 1566,
+    "bw_pages": 1459,
+    "color_pages": 107,
+    "total_source_bytes": 356888665,
+    "total_source_mb": 340.36
+  },
+  "headline_summary": {
+    "fair_5vol_mixed_target": {
+      "description": "4 B&W manga volumes targeted at Kindle Paperwhite 12 (1264x1680) + 1 Official Colored manga volume targeted at Kindle Colorsoft (1264x1680)",
+      "source_bytes": 356888665,
+      "source_mb": 340.36,
+      "kcc_default_pw12_plus_cs_moz": {
+        "output_bytes": 481739012,
+        "output_mb": 459.42,
+        "elapsed_secs": 64.59,
+        "pages_per_sec": 24.2,
+        "kb_per_page": 300.4
+      },
+      "kcc_mozjpeg": {
+        "output_bytes": 464177112,
+        "output_mb": 442.67,
+        "elapsed_secs": 95.78,
+        "pages_per_sec": 16.4,
+        "kb_per_page": 289.5
+      },
+      "before_main": {
+        "output_bytes": 416114837,
+        "output_mb": 396.84,
+        "elapsed_secs": 3.03,
+        "pages_per_sec": 517.3,
+        "kb_per_page": 259.5
+      },
+      "kindle_thing_default": {
+        "output_bytes": 359528750,
+        "output_mb": 342.87,
+        "elapsed_secs": 10.55,
+        "pages_per_sec": 148.4,
+        "kb_per_page": 224.2,
+        "delta_vs_kcc_moz_pct": -22.5,
+        "delta_vs_before_pct": -13.6,
+        "delta_vs_source_pct": 0.7,
+        "speedup_vs_kcc_moz_x": 9.1
+      },
+      "kindle_thing_crisp": {
+        "output_bytes": 422206903,
+        "output_mb": 402.65,
+        "elapsed_secs": 9.86,
+        "pages_per_sec": 158.9,
+        "kb_per_page": 263.3,
+        "delta_vs_kcc_moz_pct": -9.0,
+        "delta_vs_before_pct": 1.5,
+        "delta_vs_source_pct": 18.3,
+        "speedup_vs_kcc_moz_x": 9.7
+      },
+      "kindle_thing_compact": {
+        "output_bytes": 286617092,
+        "output_mb": 273.34,
+        "elapsed_secs": 9.78,
+        "pages_per_sec": 160.1,
+        "kb_per_page": 178.7,
+        "delta_vs_kcc_moz_pct": -38.3,
+        "delta_vs_before_pct": -31.1,
+        "delta_vs_source_pct": -19.7,
+        "speedup_vs_kcc_moz_x": 9.8
+      }
+    },
+    "colorsoft_all_5vol": {
+      "description": "All 5 manga volumes (1,566 pages) targeted at Kindle Colorsoft (KCS vs Kindle Thing Colorsoft Kaleido Vivid)",
+      "source_bytes": 356888665,
+      "source_mb": 340.36,
+      "kcc_mozjpeg": {
+        "output_bytes": 524121976,
+        "output_mb": 499.84,
+        "elapsed_secs": 102.81,
+        "pages_per_sec": 15.2,
+        "kb_per_page": 326.8
+      },
+      "before_main": {
+        "output_bytes": 392251710,
+        "output_mb": 374.08,
+        "elapsed_secs": 3.7,
+        "pages_per_sec": 423.7,
+        "kb_per_page": 244.6
+      },
+      "kindle_thing_default": {
+        "output_bytes": 315165376,
+        "output_mb": 300.57,
+        "elapsed_secs": 11.33,
+        "pages_per_sec": 138.3,
+        "kb_per_page": 196.5,
+        "delta_vs_kcc_moz_pct": -39.9,
+        "delta_vs_before_pct": -19.7,
+        "delta_vs_source_pct": -11.7,
+        "speedup_vs_kcc_moz_x": 9.1
+      },
+      "kindle_thing_crisp": {
+        "output_bytes": 397722768,
+        "output_mb": 379.3,
+        "elapsed_secs": 11.64,
+        "pages_per_sec": 134.5,
+        "kb_per_page": 248.0,
+        "delta_vs_kcc_moz_pct": -24.1,
+        "delta_vs_before_pct": 1.4,
+        "delta_vs_source_pct": 11.4,
+        "speedup_vs_kcc_moz_x": 8.8
+      },
+      "kindle_thing_compact": {
+        "output_bytes": 248022228,
+        "output_mb": 236.53,
+        "elapsed_secs": 11.0,
+        "pages_per_sec": 142.3,
+        "kb_per_page": 154.7,
+        "delta_vs_kcc_moz_pct": -52.7,
+        "delta_vs_before_pct": -36.8,
+        "delta_vs_source_pct": -30.5,
+        "speedup_vs_kcc_moz_x": 9.3
+      }
+    },
+    "bw_4vol_paperwhite12": {
+      "description": "4 B&W manga volumes (1,459 pages) targeted at Kindle Paperwhite 12",
+      "source_bytes": 261198858,
+      "source_mb": 249.1,
+      "kcc_default": {
+        "output_bytes": 419056244,
+        "output_mb": 399.64,
+        "elapsed_secs": 51.75,
+        "pages_per_sec": 28.2,
+        "kb_per_page": 280.5
+      },
+      "kcc_mozjpeg": {
+        "output_bytes": 401494344,
+        "output_mb": 382.89,
+        "elapsed_secs": 82.93,
+        "pages_per_sec": 17.6,
+        "kb_per_page": 268.7
+      },
+      "before_main": {
+        "output_bytes": 343694185,
+        "output_mb": 327.77,
+        "elapsed_secs": 2.52,
+        "pages_per_sec": 578.5,
+        "kb_per_page": 230.0
+      },
+      "kindle_thing_default": {
+        "output_bytes": 305968488,
+        "output_mb": 291.79,
+        "elapsed_secs": 9.23,
+        "pages_per_sec": 158.1,
+        "kb_per_page": 204.8,
+        "delta_vs_kcc_moz_pct": -23.8,
+        "delta_vs_kcc_default_pct": -27.0,
+        "delta_vs_before_pct": -11.0,
+        "speedup_vs_kcc_moz_x": 9.0
+      },
+      "kindle_thing_crisp": {
+        "output_bytes": 358915662,
+        "output_mb": 342.29,
+        "elapsed_secs": 8.65,
+        "pages_per_sec": 168.7,
+        "kb_per_page": 240.2,
+        "delta_vs_kcc_moz_pct": -10.6,
+        "delta_vs_kcc_default_pct": -14.4,
+        "delta_vs_before_pct": 4.4,
+        "speedup_vs_kcc_moz_x": 9.6
+      },
+      "kindle_thing_compact": {
+        "output_bytes": 242459109,
+        "output_mb": 231.23,
+        "elapsed_secs": 8.58,
+        "pages_per_sec": 170.0,
+        "kb_per_page": 162.3,
+        "delta_vs_kcc_moz_pct": -39.6,
+        "delta_vs_kcc_default_pct": -42.1,
+        "delta_vs_before_pct": -29.5,
+        "speedup_vs_kcc_moz_x": 9.7
+      },
+      "tier_breakdown": {
+        "default": {
+          "png_1bit": 11,
+          "png_2bit": 12,
+          "png_4bit": 153,
+          "png_plte": 0,
+          "png_other": 0,
+          "jpeg": 1283,
+          "bytes_1bit": 3179,
+          "bytes_2bit": 95063,
+          "bytes_4bit": 34301416,
+          "bytes_plte": 0,
+          "bytes_jpeg": 254692987
+        },
+        "crisp": {
+          "png_1bit": 11,
+          "png_2bit": 9,
+          "png_4bit": 1001,
+          "png_plte": 0,
+          "png_other": 0,
+          "jpeg": 438,
+          "bytes_1bit": 3179,
+          "bytes_2bit": 41553,
+          "bytes_4bit": 246420576,
+          "bytes_plte": 0,
+          "bytes_jpeg": 95574511
+        },
+        "compact": {
+          "png_1bit": 20,
+          "png_2bit": 15,
+          "png_4bit": 1,
+          "png_plte": 0,
+          "png_other": 0,
+          "jpeg": 1423,
+          "bytes_1bit": 28215,
+          "bytes_2bit": 533092,
+          "bytes_4bit": 193554,
+          "bytes_plte": 0,
+          "bytes_jpeg": 224823131
+        }
+      }
+    },
+    "kcc_pw12_all_5vol_reference": {
+      "note": "KCC KPW6 converts the colored volume to grayscale; included for reference only, not used in fair_5vol_mixed_target.",
+      "kcc_default": {
+        "output_bytes": 474061276,
+        "output_mb": 452.1,
+        "elapsed_secs": 58.51,
+        "pages_per_sec": 26.8,
+        "kb_per_page": 295.6
+      },
+      "kcc_mozjpeg": {
+        "output_bytes": 453524500,
+        "output_mb": 432.51,
+        "elapsed_secs": 94.2,
+        "pages_per_sec": 16.6,
+        "kb_per_page": 282.8
+      }
+    }
+  },
+  "volumes": [
+    {
+      "volume": "Death Note (Official Colored) Vol. 1",
+      "short_name": "Death Note (Colored) Vol. 1",
+      "kind": "color",
+      "pages": 107,
+      "native_resolution": "1903x1500",
+      "source_bytes": 95689807,
+      "source_mb": 91.26,
+      "fair_device": "colorsoft",
+      "kcc": {
+        "kcc_pw12_mobi": {
+          "output_bytes": 55005032,
+          "output_mb": 52.46,
+          "file_count": 1,
+          "elapsed_secs": 6.761,
+          "pages_per_sec": 15.8,
+          "kb_per_page": 502.0
+        },
+        "kcc_pw12_moz": {
+          "output_bytes": 52030156,
+          "output_mb": 49.62,
+          "file_count": 1,
+          "elapsed_secs": 11.263,
+          "pages_per_sec": 9.5,
+          "kb_per_page": 474.9
+        },
+        "kcc_cs_moz": {
+          "output_bytes": 62682768,
+          "output_mb": 59.78,
+          "file_count": 1,
+          "elapsed_secs": 12.843,
+          "pages_per_sec": 8.3,
+          "kb_per_page": 572.1
+        }
+      },
+      "before_main": {
+        "before_pw12": {
+          "label": "Before Legacy (PW12)",
+          "output_bytes": 74220123,
+          "output_mb": 70.78,
+          "image_output_bytes": 73064829,
+          "elapsed_secs": 0.478,
+          "pages_per_sec": 223.8,
+          "kb_per_page": 677.4
+        },
+        "before_colorsoft": {
+          "label": "Before Legacy (Colorsoft)",
+          "output_bytes": 72420652,
+          "output_mb": 69.07,
+          "image_output_bytes": 71271886,
+          "elapsed_secs": 0.505,
+          "pages_per_sec": 211.7,
+          "kb_per_page": 661.0
+        },
+        "before_scribe_cs": {
+          "label": "Before Legacy (Scribe CS HDV)",
+          "output_bytes": 74536516,
+          "output_mb": 71.08,
+          "image_output_bytes": 73386196,
+          "elapsed_secs": 0.545,
+          "pages_per_sec": 196.4,
+          "kb_per_page": 680.3
+        }
+      },
+      "kindle_thing": {
+        "pw12_default": {
+          "label": "PW12 Default (Tuned)",
+          "output_bytes": 54577202,
+          "output_mb": 52.05,
+          "image_output_bytes": 53412041,
+          "elapsed_secs": 1.427,
+          "pages_per_sec": 75.0,
+          "kb_per_page": 498.1,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 2,
+            "png_other": 0,
+            "jpeg": 105,
+            "bytes_1bit": 0,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 225513,
+            "bytes_jpeg": 53186528
+          }
+        },
+        "pw12_crisp": {
+          "label": "PW12 Crisp (Archival)",
+          "output_bytes": 64141651,
+          "output_mb": 61.17,
+          "image_output_bytes": 62976490,
+          "elapsed_secs": 1.541,
+          "pages_per_sec": 69.4,
+          "kb_per_page": 585.4,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 2,
+            "png_other": 0,
+            "jpeg": 105,
+            "bytes_1bit": 0,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 225513,
+            "bytes_jpeg": 62750977
+          }
+        },
+        "pw12_compact": {
+          "label": "PW12 Compact",
+          "output_bytes": 45091168,
+          "output_mb": 43.0,
+          "image_output_bytes": 43926007,
+          "elapsed_secs": 1.576,
+          "pages_per_sec": 67.9,
+          "kb_per_page": 411.5,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 2,
+            "png_other": 0,
+            "jpeg": 105,
+            "bytes_1bit": 0,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 225513,
+            "bytes_jpeg": 43700494
+          }
+        },
+        "cs_default": {
+          "label": "Colorsoft Vivid Default",
+          "output_bytes": 53560262,
+          "output_mb": 51.08,
+          "image_output_bytes": 52378947,
+          "elapsed_secs": 1.323,
+          "pages_per_sec": 80.9,
+          "kb_per_page": 488.8,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 1,
+            "png_other": 0,
+            "jpeg": 106,
+            "bytes_1bit": 0,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 113430,
+            "bytes_jpeg": 52265517
+          }
+        },
+        "cs_crisp": {
+          "label": "Colorsoft Vivid Crisp",
+          "output_bytes": 63291241,
+          "output_mb": 60.36,
+          "image_output_bytes": 62109926,
+          "elapsed_secs": 1.211,
+          "pages_per_sec": 88.3,
+          "kb_per_page": 577.6,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 2,
+            "png_other": 0,
+            "jpeg": 105,
+            "bytes_1bit": 0,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 314302,
+            "bytes_jpeg": 61795624
+          }
+        },
+        "cs_compact": {
+          "label": "Colorsoft Vivid Compact",
+          "output_bytes": 44157983,
+          "output_mb": 42.11,
+          "image_output_bytes": 42976668,
+          "elapsed_secs": 1.199,
+          "pages_per_sec": 89.2,
+          "kb_per_page": 403.0,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 1,
+            "png_other": 0,
+            "jpeg": 106,
+            "bytes_1bit": 0,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 113430,
+            "bytes_jpeg": 42863238
+          }
+        },
+        "scribe_cs_default": {
+          "label": "Scribe CS HDV Default",
+          "output_bytes": 55093073,
+          "output_mb": 52.54,
+          "image_output_bytes": 53909801,
+          "elapsed_secs": 1.215,
+          "pages_per_sec": 88.1,
+          "kb_per_page": 502.8,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 0,
+            "bytes_1bit": 0,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 0
+          }
+        }
+      }
+    },
+    {
+      "volume": "Death Note Vol. 3",
+      "short_name": "Death Note Vol. 3",
+      "kind": "bw",
+      "pages": 559,
+      "native_resolution": "741x1100",
+      "source_bytes": 110120788,
+      "source_mb": 105.02,
+      "fair_device": "pw12",
+      "kcc": {
+        "kcc_pw12_mobi": {
+          "output_bytes": 176885760,
+          "output_mb": 168.69,
+          "file_count": 1,
+          "elapsed_secs": 21.79,
+          "pages_per_sec": 25.7,
+          "kb_per_page": 309.0
+        },
+        "kcc_pw12_moz": {
+          "output_bytes": 169277872,
+          "output_mb": 161.44,
+          "file_count": 1,
+          "elapsed_secs": 36.588,
+          "pages_per_sec": 15.3,
+          "kb_per_page": 295.7
+        },
+        "kcc_cs_moz": {
+          "output_bytes": 194364952,
+          "output_mb": 185.36,
+          "file_count": 1,
+          "elapsed_secs": 38.511,
+          "pages_per_sec": 14.5,
+          "kb_per_page": 339.6
+        }
+      },
+      "before_main": {
+        "before_pw12": {
+          "label": "Before Legacy (PW12)",
+          "output_bytes": 144168860,
+          "output_mb": 137.49,
+          "image_output_bytes": 136518077,
+          "elapsed_secs": 1.029,
+          "pages_per_sec": 543.3,
+          "kb_per_page": 251.9
+        },
+        "before_colorsoft": {
+          "label": "Before Legacy (Colorsoft)",
+          "output_bytes": 134844195,
+          "output_mb": 128.6,
+          "image_output_bytes": 127194697,
+          "elapsed_secs": 1.356,
+          "pages_per_sec": 412.3,
+          "kb_per_page": 235.6
+        },
+        "before_scribe_cs": {
+          "label": "Before Legacy (Scribe CS HDV)",
+          "output_bytes": 134844195,
+          "output_mb": 128.6,
+          "image_output_bytes": 127194697,
+          "elapsed_secs": 1.203,
+          "pages_per_sec": 464.8,
+          "kb_per_page": 235.6
+        }
+      },
+      "kindle_thing": {
+        "pw12_default": {
+          "label": "PW12 Default (Tuned)",
+          "output_bytes": 128179419,
+          "output_mb": 122.24,
+          "image_output_bytes": 121518765,
+          "elapsed_secs": 3.839,
+          "pages_per_sec": 145.6,
+          "kb_per_page": 223.9,
+          "tiers": {
+            "png_1bit": 7,
+            "png_2bit": 0,
+            "png_4bit": 72,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 480,
+            "bytes_1bit": 2023,
+            "bytes_2bit": 0,
+            "bytes_4bit": 17569899,
+            "bytes_plte": 0,
+            "bytes_jpeg": 103946843
+          }
+        },
+        "pw12_crisp": {
+          "label": "PW12 Crisp (Archival)",
+          "output_bytes": 149275998,
+          "output_mb": 142.36,
+          "image_output_bytes": 142615344,
+          "elapsed_secs": 3.689,
+          "pages_per_sec": 151.5,
+          "kb_per_page": 260.8,
+          "tiers": {
+            "png_1bit": 7,
+            "png_2bit": 0,
+            "png_4bit": 393,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 159,
+            "bytes_1bit": 2023,
+            "bytes_2bit": 0,
+            "bytes_4bit": 106109145,
+            "bytes_plte": 0,
+            "bytes_jpeg": 36504176
+          }
+        },
+        "pw12_compact": {
+          "label": "PW12 Compact",
+          "output_bytes": 101860407,
+          "output_mb": 97.14,
+          "image_output_bytes": 95199753,
+          "elapsed_secs": 3.253,
+          "pages_per_sec": 171.9,
+          "kb_per_page": 177.9,
+          "tiers": {
+            "png_1bit": 7,
+            "png_2bit": 7,
+            "png_4bit": 1,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 544,
+            "bytes_1bit": 2023,
+            "bytes_2bit": 307677,
+            "bytes_4bit": 193554,
+            "bytes_plte": 0,
+            "bytes_jpeg": 94696499
+          }
+        },
+        "cs_default": {
+          "label": "Colorsoft Vivid Default",
+          "output_bytes": 109775882,
+          "output_mb": 104.69,
+          "image_output_bytes": 103164086,
+          "elapsed_secs": 4.381,
+          "pages_per_sec": 127.6,
+          "kb_per_page": 191.8,
+          "tiers": {
+            "png_1bit": 7,
+            "png_2bit": 0,
+            "png_4bit": 6,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 546,
+            "bytes_1bit": 2023,
+            "bytes_2bit": 0,
+            "bytes_4bit": 1436937,
+            "bytes_plte": 0,
+            "bytes_jpeg": 101725126
+          }
+        },
+        "cs_crisp": {
+          "label": "Colorsoft Vivid Crisp",
+          "output_bytes": 139668303,
+          "output_mb": 133.2,
+          "image_output_bytes": 133056507,
+          "elapsed_secs": 4.311,
+          "pages_per_sec": 129.7,
+          "kb_per_page": 244.0,
+          "tiers": {
+            "png_1bit": 7,
+            "png_2bit": 0,
+            "png_4bit": 250,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 302,
+            "bytes_1bit": 2023,
+            "bytes_2bit": 0,
+            "bytes_4bit": 67302681,
+            "bytes_plte": 0,
+            "bytes_jpeg": 65751803
+          }
+        },
+        "cs_compact": {
+          "label": "Colorsoft Vivid Compact",
+          "output_bytes": 85452008,
+          "output_mb": 81.49,
+          "image_output_bytes": 78840212,
+          "elapsed_secs": 4.182,
+          "pages_per_sec": 133.7,
+          "kb_per_page": 149.3,
+          "tiers": {
+            "png_1bit": 7,
+            "png_2bit": 6,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 546,
+            "bytes_1bit": 2023,
+            "bytes_2bit": 264090,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 78574099
+          }
+        },
+        "scribe_cs_default": {
+          "label": "Scribe CS HDV Default",
+          "output_bytes": 109775882,
+          "output_mb": 104.69,
+          "image_output_bytes": 103164086,
+          "elapsed_secs": 3.555,
+          "pages_per_sec": 157.2,
+          "kb_per_page": 191.8,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 0,
+            "bytes_1bit": 0,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 0
+          }
+        }
+      }
+    },
+    {
+      "volume": "Death Note Vol. 4",
+      "short_name": "Death Note Vol. 4",
+      "kind": "bw",
+      "pages": 227,
+      "native_resolution": "1066x1600",
+      "source_bytes": 46639229,
+      "source_mb": 44.48,
+      "fair_device": "pw12",
+      "kcc": {
+        "kcc_pw12_mobi": {
+          "output_bytes": 74207368,
+          "output_mb": 70.77,
+          "file_count": 1,
+          "elapsed_secs": 8.908,
+          "pages_per_sec": 25.5,
+          "kb_per_page": 319.2
+        },
+        "kcc_pw12_moz": {
+          "output_bytes": 71113488,
+          "output_mb": 67.82,
+          "file_count": 1,
+          "elapsed_secs": 13.984,
+          "pages_per_sec": 16.2,
+          "kb_per_page": 305.9
+        },
+        "kcc_cs_moz": {
+          "output_bytes": 81438660,
+          "output_mb": 77.67,
+          "file_count": 1,
+          "elapsed_secs": 15.656,
+          "pages_per_sec": 14.5,
+          "kb_per_page": 350.4
+        }
+      },
+      "before_main": {
+        "before_pw12": {
+          "label": "Before Legacy (PW12)",
+          "output_bytes": 60468525,
+          "output_mb": 57.67,
+          "image_output_bytes": 57434245,
+          "elapsed_secs": 0.437,
+          "pages_per_sec": 519.2,
+          "kb_per_page": 260.1
+        },
+        "before_colorsoft": {
+          "label": "Before Legacy (Colorsoft)",
+          "output_bytes": 56297360,
+          "output_mb": 53.69,
+          "image_output_bytes": 53261954,
+          "elapsed_secs": 0.526,
+          "pages_per_sec": 431.4,
+          "kb_per_page": 242.2
+        },
+        "before_scribe_cs": {
+          "label": "Before Legacy (Scribe CS HDV)",
+          "output_bytes": 56297360,
+          "output_mb": 53.69,
+          "image_output_bytes": 53261954,
+          "elapsed_secs": 0.514,
+          "pages_per_sec": 441.7,
+          "kb_per_page": 242.2
+        }
+      },
+      "kindle_thing": {
+        "pw12_default": {
+          "label": "PW12 Default (Tuned)",
+          "output_bytes": 53951632,
+          "output_mb": 51.45,
+          "image_output_bytes": 51307473,
+          "elapsed_secs": 1.471,
+          "pages_per_sec": 154.3,
+          "kb_per_page": 232.1,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 1,
+            "png_4bit": 19,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 205,
+            "bytes_1bit": 578,
+            "bytes_2bit": 18119,
+            "bytes_4bit": 5106282,
+            "bytes_plte": 0,
+            "bytes_jpeg": 46182494
+          }
+        },
+        "pw12_crisp": {
+          "label": "PW12 Crisp (Archival)",
+          "output_bytes": 64306089,
+          "output_mb": 61.33,
+          "image_output_bytes": 61661930,
+          "elapsed_secs": 1.389,
+          "pages_per_sec": 163.4,
+          "kb_per_page": 276.6,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 0,
+            "png_4bit": 149,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 76,
+            "bytes_1bit": 578,
+            "bytes_2bit": 0,
+            "bytes_4bit": 42392532,
+            "bytes_plte": 0,
+            "bytes_jpeg": 19268820
+          }
+        },
+        "pw12_compact": {
+          "label": "PW12 Compact",
+          "output_bytes": 42483516,
+          "output_mb": 40.52,
+          "image_output_bytes": 39839357,
+          "elapsed_secs": 1.388,
+          "pages_per_sec": 163.5,
+          "kb_per_page": 182.8,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 4,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 221,
+            "bytes_1bit": 578,
+            "bytes_2bit": 125527,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 39713252
+          }
+        },
+        "cs_default": {
+          "label": "Colorsoft Vivid Default",
+          "output_bytes": 45878383,
+          "output_mb": 43.75,
+          "image_output_bytes": 43254987,
+          "elapsed_secs": 1.52,
+          "pages_per_sec": 149.3,
+          "kb_per_page": 197.4,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 1,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 224,
+            "bytes_1bit": 578,
+            "bytes_2bit": 17756,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 43236653
+          }
+        },
+        "cs_crisp": {
+          "label": "Colorsoft Vivid Crisp",
+          "output_bytes": 59467724,
+          "output_mb": 56.71,
+          "image_output_bytes": 56844328,
+          "elapsed_secs": 1.444,
+          "pages_per_sec": 157.2,
+          "kb_per_page": 255.8,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 0,
+            "png_4bit": 86,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 139,
+            "bytes_1bit": 578,
+            "bytes_2bit": 0,
+            "bytes_4bit": 25020499,
+            "bytes_plte": 0,
+            "bytes_jpeg": 31823251
+          }
+        },
+        "cs_compact": {
+          "label": "Colorsoft Vivid Compact",
+          "output_bytes": 35571554,
+          "output_mb": 33.92,
+          "image_output_bytes": 32948158,
+          "elapsed_secs": 1.491,
+          "pages_per_sec": 152.2,
+          "kb_per_page": 153.0,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 4,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 221,
+            "bytes_1bit": 578,
+            "bytes_2bit": 124943,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 32822637
+          }
+        },
+        "scribe_cs_default": {
+          "label": "Scribe CS HDV Default",
+          "output_bytes": 45878383,
+          "output_mb": 43.75,
+          "image_output_bytes": 43254987,
+          "elapsed_secs": 1.618,
+          "pages_per_sec": 140.3,
+          "kb_per_page": 197.4,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 0,
+            "bytes_1bit": 0,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 0
+          }
+        }
+      }
+    },
+    {
+      "volume": "Death Note Vol. 5",
+      "short_name": "Death Note Vol. 5",
+      "kind": "bw",
+      "pages": 217,
+      "native_resolution": "1066x1600",
+      "source_bytes": 45089909,
+      "source_mb": 43.0,
+      "fair_device": "pw12",
+      "kcc": {
+        "kcc_pw12_mobi": {
+          "output_bytes": 72175316,
+          "output_mb": 68.83,
+          "file_count": 1,
+          "elapsed_secs": 8.706,
+          "pages_per_sec": 24.9,
+          "kb_per_page": 324.8
+        },
+        "kcc_pw12_moz": {
+          "output_bytes": 69225092,
+          "output_mb": 66.02,
+          "file_count": 1,
+          "elapsed_secs": 13.438,
+          "pages_per_sec": 16.1,
+          "kb_per_page": 311.5
+        },
+        "kcc_cs_moz": {
+          "output_bytes": 79279268,
+          "output_mb": 75.61,
+          "file_count": 1,
+          "elapsed_secs": 14.934,
+          "pages_per_sec": 14.5,
+          "kb_per_page": 356.8
+        }
+      },
+      "before_main": {
+        "before_pw12": {
+          "label": "Before Legacy (PW12)",
+          "output_bytes": 58732918,
+          "output_mb": 56.01,
+          "image_output_bytes": 55825347,
+          "elapsed_secs": 0.432,
+          "pages_per_sec": 501.8,
+          "kb_per_page": 264.3
+        },
+        "before_colorsoft": {
+          "label": "Before Legacy (Colorsoft)",
+          "output_bytes": 54446622,
+          "output_mb": 51.92,
+          "image_output_bytes": 51540643,
+          "elapsed_secs": 0.511,
+          "pages_per_sec": 424.4,
+          "kb_per_page": 245.0
+        },
+        "before_scribe_cs": {
+          "label": "Before Legacy (Scribe CS HDV)",
+          "output_bytes": 54446622,
+          "output_mb": 51.92,
+          "image_output_bytes": 51540643,
+          "elapsed_secs": 0.497,
+          "pages_per_sec": 437.0,
+          "kb_per_page": 245.0
+        }
+      },
+      "kindle_thing": {
+        "pw12_default": {
+          "label": "PW12 Default (Tuned)",
+          "output_bytes": 52379984,
+          "output_mb": 49.95,
+          "image_output_bytes": 49850564,
+          "elapsed_secs": 1.451,
+          "pages_per_sec": 149.6,
+          "kb_per_page": 235.7,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 0,
+            "png_4bit": 11,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 204,
+            "bytes_1bit": 578,
+            "bytes_2bit": 0,
+            "bytes_4bit": 3334243,
+            "bytes_plte": 0,
+            "bytes_jpeg": 46515743
+          }
+        },
+        "pw12_crisp": {
+          "label": "PW12 Crisp (Archival)",
+          "output_bytes": 62699383,
+          "output_mb": 59.79,
+          "image_output_bytes": 60169963,
+          "elapsed_secs": 1.364,
+          "pages_per_sec": 159.1,
+          "kb_per_page": 282.2,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 0,
+            "png_4bit": 141,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 74,
+            "bytes_1bit": 578,
+            "bytes_2bit": 0,
+            "bytes_4bit": 41392977,
+            "bytes_plte": 0,
+            "bytes_jpeg": 18776408
+          }
+        },
+        "pw12_compact": {
+          "label": "PW12 Compact",
+          "output_bytes": 41202419,
+          "output_mb": 39.29,
+          "image_output_bytes": 38672999,
+          "elapsed_secs": 1.377,
+          "pages_per_sec": 157.5,
+          "kb_per_page": 185.4,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 1,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 214,
+            "bytes_1bit": 578,
+            "bytes_2bit": 32550,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 38639871
+          }
+        },
+        "cs_default": {
+          "label": "Colorsoft Vivid Default",
+          "output_bytes": 44345030,
+          "output_mb": 42.29,
+          "image_output_bytes": 41837371,
+          "elapsed_secs": 1.451,
+          "pages_per_sec": 149.6,
+          "kb_per_page": 199.6,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 215,
+            "bytes_1bit": 578,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 41836793
+          }
+        },
+        "cs_crisp": {
+          "label": "Colorsoft Vivid Crisp",
+          "output_bytes": 57675994,
+          "output_mb": 55.0,
+          "image_output_bytes": 55168335,
+          "elapsed_secs": 1.405,
+          "pages_per_sec": 154.5,
+          "kb_per_page": 259.6,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 0,
+            "png_4bit": 76,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 139,
+            "bytes_1bit": 578,
+            "bytes_2bit": 0,
+            "bytes_4bit": 22455655,
+            "bytes_plte": 0,
+            "bytes_jpeg": 32712102
+          }
+        },
+        "cs_compact": {
+          "label": "Colorsoft Vivid Compact",
+          "output_bytes": 34318066,
+          "output_mb": 32.73,
+          "image_output_bytes": 31810407,
+          "elapsed_secs": 1.377,
+          "pages_per_sec": 157.6,
+          "kb_per_page": 154.4,
+          "tiers": {
+            "png_1bit": 2,
+            "png_2bit": 1,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 214,
+            "bytes_1bit": 578,
+            "bytes_2bit": 32418,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 31777411
+          }
+        },
+        "scribe_cs_default": {
+          "label": "Scribe CS HDV Default",
+          "output_bytes": 44345030,
+          "output_mb": 42.29,
+          "image_output_bytes": 41837371,
+          "elapsed_secs": 1.451,
+          "pages_per_sec": 149.6,
+          "kb_per_page": 199.6,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 0,
+            "bytes_1bit": 0,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 0
+          }
+        }
+      }
+    },
+    {
+      "volume": "Fullmetal Alchemist Vol. 1",
+      "short_name": "Fullmetal Alchemist Vol. 1",
+      "kind": "bw",
+      "pages": 456,
+      "native_resolution": "900x1350",
+      "source_bytes": 59348932,
+      "source_mb": 56.6,
+      "fair_device": "pw12",
+      "kcc": {
+        "kcc_pw12_mobi": {
+          "output_bytes": 95787800,
+          "output_mb": 91.35,
+          "file_count": 1,
+          "elapsed_secs": 12.346,
+          "pages_per_sec": 36.9,
+          "kb_per_page": 205.1
+        },
+        "kcc_pw12_moz": {
+          "output_bytes": 91877892,
+          "output_mb": 87.62,
+          "file_count": 1,
+          "elapsed_secs": 18.924,
+          "pages_per_sec": 24.1,
+          "kb_per_page": 196.8
+        },
+        "kcc_cs_moz": {
+          "output_bytes": 106356328,
+          "output_mb": 101.43,
+          "file_count": 1,
+          "elapsed_secs": 20.87,
+          "pages_per_sec": 21.8,
+          "kb_per_page": 227.8
+        }
+      },
+      "before_main": {
+        "before_pw12": {
+          "label": "Before Legacy (PW12)",
+          "output_bytes": 80323882,
+          "output_mb": 76.6,
+          "image_output_bytes": 74525298,
+          "elapsed_secs": 0.624,
+          "pages_per_sec": 731.2,
+          "kb_per_page": 172.0
+        },
+        "before_colorsoft": {
+          "label": "Before Legacy (Colorsoft)",
+          "output_bytes": 74242881,
+          "output_mb": 70.8,
+          "image_output_bytes": 68456312,
+          "elapsed_secs": 0.798,
+          "pages_per_sec": 571.7,
+          "kb_per_page": 159.0
+        },
+        "before_scribe_cs": {
+          "label": "Before Legacy (Scribe CS HDV)",
+          "output_bytes": 74486448,
+          "output_mb": 71.04,
+          "image_output_bytes": 68694827,
+          "elapsed_secs": 0.807,
+          "pages_per_sec": 564.7,
+          "kb_per_page": 159.5
+        }
+      },
+      "kindle_thing": {
+        "pw12_default": {
+          "label": "PW12 Default (Tuned)",
+          "output_bytes": 71457453,
+          "output_mb": 68.15,
+          "image_output_bytes": 66415843,
+          "elapsed_secs": 2.469,
+          "pages_per_sec": 184.7,
+          "kb_per_page": 153.0,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 11,
+            "png_4bit": 51,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 394,
+            "bytes_1bit": 0,
+            "bytes_2bit": 76944,
+            "bytes_4bit": 8290992,
+            "bytes_plte": 0,
+            "bytes_jpeg": 58047907
+          }
+        },
+        "pw12_crisp": {
+          "label": "PW12 Crisp (Archival)",
+          "output_bytes": 82634192,
+          "output_mb": 78.81,
+          "image_output_bytes": 77592582,
+          "elapsed_secs": 2.204,
+          "pages_per_sec": 206.9,
+          "kb_per_page": 177.0,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 9,
+            "png_4bit": 318,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 129,
+            "bytes_1bit": 0,
+            "bytes_2bit": 41553,
+            "bytes_4bit": 56525922,
+            "bytes_plte": 0,
+            "bytes_jpeg": 21025107
+          }
+        },
+        "pw12_compact": {
+          "label": "PW12 Compact",
+          "output_bytes": 56912767,
+          "output_mb": 54.28,
+          "image_output_bytes": 51865883,
+          "elapsed_secs": 2.562,
+          "pages_per_sec": 178.0,
+          "kb_per_page": 121.9,
+          "tiers": {
+            "png_1bit": 9,
+            "png_2bit": 3,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 444,
+            "bytes_1bit": 25036,
+            "bytes_2bit": 67338,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 51773509
+          }
+        },
+        "cs_default": {
+          "label": "Colorsoft Vivid Default",
+          "output_bytes": 61605819,
+          "output_mb": 58.75,
+          "image_output_bytes": 56614898,
+          "elapsed_secs": 2.652,
+          "pages_per_sec": 171.9,
+          "kb_per_page": 131.9,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 11,
+            "png_4bit": 2,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 443,
+            "bytes_1bit": 0,
+            "bytes_2bit": 77232,
+            "bytes_4bit": 168459,
+            "bytes_plte": 0,
+            "bytes_jpeg": 56369207
+          }
+        },
+        "cs_crisp": {
+          "label": "Colorsoft Vivid Crisp",
+          "output_bytes": 77619506,
+          "output_mb": 74.02,
+          "image_output_bytes": 72628585,
+          "elapsed_secs": 3.272,
+          "pages_per_sec": 139.3,
+          "kb_per_page": 166.2,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 9,
+            "png_4bit": 189,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 258,
+            "bytes_1bit": 0,
+            "bytes_2bit": 41592,
+            "bytes_4bit": 34161789,
+            "bytes_plte": 0,
+            "bytes_jpeg": 38425204
+          }
+        },
+        "cs_compact": {
+          "label": "Colorsoft Vivid Compact",
+          "output_bytes": 48522617,
+          "output_mb": 46.27,
+          "image_output_bytes": 43526431,
+          "elapsed_secs": 2.753,
+          "pages_per_sec": 165.7,
+          "kb_per_page": 103.9,
+          "tiers": {
+            "png_1bit": 9,
+            "png_2bit": 3,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 444,
+            "bytes_1bit": 25015,
+            "bytes_2bit": 64111,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 43437305
+          }
+        },
+        "scribe_cs_default": {
+          "label": "Scribe CS HDV Default",
+          "output_bytes": 61839728,
+          "output_mb": 58.97,
+          "image_output_bytes": 56847349,
+          "elapsed_secs": 2.484,
+          "pages_per_sec": 183.6,
+          "kb_per_page": 132.4,
+          "tiers": {
+            "png_1bit": 0,
+            "png_2bit": 0,
+            "png_4bit": 0,
+            "png_plte": 0,
+            "png_other": 0,
+            "jpeg": 0,
+            "bytes_1bit": 0,
+            "bytes_2bit": 0,
+            "bytes_4bit": 0,
+            "bytes_plte": 0,
+            "bytes_jpeg": 0
+          }
+        }
+      }
+    }
+  ],
+  "page_spotlights": [
+    {
+      "key": "dn4_cover",
+      "volume": "Death Note Vol. 4",
+      "page": 1,
+      "description": "Full-color cover on B&W manga (Paperwhite 12)",
+      "source_bytes": 205183,
+      "source_kb": 200.4,
+      "variants": {
+        "before": {
+          "bytes": 233189,
+          "kb": 227.7,
+          "format": "RGB 4:4:4 JPEG"
+        },
+        "kcc": {
+          "bytes": 113020,
+          "kb": 110.4,
+          "format": "Grayscale JPEG"
+        },
+        "default": {
+          "bytes": 226113,
+          "kb": 220.8,
+          "format": "RGB 4:4:4 JPEG"
+        }
+      },
+      "default_vs_kcc_pct": 100.1,
+      "default_vs_before_pct": -3.0,
+      "default_vs_source_pct": 10.2
+    },
+    {
+      "key": "bw_light",
+      "volume": "Death Note Vol. 4",
+      "page": 139,
+      "description": "Light close-up \u2014 fine hair, screentone & ink",
+      "source_bytes": 206835,
+      "source_kb": 202.0,
+      "variants": {
+        "before": {
+          "bytes": 334513,
+          "kb": 326.7,
+          "format": "Grayscale JPEG"
+        },
+        "kcc": {
+          "bytes": 409763,
+          "kb": 400.2,
+          "format": "Grayscale JPEG"
+        },
+        "default": {
+          "bytes": 186572,
+          "kb": 182.2,
+          "format": "Grayscale JPEG"
+        },
+        "crisp": {
+          "bytes": 216723,
+          "kb": 211.6,
+          "format": "Grayscale JPEG"
+        },
+        "compact": {
+          "bytes": 134486,
+          "kb": 131.3,
+          "format": "Grayscale JPEG"
+        }
+      },
+      "default_vs_kcc_pct": -54.5,
+      "compact_vs_kcc_pct": -67.2,
+      "default_vs_before_pct": -44.2,
+      "default_vs_source_pct": -9.8,
+      "compact_vs_source_pct": -35.0
+    },
+    {
+      "key": "bw_text",
+      "volume": "Death Note Vol. 4",
+      "page": 21,
+      "description": "Cassette / lettering \u2014 crisp typography & solid tones",
+      "source_bytes": 177869,
+      "source_kb": 173.7,
+      "variants": {
+        "before": {
+          "bytes": 206275,
+          "kb": 201.4,
+          "format": "Grayscale JPEG"
+        },
+        "kcc": {
+          "bytes": 305789,
+          "kb": 298.6,
+          "format": "Grayscale JPEG"
+        },
+        "default": {
+          "bytes": 181936,
+          "kb": 177.7,
+          "format": "Grayscale JPEG"
+        },
+        "crisp": {
+          "bytes": 239519,
+          "kb": 233.9,
+          "format": "4-bit Gray PNG"
+        },
+        "compact": {
+          "bytes": 139074,
+          "kb": 135.8,
+          "format": "Grayscale JPEG"
+        }
+      },
+      "default_vs_kcc_pct": -40.5,
+      "compact_vs_kcc_pct": -54.5,
+      "default_vs_before_pct": -11.8,
+      "default_vs_source_pct": 2.3,
+      "compact_vs_source_pct": -21.8
+    },
+    {
+      "key": "bw_skulls",
+      "volume": "Death Note Vol. 4",
+      "page": 86,
+      "description": "Dense cross-hatching & screentone",
+      "source_bytes": 441009,
+      "source_kb": 430.7,
+      "variants": {
+        "before": {
+          "bytes": 481391,
+          "kb": 470.1,
+          "format": "Grayscale JPEG"
+        },
+        "kcc": {
+          "bytes": 584513,
+          "kb": 570.8,
+          "format": "Grayscale JPEG"
+        },
+        "default": {
+          "bytes": 490954,
+          "kb": 479.4,
+          "format": "Grayscale JPEG"
+        },
+        "crisp": {
+          "bytes": 557736,
+          "kb": 544.7,
+          "format": "Grayscale JPEG"
+        },
+        "compact": {
+          "bytes": 375318,
+          "kb": 366.5,
+          "format": "Grayscale JPEG"
+        }
+      },
+      "default_vs_kcc_pct": -16.0,
+      "compact_vs_kcc_pct": -35.8,
+      "default_vs_before_pct": 2.0,
+      "default_vs_source_pct": 11.3,
+      "compact_vs_source_pct": -14.9
+    },
+    {
+      "key": "color_p47",
+      "volume": "Death Note (Official Colored) Vol. 1",
+      "page": 47,
+      "description": "Shinigami Realm \u2014 dark full-bleed color",
+      "source_bytes": 1365885,
+      "source_kb": 1333.9,
+      "variants": {
+        "before": {
+          "bytes": 1000015,
+          "kb": 976.6,
+          "format": "RGB 4:2:0 JPEG"
+        },
+        "default": {
+          "bytes": 727380,
+          "kb": 710.3,
+          "format": "RGB 4:2:0 JPEG"
+        },
+        "crisp": {
+          "bytes": 864307,
+          "kb": 844.0,
+          "format": "RGB 4:2:0 JPEG"
+        },
+        "compact": {
+          "bytes": 594406,
+          "kb": 580.5,
+          "format": "RGB 4:2:0 JPEG"
+        }
+      },
+      "default_vs_before_pct": -27.3,
+      "default_vs_source_pct": -46.7,
+      "compact_vs_source_pct": -56.5
+    },
+    {
+      "key": "color_p59",
+      "volume": "Death Note (Official Colored) Vol. 1",
+      "page": 59,
+      "description": "Light & Ryuk \u2014 high-contrast color + speech bubbles",
+      "source_bytes": 1254471,
+      "source_kb": 1225.1,
+      "variants": {
+        "before": {
+          "bytes": 952965,
+          "kb": 930.6,
+          "format": "RGB 4:2:0 JPEG"
+        },
+        "default": {
+          "bytes": 694970,
+          "kb": 678.7,
+          "format": "RGB 4:2:0 JPEG"
+        },
+        "crisp": {
+          "bytes": 822516,
+          "kb": 803.2,
+          "format": "RGB 4:2:0 JPEG"
+        },
+        "compact": {
+          "bytes": 568986,
+          "kb": 555.7,
+          "format": "RGB 4:2:0 JPEG"
+        }
+      },
+      "default_vs_before_pct": -27.1,
+      "default_vs_source_pct": -44.6,
+      "compact_vs_source_pct": -54.6
+    }
+  ]
+}

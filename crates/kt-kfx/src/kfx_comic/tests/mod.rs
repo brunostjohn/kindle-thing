@@ -1,4 +1,5 @@
 mod cover_pagelist_webtoon;
+mod dedup;
 mod features_and_gv;
 mod hdv_and_monolithic;
 

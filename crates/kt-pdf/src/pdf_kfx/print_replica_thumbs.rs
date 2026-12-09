@@ -6,7 +6,8 @@ use kt_core::progress::{DEFAULT_PROGRESS_INTERVAL, ParallelProgress};
 use kt_ion::IonValue;
 use kt_kfx::kfx_comic::generate_page_thumbnail_from_rgb;
 use kt_media::images::{
-    MediaBlob, decode_cover_to_rgb, encode_opaque_jpeg_rgb, jpeg_scan_has_restart_marker,
+    DecodeBudget, MAX_INFLIGHT_DECODE_BYTES, MediaBlob, decode_cover_to_rgb,
+    encode_opaque_jpeg_rgb, jpeg_scan_has_restart_marker,
 };
 use std::path::Path;
 
@@ -87,6 +88,7 @@ where
             .min(count)
             .max(1);
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let budget = DecodeBudget::new(MAX_INFLIGHT_DECODE_BYTES);
         let total_tasks = count + usize::from(extract_cover);
         let total_workers = workers + usize::from(extract_cover);
         let parallel_progress = ParallelProgress::new(total_tasks, total_workers);
@@ -95,11 +97,13 @@ where
 
         std::thread::scope(|s| {
             let next_ref = &next_idx;
+            let budget_ref = &budget;
             let prog_ref = &parallel_progress;
             let slots_ref = &slots;
             let cover_handle = extract_cover.then(|| {
                 s.spawn(move || {
                     let _g = prog_ref.worker_guard();
+                    let _permit = budget_ref.acquire(64 * 1024 * 1024);
                     let cov = doc.extract_cover_jpeg_if_raster().or_else(|| {
                         extract_first_embedded_jpeg_from_index(
                             pdf_path,
@@ -124,11 +128,15 @@ where
                         if i >= count {
                             break;
                         }
-                        if let Ok(page_out) =
-                            doc.extract_page_output(i, THUMB_RENDER_EDGE, &mut session)
-                            && let Some(thumb) = page_output_to_thumb_jpeg(page_out)
                         {
-                            *slots_ref[i].lock().unwrap() = Some(thumb);
+                            // Bound concurrent uncompressed page decodes on multi-GB high-DPI PDFs.
+                            let _permit = budget_ref.acquire(64 * 1024 * 1024);
+                            if let Ok(page_out) =
+                                doc.extract_page_output(i, THUMB_RENDER_EDGE, &mut session)
+                                && let Some(thumb) = page_output_to_thumb_jpeg(page_out)
+                            {
+                                *slots_ref[i].lock().unwrap() = Some(thumb);
+                            }
                         }
                         prog_ref.inc();
                     }

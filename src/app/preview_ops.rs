@@ -29,6 +29,32 @@ impl KindleThing {
             .unwrap_or(self.settings.one_bit_bw)
             .hash(&mut hasher);
         book.overrides
+            .four_bit_png
+            .unwrap_or(self.settings.four_bit_png)
+            .hash(&mut hasher);
+        book.overrides
+            .smart_bw_compression
+            .unwrap_or(self.settings.smart_bw_compression)
+            .hash(&mut hasher);
+        book.overrides
+            .ink_weight
+            .unwrap_or(self.settings.ink_weight)
+            .as_str()
+            .hash(&mut hasher);
+        book.overrides
+            .color_profile
+            .unwrap_or(self.settings.color_profile)
+            .resolve(effective_model)
+            .hash(&mut hasher);
+        book.overrides
+            .local_contrast
+            .unwrap_or(self.settings.local_contrast)
+            .hash(&mut hasher);
+        book.overrides
+            .auto_deskew
+            .unwrap_or(self.settings.auto_deskew)
+            .hash(&mut hasher);
+        book.overrides
             .auto_stitch_spreads
             .unwrap_or(self.settings.auto_stitch_spreads)
             .hash(&mut hasher);
@@ -82,6 +108,14 @@ impl KindleThing {
                 .overrides
                 .one_bit_bw
                 .unwrap_or(self.settings.one_bit_bw),
+            four_bit_png: book
+                .overrides
+                .four_bit_png
+                .unwrap_or(self.settings.four_bit_png),
+            color_profile: book
+                .overrides
+                .color_profile
+                .unwrap_or(self.settings.color_profile),
             auto_stitch_spreads: book
                 .overrides
                 .auto_stitch_spreads
@@ -129,6 +163,8 @@ impl KindleThing {
                             init.gamma_pct,
                             init.clean_scans,
                             init.one_bit_bw,
+                            init.four_bit_png,
+                            init.color_profile,
                             init.auto_stitch_spreads,
                             init.trim_leading,
                             init.trim_trailing,
@@ -176,7 +212,8 @@ impl KindleThing {
                     window.activate_window();
                     state
                 });
-                if let Ok((request_id, page_index, apply_filters, show_panels)) = reused {
+                if let Ok((request_id, page_index, apply_filters, show_panels, soft_proof)) = reused
+                {
                     let sent = this
                         .update(cx, |app, cx| {
                             app.preview_window_opening = false;
@@ -186,6 +223,7 @@ impl KindleThing {
                                 page_index,
                                 apply_filters,
                                 show_panels,
+                                soft_proof,
                                 cx,
                             )
                         })
@@ -237,7 +275,13 @@ impl KindleThing {
                             app.preview_window = Some((win_handle, view.clone()));
                             if let Some(request_id) = req_id {
                                 app.request_comic_preview_for_book(
-                                    &book_id, request_id, 0, true, true, cx,
+                                    &book_id,
+                                    request_id,
+                                    0,
+                                    true,
+                                    true,
+                                    PreviewSoftProof::Off,
+                                    cx,
                                 )
                             } else {
                                 false
@@ -264,6 +308,7 @@ impl KindleThing {
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn request_comic_preview_for_book(
         &mut self,
         book_id: &str,
@@ -271,6 +316,7 @@ impl KindleThing {
         page_index: usize,
         apply_filters: bool,
         show_panel_boxes: bool,
+        soft_proof: PreviewSoftProof,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.engine_ready() {
@@ -314,6 +360,31 @@ impl KindleThing {
                 .overrides
                 .one_bit_bw
                 .unwrap_or(self.settings.one_bit_bw),
+            four_bit_png: book
+                .overrides
+                .four_bit_png
+                .unwrap_or(self.settings.four_bit_png),
+            smart_bw_compression: book
+                .overrides
+                .smart_bw_compression
+                .unwrap_or(self.settings.smart_bw_compression),
+            ink_weight: book
+                .overrides
+                .ink_weight
+                .unwrap_or(self.settings.ink_weight),
+            color_profile: book
+                .overrides
+                .color_profile
+                .unwrap_or(self.settings.color_profile),
+            local_contrast: book
+                .overrides
+                .local_contrast
+                .unwrap_or(self.settings.local_contrast),
+            auto_deskew: book
+                .overrides
+                .auto_deskew
+                .unwrap_or(self.settings.auto_deskew),
+            soft_proof,
             auto_stitch_spreads: book
                 .overrides
                 .auto_stitch_spreads
@@ -342,7 +413,9 @@ impl KindleThing {
             source,
             request: req,
         });
-        cx.notify();
+        if !sent {
+            cx.notify();
+        }
         sent
     }
 }

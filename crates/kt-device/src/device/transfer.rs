@@ -73,6 +73,16 @@ impl KindleDevice {
         if is_cancelled(options.cancel) {
             bail!("Transfer cancelled.");
         }
+        let is_kfx = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("kfx"));
+        if is_kfx && expected_size >= kt_kfx::kfx::KINDLE_KFX_HARD_MAX_BYTES {
+            bail!(
+                "This KFX file is {:.2} GB, which exceeds Kindle's 2 GB 32-bit KFX limit (Kindle cannot index or open single KFX files over 2 GB). Reconvert to automatically split it into Kindle-safe volumes.",
+                expected_size as f64 / 1_073_741_824.0
+            );
+        }
         if expected_size >= u32::MAX as u64 {
             bail!(
                 "This file is {:.2} GB, which exceeds the 4 GB single-file limit for USB MTP Kindle transfers. Split it into smaller volumes before copying.",
@@ -259,8 +269,12 @@ impl KindleDevice {
         }
 
         // Best-effort upload of generated Kindle sidecars (lockscreen cover thumbnail + .sdr X-Ray / Word Wise)
+        let resolved_sidecars = options
+            .sidecars_dir
+            .map(Path::to_path_buf)
+            .or_else(|| output.parent().map(|p| p.join("sidecars")));
         if !is_cancelled(options.cancel)
-            && let Some(sidecars_dir) = output.parent().map(|p| p.join("sidecars"))
+            && let Some(sidecars_dir) = resolved_sidecars
             && sidecars_dir.is_dir()
             && let Ok(entries) = fs::read_dir(&sidecars_dir)
         {

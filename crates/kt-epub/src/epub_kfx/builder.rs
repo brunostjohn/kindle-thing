@@ -6,6 +6,7 @@ use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
 use image::ImageDecoder as _;
 use kt_core::zip_util::{read_zip_entry, resolve_zip_relative};
 use kt_kvg::PathBundleBuilder;
+use kt_media::filters::convert_icc_to_srgb_in_place;
 use kt_media::images::{
     DecodeBudget, MediaBlob, MediaSpool, encode_opaque_jpeg_rgb, into_flatten_to_rgb,
     is_baseline_jpeg, jpeg_scan_has_restart_marker,
@@ -30,7 +31,6 @@ pub(super) struct EpubBuilder<'a> {
     pub(super) seen_font_keys: FxHashSet<(String, bool, bool, String)>,
     pub(super) figure_entries: Vec<(String, i64)>,
     pub(super) table_entries: Vec<(String, i64)>,
-    pub(super) chapter_plain_texts: Vec<(String, String)>,
     pub(super) has_vertical_writing: bool,
     pub(super) has_horizontal_writing: bool,
     pub(super) has_mathml: bool,
@@ -75,7 +75,8 @@ pub(super) fn transcode_epub_image(
         decoded.apply_orientation(orientation);
     }
     let (w, h) = (decoded.width(), decoded.height());
-    let rgb = into_flatten_to_rgb(decoded);
+    let mut rgb = into_flatten_to_rgb(decoded);
+    convert_icc_to_srgb_in_place(&mut rgb, &raw);
     let encoded = encode_opaque_jpeg_rgb(&rgb, 90).ok()?;
     Some((w, h, encoded))
 }
@@ -98,7 +99,6 @@ impl<'a> EpubBuilder<'a> {
             seen_font_keys: FxHashSet::default(),
             figure_entries: Vec::new(),
             table_entries: Vec::new(),
-            chapter_plain_texts: Vec::new(),
             has_vertical_writing: false,
             has_horizontal_writing: false,
             has_mathml: false,

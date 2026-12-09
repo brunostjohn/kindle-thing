@@ -13,13 +13,14 @@ impl KindleThing {
         stitched_with_page: Option<usize>,
         cx: &mut Context<Self>,
     ) -> EventOutcome {
-        let mut out = EventOutcome::default();
+        let mut out = EventOutcome::SILENT;
         if total_pages > 0
             && let Some(book) = self.books.iter_mut().find(|b| b.id == book_id)
             && book.pages == 0
         {
             book.pages = total_pages;
             out.persist = true;
+            out.notify = true;
         }
         if let Some((win_handle, ref view)) = self.preview_window {
             let view = view.clone();
@@ -63,7 +64,7 @@ impl KindleThing {
                 self.preview_window = None;
             }
         }
-        EventOutcome::default()
+        EventOutcome::SILENT
     }
 
     pub(super) fn on_book_preview_ready(
@@ -86,7 +87,7 @@ impl KindleThing {
                 self.book_preview_window = None;
             }
         }
-        EventOutcome::default()
+        EventOutcome::SILENT
     }
 
     pub(super) fn on_book_preview_error(
@@ -109,6 +110,6 @@ impl KindleThing {
                 self.book_preview_window = None;
             }
         }
-        EventOutcome::default()
+        EventOutcome::SILENT
     }
 }

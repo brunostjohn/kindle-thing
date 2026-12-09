@@ -130,10 +130,195 @@ pub(super) fn fdct_1block(block: &mut [i16; 64]) {
     }
 }
 
-/// Exact 4-block SoA integer FDCT: LLVM auto-vectorizes the 4-lane `i32` inner loops directly
-/// into 128-bit NEON / SSE / AVX2 instructions with zero `unsafe`.
+/// Exact 4-block SoA integer FDCT: uses explicit `aarch64` NEON `int32x4_t` intrinsics on
+/// Apple Silicon / ARM64 and LLVM auto-vectorized 4-lane `i32` loops elsewhere (100% bit-exact).
 #[inline]
 pub(super) fn fdct_4blocks_soa(s: &mut [[i32; 4]; 64]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            fdct_4blocks_soa_neon(s);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    fdct_4blocks_soa_scalar(s);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn fdct_4blocks_soa_neon(s: &mut [[i32; 4]; 64]) {
+    use std::arch::aarch64::*;
+    let mut data2 = [[0i32; 4]; 64];
+    unsafe {
+        let round_p1 = vdupq_n_s32(1 << (CONST_BITS - PASS1_BITS - 1));
+        let round_p2_dc = vdupq_n_s32(1 << (PASS1_BITS - 1));
+        let round_p2 = vdupq_n_s32(1 << (CONST_BITS + PASS1_BITS - 1));
+
+        for y in 0..8 {
+            let o = y * 8;
+            let d0 = vld1q_s32(s[o].as_ptr());
+            let d1 = vld1q_s32(s[o + 1].as_ptr());
+            let d2 = vld1q_s32(s[o + 2].as_ptr());
+            let d3 = vld1q_s32(s[o + 3].as_ptr());
+            let d4 = vld1q_s32(s[o + 4].as_ptr());
+            let d5 = vld1q_s32(s[o + 5].as_ptr());
+            let d6 = vld1q_s32(s[o + 6].as_ptr());
+            let d7 = vld1q_s32(s[o + 7].as_ptr());
+
+            let tmp0 = vaddq_s32(d0, d7);
+            let tmp7 = vsubq_s32(d0, d7);
+            let tmp1 = vaddq_s32(d1, d6);
+            let tmp6 = vsubq_s32(d1, d6);
+            let tmp2 = vaddq_s32(d2, d5);
+            let tmp5 = vsubq_s32(d2, d5);
+            let tmp3 = vaddq_s32(d3, d4);
+            let tmp4 = vsubq_s32(d3, d4);
+
+            let tmp10 = vaddq_s32(tmp0, tmp3);
+            let tmp13 = vsubq_s32(tmp0, tmp3);
+            let tmp11 = vaddq_s32(tmp1, tmp2);
+            let tmp12 = vsubq_s32(tmp1, tmp2);
+
+            vst1q_s32(
+                data2[o].as_mut_ptr(),
+                vshlq_n_s32::<2>(vaddq_s32(tmp10, tmp11)),
+            );
+            vst1q_s32(
+                data2[o + 4].as_mut_ptr(),
+                vshlq_n_s32::<2>(vsubq_s32(tmp10, tmp11)),
+            );
+
+            let z1 = vmulq_n_s32(vaddq_s32(tmp12, tmp13), FIX_0_541196100);
+            vst1q_s32(
+                data2[o + 2].as_mut_ptr(),
+                vshrq_n_s32::<11>(vaddq_s32(vmlaq_n_s32(z1, tmp13, FIX_0_765366865), round_p1)),
+            );
+            vst1q_s32(
+                data2[o + 6].as_mut_ptr(),
+                vshrq_n_s32::<11>(vaddq_s32(
+                    vmlaq_n_s32(z1, tmp12, -FIX_1_847759065),
+                    round_p1,
+                )),
+            );
+
+            let z1 = vaddq_s32(tmp4, tmp7);
+            let z2 = vaddq_s32(tmp5, tmp6);
+            let z3 = vaddq_s32(tmp4, tmp6);
+            let z4 = vaddq_s32(tmp5, tmp7);
+            let z5 = vmulq_n_s32(vaddq_s32(z3, z4), FIX_1_175875602);
+
+            let t4 = vmulq_n_s32(tmp4, FIX_0_298631336);
+            let t5 = vmulq_n_s32(tmp5, FIX_2_053119869);
+            let t6 = vmulq_n_s32(tmp6, FIX_3_072711026);
+            let t7 = vmulq_n_s32(tmp7, FIX_1_501321110);
+            let z1 = vmulq_n_s32(z1, -FIX_0_899976223);
+            let z2 = vmulq_n_s32(z2, -FIX_2_562915447);
+            let z3 = vmlaq_n_s32(z5, z3, -FIX_1_961570560);
+            let z4 = vmlaq_n_s32(z5, z4, -FIX_0_390180644);
+
+            vst1q_s32(
+                data2[o + 7].as_mut_ptr(),
+                vshrq_n_s32::<11>(vaddq_s32(vaddq_s32(vaddq_s32(t4, z1), z3), round_p1)),
+            );
+            vst1q_s32(
+                data2[o + 5].as_mut_ptr(),
+                vshrq_n_s32::<11>(vaddq_s32(vaddq_s32(vaddq_s32(t5, z2), z4), round_p1)),
+            );
+            vst1q_s32(
+                data2[o + 3].as_mut_ptr(),
+                vshrq_n_s32::<11>(vaddq_s32(vaddq_s32(vaddq_s32(t6, z2), z3), round_p1)),
+            );
+            vst1q_s32(
+                data2[o + 1].as_mut_ptr(),
+                vshrq_n_s32::<11>(vaddq_s32(vaddq_s32(vaddq_s32(t7, z1), z4), round_p1)),
+            );
+        }
+
+        for x in 0..8 {
+            let d0 = vld1q_s32(data2[x].as_ptr());
+            let d1 = vld1q_s32(data2[8 + x].as_ptr());
+            let d2 = vld1q_s32(data2[16 + x].as_ptr());
+            let d3 = vld1q_s32(data2[24 + x].as_ptr());
+            let d4 = vld1q_s32(data2[32 + x].as_ptr());
+            let d5 = vld1q_s32(data2[40 + x].as_ptr());
+            let d6 = vld1q_s32(data2[48 + x].as_ptr());
+            let d7 = vld1q_s32(data2[56 + x].as_ptr());
+
+            let tmp0 = vaddq_s32(d0, d7);
+            let tmp7 = vsubq_s32(d0, d7);
+            let tmp1 = vaddq_s32(d1, d6);
+            let tmp6 = vsubq_s32(d1, d6);
+            let tmp2 = vaddq_s32(d2, d5);
+            let tmp5 = vsubq_s32(d2, d5);
+            let tmp3 = vaddq_s32(d3, d4);
+            let tmp4 = vsubq_s32(d3, d4);
+
+            let tmp10 = vaddq_s32(tmp0, tmp3);
+            let tmp13 = vsubq_s32(tmp0, tmp3);
+            let tmp11 = vaddq_s32(tmp1, tmp2);
+            let tmp12 = vsubq_s32(tmp1, tmp2);
+
+            vst1q_s32(
+                s[x].as_mut_ptr(),
+                vshrq_n_s32::<2>(vaddq_s32(vaddq_s32(tmp10, tmp11), round_p2_dc)),
+            );
+            vst1q_s32(
+                s[32 + x].as_mut_ptr(),
+                vshrq_n_s32::<2>(vaddq_s32(vsubq_s32(tmp10, tmp11), round_p2_dc)),
+            );
+
+            let z1 = vmulq_n_s32(vaddq_s32(tmp12, tmp13), FIX_0_541196100);
+            vst1q_s32(
+                s[16 + x].as_mut_ptr(),
+                vshrq_n_s32::<15>(vaddq_s32(vmlaq_n_s32(z1, tmp13, FIX_0_765366865), round_p2)),
+            );
+            vst1q_s32(
+                s[48 + x].as_mut_ptr(),
+                vshrq_n_s32::<15>(vaddq_s32(
+                    vmlaq_n_s32(z1, tmp12, -FIX_1_847759065),
+                    round_p2,
+                )),
+            );
+
+            let z1 = vaddq_s32(tmp4, tmp7);
+            let z2 = vaddq_s32(tmp5, tmp6);
+            let z3 = vaddq_s32(tmp4, tmp6);
+            let z4 = vaddq_s32(tmp5, tmp7);
+            let z5 = vmulq_n_s32(vaddq_s32(z3, z4), FIX_1_175875602);
+
+            let t4 = vmulq_n_s32(tmp4, FIX_0_298631336);
+            let t5 = vmulq_n_s32(tmp5, FIX_2_053119869);
+            let t6 = vmulq_n_s32(tmp6, FIX_3_072711026);
+            let t7 = vmulq_n_s32(tmp7, FIX_1_501321110);
+            let z1 = vmulq_n_s32(z1, -FIX_0_899976223);
+            let z2 = vmulq_n_s32(z2, -FIX_2_562915447);
+            let z3 = vmlaq_n_s32(z5, z3, -FIX_1_961570560);
+            let z4 = vmlaq_n_s32(z5, z4, -FIX_0_390180644);
+
+            vst1q_s32(
+                s[56 + x].as_mut_ptr(),
+                vshrq_n_s32::<15>(vaddq_s32(vaddq_s32(vaddq_s32(t4, z1), z3), round_p2)),
+            );
+            vst1q_s32(
+                s[40 + x].as_mut_ptr(),
+                vshrq_n_s32::<15>(vaddq_s32(vaddq_s32(vaddq_s32(t5, z2), z4), round_p2)),
+            );
+            vst1q_s32(
+                s[24 + x].as_mut_ptr(),
+                vshrq_n_s32::<15>(vaddq_s32(vaddq_s32(vaddq_s32(t6, z2), z3), round_p2)),
+            );
+            vst1q_s32(
+                s[8 + x].as_mut_ptr(),
+                vshrq_n_s32::<15>(vaddq_s32(vaddq_s32(vaddq_s32(t7, z1), z4), round_p2)),
+            );
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn fdct_4blocks_soa_scalar(s: &mut [[i32; 4]; 64]) {
     let mut data2 = [[0i32; 4]; 64];
     for y in 0..8 {
         let o = y * 8;

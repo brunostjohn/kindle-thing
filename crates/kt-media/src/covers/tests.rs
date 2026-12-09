@@ -1,4 +1,5 @@
 use super::*;
+use crate::images::encode_opaque_jpeg_rgb;
 use image::{ImageFormat, Rgba, RgbaImage};
 use uuid::Uuid;
 

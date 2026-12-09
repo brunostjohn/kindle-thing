@@ -226,6 +226,30 @@ pub fn detect_panels_from_luma(
     }
 }
 
+/// Detect panels directly from an `RgbImage` without allocating a fresh full-resolution luma
+/// buffer (reuses thread-local scratch + SIMD `rgb_to_luma_simd`).
+pub fn detect_panels_from_rgb(rgb: &image::RgbImage, rtl: bool) -> PagePanelAnalysis {
+    let (page_w, page_h) = rgb.dimensions();
+    if page_w < 64 || page_h < 64 {
+        let dyn_w = DynamicImage::ImageRgb8(rgb.clone());
+        let (backdrop_argb, backdrop_opacity_pct) = sample_backdrop_argb(&dyn_w);
+        return PagePanelAnalysis {
+            page_width: page_w,
+            page_height: page_h,
+            panels: Vec::new(),
+            backdrop_argb,
+            backdrop_opacity_pct,
+        };
+    }
+    PANEL_LUMA_CONV.with(|cell| {
+        let mut luma = cell.borrow_mut();
+        let n = (page_w as usize).saturating_mul(page_h as usize);
+        luma.resize(n, 0);
+        crate::simd::rgb_to_luma_simd(rgb.as_raw(), &mut luma[..n]);
+        detect_panels_from_luma(&luma[..n], page_w, page_h, rtl)
+    })
+}
+
 /// Pure-Rust hybrid panel detector combining Kindle Create's classical Sobel, morphological close,
 /// and connected-components contour pass with recursive XY gutter-projection splitting (for
 /// borderless manga and speech-bubble-bridged gutters) and recursive XY-tree LTR/RTL reading-order
@@ -278,16 +302,7 @@ pub fn detect_panels_from_image(img: &DynamicImage, rtl: bool) -> PagePanelAnaly
                 )
             }
         }
-        DynamicImage::ImageRgb8(rgb) => PANEL_LUMA_CONV.with(|cell| {
-            let mut luma = cell.borrow_mut();
-            let n = (page_w as usize) * (page_h as usize);
-            luma.resize(n, 0);
-            for (dst, &[r, g, b]) in luma[..n].iter_mut().zip(rgb.as_raw().as_chunks::<3>().0) {
-                *dst = ((77u16 * u16::from(r) + 150u16 * u16::from(g) + 29u16 * u16::from(b) + 128)
-                    >> 8) as u8;
-            }
-            detect_panels_from_luma(&luma[..n], page_w, page_h, rtl)
-        }),
+        DynamicImage::ImageRgb8(rgb) => detect_panels_from_rgb(rgb, rtl),
         DynamicImage::ImageRgba8(rgba) => PANEL_LUMA_CONV.with(|cell| {
             let mut luma = cell.borrow_mut();
             let n = (page_w as usize) * (page_h as usize);

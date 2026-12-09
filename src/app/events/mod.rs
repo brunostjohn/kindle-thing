@@ -13,6 +13,7 @@ pub(super) struct EventOutcome {
     pub(super) persist: bool,
     pub(super) dispatched: bool,
     pub(super) notify: bool,
+    pub(super) invalidate_books: bool,
 }
 
 impl Default for EventOutcome {
@@ -21,6 +22,7 @@ impl Default for EventOutcome {
             persist: false,
             dispatched: false,
             notify: true,
+            invalidate_books: false,
         }
     }
 }
@@ -30,6 +32,7 @@ impl EventOutcome {
         persist: false,
         dispatched: false,
         notify: false,
+        invalidate_books: false,
     };
 }
 
@@ -42,13 +45,18 @@ impl KindleThing {
     ) {
         let mut any_persist = false;
         let mut any_notify = false;
+        let mut any_invalidate_books = false;
         for event in events {
-            let (persist, notify) = self.handle_event_inner(event, window, cx);
+            let (persist, notify, invalidate_books) = self.handle_event_inner(event, window, cx);
             any_persist |= persist;
             any_notify |= notify;
+            any_invalidate_books |= invalidate_books;
+        }
+        if any_invalidate_books {
+            self.invalidate_book_caches();
         }
         if any_persist {
-            self.persist();
+            self.schedule_persist(cx);
         }
         if any_notify {
             cx.notify();
@@ -60,7 +68,7 @@ impl KindleThing {
         event: Event,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         let out = match event {
             Event::Hello => self.on_hello(window, cx),
             Event::Device {
@@ -106,7 +114,9 @@ impl KindleThing {
                 output,
                 bytes,
                 cover,
-            } => self.on_converted(id, output, bytes, cover, cx),
+                volume_count,
+                split_notice,
+            } => self.on_converted(id, output, bytes, cover, volume_count, split_notice, cx),
             Event::Finished { id, copied } => self.on_finished(id, copied, cx),
             Event::Cancelled { id } => self.on_cancelled(id, cx),
             Event::CoverFetched { id, cover_path } => self.on_cover_fetched(id, cover_path, cx),
@@ -130,7 +140,7 @@ impl KindleThing {
                 self.on_book_toc_ready(id, toc, excerpt, cx)
             }
             Event::ReaderNotesLoaded { clippings, vocab } => {
-                self.on_reader_notes_loaded(clippings, vocab)
+                self.on_reader_notes_loaded(clippings, vocab, cx)
             }
             Event::VocabExported { count, dest_dir } => self.on_vocab_exported(count, dest_dir),
             Event::SdrBackupFinished {
@@ -206,7 +216,15 @@ impl KindleThing {
                 total_candidates,
                 reset,
                 done,
-            } => self.on_calibre_library_batch(scan_id, root, books, total_candidates, reset, done),
+            } => self.on_calibre_library_batch(
+                scan_id,
+                root,
+                books,
+                total_candidates,
+                reset,
+                done,
+                cx,
+            ),
             Event::ZlibSessionUpdated { session, notice } => {
                 self.on_zlib_session_updated(session, notice, window, cx)
             }
@@ -240,6 +258,7 @@ impl KindleThing {
         (
             out.persist && !out.dispatched,
             !out.dispatched && out.notify,
+            out.invalidate_books,
         )
     }
 }

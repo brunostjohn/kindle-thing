@@ -1,7 +1,8 @@
 use super::highlights::format_clipping_location;
 use super::vocab::format_vocab_citation;
 use super::*;
-use kt_device::clippings::{ClippingEntry, ClippingKind};
+use kt_device::clippings::{BookClippings, ClippingEntry, ClippingKind};
+use kt_device::vocab::VocabEntry;
 
 fn sample_vocab() -> [VocabEntry; 3] {
     [

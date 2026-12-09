@@ -1,6 +1,11 @@
 //! Persistent on-disk compiled GPU pipeline cache with SHA-256 envelope integrity checks.
 
-use super::shader::RAINBOW_FFT_WGSL;
+use super::{
+    enhance_shader::ENHANCE_WGSL, fft_screentone_shader::FFT_SCREENTONE_WGSL,
+    luma_polish_shader::LUMA_POLISH_WGSL, mega_shader::MEGA_WGSL, palette_shader::PALETTE_MAP_WGSL,
+    resize_shader::RESIZE_WGSL, screentone_shader::SCREENTONE_WGSL, shader::RAINBOW_FFT_WGSL,
+    upscale_shader::UPSCALE_WGSL,
+};
 use kt_core::fs_util::replace_file;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -11,7 +16,20 @@ const MAX_PIPELINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn shader_source_digest() -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(RAINBOW_FFT_WGSL.as_bytes());
+    for src in [
+        RAINBOW_FFT_WGSL,
+        ENHANCE_WGSL,
+        RESIZE_WGSL,
+        MEGA_WGSL,
+        FFT_SCREENTONE_WGSL,
+        LUMA_POLISH_WGSL,
+        UPSCALE_WGSL,
+        PALETTE_MAP_WGSL,
+        SCREENTONE_WGSL,
+    ] {
+        hasher.update(src.as_bytes());
+        hasher.update(b"\0");
+    }
     hasher.finalize().into()
 }
 

@@ -15,7 +15,7 @@ use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
 use kt_core::zip_util::{read_zip_entry, resolve_zip_relative};
 use kt_kfx::kfx::ValidationSummary;
 use kt_kfx::kfx_comic::{ComicExtraMetadata, ComicKfxOptions};
-use kt_media::covers::generate_typographic_cover_jpeg;
+use kt_media::{covers::generate_typographic_cover_jpeg, images::enhance_embedded_cover_bytes};
 use kt_sidecars::{KindleSidecarBundle, generate_sidecar_bundle};
 use markup5ever_rcdom::RcDom;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -172,6 +172,13 @@ where
         if let Ok(gen_cov) = generate_typographic_cover_jpeg(title, author, badge.as_deref()) {
             fxl_cover_bytes = Some(gen_cov);
         }
+    }
+    if (overrides.color_profile.is_boosted() || overrides.local_contrast)
+        && let Some(raw_cov) = fxl_cover_bytes.as_deref()
+        && let Ok((enhanced, _, _)) =
+            enhance_embedded_cover_bytes(raw_cov, overrides.color_profile, overrides.local_contrast)
+    {
+        fxl_cover_bytes = Some(enhanced);
     }
     drop(archive);
     let summary = compile_fixed_layout_epub_to_kfx(

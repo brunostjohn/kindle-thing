@@ -17,12 +17,13 @@ pub use xray::{
 pub use xray_db::build_xray_sidecar;
 
 use anyhow::Result;
-use image::{GenericImageView as _, imageops::FilterType};
-use kt_media::images::{encode_opaque_jpeg_rgb, into_flatten_to_rgb};
+use kt_core::settings::ColorProfile;
+use kt_media::images::{decode_cover_to_rgb, encode_cover_thumbnail_enhanced_from_rgb};
 use xray::chapters_to_pid_runs;
 
-const KINDLE_THUMB_W: u32 = 330;
-const KINDLE_THUMB_H: u32 = 495;
+/// High-DPI 2:3 Kindle lockscreen & library grid cover thumbnail dimensions (540×810, 4:4:4 JPEG).
+pub const KINDLE_THUMB_W: u32 = 540;
+pub const KINDLE_THUMB_H: u32 = 810;
 
 /// Exact KFX text run with its starting Position ID (`cur_pid` in `epub_kfx.rs`), where each
 /// Unicode scalar value in `text` occupies 1 PID (`start_pid + char_idx`).
@@ -60,15 +61,23 @@ pub fn kindle_thumbnail_filename(asin: &str, cde_content_type: &str) -> String {
 }
 
 pub fn generate_kindle_cover_thumbnail(cover_bytes: &[u8]) -> Result<Vec<u8>> {
-    let img = image::load_from_memory(cover_bytes)?;
-    let (w, h) = img.dimensions();
-    let resized = if w > KINDLE_THUMB_W || h > KINDLE_THUMB_H {
-        img.resize(KINDLE_THUMB_W, KINDLE_THUMB_H, FilterType::Triangle)
-    } else {
-        img
-    };
-    let rgb = into_flatten_to_rgb(resized);
-    encode_opaque_jpeg_rgb(&rgb, 85)
+    generate_kindle_cover_thumbnail_with_profile(cover_bytes, ColorProfile::Standard, false)
+}
+
+pub fn generate_kindle_cover_thumbnail_with_profile(
+    cover_bytes: &[u8],
+    color_profile: ColorProfile,
+    local_contrast: bool,
+) -> Result<Vec<u8>> {
+    let rgb = decode_cover_to_rgb(cover_bytes)?;
+    encode_cover_thumbnail_enhanced_from_rgb(
+        &rgb,
+        KINDLE_THUMB_W,
+        KINDLE_THUMB_H,
+        88,
+        color_profile,
+        local_contrast,
+    )
 }
 
 // ============================================================================

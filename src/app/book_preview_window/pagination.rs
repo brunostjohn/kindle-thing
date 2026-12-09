@@ -60,7 +60,7 @@ fn spans_to_styled_words(spans: &[BookPreviewSpan]) -> Vec<StyledWord> {
 }
 
 fn wrap_styled_words(
-    words: &[StyledWord],
+    words: Vec<StyledWord>,
     first_w: f32,
     body_w: f32,
     narrow_rows: usize,
@@ -83,19 +83,19 @@ fn wrap_styled_words(
     let limit_for = |row: usize| if row < narrow_rows { first_w } else { body_w };
 
     for word in words {
-        let (font, size_px) = font_for_word(word, metrics);
+        let (font, size_px) = font_for_word(&word, metrics);
         let word_w =
             measure_tracked_word_px(&word.text, &font, size_px, metrics.tracking_px, window);
         let limit = limit_for(lines.len());
         if cur.is_empty() {
-            cur.push(word.clone());
+            cur.push(word);
             cur_w = word_w;
         } else if cur_w + space_w + word_w <= limit + 0.5 {
-            cur.push(word.clone());
+            cur.push(word);
             cur_w += space_w + word_w;
         } else {
             lines.push(std::mem::take(&mut cur));
-            cur.push(word.clone());
+            cur.push(word);
             cur_w = word_w;
         }
     }
@@ -290,7 +290,7 @@ pub(super) fn paginate_chapter_blocks(
                     let narrow_w = (metrics.content_w - drop_w - 8.0).max(80.0);
                     let words = spans_to_styled_words(&rest_spans);
                     let mut lines = wrap_styled_words(
-                        &words,
+                        words,
                         narrow_w,
                         metrics.content_w,
                         drop_lines,
@@ -337,7 +337,7 @@ pub(super) fn paginate_chapter_blocks(
                 };
                 let words = spans_to_styled_words(spans);
                 let lines = wrap_styled_words(
-                    &words,
+                    words,
                     (metrics.content_w - first_indent).max(80.0),
                     metrics.content_w,
                     usize::from(first_indent > 0.5),
@@ -399,7 +399,7 @@ pub(super) fn paginate_chapter_blocks(
             BookPreviewBlock::ListItem { marker, spans } => {
                 let words = spans_to_styled_words(spans);
                 let avail = (metrics.content_w - 18.0).max(80.0);
-                let lines = wrap_styled_words(&words, avail, avail, 0, metrics, window);
+                let lines = wrap_styled_words(words, avail, avail, 0, metrics, window);
                 let total = lines.len();
                 for (i, line) in lines.into_iter().enumerate() {
                     let is_end = i + 1 == total;

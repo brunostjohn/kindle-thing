@@ -423,3 +423,50 @@ fn fused_precomputed_assets_skip_stage2_and_respect_cancellation() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn duplicate_interior_pages_deduplicate_raw_media_and_validate() {
+    let dir = std::env::temp_dir().join(format!("kt-kfx-dedup-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("dedup.kfx");
+
+    let settings = Settings {
+        hdv_tiles: false,
+        thumbnails: false,
+        ..Default::default()
+    };
+    let opts = ComicKfxOptions::from_settings(&settings, settings.panel_mode);
+
+    let p_cover = make_page(600, 900, false, Some("Cover"));
+    let p_blank = make_page(600, 900, false, None);
+    let expected_pages = vec![
+        p_cover.clone(),
+        p_blank.clone(),
+        p_blank.clone(),
+        p_blank.clone(),
+    ];
+    let mut build_pages = expected_pages.clone();
+    write_comic_kfx_with_options(
+        &mut build_pages,
+        &out,
+        "Dedup Test",
+        "Tester",
+        "rtl",
+        &Uuid::new_v4().to_string(),
+        None,
+        &opts,
+        |_, _| {},
+    )
+    .unwrap();
+
+    let summary = crate::kfx::validate_comic(&out, &expected_pages, "Dedup Test", "rtl").unwrap();
+    assert_eq!(summary.pages, 4);
+
+    let c = KfxContainer::deserialize(&fs::read(&out).unwrap()).unwrap();
+    let raw_media_count = c.entities.iter().filter(|e| e.ftype == 417).count();
+    assert_eq!(
+        raw_media_count, 2,
+        "3 identical interior pages must share a single $417 raw media blob (cover + 1 shared interior = 2)"
+    );
+    let _ = fs::remove_dir_all(dir);
+}

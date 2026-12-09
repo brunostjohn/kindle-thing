@@ -64,7 +64,7 @@ pub(super) fn render_pdoc_upgrade_row(
     };
 
     div()
-        .id(SharedString::from(format!("pdoc-upgrade-row-{ix}")))
+        .id(("pdoc-upgrade-row", ix))
         .w_full()
         .rounded_lg()
         .border_1()
@@ -89,7 +89,7 @@ pub(super) fn render_pdoc_upgrade_row(
                 .gap_2p5()
                 .child(
                     div()
-                        .id(SharedString::from(format!("pdoc-upgrade-chk-{ix}")))
+                        .id(("pdoc-upgrade-chk", ix))
                         .mt(px(1.))
                         .flex_shrink_0()
                         .when(can_toggle, |el| {
@@ -251,7 +251,7 @@ pub(super) fn render_pdoc_upgrade_row(
                     )
                 })
                 .child(
-                    Button::new(SharedString::from(format!("pdoc-find-amazon-{ix}")))
+                    Button::new(("pdoc-find-amazon", ix))
                         .outline()
                         .small()
                         .icon(I::Search)

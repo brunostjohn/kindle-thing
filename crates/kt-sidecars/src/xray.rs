@@ -197,10 +197,17 @@ pub fn extract_xray_entities_from_pid_runs(
             }
 
             let raw_phrase = &text[word_start..phrase_end];
-            let label = strip_possessive(raw_phrase.trim_matches(['\'', '-', '\u{2019}']))
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let trimmed = strip_possessive(raw_phrase.trim_matches(['\'', '-', '\u{2019}']));
+            // Zero-alloc fast path when whitespace is already canonical single spaces!
+            let needs_norm = trimmed.as_bytes().iter().enumerate().any(|(idx, &b)| {
+                (b.is_ascii_whitespace() && b != b' ')
+                    || (b == b' ' && trimmed.as_bytes().get(idx + 1) == Some(&b' '))
+            });
+            let label: std::borrow::Cow<'_, str> = if needs_norm {
+                std::borrow::Cow::Owned(trimmed.split_whitespace().collect::<Vec<_>>().join(" "))
+            } else {
+                std::borrow::Cow::Borrowed(trimmed)
+            };
             if label.chars().count() < 3 {
                 continue;
             }
@@ -215,18 +222,27 @@ pub fn extract_xray_entities_from_pid_runs(
                 next_tok_end += 1;
             }
             let next_word = &text[after_ws..next_tok_end];
-            let followed_by_action = !next_word.is_empty()
-                && dialogue_verbs.contains(next_word.to_ascii_lowercase().as_str());
+            let followed_by_action = if !next_word.is_empty() && next_word.len() <= 24 {
+                let mut lb = [0u8; 24];
+                for (dst, &b) in lb.iter_mut().zip(next_word.as_bytes()) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                let lower = std::str::from_utf8(&lb[..next_word.len()]).unwrap_or("");
+                dialogue_verbs.contains(lower)
+            } else {
+                false
+            };
 
             // Check preceding preposition ("in Roshar", "to Arrakis", "from Gondor")
             let prev_slice = text[sentence_start..word_start].trim_end();
             let prev_word = prev_slice
                 .rsplit_once(char::is_whitespace)
                 .map_or(prev_slice, |(_, w)| w);
-            let preceded_by_loc_prep = matches!(
-                prev_word.to_ascii_lowercase().as_str(),
-                "in" | "into" | "across" | "through" | "toward" | "towards" | "inside" | "within"
-            );
+            let preceded_by_loc_prep = [
+                "in", "into", "across", "through", "toward", "towards", "inside", "within",
+            ]
+            .iter()
+            .any(|p| prev_word.eq_ignore_ascii_case(p));
 
             let has_place_marker = label
                 .split_whitespace()
@@ -235,12 +251,18 @@ pub fn extract_xray_entities_from_pid_runs(
             let occ_start = run.start_pid + char_offset_for_byte(text, word_start);
             let occ_len = label.chars().count().max(1) as i64;
 
-            let entry = stats.entry(label).or_insert_with(|| RawEntityStats {
-                occurrences: Vec::new(),
-                first_ctx: (text, run.start_pid, sentence_start, phrase_end),
-                person_votes: 0,
-                term_votes: 0,
-            });
+            let entry = if let Some(e) = stats.get_mut(label.as_ref()) {
+                e
+            } else {
+                stats
+                    .entry(label.into_owned())
+                    .or_insert_with(|| RawEntityStats {
+                        occurrences: Vec::new(),
+                        first_ctx: (text, run.start_pid, sentence_start, phrase_end),
+                        person_votes: 0,
+                        term_votes: 0,
+                    })
+            };
             entry.occurrences.push((occ_start, occ_len));
             if is_honorific {
                 entry.person_votes += 3;

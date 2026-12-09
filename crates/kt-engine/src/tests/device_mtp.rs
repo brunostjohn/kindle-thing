@@ -143,7 +143,7 @@ fn mtp_copy_rejects_files_over_4gb_upfront() {
     );
     let err = dev
         .copy(
-            Path::new("/nonexistent/giant.kfx"),
+            Path::new("/nonexistent/giant.pdf"),
             "0123456789abcdef",
             u32::MAX as u64 + 1024,
             "Giant Omnibus",
@@ -152,6 +152,19 @@ fn mtp_copy_rejects_files_over_4gb_upfront() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("4 GB"), "unexpected error: {err}");
+    assert_eq!(state.lock().unwrap().puts, 0);
+
+    let kfx_err = dev
+        .copy(
+            Path::new("/nonexistent/giant.kfx"),
+            "0123456789abcdef",
+            kt_kfx::kfx::KINDLE_KFX_HARD_MAX_BYTES,
+            "Giant Omnibus",
+            |_, _, _| {},
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(kfx_err.contains("2 GB"), "unexpected KFX error: {kfx_err}");
     assert_eq!(state.lock().unwrap().puts, 0);
 }
 

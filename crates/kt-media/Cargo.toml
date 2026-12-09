@@ -17,6 +17,7 @@ flate2 = { workspace = true }
 hex = { workspace = true }
 image = { workspace = true }
 jpeg-encoder = { workspace = true }
+libdeflater = { workspace = true }
 pic-scale = { workspace = true }
 rars = { workspace = true }
 serde = { workspace = true }
@@ -29,6 +30,17 @@ uuid = { workspace = true }
 wgpu = { workspace = true }
 zip = { workspace = true }
 zune-jpeg = { workspace = true }
+
+# `ort-sys` ships prebuilt binaries for macOS arm64, Windows x64/arm64, and Linux x64/arm64,
+# but not Intel macOS (`x86_64-apple-darwin`), which gracefully falls back to GPU Fast Upscale.
+[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+ort = { workspace = true }
+
+[target.'cfg(all(target_os = "macos", not(target_arch = "x86_64")))'.dependencies]
+ort = { workspace = true, features = ["coreml"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ort = { workspace = true, features = ["directml"] }
 
 [dev-dependencies]
 rars = { version = "0.13", default-features = false, features = ["write", "cjk-names"] }

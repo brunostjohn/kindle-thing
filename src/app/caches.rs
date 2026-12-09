@@ -1,20 +1,6 @@
 use super::*;
 
 impl KindleThing {
-    pub(super) fn cover_thumb_for(
-        &mut self,
-        path: Option<&Path>,
-        cx: &mut Context<Self>,
-    ) -> Option<Arc<RenderImage>> {
-        path.and_then(|p| self.cover_cache.get_or_request(p, cx))
-    }
-
-    pub(super) fn prefetch_cover_thumb(&mut self, path: Option<&Path>, cx: &mut Context<Self>) {
-        if let Some(p) = path {
-            self.cover_cache.prefetch(p, cx);
-        }
-    }
-
     pub(super) fn clear_remote_covers(&mut self, cx: &mut Context<Self>) {
         self.remote_cover_gen = self.remote_cover_gen.wrapping_add(1);
         for (_, img) in self.remote_cover_images.drain() {
@@ -165,10 +151,6 @@ impl KindleThing {
                 ))
     }
 
-    pub(super) fn is_book_duplicate_in_queue(&self, book: &Book) -> bool {
-        self.local_library_index.is_duplicate_in_queue(book)
-    }
-
     pub(super) fn invalidate_book_caches(&mut self) {
         self.queue_cache.invalidate();
         self.completed_cache.invalidate();
@@ -212,15 +194,72 @@ impl KindleThing {
         self.mergeable_comics = mergeable_comics;
         self.mergeable_docs = mergeable_docs;
         self.local_library_index = LocalLibraryIndex::from_books(&self.books);
+        self.rebuild_book_match_caches();
+    }
+
+    pub(super) fn rebuild_book_match_caches(&mut self) {
+        self.book_on_kindle.clear();
+        self.book_is_duplicate.clear();
+        self.book_on_kindle.reserve(self.books.len());
+        self.book_is_duplicate.reserve(self.books.len());
+        let has_device = !self.device_index.is_empty();
+        for book in &self.books {
+            if book.status == Status::Complete {
+                self.book_on_kindle.push(None);
+                self.book_is_duplicate.push(false);
+            } else {
+                let km = if has_device {
+                    self.match_book_on_kindle(book).cloned()
+                } else {
+                    None
+                };
+                self.book_on_kindle.push(km);
+                self.book_is_duplicate
+                    .push(self.local_library_index.is_duplicate_in_queue(book));
+            }
+        }
+    }
+
+    fn compute_device_stats(&self) -> DeviceBooksStats {
+        let mut stats = DeviceBooksStats::default();
+        for entry in &self.device_books {
+            if is_device_book_reprocessable(entry) {
+                stats.reprocessable_total += 1;
+            }
+            if entry.is_finished {
+                stats.finished_total += 1;
+                stats.finished_bytes = stats.finished_bytes.saturating_add(entry.size);
+            }
+            if entry.format.eq_ignore_ascii_case("KFX") && !entry.is_drm_protected {
+                stats.kfx_editable_total += 1;
+            }
+            if crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(entry) {
+                stats.pdoc_total += 1;
+            }
+        }
+        stats
+    }
+
+    /// Lightweight invalidation during streaming `DeviceBooksBatch` updates:
+    /// refreshes the visible device list and summary stats without rebuilding
+    /// `RemoteDeviceIndex` or matching every queue/Calibre book until the final batch.
+    pub(super) fn invalidate_device_list_only(&mut self) {
+        self.device_cache.invalidate();
+        self.device_stats = self.compute_device_stats();
     }
 
     pub(super) fn invalidate_device_cache(&mut self) {
         self.device_cache.invalidate();
+        self.calibre_cache.invalidate();
+        self.calibre_on_kindle_dirty = true;
+        self.device_stats = self.compute_device_stats();
         self.device_index = RemoteDeviceIndex::from_books(&self.device_books);
+        self.rebuild_book_match_caches();
     }
 
     pub(super) fn invalidate_calibre_cache(&mut self) {
         self.calibre_cache.invalidate();
+        self.calibre_on_kindle_dirty = true;
     }
 
     pub(super) fn invalidate_presets_cache(&mut self) {
@@ -254,7 +293,9 @@ impl KindleThing {
             kinds.push(kind);
         }
         self.queue_cache.indices = Rc::new(indices);
-        self.queue_cache.item_kinds = Rc::new(kinds);
+        if *self.queue_cache.item_kinds != kinds {
+            self.queue_cache.item_kinds = Rc::new(kinds);
+        }
         self.queue_cache.dirty = false;
     }
 
@@ -281,7 +322,9 @@ impl KindleThing {
         }
         let kinds = vec![0u8; indices.len()];
         self.completed_cache.indices = Rc::new(indices);
-        self.completed_cache.item_kinds = Rc::new(kinds);
+        if *self.completed_cache.item_kinds != kinds {
+            self.completed_cache.item_kinds = Rc::new(kinds);
+        }
         self.completed_cache.dirty = false;
     }
 
@@ -308,35 +351,32 @@ impl KindleThing {
                     }
                 }
             }
-            if !tokens.is_empty() {
-                let filename = entry.filename.to_lowercase();
-                let title = entry.title.to_lowercase();
-                let author = entry.author.to_lowercase();
-                let series = entry.series.to_lowercase();
-                let publisher = entry.publisher.to_lowercase();
-                let relative_path = entry.relative_path.to_lowercase();
-                let documents_path = entry.documents_path.to_lowercase();
-                let format = entry.format.to_lowercase();
-                if !tokens.iter().all(|tok| {
+            if !tokens.is_empty()
+                && !tokens.iter().all(|tok| {
                     let t = tok.as_str();
-                    filename.contains(t)
-                        || title.contains(t)
-                        || author.contains(t)
-                        || series.contains(t)
-                        || publisher.contains(t)
-                        || relative_path.contains(t)
-                        || documents_path.contains(t)
-                        || format.contains(t)
-                        || entry.tags.iter().any(|tag| tag.to_lowercase().contains(t))
-                }) {
-                    continue;
-                }
+                    kt_core::text::contains_ci(&entry.filename, t)
+                        || kt_core::text::contains_ci(&entry.title, t)
+                        || kt_core::text::contains_ci(&entry.author, t)
+                        || kt_core::text::contains_ci(&entry.series, t)
+                        || kt_core::text::contains_ci(&entry.publisher, t)
+                        || kt_core::text::contains_ci(&entry.relative_path, t)
+                        || kt_core::text::contains_ci(&entry.documents_path, t)
+                        || kt_core::text::contains_ci(&entry.format, t)
+                        || entry
+                            .tags
+                            .iter()
+                            .any(|tag| kt_core::text::contains_ci(tag, t))
+                })
+            {
+                continue;
             }
             indices.push(ix);
         }
         let kinds = vec![0u8; indices.len()];
         self.device_cache.indices = Rc::new(indices);
-        self.device_cache.item_kinds = Rc::new(kinds);
+        if *self.device_cache.item_kinds != kinds {
+            self.device_cache.item_kinds = Rc::new(kinds);
+        }
         self.device_cache.dirty = false;
     }
 
@@ -351,10 +391,23 @@ impl KindleThing {
             .iter()
             .filter(|&&ix| !self.is_calibre_entry_in_queue(&self.calibre_books[ix]))
             .count();
+        if self.calibre_on_kindle_dirty {
+            self.calibre_on_kindle.clear();
+            if !self.device_index.is_empty() && !self.calibre_books.is_empty() {
+                self.calibre_on_kindle.reserve(self.calibre_books.len());
+                for entry in &self.calibre_books {
+                    self.calibre_on_kindle
+                        .push(self.match_calibre_entry_on_kindle(entry).cloned());
+                }
+            }
+            self.calibre_on_kindle_dirty = false;
+        }
         let kinds = vec![0u8; indices.len()];
         self.calibre_unqueued_count = unqueued;
         self.calibre_cache.indices = Rc::new(indices);
-        self.calibre_cache.item_kinds = Rc::new(kinds);
+        if *self.calibre_cache.item_kinds != kinds {
+            self.calibre_cache.item_kinds = Rc::new(kinds);
+        }
         self.calibre_cache.dirty = false;
     }
 
@@ -373,7 +426,9 @@ impl KindleThing {
         }
         let kinds = vec![0u8; indices.len()];
         self.presets_cache.indices = Rc::new(indices);
-        self.presets_cache.item_kinds = Rc::new(kinds);
+        if *self.presets_cache.item_kinds != kinds {
+            self.presets_cache.item_kinds = Rc::new(kinds);
+        }
         self.presets_cache.dirty = false;
     }
 }

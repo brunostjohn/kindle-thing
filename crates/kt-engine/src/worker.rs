@@ -224,9 +224,33 @@ fn run_worker(ctx: WorkerContext) {
         usb_tx: &usb_tx,
     };
 
-    while let Ok(request) = requests.recv() {
+    let mut gpu_dirty = false;
+    loop {
+        let request = if gpu_dirty {
+            match requests.recv_timeout(std::time::Duration::from_secs(3)) {
+                Ok(req) => req,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    #[cfg(not(test))]
+                    {
+                        crate::gpu::release_idle_buffers();
+                        kt_core::fs_util::release_unused_heap_memory();
+                    }
+                    gpu_dirty = false;
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match requests.recv() {
+                Ok(req) => req,
+                Err(_) => break,
+            }
+        };
         if matches!(request, Request::Shutdown) {
             break;
+        }
+        if matches!(request, Request::Run { .. }) {
+            gpu_dirty = true;
         }
         let (op_name, book_id, error_scope) = request.log_meta();
         if let Err(error) = dispatch.handle(request) {

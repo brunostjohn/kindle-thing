@@ -189,7 +189,8 @@ impl KindleThing {
                 .take(end.saturating_sub(start).saturating_add(1))
             {
                 if let Some(entry) = self.device_books.get(entry_ix) {
-                    self.selected_device_paths.insert(device_entry_key(entry));
+                    self.selected_device_paths
+                        .insert(device_entry_key(entry).to_owned());
                 }
             }
             self.selection_anchor = Some(anchor);
@@ -215,7 +216,8 @@ impl KindleThing {
             .device_books
             .iter()
             .map(device_entry_key)
-            .filter(|key| self.selected_device_paths.contains(key))
+            .filter(|&key| self.selected_device_paths.contains(key))
+            .map(str::to_owned)
             .collect();
         self.selected_device_paths.clear();
         self.selection_anchor = None;

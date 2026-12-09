@@ -229,6 +229,19 @@ pub const fn usb_busy_hint() -> &'static str {
     }
 }
 
+/// Restore the host's original `LD_LIBRARY_PATH` before spawning external desktop tools
+/// (like `xdg-open`) from inside a Linux AppImage so bundled fallback libs never leak into them.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn restore_host_library_env(cmd: &mut std::process::Command) {
+    if std::env::var_os("KINDLE_THING_ORIG_LD_LIBRARY_PATH_SET").is_some() {
+        if let Some(orig) = std::env::var_os("KINDLE_THING_ORIG_LD_LIBRARY_PATH") {
+            cmd.env("LD_LIBRARY_PATH", orig);
+        }
+    } else if std::env::var_os("APPIMAGE").is_some() {
+        cmd.env_remove("LD_LIBRARY_PATH");
+    }
+}
+
 /// Open an `https://` URL in the user's default browser.
 pub fn open_url(url: &str) {
     if !url.starts_with("https://") {
@@ -244,7 +257,9 @@ pub fn open_url(url: &str) {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let mut cmd = std::process::Command::new("xdg-open");
+        restore_host_library_env(&mut cmd);
+        let _ = cmd.arg(url).spawn();
     }
 }
 

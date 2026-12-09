@@ -50,34 +50,65 @@ impl HuffTable {
         }
     }
 
-    /// Exact ITU-T T.81 Section K.2 optimized Huffman table builder matching `jpeg-encoder 0.7`.
-    pub(super) fn new_optimized(mut freq: [u32; 257]) -> Self {
+    /// Exact ITU-T T.81 Section K.2 optimized Huffman table builder matching `jpeg-encoder 0.7`,
+    /// accelerated with an O(N log N) stack binary min-heap (exact `(freq ASC, sym DESC)` order)
+    /// and O(256) counting sort for symbol ordering.
+    pub(super) fn new_optimized(freq: [u32; 257]) -> Self {
+        #[inline(always)]
+        fn less(a: (u32, u16), b: (u32, u16)) -> bool {
+            a.0 < b.0 || (a.0 == b.0 && a.1 > b.1)
+        }
+        #[inline(always)]
+        fn sift_down(heap: &mut [(u32, u16); 257], len: usize, mut i: usize) {
+            let item = heap[i];
+            loop {
+                let l = i * 2 + 1;
+                if l >= len {
+                    break;
+                }
+                let r = l + 1;
+                let best = if r < len && less(heap[r], heap[l]) {
+                    r
+                } else {
+                    l
+                };
+                if !less(heap[best], item) {
+                    break;
+                }
+                heap[i] = heap[best];
+                i = best;
+            }
+            heap[i] = item;
+        }
+
         let mut others = [-1i32; 257];
         let mut codesize = [0usize; 257];
-
-        loop {
-            let mut v1 = None;
-            let mut v1_min = u32::MAX;
-            for (i, &f) in freq.iter().enumerate() {
-                if f > 0 && f <= v1_min {
-                    v1_min = f;
-                    v1 = Some(i);
-                }
+        let mut heap = [(0u32, 0u16); 257];
+        let mut hlen = 0usize;
+        for (i, &f) in freq.iter().enumerate() {
+            if f > 0 {
+                heap[hlen] = (f, i as u16);
+                hlen += 1;
             }
-            let Some(mut v1) = v1 else { break };
+        }
+        let mut start = hlen / 2;
+        while start > 0 {
+            start -= 1;
+            sift_down(&mut heap, hlen, start);
+        }
 
-            let mut v2 = None;
-            let mut v2_min = u32::MAX;
-            for (i, &f) in freq.iter().enumerate() {
-                if f > 0 && f <= v2_min && i != v1 {
-                    v2_min = f;
-                    v2 = Some(i);
-                }
-            }
-            let Some(mut v2) = v2 else { break };
+        while hlen >= 2 {
+            let (f1, s1) = heap[0];
+            hlen -= 1;
+            heap[0] = heap[hlen];
+            sift_down(&mut heap, hlen, 0);
 
-            freq[v1] += freq[v2];
-            freq[v2] = 0;
+            let (f2, s2) = heap[0];
+            heap[0] = (f1 + f2, s1);
+            sift_down(&mut heap, hlen, 0);
+
+            let mut v1 = s1 as usize;
+            let mut v2 = s2 as usize;
 
             codesize[v1] += 1;
             while others[v1] >= 0 {
@@ -94,9 +125,13 @@ impl HuffTable {
         }
 
         let mut bits = [0u8; 33];
-        for &size in &codesize {
+        let mut raw_cnt = [0u16; 33];
+        for (sym, &size) in codesize.iter().enumerate() {
             if size > 0 {
                 bits[size] += 1;
+                if sym < 256 {
+                    raw_cnt[size] += 1;
+                }
             }
         }
 
@@ -119,14 +154,18 @@ impl HuffTable {
         }
         bits[i] -= 1;
 
-        let mut huffval = [0u8; 256];
+        let mut offsets = [0usize; 33];
         let mut k = 0usize;
         for len in 1..=32 {
-            for (sym, &cs) in codesize[..256].iter().enumerate() {
-                if cs == len {
-                    huffval[k] = sym as u8;
-                    k += 1;
-                }
+            offsets[len] = k;
+            k += usize::from(raw_cnt[len]);
+        }
+        let mut huffval = [0u8; 256];
+        for (sym, &cs) in codesize[..256].iter().enumerate() {
+            if cs > 0 {
+                let pos = offsets[cs];
+                huffval[pos] = sym as u8;
+                offsets[cs] = pos + 1;
             }
         }
 
@@ -178,6 +217,8 @@ pub(super) struct FastBitWriter<'a> {
     out: &'a mut Vec<u8>,
     bit_buf: u64,
     free_bits: i8,
+    buf: [u8; 4096],
+    pos: usize,
 }
 
 impl<'a> FastBitWriter<'a> {
@@ -187,22 +228,39 @@ impl<'a> FastBitWriter<'a> {
             out,
             bit_buf: 0,
             free_bits: 64,
+            buf: [0u8; 4096],
+            pos: 0,
         }
+    }
+
+    #[inline(never)]
+    fn drain_buf(&mut self) {
+        self.out.extend_from_slice(&self.buf[..self.pos]);
+        self.pos = 0;
     }
 
     #[inline(always)]
     fn flush_full_word(&mut self) {
-        // SWAR check for any 0xFF byte inside `bit_buf`.
+        if self.pos > 4096 - 16 {
+            self.drain_buf();
+        }
         let w = self.bit_buf;
+        // SWAR check for any 0xFF byte inside `bit_buf`.
         if (w & 0x8080_8080_8080_8080 & !(w.wrapping_add(0x0101_0101_0101_0101))) != 0 {
+            let mut p = self.pos;
             for b in w.to_be_bytes() {
-                self.out.push(b);
+                self.buf[p] = b;
+                p += 1;
                 if b == 0xFF {
-                    self.out.push(0x00);
+                    self.buf[p] = 0x00;
+                    p += 1;
                 }
             }
+            self.pos = p;
         } else {
-            self.out.extend_from_slice(&w.to_be_bytes());
+            let p = self.pos;
+            self.buf[p..p + 8].copy_from_slice(&w.to_be_bytes());
+            self.pos = p + 8;
         }
     }
 
@@ -220,6 +278,52 @@ impl<'a> FastBitWriter<'a> {
             self.free_bits = free;
             self.bit_buf = (self.bit_buf << size) | value;
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn write_block_masked(
+        &mut self,
+        zz: &[i16; 64],
+        nz_mask: u64,
+        prev_dc: i16,
+        dc: &HuffTable,
+        ac: &HuffTable,
+    ) -> i16 {
+        let dc_val = zz[0];
+        let diff = dc_val - prev_dc;
+        let (dc_sz, dc_bits) = get_code(diff);
+        let (h_len, h_code) = dc.lookup[dc_sz as usize];
+        self.write_bits(((h_code as u32) << dc_sz) | (dc_bits as u32), dc_sz + h_len);
+
+        let mut mask = nz_mask & !1u64;
+        if mask == 0 {
+            let (eob_len, eob_code) = ac.lookup[0x00];
+            self.write_bits(eob_code as u32, eob_len);
+            return dc_val;
+        }
+
+        let (zrl_len, zrl_code) = ac.lookup[0xF0];
+        let mut prev_pos = 0u32;
+        while mask != 0 {
+            let pos = mask.trailing_zeros();
+            let mut zero_run = (pos - prev_pos - 1) as u8;
+            while zero_run > 15 {
+                self.write_bits(zrl_code as u32, zrl_len);
+                zero_run -= 16;
+            }
+            let val = zz[pos as usize];
+            let (sz, bits) = get_code(val);
+            let sym = (zero_run << 4) | sz;
+            let (a_len, a_code) = ac.lookup[sym as usize];
+            self.write_bits(((a_code as u32) << sz) | (bits as u32), sz + a_len);
+            prev_pos = pos;
+            mask &= mask - 1;
+        }
+        if prev_pos < 63 {
+            let (eob_len, eob_code) = ac.lookup[0x00];
+            self.write_bits(eob_code as u32, eob_len);
+        }
+        dc_val
     }
 
     #[inline(always)]
@@ -269,6 +373,9 @@ impl<'a> FastBitWriter<'a> {
 
     pub(super) fn finalize(&mut self) {
         self.write_bits(0x7F, 7);
+        if self.pos > 0 {
+            self.drain_buf();
+        }
         while self.free_bits <= 56 {
             let b = ((self.bit_buf >> (56 - self.free_bits)) & 0xFF) as u8;
             self.out.push(b);

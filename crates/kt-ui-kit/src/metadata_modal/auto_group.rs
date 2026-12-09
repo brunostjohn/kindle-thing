@@ -14,11 +14,89 @@ use gpui_kit::{
 };
 use kt_core::settings::SeriesTitleFormat;
 use kt_device::auto_group::AutoGroupPlan;
+use std::rc::Rc;
 
 pub struct AutoGroupModalState {
-    pub plan: AutoGroupPlan,
+    pub plan: Rc<AutoGroupPlan>,
     pub format: SeriesTitleFormat,
-    pub scroll_handle: ScrollHandle,
+    pub preview_lines: Rc<Vec<String>>,
+    pub selected_groups: usize,
+    pub selected_books: usize,
+    pub list_state: ListState,
+}
+
+impl AutoGroupModalState {
+    pub fn new(plan: AutoGroupPlan, format: SeriesTitleFormat) -> Self {
+        let count = plan.proposals.len();
+        let mut state = Self {
+            plan: Rc::new(plan),
+            format,
+            preview_lines: Rc::new(Vec::new()),
+            selected_groups: 0,
+            selected_books: 0,
+            list_state: ListState::new(count, ListAlignment::Top, px(240.)),
+        };
+        state.rebuild_cache();
+        state
+    }
+
+    pub fn replace_plan(&mut self, plan: AutoGroupPlan, format: SeriesTitleFormat) {
+        self.list_state.reset(plan.proposals.len());
+        self.plan = Rc::new(plan);
+        self.format = format;
+        self.rebuild_cache();
+    }
+
+    pub fn toggle_group(&mut self, group_ix: usize) -> bool {
+        let plan = Rc::make_mut(&mut self.plan);
+        let Some(prop) = plan.proposals.get_mut(group_ix) else {
+            return false;
+        };
+        prop.enabled = !prop.enabled;
+        let members = prop.members.len();
+        if prop.enabled {
+            self.selected_groups += 1;
+            self.selected_books += members;
+        } else {
+            self.selected_groups = self.selected_groups.saturating_sub(1);
+            self.selected_books = self.selected_books.saturating_sub(members);
+        }
+        true
+    }
+
+    fn rebuild_cache(&mut self) {
+        let mut selected_groups = 0usize;
+        let mut selected_books = 0usize;
+        let mut lines = Vec::with_capacity(self.plan.proposals.len());
+        for prop in &self.plan.proposals {
+            if prop.enabled {
+                selected_groups += 1;
+                selected_books += prop.members.len();
+            }
+            let preview_items: String = prop
+                .members
+                .iter()
+                .take(6)
+                .map(|m| {
+                    if m.proposed_index.is_empty() {
+                        m.current_title.clone()
+                    } else {
+                        format!("#{} {}", m.proposed_index, m.proposed_display_title)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let line = if prop.members.len() > 6 {
+                format!("{preview_items} (+{} more)", prop.members.len() - 6)
+            } else {
+                preview_items
+            };
+            lines.push(line);
+        }
+        self.selected_groups = selected_groups;
+        self.selected_books = selected_books;
+        self.preview_lines = Rc::new(lines);
+    }
 }
 
 pub struct AutoGroupModalCallbacks {
@@ -34,14 +112,8 @@ pub fn render_auto_group_modal(
     cx: &mut App,
 ) -> AnyElement {
     let colors = cx.theme().colors;
-    let selected_groups = state.plan.proposals.iter().filter(|p| p.enabled).count();
-    let selected_books: usize = state
-        .plan
-        .proposals
-        .iter()
-        .filter(|p| p.enabled)
-        .map(|p| p.members.len())
-        .sum();
+    let selected_groups = state.selected_groups;
+    let selected_books = state.selected_books;
     let can_apply = selected_books > 0;
 
     let on_close_backdrop = callbacks.on_close.clone();
@@ -93,155 +165,173 @@ pub fn render_auto_group_modal(
             }))
             .into_any_element()
     } else {
+        let plan_rc = state.plan.clone();
+        let preview_lines = state.preview_lines.clone();
+        let on_toggle_group = callbacks.on_toggle_group;
+        let total_props = plan_rc.proposals.len();
+
         div()
             .flex_1()
             .min_h_0()
-            .relative()
+            .flex()
+            .flex_col()
             .overflow_hidden()
             .child(
                 div()
-                    .id("auto-group-modal-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&state.scroll_handle)
-                    .p_4()
+                    .px_4()
+                    .pt_3p5()
+                    .pb_3()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(colors.border)
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_1p5()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors.muted_foreground)
-                                    .child("Kindle library grouping format"),
-                            )
-                            .child(SegmentedGroup::new(format_pills).wrap())
-                            .child(MutedText::new(state.format.description())),
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.muted_foreground)
+                            .child("Kindle library grouping format"),
                     )
-                    .children(state.plan.proposals.iter().enumerate().map(|(ix, prop)| {
-                        let cb = callbacks.on_toggle_group.clone();
-                        let preview_items: String = prop
-                            .members
-                            .iter()
-                            .take(6)
-                            .map(|m| {
-                                if m.proposed_index.is_empty() {
-                                    m.current_title.clone()
-                                } else {
-                                    format!("#{} {}", m.proposed_index, m.proposed_display_title)
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        let more_suffix = if prop.members.len() > 6 {
-                            format!(" (+{} more)", prop.members.len() - 6)
-                        } else {
-                            String::new()
-                        };
-                        div()
-                            .id(SharedString::from(format!("auto-group-prop-{ix}")))
-                            .w_full()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(if prop.enabled {
-                                colors.ring.opacity(0.45)
-                            } else {
-                                colors.border
-                            })
-                            .bg(if prop.enabled {
-                                colors.secondary.opacity(0.6)
-                            } else {
-                                colors.background
-                            })
-                            .p_3()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(colors.secondary))
-                            .on_click(move |_, window, cx| cb(ix, window, cx))
-                            .flex()
-                            .items_start()
-                            .gap_2p5()
-                            .child(
-                                Icon::new(if prop.enabled {
-                                    I::SquareCheck
-                                } else {
-                                    I::Square
-                                })
-                                .size_4()
-                                .mt(px(2.))
-                                .text_color(if prop.enabled {
-                                    colors.foreground
-                                } else {
-                                    colors.muted_foreground
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(colors.foreground)
-                                                    .truncate()
-                                                    .child(prop.series_name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(colors.background)
-                                                    .border_1()
-                                                    .border_color(colors.border)
-                                                    .text_xs()
-                                                    .text_color(colors.muted_foreground)
-                                                    .child(format!("{} books", prop.members.len())),
-                                            ),
-                                    )
-                                    .when(!prop.author.is_empty(), |col| {
-                                        col.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(colors.muted_foreground)
-                                                .truncate()
-                                                .child(prop.author.clone()),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .child(format!("{preview_items}{more_suffix}")),
-                                    ),
-                            )
-                    }))
+                    .child(SegmentedGroup::new(format_pills).wrap())
+                    .child(MutedText::new(state.format.description()))
                     .when(!skipped_summary.is_empty(), |col| {
                         col.child(
                             div()
-                                .pt_1()
+                                .pt_0p5()
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
                                 .child(skipped_summary),
                         )
                     }),
             )
-            .child(Scrollbar::vertical(&state.scroll_handle))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        list(state.list_state.clone(), move |ix, _, _| {
+                            let Some(prop) = plan_rc.proposals.get(ix) else {
+                                return div().into_any_element();
+                            };
+                            let cb = on_toggle_group.clone();
+                            let preview_line = preview_lines.get(ix).cloned().unwrap_or_default();
+                            div()
+                                .w_full()
+                                .px_4()
+                                .when(ix == 0, |el| el.pt_3())
+                                .pb(if ix + 1 == total_props {
+                                    px(14.)
+                                } else {
+                                    px(10.)
+                                })
+                                .child(
+                                    div()
+                                        .id(("auto-group-prop", ix))
+                                        .w_full()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(if prop.enabled {
+                                            colors.ring.opacity(0.45)
+                                        } else {
+                                            colors.border
+                                        })
+                                        .bg(if prop.enabled {
+                                            colors.secondary.opacity(0.6)
+                                        } else {
+                                            colors.background
+                                        })
+                                        .p_3()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(colors.secondary))
+                                        .on_click(move |_, window, cx| cb(ix, window, cx))
+                                        .flex()
+                                        .items_start()
+                                        .gap_2p5()
+                                        .child(
+                                            Icon::new(if prop.enabled {
+                                                I::SquareCheck
+                                            } else {
+                                                I::Square
+                                            })
+                                            .size_4()
+                                            .mt(px(2.))
+                                            .text_color(if prop.enabled {
+                                                colors.foreground
+                                            } else {
+                                                colors.muted_foreground
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(colors.foreground)
+                                                                .truncate()
+                                                                .child(prop.series_name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px_2()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .bg(colors.background)
+                                                                .border_1()
+                                                                .border_color(colors.border)
+                                                                .text_xs()
+                                                                .text_color(colors.muted_foreground)
+                                                                .child(format!(
+                                                                    "{} books",
+                                                                    prop.members.len()
+                                                                )),
+                                                        ),
+                                                )
+                                                .when(!prop.author.is_empty(), |col| {
+                                                    col.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(colors.muted_foreground)
+                                                            .truncate()
+                                                            .child(prop.author.clone()),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(colors.muted_foreground)
+                                                        .child(preview_line),
+                                                ),
+                                        ),
+                                )
+                                .into_any_element()
+                        })
+                        .size_full(),
+                    )
+                    .child(
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(&state.list_state)
+                                .id("auto-group-modal-scrollbar")
+                                .viewport_from_layout(),
+                        ),
+                    ),
+            )
             .into_any_element()
     };
 

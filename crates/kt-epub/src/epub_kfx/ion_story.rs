@@ -180,7 +180,7 @@ pub(super) fn serialize_story_items<FS, FA, FC, FE>(
                 eid,
                 seg_eid,
                 kvg_eid,
-                block,
+                mut block,
                 style,
             } => {
                 let Some(pb_sid) = path_bundle_sid else {
@@ -195,8 +195,8 @@ pub(super) fn serialize_story_items<FS, FA, FC, FE>(
                         ..Default::default()
                     },
                 );
-                let alt_ref = intern_content(symtab, block.readable_alt.clone());
-                let mathml_ref = intern_content(symtab, block.raw_mathml.clone());
+                let alt_ref = intern_content(symtab, std::mem::take(&mut block.readable_alt));
+                let mathml_ref = intern_content(symtab, std::mem::take(&mut block.raw_mathml));
                 out_nodes.push(mathml_to_ion(
                     eid,
                     seg_eid,

@@ -53,92 +53,97 @@ fn encode_sqlite_varint(v: u64, out: &mut Vec<u8>) {
     out.extend_from_slice(&buf[..len]);
 }
 
-fn encode_sqlite_record(values: &[SqlVal]) -> Vec<u8> {
-    let mut header_types = Vec::with_capacity(values.len() * 2);
-    let mut body = Vec::with_capacity(values.len() * 8);
+struct RecordScratch {
+    header_types: Vec<u8>,
+    body: Vec<u8>,
+}
+
+impl RecordScratch {
+    fn new() -> Self {
+        Self {
+            header_types: Vec::with_capacity(64),
+            body: Vec::with_capacity(256),
+        }
+    }
+}
+
+fn encode_leaf_cell(rowid: i64, values: &[SqlVal], s: &mut RecordScratch) -> Result<Vec<u8>> {
+    s.header_types.clear();
+    s.body.clear();
     for v in values {
         match v {
-            SqlVal::Null => encode_sqlite_varint(0, &mut header_types),
-            SqlVal::Int(0) => encode_sqlite_varint(8, &mut header_types),
-            SqlVal::Int(1) => encode_sqlite_varint(9, &mut header_types),
+            SqlVal::Null => encode_sqlite_varint(0, &mut s.header_types),
+            SqlVal::Int(0) => encode_sqlite_varint(8, &mut s.header_types),
+            SqlVal::Int(1) => encode_sqlite_varint(9, &mut s.header_types),
             SqlVal::Int(n) => {
                 let n = *n;
                 if (-128..=127).contains(&n) {
-                    encode_sqlite_varint(1, &mut header_types);
-                    body.push(n as i8 as u8);
+                    encode_sqlite_varint(1, &mut s.header_types);
+                    s.body.push(n as i8 as u8);
                 } else if (-32768..=32767).contains(&n) {
-                    encode_sqlite_varint(2, &mut header_types);
-                    body.extend_from_slice(&(n as i16).to_be_bytes());
+                    encode_sqlite_varint(2, &mut s.header_types);
+                    s.body.extend_from_slice(&(n as i16).to_be_bytes());
                 } else if (-8_388_608..=8_388_607).contains(&n) {
-                    encode_sqlite_varint(3, &mut header_types);
+                    encode_sqlite_varint(3, &mut s.header_types);
                     let b = (n as i32).to_be_bytes();
-                    body.extend_from_slice(&b[1..4]);
+                    s.body.extend_from_slice(&b[1..4]);
                 } else if (i32::MIN as i64..=i32::MAX as i64).contains(&n) {
-                    encode_sqlite_varint(4, &mut header_types);
-                    body.extend_from_slice(&(n as i32).to_be_bytes());
+                    encode_sqlite_varint(4, &mut s.header_types);
+                    s.body.extend_from_slice(&(n as i32).to_be_bytes());
                 } else if (-140_737_488_355_328..=140_737_488_355_327).contains(&n) {
-                    encode_sqlite_varint(5, &mut header_types);
+                    encode_sqlite_varint(5, &mut s.header_types);
                     let b = n.to_be_bytes();
-                    body.extend_from_slice(&b[2..8]);
+                    s.body.extend_from_slice(&b[2..8]);
                 } else {
-                    encode_sqlite_varint(6, &mut header_types);
-                    body.extend_from_slice(&n.to_be_bytes());
+                    encode_sqlite_varint(6, &mut s.header_types);
+                    s.body.extend_from_slice(&n.to_be_bytes());
                 }
             }
             SqlVal::Real(f) => {
-                encode_sqlite_varint(7, &mut header_types);
-                body.extend_from_slice(&f.to_be_bytes());
+                encode_sqlite_varint(7, &mut s.header_types);
+                s.body.extend_from_slice(&f.to_be_bytes());
             }
             SqlVal::Blob(b) => {
-                encode_sqlite_varint(12 + 2 * (b.len() as u64), &mut header_types);
-                body.extend_from_slice(b);
+                encode_sqlite_varint(12 + 2 * (b.len() as u64), &mut s.header_types);
+                s.body.extend_from_slice(b);
             }
-            SqlVal::Text(s) => {
-                let bytes = s.as_bytes();
+            SqlVal::Text(txt) => {
+                let bytes = txt.as_bytes();
                 let capped = if bytes.len() > 2800 {
                     let mut end = 2800;
-                    while !s.is_char_boundary(end) {
+                    while !txt.is_char_boundary(end) {
                         end -= 1;
                     }
                     &bytes[..end]
                 } else {
                     bytes
                 };
-                encode_sqlite_varint(13 + 2 * (capped.len() as u64), &mut header_types);
-                body.extend_from_slice(capped);
+                encode_sqlite_varint(13 + 2 * (capped.len() as u64), &mut s.header_types);
+                s.body.extend_from_slice(capped);
             }
         }
     }
 
-    // Header length includes the varint encoding of header_len itself
-    let mut hdr_len = header_types.len() + 1;
+    let mut hdr_len = s.header_types.len() + 1;
     let mut tmp = [0u8; 9];
-    loop {
-        let tmp_len = encode_sqlite_varint_stack(hdr_len as u64, &mut tmp);
-        let needed = tmp_len + header_types.len();
+    let tmp_len = loop {
+        let n = encode_sqlite_varint_stack(hdr_len as u64, &mut tmp);
+        let needed = n + s.header_types.len();
         if needed == hdr_len {
-            let mut record = Vec::with_capacity(hdr_len + body.len());
-            record.extend_from_slice(&tmp[..tmp_len]);
-            record.extend_from_slice(&header_types);
-            record.extend_from_slice(&body);
-            return record;
+            break n;
         }
         hdr_len = needed;
+    };
+    let payload_len = hdr_len + s.body.len();
+    if payload_len > MAX_LEAF_CELL_PAYLOAD {
+        bail!("SQLite row payload ({payload_len} bytes) exceeded single-page local limit.");
     }
-}
-
-fn encode_leaf_cell(rowid: i64, values: &[SqlVal]) -> Result<Vec<u8>> {
-    let payload = encode_sqlite_record(values);
-    if payload.len() > MAX_LEAF_CELL_PAYLOAD {
-        bail!(
-            "SQLite row payload ({} bytes) exceeded single-page local limit.",
-            payload.len()
-        );
-    }
-    let mut cell = Vec::with_capacity(payload.len() + 16);
-    encode_sqlite_varint(payload.len() as u64, &mut cell);
+    let mut cell = Vec::with_capacity(payload_len + 16);
+    encode_sqlite_varint(payload_len as u64, &mut cell);
     encode_sqlite_varint(rowid as u64, &mut cell);
-    cell.extend_from_slice(&payload);
+    cell.extend_from_slice(&tmp[..tmp_len]);
+    cell.extend_from_slice(&s.header_types);
+    cell.extend_from_slice(&s.body);
     Ok(cell)
 }
 
@@ -210,6 +215,7 @@ pub fn build_sqlite3_with_user_version(tables: &[SqlTable], user_version: u32) -
     // Page 1 is reserved for sqlite_master. User tables start at page 2.
     let mut user_pages: Vec<Vec<u8>> = Vec::new();
     let mut master_rows: Vec<(i64, Vec<SqlVal>)> = Vec::with_capacity(tables.len());
+    let mut rec_scratch = RecordScratch::new();
 
     for (t_idx, table) in tables.iter().enumerate() {
         let mut row_order: Vec<usize> = (0..table.rows.len()).collect();
@@ -223,7 +229,7 @@ pub fn build_sqlite3_with_user_version(tables: &[SqlTable], user_version: u32) -
 
         for row_idx in row_order {
             let (rowid, vals) = &table.rows[row_idx];
-            let cell = encode_leaf_cell(*rowid, vals)?;
+            let cell = encode_leaf_cell(*rowid, vals, &mut rec_scratch)?;
             let needed = cell.len() + 2; // cell + 2-byte cell pointer
             if !cur_cells.is_empty() && cur_bytes + needed > SQLITE_PAGE_SIZE {
                 leaf_batches.push((std::mem::take(&mut cur_cells), last_rowid));
@@ -272,7 +278,7 @@ pub fn build_sqlite3_with_user_version(tables: &[SqlTable], user_version: u32) -
 
     let mut master_cells = Vec::with_capacity(master_rows.len());
     for (rid, vals) in &master_rows {
-        master_cells.push(encode_leaf_cell(*rid, vals)?);
+        master_cells.push(encode_leaf_cell(*rid, vals, &mut rec_scratch)?);
     }
     let mut page1 = build_leaf_page(100, &master_cells);
 

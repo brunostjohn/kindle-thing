@@ -68,7 +68,6 @@ impl KindleThing {
         let bar_content = if self.selection_bar_anim.open || closing {
             self.selection_bar_anim
                 .snapshot
-                .clone()
                 .map(|snap| self.render_selection_bar_content(&snap, closing, cx))
         } else {
             None

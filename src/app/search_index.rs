@@ -108,7 +108,7 @@ impl RemoteDeviceIndex {
         for entry in remote_books {
             let fmt = entry.format.trim().to_ascii_uppercase();
             let info = DeviceBookMatch {
-                documents_path: device_entry_key(entry),
+                documents_path: device_entry_key(entry).to_owned(),
                 is_kfx: fmt == "KFX",
                 format: fmt,
                 is_drm_protected: entry.is_drm_protected,

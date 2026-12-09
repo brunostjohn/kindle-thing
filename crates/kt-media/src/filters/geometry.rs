@@ -1,10 +1,67 @@
-//! Double-page spread transforms (Keep / Split / Rotate) and vertical webtoon strip slicing.
+//! Double-page spread transforms (Keep / Split / Rotate / Both with content-aware center-seam
+//! finding) and vertical webtoon strip slicing.
 
 use image::{GrayImage, RgbImage, imageops};
 use kt_core::settings::SpreadMode;
 
-fn split_raw_halves<const CH: usize>(raw: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, Vec<u8>, u32) {
+/// Find the lowest-energy vertical gutter seam within `[47%, 53%]` of spread width so off-center
+/// scans never slice speech bubbles or panel borders at exact `w / 2`.
+fn find_best_split_x<const CH: usize>(raw: &[u8], w: u32, h: u32) -> u32 {
     let mid = w / 2;
+    let lo = ((w * 47) / 100).max(2);
+    let hi = ((w * 53) / 100).min(w.saturating_sub(3));
+    if hi <= lo || h < 32 {
+        return mid;
+    }
+    let stride = (w as usize) * CH;
+    let y_step = ((h as usize) / 256).max(1);
+    let mut best_x = mid;
+    let mut best_cost = u64::MAX;
+
+    for x in lo..=hi {
+        let mut cross_energy = 0u64;
+        let mut col_var = 0u64;
+        let mut content_pen = 0u64;
+        let mut prev_v: Option<u8> = None;
+        let x_u = x as usize;
+        for y in (0..h as usize).step_by(y_step) {
+            let row = &raw[y * stride..(y + 1) * stride];
+            let luma_at = |col: usize| -> (u8, u8) {
+                if CH == 1 {
+                    (row[col], 0)
+                } else {
+                    let o = col * 3;
+                    let (r, g, b) = (row[o], row[o + 1], row[o + 2]);
+                    let l = ((77u32 * r as u32 + 150 * g as u32 + 29 * b as u32 + 128) >> 8) as u8;
+                    let ch = r.max(g).max(b) - r.min(g).min(b);
+                    (l, ch)
+                }
+            };
+            let (lc, ch) = luma_at(x_u);
+            let (ll, _) = luma_at(x_u - 1);
+            let (lr, _) = luma_at(x_u + 1);
+            cross_energy += u64::from(lc.abs_diff(ll)) + u64::from(lc.abs_diff(lr));
+            if !(ch <= 24 && (lc >= 232 || lc <= 24)) {
+                content_pen += 32;
+            }
+            if let Some(pv) = prev_v {
+                col_var += u64::from(lc.abs_diff(pv));
+            }
+            prev_v = Some(lc);
+        }
+        // Small center-distance tie-breaker keeps exact `w/2` on uniform/symmetric digital spreads.
+        let dist_pen = u64::from(x.abs_diff(mid)) * 12;
+        let cost = cross_energy * 2 + col_var + content_pen + dist_pen;
+        if cost < best_cost {
+            best_cost = cost;
+            best_x = x;
+        }
+    }
+    best_x
+}
+
+fn split_raw_halves<const CH: usize>(raw: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, Vec<u8>, u32) {
+    let mid = find_best_split_x::<CH>(raw, w, h);
     let left_w = mid;
     let right_w = w - mid;
     let left_stride = (left_w as usize) * CH;
@@ -45,6 +102,19 @@ pub fn apply_spread_mode(
                 (vec![left, right], true)
             }
         }
+        SpreadMode::Both => {
+            let rotated = imageops::rotate90(&rgb);
+            let (left_buf, left_w, right_buf, right_w) = split_raw_halves::<3>(rgb.as_raw(), w, h);
+            let left =
+                RgbImage::from_raw(left_w, h, left_buf).expect("valid left split dimensions");
+            let right =
+                RgbImage::from_raw(right_w, h, right_buf).expect("valid right split dimensions");
+            if direction == "rtl" {
+                (vec![rotated, right, left], true)
+            } else {
+                (vec![rotated, left, right], true)
+            }
+        }
     }
 }
 
@@ -71,6 +141,19 @@ pub fn apply_spread_mode_luma(
                 (vec![right, left], true)
             } else {
                 (vec![left, right], true)
+            }
+        }
+        SpreadMode::Both => {
+            let rotated = imageops::rotate90(&gray);
+            let (left_buf, left_w, right_buf, right_w) = split_raw_halves::<1>(gray.as_raw(), w, h);
+            let left =
+                GrayImage::from_raw(left_w, h, left_buf).expect("valid left split dimensions");
+            let right =
+                GrayImage::from_raw(right_w, h, right_buf).expect("valid right split dimensions");
+            if direction == "rtl" {
+                (vec![rotated, right, left], true)
+            } else {
+                (vec![rotated, left, right], true)
             }
         }
     }

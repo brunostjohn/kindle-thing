@@ -199,6 +199,7 @@ where
         backdrop_style_map: FxHashMap::default(),
         next_eid: 1000,
         has_jpeg_rst_marker: false,
+        ion_enc: kt_ion::IonEncoder::with_capacity(4096),
     };
 
     let popup_content_sid = has_dual_reading_order.then(|| ctx.symtab.intern("content_1"));

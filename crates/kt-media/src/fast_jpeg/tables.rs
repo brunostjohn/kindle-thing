@@ -16,6 +16,22 @@ const ANNEX_K_CHROMA: [u16; 64] = [
     99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
 ];
 
+/// Psychovisual Comic / E-Ink luminance quantization table (natural 8×8 order).
+/// Preserves low-frequency horizontal/vertical stroke precision while attenuating invisible
+/// high-frequency diagonal dust smoothly (MozJPEG MSSSIM/Robidoux-inspired).
+const PSYCHOVISUAL_LUMA: [u16; 64] = [
+    14, 12, 12, 17, 26, 42, 62, 88, 12, 13, 16, 22, 32, 54, 68, 82, 12, 16, 20, 28, 44, 64, 88,
+    118, 17, 22, 28, 38, 56, 84, 108, 144, 26, 32, 44, 56, 76, 108, 136, 176, 42, 54, 64, 84, 108,
+    136, 172, 216, 62, 68, 88, 108, 136, 172, 210, 240, 88, 82, 118, 144, 176, 216, 240, 255,
+];
+
+/// Psychovisual chrominance quantization table (MozJPEG MSSSIM/Robidoux-inspired, natural 8×8).
+const PSYCHOVISUAL_CHROMA: [u16; 64] = [
+    18, 20, 26, 48, 99, 99, 99, 99, 20, 24, 30, 68, 99, 99, 99, 99, 26, 30, 58, 99, 99, 99, 99, 99,
+    48, 68, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+];
+
 /// ITU-T T.81 Figure A.6 zig-zag scan order (maps zigzag index -> natural 8×8 index).
 pub(super) const ZIGZAG: [u8; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
@@ -79,6 +95,8 @@ pub struct QTable {
     pub recip: [i32; 64],
     /// Exact `jpeg-encoder 0.7` rounding corrections (natural 8×8 order).
     pub corr: [i32; 64],
+    /// Precomputed `1.0 / (raw[i] * 8.0)` in natural 8×8 order for zero-division trellis DP.
+    pub inv_step8: [f32; 64],
 }
 
 fn compute_reciprocal(divisor: u32) -> (i32, i32) {
@@ -104,14 +122,21 @@ fn build_qtable(base: &[u16; 64], quality: u8) -> QTable {
     let mut raw = [1u8; 64];
     let mut recip = [0i32; 64];
     let mut corr = [0i32; 64];
+    let mut inv_step8 = [0.0f32; 64];
     for i in 0..64 {
         let v = ((base[i] as u32 * scale + 50) / 100).clamp(1, 255);
         raw[i] = v as u8;
         let (r, c) = compute_reciprocal(v << 3);
         recip[i] = r;
         corr[i] = c;
+        inv_step8[i] = 1.0 / ((v << 3) as f32);
     }
-    QTable { raw, recip, corr }
+    QTable {
+        raw,
+        recip,
+        corr,
+        inv_step8,
+    }
 }
 
 pub fn luma_qtable(quality: u8) -> &'static QTable {
@@ -132,6 +157,30 @@ pub(super) fn chroma_qtable(quality: u8) -> &'static QTable {
         let mut v = Vec::with_capacity(101);
         for q in 0..=100u8 {
             v.push(build_qtable(&ANNEX_K_CHROMA, q));
+        }
+        v.into_boxed_slice().try_into().ok().unwrap()
+    });
+    &all[quality.clamp(1, 100) as usize]
+}
+
+pub(super) fn psycho_luma_qtable(quality: u8) -> &'static QTable {
+    static TABLES: OnceLock<Box<[QTable; 101]>> = OnceLock::new();
+    let all = TABLES.get_or_init(|| {
+        let mut v = Vec::with_capacity(101);
+        for q in 0..=100u8 {
+            v.push(build_qtable(&PSYCHOVISUAL_LUMA, q));
+        }
+        v.into_boxed_slice().try_into().ok().unwrap()
+    });
+    &all[quality.clamp(1, 100) as usize]
+}
+
+pub(super) fn psycho_chroma_qtable(quality: u8) -> &'static QTable {
+    static TABLES: OnceLock<Box<[QTable; 101]>> = OnceLock::new();
+    let all = TABLES.get_or_init(|| {
+        let mut v = Vec::with_capacity(101);
+        for q in 0..=100u8 {
+            v.push(build_qtable(&PSYCHOVISUAL_CHROMA, q));
         }
         v.into_boxed_slice().try_into().ok().unwrap()
     });

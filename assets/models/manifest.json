@@ -1,0 +1,10 @@
+{
+  "models": [
+    {
+      "id": "waifu2x_cunet_art_n1_2x",
+      "filename": "waifu2x_cunet_art_n1_2x.onnx",
+      "url": "https://huggingface.co/deepghs/waifu2x_onnx/resolve/main/20250502/onnx_models/cunet/art/noise1_scale2x.onnx",
+      "sha256": "8676098939edfb0fc7d7a40839ec650ba9412229f703a9eb04d8ed521938f824"
+    }
+  ]
+}

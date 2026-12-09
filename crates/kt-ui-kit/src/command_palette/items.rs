@@ -274,14 +274,14 @@ fn match_tier(haystack: &str, needle: &str) -> u32 {
     }
 }
 
-pub fn filter_palette_items(items: &[PaletteItem], query: &str) -> Vec<PaletteItem> {
+pub fn filter_palette_indices(items: &[PaletteItem], query: &str) -> Vec<usize> {
     let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if tokens.is_empty() {
-        return items.to_vec();
+        return (0..items.len()).collect();
     }
     let full_query = tokens.join(" ");
 
-    let mut scored: Vec<(u32, usize, &PaletteItem)> = items
+    let mut scored: Vec<(u32, usize)> = items
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
@@ -310,13 +310,17 @@ pub fn filter_palette_items(items: &[PaletteItem], query: &str) -> Vec<PaletteIt
                 _ => 0,
             };
 
-            Some((score, idx, item))
+            Some((score, idx))
         })
         .collect();
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored
+    scored.into_iter().map(|(_, idx)| idx).collect()
+}
+
+pub fn filter_palette_items(items: &[PaletteItem], query: &str) -> Vec<PaletteItem> {
+    filter_palette_indices(items, query)
         .into_iter()
-        .map(|(_, _, item)| item.clone())
+        .map(|idx| items[idx].clone())
         .collect()
 }

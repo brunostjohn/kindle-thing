@@ -1,7 +1,9 @@
 use super::{ComicPreviewWindow, DEFAULT_GAMMA_PCT, GAMMA_STEP, shared};
 use crate::{
     app::components::SegmentedGroup,
-    settings::{ComicSharpen, MAX_COMIC_GAMMA_PCT, MIN_COMIC_GAMMA_PCT},
+    settings::{
+        ColorProfile, ComicSharpen, MAX_COMIC_GAMMA_PCT, MIN_COMIC_GAMMA_PCT, PreviewSoftProof,
+    },
 };
 use gpui_kit::{
     assets::IconName as I,
@@ -142,6 +144,9 @@ impl ComicPreviewWindow {
         let gamma_pct = self.gamma_pct;
         let clean_scans = self.clean_scans;
         let one_bit_bw = self.one_bit_bw;
+        let four_bit_png = self.four_bit_png;
+        let color_profile = self.color_profile;
+        let soft_proof = self.soft_proof;
         let auto_stitch = self.auto_stitch_spreads;
         let page_index = self.page_index;
         let total_pages = self.total_pages;
@@ -158,6 +163,38 @@ impl ComicPreviewWindow {
             || page_index + 1 >= total_pages
             || candidate_trailing == trim_trailing
             || trim_leading.saturating_add(candidate_trailing) >= total_pages;
+
+        let color_pills: Vec<_> = ColorProfile::all()
+            .iter()
+            .copied()
+            .map(|profile| {
+                shared::toolbar_pill(
+                    SharedString::from(format!("preview-win-color-{}", profile.as_str())),
+                    profile.label(),
+                    color_profile == profile,
+                    editable,
+                    colors,
+                    move |this: &mut Self, cx| this.set_color_profile(profile, cx),
+                    cx,
+                )
+            })
+            .collect();
+
+        let proof_pills: Vec<_> = PreviewSoftProof::all()
+            .iter()
+            .copied()
+            .map(|mode| {
+                shared::toolbar_pill(
+                    SharedString::from(format!("preview-win-proof-{}", mode.as_str())),
+                    mode.label(),
+                    soft_proof == mode,
+                    true,
+                    colors,
+                    move |this: &mut Self, cx| this.set_soft_proof(mode, cx),
+                    cx,
+                )
+            })
+            .collect();
 
         let sharpen_pills: Vec<_> = ComicSharpen::all()
             .iter()
@@ -213,6 +250,16 @@ impl ComicPreviewWindow {
                     .items_center()
                     .gap_4()
                     .child(shared::toolbar_labeled_control(
+                        "Color",
+                        SegmentedGroup::new(color_pills),
+                        colors,
+                    ))
+                    .child(shared::toolbar_labeled_control(
+                        "E-Ink Proof",
+                        SegmentedGroup::new(proof_pills),
+                        colors,
+                    ))
+                    .child(shared::toolbar_labeled_control(
                         "Sharpen",
                         SegmentedGroup::new(sharpen_pills),
                         colors,
@@ -245,6 +292,19 @@ impl ComicPreviewWindow {
                         |this: &mut Self, cx| {
                             let next = !this.one_bit_bw;
                             this.set_one_bit_bw(next, cx);
+                        },
+                        cx,
+                    ))
+                    .child(shared::toolbar_switch(
+                        "preview-win-four-bit-png",
+                        "4-bit PNG",
+                        four_bit_png,
+                        !editable,
+                        "Lossless 4-bit 16-level E-Ink manga PNG with blue-noise dithering",
+                        colors,
+                        |this: &mut Self, cx| {
+                            let next = !this.four_bit_png;
+                            this.set_four_bit_png(next, cx);
                         },
                         cx,
                     ))

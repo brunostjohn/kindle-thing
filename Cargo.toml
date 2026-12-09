@@ -47,6 +47,7 @@ jpeg-encoder = "0.7"
 zune-jpeg = "0.5"
 pic-scale = { version = "0.7", default-features = false, features = ["neon", "sse", "avx"] }
 wgpu = "29"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
 bytemuck = { version = "1", features = ["derive"] }
 rustc-hash = "2"
 html5ever = "0.27"
@@ -56,10 +57,12 @@ sha2 = "0.11"
 hex = "0.4"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+libdeflater = "1.27"
 rars = { version = "0.13", default-features = false, features = ["cjk-names"] }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
 roxmltree = "0.21"
 hayro = "0.9"
+memmap2 = "0.9.12"
 mtp-rs = "0.41"
 nusb = "0.2"
 gpui-updater-core = "0.4"

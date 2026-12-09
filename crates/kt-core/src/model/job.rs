@@ -2,7 +2,10 @@
 
 use crate::{
     serde_util::{default_gamma_pct, default_true, default_wordwise_difficulty},
-    settings::{ComicPanelMode, ComicSharpen, KindleModel, SeriesTitleFormat, SpreadMode},
+    settings::{
+        ColorProfile, ComicPanelMode, ComicSharpen, ComicUpscale, InkWeight, KindleModel,
+        SeriesTitleFormat, SmartCompressionProfile, SpreadMode,
+    },
     typography_config::TypographyConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -80,6 +83,22 @@ pub struct ConvertJob {
     #[serde(default)]
     pub one_bit_bw: bool,
     #[serde(default)]
+    pub four_bit_png: bool,
+    #[serde(default)]
+    pub smart_bw_compression: bool,
+    #[serde(default)]
+    pub smart_compression_profile: SmartCompressionProfile,
+    #[serde(default)]
+    pub ink_weight: InkWeight,
+    #[serde(default)]
+    pub comic_upscale: ComicUpscale,
+    #[serde(default)]
+    pub color_profile: ColorProfile,
+    #[serde(default)]
+    pub local_contrast: bool,
+    #[serde(default)]
+    pub auto_deskew: bool,
+    #[serde(default)]
     pub auto_stitch_spreads: bool,
     #[serde(default)]
     pub panel_mode: ComicPanelMode,
@@ -119,6 +138,10 @@ pub struct ConvertJob {
     pub typography: TypographyConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_documents_path: Option<String>,
+    /// Optional override for the per-volume `.kfx` byte budget before automatic volume splitting
+    /// (`None` uses Kindle's safe 1.90 GiB budget below its 32-bit 2 GiB firmware limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_kfx_bytes: Option<u64>,
 }
 
 impl Default for ConvertJob {
@@ -149,6 +172,14 @@ impl Default for ConvertJob {
             rainbow_eraser: false,
             clean_scans: true,
             one_bit_bw: false,
+            four_bit_png: false,
+            smart_bw_compression: false,
+            smart_compression_profile: SmartCompressionProfile::Default,
+            ink_weight: InkWeight::Off,
+            comic_upscale: ComicUpscale::Off,
+            color_profile: ColorProfile::Standard,
+            local_contrast: false,
+            auto_deskew: false,
             auto_stitch_spreads: false,
             panel_mode: ComicPanelMode::default(),
             facing_pages: false,
@@ -169,6 +200,7 @@ impl Default for ConvertJob {
             wordwise_difficulty: default_wordwise_difficulty(),
             typography: TypographyConfig::default(),
             replace_documents_path: None,
+            max_kfx_bytes: None,
         }
     }
 }

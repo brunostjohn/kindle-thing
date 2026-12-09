@@ -95,7 +95,7 @@ impl KindleThing {
             .filter(|entry| {
                 let key = device_entry_key(entry);
                 targets.iter().any(|t| {
-                    t.eq_ignore_ascii_case(&key)
+                    t.eq_ignore_ascii_case(key)
                         || t.eq_ignore_ascii_case(&entry.documents_path)
                         || t.eq_ignore_ascii_case(&entry.relative_path)
                         || t.eq_ignore_ascii_case(&entry.filename)
@@ -106,7 +106,10 @@ impl KindleThing {
             return;
         }
 
-        let ordered_targets: Vec<String> = matched.iter().map(|e| device_entry_key(e)).collect();
+        let ordered_targets: Vec<String> = matched
+            .iter()
+            .map(|e| device_entry_key(e).to_owned())
+            .collect();
         let is_single = matched.len() == 1;
         let mut kfx_editable_count = 0usize;
         let mut non_kfx_count = 0usize;
@@ -260,7 +263,8 @@ impl KindleThing {
             .device_books
             .iter()
             .map(device_entry_key)
-            .filter(|k| self.selected_device_paths.contains(k))
+            .filter(|&k| self.selected_device_paths.contains(k))
+            .map(str::to_owned)
             .collect();
         self.open_device_metadata_modal_for(targets, window, cx);
     }

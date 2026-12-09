@@ -69,29 +69,35 @@ where
             .clamp(1, 16)
             .min(page_nodes.len())
             .max(1);
-        let chunk_size = page_nodes.len().div_ceil(workers);
-        let actual_chunks = page_nodes.len().div_ceil(chunk_size);
-        let parallel_progress = ParallelProgress::new(page_nodes.len(), actual_chunks);
-        let mut out = vec![PdfPageLayout::default(); page_nodes.len()];
+        let parallel_progress = ParallelProgress::new(page_nodes.len(), workers);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<PdfPageLayout>>> = (0..page_nodes.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
         std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(actual_chunks);
-            for (nodes_chunk, out_chunk) in page_nodes
-                .chunks(chunk_size)
-                .zip(out.chunks_mut(chunk_size))
-            {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
                 let index_ref = &index;
+                let nodes_ref = &page_nodes;
                 let prog_ref = &parallel_progress;
+                let cursor_ref = &next_idx;
+                let slots_ref = &slots;
                 handles.push(s.spawn(move || {
                     let _g = prog_ref.worker_guard();
                     let mut worker_file = index_ref.open_file_if_seeking().ok().flatten();
                     let mut raw_buf = Vec::new();
-                    for (node, slot) in nodes_chunk.iter().zip(out_chunk.iter_mut()) {
-                        *slot = extract_single_page_layout(
+                    loop {
+                        let pi = cursor_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if pi >= nodes_ref.len() {
+                            break;
+                        }
+                        let layout = extract_single_page_layout(
                             index_ref,
-                            node,
+                            &nodes_ref[pi],
                             worker_file.as_mut(),
                             &mut raw_buf,
                         );
+                        *slots_ref[pi].lock().unwrap() = Some(layout);
                         prog_ref.inc();
                     }
                 }));
@@ -106,7 +112,10 @@ where
                 let _ = h.join();
             }
         });
-        out
+        slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap().unwrap_or_default())
+            .collect()
     } else {
         let mut raw_buf = Vec::new();
         let mut throttler = ProgressThrottler::default_cadence();

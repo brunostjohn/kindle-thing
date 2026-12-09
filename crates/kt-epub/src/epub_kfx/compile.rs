@@ -12,10 +12,11 @@ use crate::dictionary::{compile_dictionary_epub_to_kfx, is_dictionary_epub_opf};
 use crate::epub_rich::{load_embedded_fonts, parse_opf_rich_metadata};
 use anyhow::{Context, Result, bail};
 use kt_core::progress::{ProgressThrottler, format_bytes_progress};
+use kt_core::settings::ColorProfile;
 use kt_core::zip_util::read_zip_entry;
 use kt_kfx::kfx::{ValidationSummary, resolve_asin_and_cde};
 use kt_media::covers::generate_typographic_cover_jpeg;
-use kt_media::images::MediaSpool;
+use kt_media::images::{MediaSpool, enhance_embedded_cover_bytes};
 use kt_sidecars::{
     KindleSidecarBundle, SidecarOptions, generate_sidecar_bundle,
     generate_sidecar_bundle_from_pid_runs_with_progress,
@@ -45,6 +46,8 @@ pub struct EpubCompileOverrides<'a> {
     pub generate_xray: bool,
     pub generate_wordwise: bool,
     pub wordwise_difficulty: u8,
+    pub color_profile: ColorProfile,
+    pub local_contrast: bool,
 }
 
 impl Default for EpubCompileOverrides<'_> {
@@ -66,6 +69,8 @@ impl Default for EpubCompileOverrides<'_> {
             generate_xray: true,
             generate_wordwise: true,
             wordwise_difficulty: 5,
+            color_profile: ColorProfile::Standard,
+            local_contrast: false,
         }
     }
 }
@@ -242,6 +247,15 @@ where
             using_override_cover = true;
         }
     }
+    // Enhance embedded cover once (ICC -> sRGB, border trim, linear Lanczos3, Kaleido 3 / Clarity,
+    // 4:4:4 baseline JPEG) so BOTH the in-book KFX cover and the Kindle lockscreen thumbnail shine.
+    if (overrides.color_profile.is_boosted() || overrides.local_contrast)
+        && let Some(raw_cov) = cover_raw_bytes.as_deref()
+        && let Ok((enhanced, _, _)) =
+            enhance_embedded_cover_bytes(raw_cov, overrides.color_profile, overrides.local_contrast)
+    {
+        cover_raw_bytes = Some(enhanced);
+    }
 
     // Build sections, images, targets, headings, KVG paths, fonts, and chapter text
     let mut spool = MediaSpool::new(output.with_extension("media.spool"));
@@ -294,7 +308,7 @@ where
     let max_workers = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
-        .clamp(1, 8);
+        .clamp(1, 12);
     let mut extra_zips: Vec<zip::ZipArchive<File>> = Vec::new();
 
     // Phase 1: Parse spine XHTML documents into Send `DraftChapter` ASTs (parallel when >= 4 chapters).
@@ -367,10 +381,6 @@ where
     }
     let embedded_fonts = load_embedded_fonts(&mut archive, &builder.font_specs);
 
-    // Free unused chapter plain texts before building the KFX Ion AST
-    builder.chapter_plain_texts.clear();
-    builder.chapter_plain_texts.shrink_to_fit();
-
     let section_count = builder.sections.len();
     progress(
         &format!(
@@ -416,38 +426,41 @@ where
         collect_pid_runs,
     );
 
-    // Build Kindle USB sidecars (X-Ray .asc, Word Wise .kll, lockscreen cover thumbnail) using exact KFX PIDs
-    progress("Generating X-Ray, Word Wise & cover sidecars", 0.80);
-    let sidecars = generate_sidecar_bundle_from_pid_runs_with_progress(
-        "book",
-        &eff_asin,
-        &container.container_id,
-        eff_cde,
-        cover_raw_bytes.as_deref(),
-        &pid_runs,
-        max_pid,
-        sidecar_opts,
-        |done, total| {
-            let pct = ((done as f32 / total.max(1) as f32) * 100.0).round() as u32;
-            progress(
-                &format!("Generating X-Ray, Word Wise & cover sidecars ({pct}%)"),
-                0.80 + 0.08 * (done as f32 / total.max(1) as f32),
-            );
-        },
-    );
-    drop(pid_runs);
-
-    progress("Streaming KFX file to disk", 0.89);
-    let (expected_len, payload_sha1) =
-        container.write_to_file_with_progress(output, |written, total| {
+    // Run Kindle USB sidecar generation (X-Ray .asc, Word Wise .kll, lockscreen cover thumbnail)
+    // IN PARALLEL with streaming the finished KFX container to disk — they share zero mutable state!
+    progress("Streaming KFX & generating sidecars", 0.80);
+    let container_id = container.container_id.clone();
+    let progress_mtx = std::sync::Mutex::new(&mut progress);
+    let (sidecars, write_res) = std::thread::scope(|s| {
+        let sidecar_handle = s.spawn(|| {
+            generate_sidecar_bundle_from_pid_runs_with_progress(
+                "book",
+                &eff_asin,
+                &container_id,
+                eff_cde,
+                cover_raw_bytes.as_deref(),
+                &pid_runs,
+                max_pid,
+                sidecar_opts,
+                |_done, _total| {},
+            )
+        });
+        let write_res = container.write_to_file_with_progress(output, |written, total| {
             let frac = if total > 0 {
                 (written as f32 / total as f32).clamp(0.0, 1.0)
             } else {
                 1.0
             };
             let label = format_bytes_progress("Streaming KFX file to disk", written, total);
-            progress(&label, 0.89 + 0.10 * frac);
-        })?;
+            if let Ok(mut cb) = progress_mtx.lock() {
+                cb(&label, 0.80 + 0.19 * frac);
+            }
+        });
+        let sidecars = sidecar_handle.join().unwrap_or_default();
+        (sidecars, write_res)
+    });
+    let (expected_len, payload_sha1) = write_res?;
+    drop(pid_runs);
     drop(container);
     drop(spool);
     progress("Reflowable KFX ready", 1.0);

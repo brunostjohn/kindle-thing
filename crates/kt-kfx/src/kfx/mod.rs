@@ -43,6 +43,19 @@ pub(super) const MAX_INSPECT_HEADER_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const MAX_INSPECT_ENTITY_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const MAX_INSPECT_POS_BYTES: u64 = 512 * 1024;
 
+/// Hard maximum size of a single `.kfx` file on Amazon Kindle firmware (`2 GiB - 1` bytes).
+/// Kindle userspace (`scanner`, `libKindleEinkYJExtractorShared.so`, `libYJSDK-shared.so`,
+/// `KPPMainAppV2`) ships as 32-bit `armhf` with 32-bit `off_t` (`stat`/`fstat`/`fseek`/`lseek`),
+/// so any `.kfx` file `>= 2,147,483,648` bytes fails with `EOVERFLOW` and cannot be indexed or opened.
+pub const KINDLE_KFX_HARD_MAX_BYTES: u64 = i32::MAX as u64;
+
+/// Conservative single-volume KFX threshold (`1.90 GiB`, ~155 MiB below Kindle's 2 GiB hard limit)
+/// above which huge comics are automatically split into multiple Kindle-safe `.kfx` volumes.
+pub const KINDLE_KFX_SAFE_TARGET_BYTES: u64 = 1_900 * 1024 * 1024;
+
+/// Per-part byte budget (`1.85 GiB`) when auto-splitting an oversized comic into multiple volumes.
+pub const KINDLE_KFX_SPLIT_BUDGET_BYTES: u64 = 1_850 * 1024 * 1024;
+
 #[inline]
 pub(super) fn is_root_entity_fid(fid_sid: u32, ftype: u32) -> bool {
     fid_sid == SID_EMPTY_ID || fid_sid == ftype

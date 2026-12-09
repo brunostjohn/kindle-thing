@@ -178,14 +178,17 @@ pub fn filter_clippings(books: &[BookClippings], query: &str) -> Vec<BookClippin
     }
 
     let mut filtered = Vec::new();
+    let mut remaining_tokens: Vec<&str> = Vec::with_capacity(tokens.len());
     for book in books {
-        let title_lower = book.title.to_lowercase();
-        let author_lower = book.author.to_lowercase();
-        let remaining_tokens: Vec<&str> = tokens
-            .iter()
-            .map(String::as_str)
-            .filter(|&tok| !title_lower.contains(tok) && !author_lower.contains(tok))
-            .collect();
+        remaining_tokens.clear();
+        for tok in &tokens {
+            let t = tok.as_str();
+            if !kt_core::text::contains_ci(&book.title, t)
+                && !kt_core::text::contains_ci(&book.author, t)
+            {
+                remaining_tokens.push(t);
+            }
+        }
 
         if remaining_tokens.is_empty() {
             filtered.push(book.clone());
@@ -196,13 +199,10 @@ pub fn filter_clippings(books: &[BookClippings], query: &str) -> Vec<BookClippin
             .entries
             .iter()
             .filter(|entry| {
-                let body_lower = entry.body.to_lowercase();
-                let entry_title = entry.book_title.to_lowercase();
-                let entry_author = entry.author.to_lowercase();
                 remaining_tokens.iter().all(|&tok| {
-                    body_lower.contains(tok)
-                        || entry_title.contains(tok)
-                        || entry_author.contains(tok)
+                    kt_core::text::contains_ci(&entry.body, tok)
+                        || kt_core::text::contains_ci(&entry.book_title, tok)
+                        || kt_core::text::contains_ci(&entry.author, tok)
                 })
             })
             .cloned()

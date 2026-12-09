@@ -1,19 +1,22 @@
 use super::analyze::has_highlights_for_scan_cleanup_luma;
 use super::encode::{encode_adaptive_luma_jpeg, encode_luma_jpeg_with_guard_into};
+use super::four_bit::encode_4bit_eink_png;
 use super::jpeg_inspect::is_baseline_jpeg;
 use super::one_bit::{encode_1bit_atkinson_png, is_suitable_for_1bit_bw};
 use super::page_decode::compute_derived_from_luma;
+use super::smart_bw::{
+    SmartBwEncodeArgs, finish_smart_bw_encode, postprocess_luma_subpage, resize_or_upscale_gray,
+};
 use super::spool::{MediaBlob, MediaSpool, store_or_passthrough_blob};
-use super::types::{ImageOptions, PassthroughSourceRef, PreparedPage, target_dimensions_for_model};
+use super::types::{ImageOptions, PassthroughSourceRef, PreparedPage};
 use crate::filters::{
-    apply_gamma_luma, apply_spread_mode_luma, clean_comic_scan_luma, crop_page_margins_luma,
-    erase_rainbow_luma, resize_gray_fast, sharpen_luma, slice_webtoon_strip_luma,
+    apply_gamma_luma, apply_spread_mode_luma, auto_deskew_gray, clean_comic_scan_luma,
+    crop_page_margins_luma, sharpen_luma, slice_webtoon_strip_luma,
 };
 use crate::tiles::PrecomputedPageAssets;
 use anyhow::{Result, bail};
 use image::{GrayImage, ImageFormat};
 use kt_core::settings::ComicSharpen;
-use pic_scale::ResamplingFunction;
 use std::{path::Path, sync::Mutex};
 
 pub(super) struct LumaSubpageCtx<'a> {
@@ -66,30 +69,82 @@ pub(super) fn finish_luma_subpage(
         spool,
     } = ctx;
 
-    if apply_rainbow {
-        erase_rainbow_luma(&mut luma, width, height);
+    let is_interior = !(index == 0 && sub_idx == 0);
+    let (luma_modified, sharpen_handled) = postprocess_luma_subpage(
+        &mut luma,
+        width,
+        height,
+        is_interior,
+        cleaned_scan,
+        resized,
+        apply_rainbow,
+        needs_gamma,
+        needs_sharpen,
+        options,
+    );
+    if luma_modified {
+        *original_opt = None;
     }
-    if needs_gamma || needs_sharpen {
+    if needs_gamma || (needs_sharpen && !sharpen_handled) {
         let mut gray =
             GrayImage::from_raw(width, height, luma).expect("luma buffer matches image dimensions");
         if needs_gamma {
             apply_gamma_luma(&mut gray, options.comic_gamma_pct);
         }
-        if needs_sharpen {
+        if needs_sharpen && !sharpen_handled {
             sharpen_luma(&mut gray, options.comic_sharpen.amount());
         }
         luma = gray.into_raw();
     }
 
-    let try_one_bit = options.compress
-        && options.one_bit_bw
-        && !(index == 0 && sub_idx == 0)
-        && is_suitable_for_1bit_bw(&luma);
-    let mut pending_one_bit_png: Option<Vec<u8>> = None;
+    if options.compress
+        && is_interior
+        && options.smart_bw_compression
+        && !options.one_bit_bw
+        && !options.four_bit_png
+    {
+        let can_passthrough_orig = !luma_modified
+            && !apply_rainbow
+            && !resized
+            && !needs_gamma
+            && !needs_sharpen
+            && orig_is_l8;
+        return finish_smart_bw_encode(
+            luma,
+            SmartBwEncodeArgs {
+                index,
+                sub_idx,
+                width,
+                height,
+                source_bytes,
+                chapter,
+                source_page_index,
+                was_split,
+                was_webtoon_sliced,
+                options,
+                can_passthrough_orig,
+                label,
+                spool,
+            },
+            original_opt,
+        );
+    }
 
-    if try_one_bit {
-        let png_bytes = encode_1bit_atkinson_png(&luma, width, height)?;
-        let orig_passthrough_len = if !cleaned_scan
+    let try_one_bit =
+        options.compress && options.one_bit_bw && is_interior && is_suitable_for_1bit_bw(&luma);
+    let try_four_bit = options.compress && options.four_bit_png && !try_one_bit && is_interior;
+    // Allow 1-bit PNG when <= 90% of JPEG; allow lossless 4-bit E-Ink PNG up to 135% of lossy JPEG
+    // (eliminating all speech-bubble mosquito ringing while bounding worst-case noisy photos).
+    let png_size_ratio_pct: usize = if try_one_bit { 90 } else { 135 };
+    let mut pending_png: Option<Vec<u8>> = None;
+
+    if try_one_bit || try_four_bit {
+        let png_bytes = if try_one_bit {
+            encode_1bit_atkinson_png(&luma, width, height)?
+        } else {
+            encode_4bit_eink_png(&luma, width, height)?
+        };
+        let orig_passthrough_len = if !luma_modified
             && !apply_rainbow
             && !resized
             && !needs_gamma
@@ -105,13 +160,14 @@ pub(super) fn finish_luma_subpage(
             None
         };
         let passthrough_beats_png = orig_passthrough_len.is_some_and(|orig_len| {
-            png_bytes.len().saturating_mul(100) > orig_len.saturating_mul(90)
+            png_bytes.len().saturating_mul(100) > orig_len.saturating_mul(png_size_ratio_pct)
         });
         if !passthrough_beats_png {
             let pixel_count = u64::from(width).saturating_mul(u64::from(height));
-            if (png_bytes.len() as u64).saturating_mul(12) < pixel_count {
-                // Clearly smaller than quality-80+ grayscale JPEG or HDV JPEG tiles — build
-                // thumbnails & Guided View panels from the 8-bit luma, skipping HDV tiling.
+            let fast_threshold = if try_one_bit { 12u64 } else { 8u64 };
+            if (png_bytes.len() as u64).saturating_mul(fast_threshold) < pixel_count {
+                // Clearly compact E-Ink PNG — build thumbnails & Guided View panels from 8-bit
+                // luma, skipping lossy HDV JPEG tiling.
                 let mut derived_no_hdv = options.derived;
                 derived_no_hdv.hdv_tiles = false;
                 let pre = compute_derived_from_luma(
@@ -146,7 +202,7 @@ pub(super) fn finish_luma_subpage(
                     pre,
                 ));
             }
-            pending_one_bit_png = Some(png_bytes);
+            pending_png = Some(png_bytes);
         }
     }
 
@@ -155,8 +211,9 @@ pub(super) fn finish_luma_subpage(
 
     if let Some(ref tiled) = pre.hdv_tiles {
         let out_len = tiled.total_bytes();
-        if let Some(png_bytes) = pending_one_bit_png.take()
-            && (png_bytes.len() as u64).saturating_mul(100) <= out_len.saturating_mul(90)
+        if let Some(png_bytes) = pending_png.take()
+            && (png_bytes.len() as u64).saturating_mul(100)
+                <= out_len.saturating_mul(png_size_ratio_pct as u64)
         {
             pre.hdv_tiles = None;
             drop(luma);
@@ -227,7 +284,7 @@ pub(super) fn finish_luma_subpage(
         let (mut candidate, mut score) =
             encode_adaptive_luma_jpeg(&luma, width, height, label, decode_buf)?;
         drop(luma);
-        if !cleaned_scan
+        if !luma_modified
             && !apply_rainbow
             && !resized
             && !needs_gamma
@@ -240,8 +297,9 @@ pub(super) fn finish_luma_subpage(
             candidate = orig;
             score = 99.0;
         }
-        if let Some(png_bytes) = pending_one_bit_png.take()
-            && png_bytes.len().saturating_mul(100) <= candidate.len().saturating_mul(90)
+        if let Some(png_bytes) = pending_png.take()
+            && png_bytes.len().saturating_mul(100)
+                <= candidate.len().saturating_mul(png_size_ratio_pct)
         {
             let out_len = png_bytes.len() as u64;
             let blob = store_or_passthrough_blob(png_bytes, None, spool, false)?;
@@ -291,6 +349,15 @@ pub(super) fn prepare_decoded_luma_pages(
     let needs_sharpen = options.comic_sharpen != ComicSharpen::Off;
     let needs_gamma = options.comic_gamma_pct != 0 && options.comic_gamma_pct != 100;
 
+    // 0. Auto-deskew crooked physical scans (±0.25°..±3.0°)
+    let gray = if options.compress && options.auto_deskew {
+        let (deskewed, did_deskew) = auto_deskew_gray(gray);
+        transformed |= did_deskew;
+        deskewed
+    } else {
+        gray
+    };
+
     // 1. Double-page spread handling (native 1-channel)
     let (spread_pages, spread_changed) =
         apply_spread_mode_luma(gray, options.spread_mode, &options.direction);
@@ -337,17 +404,9 @@ pub(super) fn prepare_decoded_luma_pages(
     let mut out_pages = Vec::with_capacity(sub_pages.len());
     let mut out_pre = Vec::with_capacity(sub_pages.len());
 
-    for (sub_idx, mut sub_gray) in sub_pages.into_iter().enumerate() {
-        let mut resized = false;
-        if options.compress
-            && let Some((nw, nh)) = target_dimensions_for_model(
-                sub_gray.width(),
-                sub_gray.height(),
-                options.kindle_model,
-            )
-        {
-            sub_gray = resize_gray_fast(&sub_gray, nw, nh, ResamplingFunction::CatmullRom);
-            resized = true;
+    for (sub_idx, sub_gray_in) in sub_pages.into_iter().enumerate() {
+        let (mut sub_gray, resized) = resize_or_upscale_gray(sub_gray_in, options);
+        if resized {
             original_opt = None;
         }
 

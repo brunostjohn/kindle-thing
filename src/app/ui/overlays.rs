@@ -2,7 +2,6 @@ use super::super::*;
 
 impl KindleThing {
     pub(super) fn command_palette_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
-        let items = self.filtered_palette_items(cx);
         let weak_close = cx.entity().downgrade();
         let weak_exec = cx.entity().downgrade();
         let on_close: command_palette::PaletteCloseCallback = Rc::new(move |window, cx| {
@@ -18,13 +17,7 @@ impl KindleThing {
                     this.execute_palette_action(action, window, cx);
                 });
             });
-        command_palette::render_command_palette(
-            &self.command_palette,
-            &items,
-            on_close,
-            on_execute,
-            cx,
-        )
+        command_palette::render_command_palette(&self.command_palette, on_close, on_execute, cx)
     }
 
     pub(super) fn metadata_modal_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -65,7 +58,7 @@ impl KindleThing {
                     if let Some(m) = this.metadata_modal.as_mut()
                         && m.selected_candidate != idx
                     {
-                        m.selected_candidate = idx;
+                        m.select_candidate(idx);
                         cx.notify();
                     }
                 });
@@ -345,9 +338,8 @@ impl KindleThing {
             on_toggle_group: Rc::new(move |group_ix, _window, cx| {
                 let _ = w_toggle.update(cx, |this, cx| {
                     if let Some(m) = this.auto_group_modal.as_mut()
-                        && let Some(prop) = m.plan.proposals.get_mut(group_ix)
+                        && m.toggle_group(group_ix)
                     {
-                        prop.enabled = !prop.enabled;
                         cx.notify();
                     }
                 });
@@ -371,8 +363,7 @@ impl KindleThing {
                         for p in &mut next_plan.proposals {
                             p.enabled = prev_selected.contains(&p.series_name.to_ascii_lowercase());
                         }
-                        m.format = fmt;
-                        m.plan = next_plan;
+                        m.replace_plan(next_plan, fmt);
                         cx.notify();
                     }
                 });
@@ -409,10 +400,11 @@ impl KindleThing {
             on_toggle_item: Rc::new(move |row_ix, _window, cx| {
                 let _ = w_toggle.update(cx, |this, cx| {
                     if let Some(m) = this.pdoc_upgrade_modal.as_mut()
-                        && let Some(item) = m.plan.items.get_mut(row_ix)
+                        && let Some(item) = m.plan_mut().items.get_mut(row_ix)
                         && item.proposed_asin.is_some()
                     {
                         item.enabled = !item.enabled;
+                        m.refresh_counts();
                         cx.notify();
                     }
                 });
@@ -420,7 +412,8 @@ impl KindleThing {
             on_toggle_fill_metadata: Rc::new(move |_window, cx| {
                 let _ = w_fill.update(cx, |this, cx| {
                     if let Some(m) = this.pdoc_upgrade_modal.as_mut() {
-                        m.plan.fill_missing_metadata = !m.plan.fill_missing_metadata;
+                        let plan = m.plan_mut();
+                        plan.fill_missing_metadata = !plan.fill_missing_metadata;
                         cx.notify();
                     }
                 });

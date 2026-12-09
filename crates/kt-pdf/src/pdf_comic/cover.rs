@@ -2,7 +2,8 @@ use super::{
     COVER_TARGET_MAX_DIM,
     content::analyze_page_node,
     hayro_render::{
-        normalize_cover_output, normalize_cover_rgb, parse_hayro_pdf, render_page_hayro_rgb,
+        PdfBackingBytes, load_pdf_backing_bytes, normalize_cover_output, normalize_cover_rgb,
+        parse_hayro_pdf, render_page_hayro_rgb,
     },
     tier1::{try_extract_largest_image_best_effort_output, try_extract_page_tier1_output},
     types::{ComicIndexSource, PageNodeEntry, PdfPageOutput},
@@ -12,11 +13,7 @@ use crate::pdf_lowlevel::{
     collect_page_nodes_from_source,
 };
 use hayro::{RenderCache, hayro_syntax::Pdf};
-use std::{
-    fs::{self, File},
-    path::Path,
-    sync::Arc,
-};
+use std::{fs::File, path::Path, sync::Arc};
 
 /// Raw cover output helper reusing an already-open [`PdfFileIndex`] and `page_nodes` with a
 /// caller-specified `target_max_dim` for Tier-2 `hayro` rendering. Returns the raw [`PdfPageOutput`]
@@ -73,11 +70,12 @@ pub fn extract_pdf_cover_output_if_raster_indexed_with_hayro(
         return (Some(output), None);
     }
 
-    // Tier 2 (`hayro`): lazily share `Arc<Vec<u8>>` zero-copy with `parse_hayro_pdf`.
+    // Tier 2 (`hayro`): share in-memory bytes or mmap large PDFs zero-copy with `parse_hayro_pdf`.
     let mut parsed_hayro: Option<Arc<Pdf>> = None;
     let arc_bytes = index
         .raw_bytes_arc()
-        .or_else(|| fs::read(path).ok().map(Arc::new));
+        .map(|v| Arc::new(PdfBackingBytes::Owned(v)))
+        .or_else(|| load_pdf_backing_bytes(path).ok());
     if let Some(bytes) = arc_bytes
         && let Ok(pdf) = parse_hayro_pdf(bytes)
     {
@@ -178,7 +176,9 @@ fn extract_pdf_cover_jpeg_from_slice(
 
     // Fall through to pure-Rust Tier 2 (`hayro`) full-fidelity rendering at cover size (~960px),
     // sharing `Arc<Vec<u8>>` zero-copy when provided.
-    let hayro_bytes = shared_arc.unwrap_or_else(|| Arc::new(data.to_vec()));
+    let hayro_bytes = Arc::new(PdfBackingBytes::Owned(
+        shared_arc.unwrap_or_else(|| Arc::new(data.to_vec())),
+    ));
     if let Ok(pdf) = parse_hayro_pdf(hayro_bytes) {
         let cache = RenderCache::new();
         if let Ok(rgb) = render_page_hayro_rgb(&pdf, 0, COVER_TARGET_MAX_DIM, &cache) {

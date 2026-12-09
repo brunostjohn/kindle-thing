@@ -362,17 +362,21 @@ pub(crate) fn handle_run_conversion(
             Err(err) => return Err(err),
         }
     };
+    let total_output_bytes = result.total_bytes();
+    let volume_count = result.volume_count();
     emit(
         events,
         Event::Converted {
             id: id.clone(),
             output: PathBuf::from(&result.output),
-            bytes: result.bytes,
+            bytes: total_output_bytes,
             cover: result
                 .cover
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
+            volume_count,
+            split_notice: result.split_notice.clone(),
         },
     );
 
@@ -398,6 +402,7 @@ pub(crate) fn handle_run_conversion(
                 series: job.series,
                 folder_layout,
                 replace_documents_path: job.replace_documents_path,
+                extra_volumes: result.extra_volumes,
                 cancel_flag,
                 _cancel_guard: cancel_guard,
             })))
@@ -405,11 +410,6 @@ pub(crate) fn handle_run_conversion(
     } else {
         drop(cancel_guard);
         emit(events, Event::Finished { id, copied: false });
-    }
-    #[cfg(not(test))]
-    {
-        crate::gpu::release_idle_buffers();
-        kt_core::fs_util::release_unused_heap_memory();
     }
     Ok(())
 }

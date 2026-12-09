@@ -80,6 +80,8 @@ pub enum SpreadMode {
     Keep,
     Split,
     Rotate,
+    /// Keep the rotated full-screen double-page spread AND insert the two reading-order split halves.
+    Both,
 }
 
 impl SpreadMode {
@@ -88,6 +90,16 @@ impl SpreadMode {
             Self::Keep => "keep",
             Self::Split => "split",
             Self::Rotate => "rotate",
+            Self::Both => "both",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Keep => "Keep",
+            Self::Split => "Split",
+            Self::Rotate => "Rotate",
+            Self::Both => "Split + Full",
         }
     }
 }
@@ -161,6 +173,10 @@ pub struct KindleDeviceProfile {
     pub rainbow_eraser: bool,
     #[serde(default)]
     pub one_bit_bw: bool,
+    #[serde(default)]
+    pub four_bit_png: bool,
+    #[serde(default)]
+    pub color_profile: super::image_enums::ColorProfile,
     #[serde(default)]
     pub auto_stitch_spreads: bool,
     #[serde(default)]
@@ -442,57 +458,6 @@ impl SeriesTitleFormat {
             Self::Off => {
                 "Leaves KFX titles and sort keys untouched. Folders under documents/Kindle Thing/ still follow your layout below."
             }
-        }
-    }
-}
-
-/// Unsharp-mask sharpening preset applied to comic pages after resizing for crisp E-Ink line art.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ComicSharpen {
-    #[default]
-    Off,
-    Subtle,
-    Medium,
-    Crisp,
-}
-
-const ALL_COMIC_SHARPENS: [ComicSharpen; 4] = [
-    ComicSharpen::Off,
-    ComicSharpen::Subtle,
-    ComicSharpen::Medium,
-    ComicSharpen::Crisp,
-];
-
-impl ComicSharpen {
-    pub const fn all() -> &'static [Self] {
-        &ALL_COMIC_SHARPENS
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Subtle => "subtle",
-            Self::Medium => "medium",
-            Self::Crisp => "crisp",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Subtle => "Subtle",
-            Self::Medium => "Medium",
-            Self::Crisp => "Crisp",
-        }
-    }
-
-    pub const fn amount(self) -> f32 {
-        match self {
-            Self::Off => 0.0,
-            Self::Subtle => 0.35,
-            Self::Medium => 0.65,
-            Self::Crisp => 1.0,
         }
     }
 }

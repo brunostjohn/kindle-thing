@@ -19,6 +19,7 @@ impl KindleThing {
             self.online_search.active_tab = tab;
             self.online_search.rebuild_search_rows();
         }
+        self.online_search.ensure_downloads_index();
         if self.online_search.detail.is_none() {
             self.online_search
                 .search_input
@@ -36,7 +37,7 @@ impl KindleThing {
         self.reader_notes_view = false;
         self.selection_anchor = None;
         self.focused_row_index = None;
-        self.online_search.rebuild_downloads_kinds();
+        self.online_search.ensure_downloads_index();
         cx.notify();
     }
 

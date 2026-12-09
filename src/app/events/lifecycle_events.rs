@@ -142,6 +142,7 @@ impl KindleThing {
         if is_active_book {
             self.batch_completed = self.batch_completed.saturating_add(1);
             self.active = None;
+            self.active_progress = 0.0;
             self.dispatch_next(cx);
             out.dispatched = true;
         }

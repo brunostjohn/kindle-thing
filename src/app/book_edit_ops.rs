@@ -185,16 +185,18 @@ impl KindleThing {
         }
     }
 
-    pub(crate) fn set_book_comic_clean_scans(
+    fn set_book_comic_bool_override(
         &mut self,
         id: &str,
-        clean_scans: bool,
+        value: bool,
+        global_val: bool,
+        field: impl FnOnce(&mut BookOverrides) -> &mut Option<bool>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let desired = if clean_scans == self.settings.clean_scans {
+        let desired = if value == global_val {
             None
         } else {
-            Some(clean_scans)
+            Some(value)
         };
         let Some(book) = self.books.iter_mut().find(|book| {
             book.id == id
@@ -205,8 +207,9 @@ impl KindleThing {
         }) else {
             return false;
         };
-        if book.overrides.clean_scans != desired {
-            book.overrides.clean_scans = desired;
+        let slot = field(&mut book.overrides);
+        if *slot != desired {
+            *slot = desired;
             book.invalidate_output_on_edit();
             self.invalidate_book_caches();
             self.persist();
@@ -216,16 +219,46 @@ impl KindleThing {
         true
     }
 
+    pub(crate) fn set_book_comic_clean_scans(
+        &mut self,
+        id: &str,
+        clean_scans: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let g = self.settings.clean_scans;
+        self.set_book_comic_bool_override(id, clean_scans, g, |o| &mut o.clean_scans, cx)
+    }
+
     pub(crate) fn set_book_comic_one_bit_bw(
         &mut self,
         id: &str,
         one_bit_bw: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let desired = if one_bit_bw == self.settings.one_bit_bw {
+        let g = self.settings.one_bit_bw;
+        self.set_book_comic_bool_override(id, one_bit_bw, g, |o| &mut o.one_bit_bw, cx)
+    }
+
+    pub(crate) fn set_book_comic_four_bit_png(
+        &mut self,
+        id: &str,
+        four_bit_png: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let g = self.settings.four_bit_png;
+        self.set_book_comic_bool_override(id, four_bit_png, g, |o| &mut o.four_bit_png, cx)
+    }
+
+    pub(crate) fn set_book_comic_color_profile(
+        &mut self,
+        id: &str,
+        profile: ColorProfile,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let desired = if profile == self.settings.color_profile {
             None
         } else {
-            Some(one_bit_bw)
+            Some(profile)
         };
         let Some(book) = self.books.iter_mut().find(|book| {
             book.id == id
@@ -236,8 +269,8 @@ impl KindleThing {
         }) else {
             return false;
         };
-        if book.overrides.one_bit_bw != desired {
-            book.overrides.one_bit_bw = desired;
+        if book.overrides.color_profile != desired {
+            book.overrides.color_profile = desired;
             book.invalidate_output_on_edit();
             self.invalidate_book_caches();
             self.persist();
@@ -253,29 +286,8 @@ impl KindleThing {
         auto_stitch: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let desired = if auto_stitch == self.settings.auto_stitch_spreads {
-            None
-        } else {
-            Some(auto_stitch)
-        };
-        let Some(book) = self.books.iter_mut().find(|book| {
-            book.id == id
-                && book.kind == "comic"
-                && book.editable()
-                && self.active.as_deref() != Some(book.id.as_str())
-                && self.splitting_id.as_deref() != Some(book.id.as_str())
-        }) else {
-            return false;
-        };
-        if book.overrides.auto_stitch_spreads != desired {
-            book.overrides.auto_stitch_spreads = desired;
-            book.invalidate_output_on_edit();
-            self.invalidate_book_caches();
-            self.persist();
-            self.sync_book_window_for(Some(id), false, cx);
-            cx.notify();
-        }
-        true
+        let g = self.settings.auto_stitch_spreads;
+        self.set_book_comic_bool_override(id, auto_stitch, g, |o| &mut o.auto_stitch_spreads, cx)
     }
 
     pub(super) fn toggle_book_upgrade_replace(

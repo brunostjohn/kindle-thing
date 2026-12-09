@@ -334,10 +334,7 @@ pub fn erase_rainbow_rgb(rgb: &mut RgbImage) {
         let (orig_y, filtered_y) = &mut *bufs;
         let len = w * h;
         orig_y.resize(len, 0);
-        for (dst, px) in orig_y.iter_mut().zip(raw.as_chunks::<3>().0.iter()) {
-            *dst =
-                ((77u16 * px[0] as u16 + 150 * px[1] as u16 + 29 * px[2] as u16 + 128) >> 8) as u8;
-        }
+        crate::simd::rgb_to_luma_simd(raw, orig_y);
         let active_tiles = collect_active_rainbow_tiles(orig_y, w, h);
         if active_tiles.is_empty() {
             return;

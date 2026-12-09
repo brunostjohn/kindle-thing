@@ -12,11 +12,44 @@ use gpui_kit::{
     *,
 };
 use kt_device::pdoc_upgrade::PdocUpgradePlan;
+use std::rc::Rc;
 
 pub struct PdocUpgradeModalState {
-    pub plan: PdocUpgradePlan,
-    pub asin_inputs: Vec<Entity<InputState>>,
-    pub scroll_handle: ScrollHandle,
+    pub plan: Rc<PdocUpgradePlan>,
+    pub asin_inputs: Rc<Vec<Entity<InputState>>>,
+    pub list_state: ListState,
+    pub selected_count: usize,
+    pub ready_count: usize,
+    pub review_count: usize,
+    pub no_match_count: usize,
+}
+
+impl PdocUpgradeModalState {
+    pub fn new(plan: PdocUpgradePlan, asin_inputs: Vec<Entity<InputState>>) -> Self {
+        let count = plan.items.len();
+        let mut state = Self {
+            plan: Rc::new(plan),
+            asin_inputs: Rc::new(asin_inputs),
+            list_state: ListState::new(count, ListAlignment::Top, px(240.)),
+            selected_count: 0,
+            ready_count: 0,
+            review_count: 0,
+            no_match_count: 0,
+        };
+        state.refresh_counts();
+        state
+    }
+
+    pub fn plan_mut(&mut self) -> &mut PdocUpgradePlan {
+        Rc::make_mut(&mut self.plan)
+    }
+
+    pub fn refresh_counts(&mut self) {
+        self.selected_count = self.plan.selected_count();
+        self.ready_count = self.plan.ready_count();
+        self.review_count = self.plan.review_count();
+        self.no_match_count = self.plan.no_match_count();
+    }
 }
 
 pub struct PdocUpgradeModalCallbacks {
@@ -32,10 +65,10 @@ pub fn render_pdoc_upgrade_modal(
     cx: &mut App,
 ) -> AnyElement {
     let colors = cx.theme().colors;
-    let selected_count = state.plan.selected_count();
-    let ready_count = state.plan.ready_count();
-    let review_count = state.plan.review_count();
-    let no_match_count = state.plan.no_match_count();
+    let selected_count = state.selected_count;
+    let ready_count = state.ready_count;
+    let review_count = state.review_count;
+    let no_match_count = state.no_match_count;
     let can_apply = selected_count > 0;
 
     let on_close_backdrop = callbacks.on_close.clone();
@@ -81,90 +114,120 @@ pub fn render_pdoc_upgrade_modal(
             }))
             .into_any_element()
     } else {
+        let plan_rc = state.plan.clone();
+        let inputs_rc = state.asin_inputs.clone();
+        let on_toggle_item = callbacks.on_toggle_item;
+        let total_items = plan_rc.items.len();
+
         div()
             .flex_1()
             .min_h_0()
-            .relative()
+            .flex()
+            .flex_col()
             .overflow_hidden()
             .child(
                 div()
-                    .id("pdoc-upgrade-modal-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&state.scroll_handle)
-                    .p_4()
+                    .px_4()
+                    .pt_3p5()
+                    .pb_2p5()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(colors.border)
                     .flex()
-                    .flex_col()
-                    .gap_2p5()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(colors.success.opacity(0.14))
-                                    .border_1()
-                                    .border_color(colors.success.opacity(0.35))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors.success)
-                                    .child(format!("{ready_count} ready")),
-                            )
-                            .when(review_count > 0, |row| {
-                                row.child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(colors.warning.opacity(0.14))
-                                        .border_1()
-                                        .border_color(colors.warning.opacity(0.4))
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors.warning)
-                                        .child(format!("{review_count} needs review")),
-                                )
-                            })
-                            .when(no_match_count > 0, |row| {
-                                row.child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(colors.secondary)
-                                        .border_1()
-                                        .border_color(colors.border)
-                                        .text_xs()
-                                        .text_color(colors.muted_foreground)
-                                        .child(format!("{no_match_count} manual ASIN")),
-                                )
-                            })
-                            .when(!skipped_summary.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .ml_auto()
-                                        .text_xs()
-                                        .text_color(colors.muted_foreground)
-                                        .child(skipped_summary),
-                                )
-                            }),
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(colors.success.opacity(0.14))
+                            .border_1()
+                            .border_color(colors.success.opacity(0.35))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.success)
+                            .child(format!("{ready_count} ready")),
                     )
-                    .children(state.plan.items.iter().enumerate().map(|(ix, item)| {
-                        render_pdoc_upgrade_row(
-                            ix,
-                            item,
-                            state.asin_inputs.get(ix),
-                            callbacks.on_toggle_item.clone(),
-                            colors,
+                    .when(review_count > 0, |row| {
+                        row.child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(colors.warning.opacity(0.14))
+                                .border_1()
+                                .border_color(colors.warning.opacity(0.4))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.warning)
+                                .child(format!("{review_count} needs review")),
                         )
-                    })),
+                    })
+                    .when(no_match_count > 0, |row| {
+                        row.child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(colors.secondary)
+                                .border_1()
+                                .border_color(colors.border)
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(format!("{no_match_count} manual ASIN")),
+                        )
+                    })
+                    .when(!skipped_summary.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .ml_auto()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(skipped_summary),
+                        )
+                    }),
             )
-            .child(Scrollbar::vertical(&state.scroll_handle))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        list(state.list_state.clone(), move |ix, _, _| {
+                            let Some(item) = plan_rc.items.get(ix) else {
+                                return div().into_any_element();
+                            };
+                            div()
+                                .w_full()
+                                .px_4()
+                                .when(ix == 0, |el| el.pt_3())
+                                .pb(if ix + 1 == total_items {
+                                    px(14.)
+                                } else {
+                                    px(10.)
+                                })
+                                .child(render_pdoc_upgrade_row(
+                                    ix,
+                                    item,
+                                    inputs_rc.get(ix),
+                                    on_toggle_item.clone(),
+                                    colors,
+                                ))
+                                .into_any_element()
+                        })
+                        .size_full(),
+                    )
+                    .child(
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(&state.list_state)
+                                .id("pdoc-upgrade-modal-scrollbar")
+                                .viewport_from_layout(),
+                        ),
+                    ),
+            )
             .into_any_element()
     };
 

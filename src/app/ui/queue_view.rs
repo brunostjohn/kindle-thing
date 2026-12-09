@@ -60,12 +60,12 @@ impl KindleThing {
         let matched = indices.len();
         let query = search_input.read(cx).value();
         let filtering = !query.trim().is_empty();
-        let selected_ids = self.selected_active_book_ids();
-        let selected_count = selected_ids.len();
 
-        let bulk_snapshot = if selected_count > 0 {
-            if !self.completed_view {
-                let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+        let bulk_snapshot = if !self.completed_view {
+            if self.selected_queue_ids.is_empty() {
+                None
+            } else {
+                let mut selected_count = 0usize;
                 let mut eligible_copy = false;
                 let mut needs_convert = false;
                 let mut editable_count = 0usize;
@@ -75,9 +75,12 @@ impl KindleThing {
                 let mut failed_count = 0usize;
                 let mut removable_count = 0usize;
                 for book in &self.books {
-                    if book.status == Status::Complete || !selected_set.contains(book.id.as_str()) {
+                    if book.status == Status::Complete
+                        || !self.selected_queue_ids.contains(&book.id)
+                    {
                         continue;
                     }
+                    selected_count += 1;
                     let is_active = self.active.as_deref() == Some(book.id.as_str())
                         || self.splitting_id.as_deref() == Some(book.id.as_str());
                     if !is_active && !book.status.active() {
@@ -109,9 +112,8 @@ impl KindleThing {
                     }
                 }
                 let can_merge = selected_comics >= 2 || selected_docs >= 2;
-                Some(SelectionBarSnapshot::Queue {
+                (selected_count > 0).then_some(SelectionBarSnapshot::Queue {
                     count: selected_count,
-                    ids: selected_ids,
                     eligible_copy,
                     needs_convert,
                     editable_count,
@@ -120,13 +122,20 @@ impl KindleThing {
                     failed_count,
                     removable_count,
                 })
-            } else {
-                Some(SelectionBarSnapshot::Completed {
-                    count: selected_count,
-                })
             }
-        } else {
+        } else if self.selected_completed_ids.is_empty() {
             None
+        } else {
+            let selected_count = self
+                .books
+                .iter()
+                .filter(|b| {
+                    b.status == Status::Complete && self.selected_completed_ids.contains(&b.id)
+                })
+                .count();
+            (selected_count > 0).then_some(SelectionBarSnapshot::Completed {
+                count: selected_count,
+            })
         };
 
         let sticky_search = div()
@@ -166,10 +175,12 @@ impl KindleThing {
                     .clone()
                     .filter_map(|row_ix| {
                         let book_ix = *indices.get(row_ix)?;
-                        let cover_path = this.books.get(book_ix)?.cover.clone();
-                        let cover_img = this.cover_thumb_for(cover_path.as_deref(), cx);
+                        let cover_img = {
+                            let cover_path = this.books.get(book_ix)?.cover.as_deref();
+                            cover_path.and_then(|p| this.cover_cache.get_or_request(p, cx))
+                        };
                         let book = this.books.get(book_ix)?;
-                        Some(this.book_row(book, row_ix, total_matched, cover_img, cx))
+                        Some(this.book_row(book, book_ix, row_ix, total_matched, cover_img, cx))
                     })
                     .collect();
                 let below = range.end
@@ -181,9 +192,9 @@ impl KindleThing {
                 for row_ix in below.chain(above.rev()) {
                     if let Some(&book_ix) = indices.get(row_ix)
                         && let Some(cover_path) =
-                            this.books.get(book_ix).and_then(|b| b.cover.clone())
+                            this.books.get(book_ix).and_then(|b| b.cover.as_deref())
                     {
-                        this.prefetch_cover_thumb(Some(cover_path.as_path()), cx);
+                        this.cover_cache.prefetch(cover_path, cx);
                     }
                 }
                 rendered

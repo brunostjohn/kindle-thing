@@ -1,19 +1,22 @@
 use super::analyze::{has_highlights_for_scan_cleanup, is_bw_page_for_model, rgb_to_luma};
+use super::cover_enhance::trim_cover_borders;
 use super::encode::encode_jpeg_with_guard_into;
 use super::jpeg_inspect::is_baseline_jpeg;
 use super::page_decode::compute_derived_from_rgb;
 use super::page_luma::{LumaSubpageCtx, finish_luma_subpage};
+use super::smart_bw::resize_or_upscale_rgb;
+use super::smart_color::{SmartColorEncodeArgs, finish_smart_color_encode};
 use super::spool::{DecodeBudget, MediaBlob, MediaSpool, store_or_passthrough_blob};
-use super::types::{ImageOptions, PassthroughSourceRef, PreparedPage, target_dimensions_for_model};
+use super::types::{ImageOptions, PassthroughSourceRef, PreparedPage};
 use crate::filters::{
-    apply_gamma_rgb, apply_spread_mode, clean_comic_scan_rgb_extract_luma, crop_page_margins,
-    erase_rainbow_rgb, resize_rgb_fast, sharpen_rgb, slice_webtoon_strip,
+    RgbEnhanceParams, VintagePaperCast, apply_gamma_rgb, apply_spread_mode, auto_deskew_rgb,
+    clean_comic_scan_rgb_extract_luma, crop_page_margins, detect_vintage_newsprint_cast,
+    enhance_rgb_fast, erase_rainbow_rgb, sharpen_rgb, slice_webtoon_strip,
 };
 use crate::tiles::PrecomputedPageAssets;
 use anyhow::{Result, bail};
 use image::{ColorType as ImgColorType, ImageFormat, RgbImage};
-use kt_core::settings::ComicSharpen;
-use pic_scale::ResamplingFunction;
+use kt_core::settings::{ColorProfile, ComicSharpen, PreviewSoftProof};
 use std::{path::Path, sync::Mutex};
 
 #[allow(clippy::too_many_arguments)]
@@ -34,6 +37,18 @@ pub(super) fn prepare_decoded_rgb_pages(
 ) -> Result<(Vec<PreparedPage>, Vec<PrecomputedPageAssets>)> {
     let needs_sharpen = options.comic_sharpen != ComicSharpen::Off;
     let needs_gamma = options.comic_gamma_pct != 0 && options.comic_gamma_pct != 100;
+    let resolved_profile = options.color_profile.resolve(options.kindle_model);
+    let needs_color_profile = options.compress && resolved_profile.is_boosted();
+    let needs_clarity = options.compress && options.local_contrast;
+
+    // 0. Auto-deskew crooked physical scans (±0.25°..±3.0°, skip cover at index 0)
+    let rgb = if options.compress && options.auto_deskew && index > 0 {
+        let (deskewed, did_deskew) = auto_deskew_rgb(rgb);
+        transformed |= did_deskew;
+        deskewed
+    } else {
+        rgb
+    };
 
     // 1. Double-page spread handling (skip cover at index 0)
     let spread_pages = if index > 0 {
@@ -75,6 +90,8 @@ pub(super) fn prepare_decoded_rgb_pages(
     let can_keep_original = !transformed
         && !needs_sharpen
         && !needs_gamma
+        && !needs_color_profile
+        && !needs_clarity
         && sub_pages.len() == 1
         && src_format == Some(ImageFormat::Jpeg)
         && matches!(orig_color, ImgColorType::Rgb8 | ImgColorType::L8)
@@ -88,14 +105,21 @@ pub(super) fn prepare_decoded_rgb_pages(
     let mut out_pre = Vec::with_capacity(sub_pages.len());
 
     for (sub_idx, mut sub_rgb) in sub_pages.into_iter().enumerate() {
-        // 4. Target Kindle screen downscaling (when smart compression is enabled) via pic-scale SIMD
-        let mut resized = false;
-        if options.compress
-            && let Some((nw, nh)) =
-                target_dimensions_for_model(sub_rgb.width(), sub_rgb.height(), options.kindle_model)
-        {
-            sub_rgb = resize_rgb_fast(&sub_rgb, nw, nh, ResamplingFunction::CatmullRom);
-            resized = true;
+        let is_cover = index == 0 && sub_idx == 0;
+        let mut cover_trimmed = false;
+        if is_cover && options.compress {
+            let (trimmed, did_trim) = trim_cover_borders(&sub_rgb);
+            if did_trim {
+                sub_rgb = trimmed;
+                cover_trimmed = true;
+                original_opt = None;
+            }
+        }
+
+        // 4. Target Kindle screen downscaling or low-res upscaling (GPU Fast / ONNX AI 2×)
+        let (resized_img, resized) = resize_or_upscale_rgb(sub_rgb, is_cover, options, decode_buf);
+        sub_rgb = resized_img;
+        if resized {
             original_opt = None;
         }
 
@@ -104,7 +128,6 @@ pub(super) fn prepare_decoded_rgb_pages(
             let name = label.file_name().unwrap_or_default().to_string_lossy();
             bail!("Page dimensions ({width}×{height}) exceed JPEG's 65,535 px limit: {name}");
         }
-        let is_cover = index == 0 && sub_idx == 0;
         let apply_rainbow = options.compress && options.rainbow_eraser && !is_cover;
         if apply_rainbow {
             original_opt = None;
@@ -301,61 +324,84 @@ pub(super) fn prepare_decoded_rgb_pages(
             out_pages.push(page);
             out_pre.push(pre);
         } else {
-            // Color page (or cover page): preserve full RGB color with high quality
-            if apply_rainbow {
-                erase_rainbow_rgb(&mut sub_rgb);
-            }
-            if needs_gamma {
-                apply_gamma_rgb(&mut sub_rgb, options.comic_gamma_pct);
-            }
-            if needs_sharpen {
-                sharpen_rgb(&mut sub_rgb, options.comic_sharpen.amount());
-            }
-            let pre = compute_derived_from_rgb(&sub_rgb, index, sub_idx, options.derived, spool);
-            let (blob, out_len, psnr) = if let Some(ref tiled) = pre.hdv_tiles {
-                drop(sub_rgb);
-                let _ = original_opt.take();
-                let cover_sd = if index == 0 && sub_idx == 0 {
-                    tiled.sd_fallback.0.clone()
-                } else {
-                    MediaBlob::Memory(Vec::new())
-                };
-                (cover_sd, tiled.total_bytes(), 99.0)
+            // Color page (or cover page): preserve full RGB color with Kaleido 3 / Clarity / 4:4:4
+            let paper_cast = if options.clean_scans && !is_cover {
+                detect_vintage_newsprint_cast(&sub_rgb, is_cover)
             } else {
-                let (mut candidate, mut score) =
-                    encode_jpeg_with_guard_into(&sub_rgb, false, 90, label, decode_buf)?;
-                drop(sub_rgb);
-                if !cleaned_scan
-                    && !apply_rainbow
-                    && !resized
-                    && !needs_gamma
-                    && !needs_sharpen
-                    && let Some(orig) = original_opt.take()
-                    && (candidate.len() >= orig.len() || score < 33.0)
-                    && is_baseline_jpeg(&orig)
-                {
-                    candidate = orig;
-                    score = 99.0;
-                }
-                let out_len = candidate.len() as u64;
-                let blob = store_or_passthrough_blob(candidate, None, spool, false)?;
-                (blob, out_len, score)
+                VintagePaperCast::default()
             };
-            out_pages.push(PreparedPage {
-                blob,
-                width,
-                height,
-                source_bytes: sub_source_bytes.unwrap_or(out_len),
-                bytes: out_len,
-                color: !bw,
-                format: "jpg".into(),
-                psnr,
-                chapter: chapter_slot.take(),
-                source_page_index,
-                was_split,
-                was_webtoon_sliced,
-                has_rst_marker: false,
-            });
+            let enhance_params = RgbEnhanceParams {
+                color_profile: if needs_color_profile {
+                    resolved_profile
+                } else {
+                    ColorProfile::Standard
+                },
+                clarity_strength: if needs_clarity {
+                    if is_cover { 0.34 } else { 0.30 }
+                } else {
+                    0.0
+                },
+                gamma_pct: options.comic_gamma_pct,
+                paper_cast,
+                soft_proof: PreviewSoftProof::Off,
+            };
+            let sharpen_amt = if needs_sharpen {
+                options.comic_sharpen.amount()
+            } else if is_cover && resized {
+                0.24
+            } else {
+                0.0
+            };
+            let enhanced_rgb = !enhance_params.is_noop();
+            if enhanced_rgb || apply_rainbow || sharpen_amt > 0.001 {
+                if enhanced_rgb {
+                    original_opt = None;
+                }
+                if !crate::gpu::try_postprocess_rgb_gpu(
+                    &mut sub_rgb,
+                    apply_rainbow,
+                    enhance_params,
+                    sharpen_amt,
+                ) {
+                    if apply_rainbow {
+                        erase_rainbow_rgb(&mut sub_rgb);
+                    }
+                    if enhanced_rgb {
+                        enhance_rgb_fast(&mut sub_rgb, enhance_params);
+                    }
+                    if sharpen_amt > 0.001 {
+                        sharpen_rgb(&mut sub_rgb, sharpen_amt);
+                    }
+                }
+            }
+            let can_passthrough_orig = !cleaned_scan
+                && !apply_rainbow
+                && !resized
+                && !cover_trimmed
+                && !enhanced_rgb
+                && !needs_gamma
+                && !needs_sharpen;
+            let (page, pre) = finish_smart_color_encode(
+                sub_rgb,
+                SmartColorEncodeArgs {
+                    index,
+                    sub_idx,
+                    is_cover,
+                    bw,
+                    source_bytes: sub_source_bytes,
+                    chapter: chapter_slot.take(),
+                    source_page_index,
+                    was_split,
+                    was_webtoon_sliced,
+                    can_passthrough_orig,
+                    options,
+                    label,
+                    spool,
+                },
+                &mut original_opt,
+                decode_buf,
+            )?;
+            out_pages.push(page);
             out_pre.push(pre);
         }
     }

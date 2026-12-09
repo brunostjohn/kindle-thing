@@ -310,25 +310,25 @@ where
             }
         }
 
-        // Emit $260 section & $259 storyline
-        ctx.entities.push(KfxEntity {
-            ftype: 260,
-            fid: Some(sec_sid),
-            payload: EntityPayload::Ion(IonValue::Struct(vec![
+        // Emit $260 section & $259 storyline as compact pre-encoded Ion bytes
+        ctx.push_encoded_ion(
+            260,
+            Some(sec_sid),
+            &IonValue::Struct(vec![
                 (174, IonValue::Symbol(sec_sid)),
                 (141, IonValue::List(page_templates)),
-            ])),
-        });
+            ]),
+        );
         ctx.contains.push(IonValue::Symbol(sec_sid));
         if !story_items.is_empty() {
-            ctx.entities.push(KfxEntity {
-                ftype: 259,
-                fid: Some(story_sid),
-                payload: EntityPayload::Ion(IonValue::Struct(vec![
+            ctx.push_encoded_ion(
+                259,
+                Some(story_sid),
+                &IonValue::Struct(vec![
                     (176, IonValue::Symbol(story_sid)),
                     (146, IonValue::List(story_items)),
-                ])),
-            });
+                ]),
+            );
             ctx.contains.push(IonValue::Symbol(story_sid));
         }
         if !sec_res_deps.is_empty() {

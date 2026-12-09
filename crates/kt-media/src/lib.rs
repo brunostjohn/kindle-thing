@@ -4,6 +4,8 @@ pub mod fast_jpeg;
 pub mod filters;
 pub mod gpu;
 pub mod images;
+pub mod neural;
 pub mod panels;
+pub(crate) mod simd;
 pub mod spread_stitch;
 pub mod tiles;

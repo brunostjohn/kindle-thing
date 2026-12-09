@@ -145,8 +145,11 @@ impl Element for StickyVirtualPageInner {
         };
 
         let item_count = this.item_kinds.len();
-        let first_normal = this.item_kinds.iter().position(|&k| k == 0);
-        let first_tall = this.item_kinds.iter().position(|&k| k == 1);
+        let (first_normal, first_tall, endpoints_changed) =
+            cache.ensure_kind_endpoints(&this.item_kinds);
+        if endpoints_changed {
+            cache_dirty = true;
+        }
 
         let mut premeasured_normal: Option<(usize, AnyElement)> = None;
         let normal_h = if let Some(ix) = first_normal {

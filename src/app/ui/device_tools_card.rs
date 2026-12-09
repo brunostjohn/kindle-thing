@@ -12,22 +12,12 @@ impl KindleThing {
         let busy = self.active.is_some() || self.device_loading || !self.engine_ready();
         let can_talk = self.is_device_online();
 
-        let reprocessable_count = self
-            .device_books
-            .iter()
-            .filter(|e| is_device_book_reprocessable(e))
-            .count();
-        let finished_count = self.device_books.iter().filter(|e| e.is_finished).count();
-        let kfx_editable_count = self
-            .device_books
-            .iter()
-            .filter(|e| e.format.eq_ignore_ascii_case("KFX") && !e.is_drm_protected)
-            .count();
-        let pdoc_count = self
-            .device_books
-            .iter()
-            .filter(|e| crate::engine::pdoc_upgrade::is_pdoc_kfx_entry(e))
-            .count();
+        let stats = self.device_stats;
+        let reprocessable_count = stats.reprocessable_total;
+        let finished_count = stats.finished_total;
+        let kfx_editable_count = stats.kfx_editable_total;
+        let pdoc_count = stats.pdoc_total;
+        let finished_bytes = stats.finished_bytes;
         let scanning_pdoc = self.pdoc_upgrade_scanning;
         let pdoc_desc = if pdoc_count > 0 {
             format!(
@@ -51,12 +41,6 @@ impl KindleThing {
             "Pull DRM-free books & comics from your Kindle into Kindle Thing to reconvert with your current settings"
                 .to_owned()
         };
-        let finished_bytes: u64 = self
-            .device_books
-            .iter()
-            .filter(|e| e.is_finished)
-            .map(|e| e.size)
-            .sum();
         let cleanup_desc = if finished_count > 0 {
             format!(
                 "Back up .sdr reading progress & highlights first, then remove {finished_count} finished {} (frees {})",

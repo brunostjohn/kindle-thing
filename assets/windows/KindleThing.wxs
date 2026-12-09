@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Package Name="Kindle Thing"
+           Manufacturer="Kindle Thing"
+           Version="$(var.Version)"
+           UpgradeCode="A9F4D1C2-7B3E-4E81-9C52-6F18D4E20B7A"
+           Scope="perUser"
+           Compressed="yes"
+           InstallerVersion="500">
+
+    <SummaryInformation Description="Kindle Thing Installer"
+                        Manufacturer="Kindle Thing" />
+
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Remember user-selected install folder across upgrades -->
+    <Property Id="PREVIOUSINSTALLFOLDER">
+      <RegistrySearch Id="SearchPreviousInstallFolder"
+                      Root="HKCU"
+                      Key="Software\Kindle Thing"
+                      Name="InstallDir"
+                      Type="raw" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER"
+                 Value="[PREVIOUSINSTALLFOLDER]"
+                 Before="CostInitialize"
+                 Sequence="both"
+                 Condition="PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER" />
+
+    <!-- Add/Remove Programs icon and metadata -->
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/brunostjohn/kindle-thing" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/brunostjohn/kindle-thing" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- Gracefully close a running instance during manual upgrades or uninstalls -->
+    <util:CloseApplication Id="CloseKindleThing"
+                           Target="kindle-thing.exe"
+                           CloseMessage="yes"
+                           RebootPrompt="no" />
+
+    <!-- Interactive wizard UI (auto-updates run with /passive /norestart) -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Kindle Thing" />
+    <CustomAction Id="LaunchApplication"
+                  FileRef="KindleThingExe"
+                  ExeCommand=""
+                  Execute="immediate"
+                  Return="asyncNoWait" />
+    <UI>
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchApplication"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Kindle Thing">
+          <Directory Id="MODELSDIR" Name="models" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="MainFeature" Title="Kindle Thing" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentGroupRef Id="BundledModels" />
+      <ComponentRef Id="StartMenuShortcutComponent" />
+    </Feature>
+
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutableComponent" Guid="3C7E2B91-8D4A-4F60-B5E3-9A1D6C8F4021">
+        <RegistryValue Root="HKCU"
+                       Key="Software\Kindle Thing"
+                       Name="InstallDir"
+                       Type="string"
+                       Value="[INSTALLFOLDER]"
+                       KeyPath="yes" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\Kindle Thing"
+                       Name="Version"
+                       Type="string"
+                       Value="$(var.Version)" />
+        <File Id="KindleThingExe" Source="$(var.ExePath)" Name="kindle-thing.exe" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="LocalProgramsFolder" On="uninstall" />
+      </Component>
+
+      <Component Id="DirectMlComponent" Guid="7D2C94E8-5A13-4B6E-8F04-2C9E51A7D834">
+        <RegistryValue Root="HKCU"
+                       Key="Software\Kindle Thing"
+                       Name="DirectMl"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <File Id="DirectMlDll" Source="$(var.DirectMlPath)" Name="DirectML.dll" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcutComponent"
+               Directory="ProgramMenuFolder"
+               Guid="6B1F4A82-E93C-4D75-A208-7E5C1B9D3642">
+      <Shortcut Id="KindleThingStartMenuShortcut"
+                Name="Kindle Thing"
+                Description="Prepare and copy comics and books to your Kindle"
+                Target="[INSTALLFOLDER]kindle-thing.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon.ico" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Kindle Thing"
+                     Name="StartMenuShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+  </Fragment>
+
+</Wix>

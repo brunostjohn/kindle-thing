@@ -5,7 +5,9 @@ mod toolbar;
 
 use super::KindleThing;
 use super::components::{CachedWindowTitleBar, decode_render_image_from_bytes};
-use crate::settings::{ComicSharpen, MAX_COMIC_GAMMA_PCT, MIN_COMIC_GAMMA_PCT};
+use crate::settings::{
+    ColorProfile, ComicSharpen, MAX_COMIC_GAMMA_PCT, MIN_COMIC_GAMMA_PCT, PreviewSoftProof,
+};
 use gpui_kit::*;
 use std::sync::Arc;
 
@@ -36,6 +38,8 @@ pub struct ComicPreviewInit {
     pub gamma_pct: u16,
     pub clean_scans: bool,
     pub one_bit_bw: bool,
+    pub four_bit_png: bool,
+    pub color_profile: ColorProfile,
     pub auto_stitch_spreads: bool,
     pub trim_leading: usize,
     pub trim_trailing: usize,
@@ -55,6 +59,9 @@ pub struct ComicPreviewWindow {
     gamma_pct: u16,
     clean_scans: bool,
     one_bit_bw: bool,
+    four_bit_png: bool,
+    color_profile: ColorProfile,
+    soft_proof: PreviewSoftProof,
     auto_stitch_spreads: bool,
     stitched_with_page: Option<usize>,
     trim_leading: usize,
@@ -110,6 +117,9 @@ impl ComicPreviewWindow {
             gamma_pct: normalize_gamma_pct(init.gamma_pct),
             clean_scans: init.clean_scans,
             one_bit_bw: init.one_bit_bw,
+            four_bit_png: init.four_bit_png,
+            color_profile: init.color_profile,
+            soft_proof: PreviewSoftProof::Off,
             auto_stitch_spreads: init.auto_stitch_spreads,
             stitched_with_page: None,
             trim_leading,
@@ -163,7 +173,7 @@ impl ComicPreviewWindow {
         init: ComicPreviewInit,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (u64, usize, bool, bool) {
+    ) -> (u64, usize, bool, bool, PreviewSoftProof) {
         let changed = self.book_id != init.book_id;
         self.book_id = init.book_id;
         self.sync_window_title(&init.book_title, window, cx);
@@ -179,6 +189,8 @@ impl ComicPreviewWindow {
         self.gamma_pct = normalize_gamma_pct(init.gamma_pct);
         self.clean_scans = init.clean_scans;
         self.one_bit_bw = init.one_bit_bw;
+        self.four_bit_png = init.four_bit_png;
+        self.color_profile = init.color_profile;
         self.auto_stitch_spreads = init.auto_stitch_spreads;
         self.trim_leading = trim_leading;
         self.trim_trailing = trim_trailing;
@@ -202,6 +214,7 @@ impl ComicPreviewWindow {
             self.page_index,
             self.apply_filters,
             self.show_panel_boxes,
+            self.soft_proof,
         )
     }
 
@@ -215,6 +228,8 @@ impl ComicPreviewWindow {
         gamma_pct: u16,
         clean_scans: bool,
         one_bit_bw: bool,
+        four_bit_png: bool,
+        color_profile: ColorProfile,
         auto_stitch_spreads: bool,
         trim_leading: usize,
         trim_trailing: usize,
@@ -242,6 +257,8 @@ impl ComicPreviewWindow {
         self.gamma_pct = normalize_gamma_pct(gamma_pct);
         self.clean_scans = clean_scans;
         self.one_bit_bw = one_bit_bw;
+        self.four_bit_png = four_bit_png;
+        self.color_profile = color_profile;
         self.auto_stitch_spreads = auto_stitch_spreads;
         self.trim_leading = trim_leading;
         self.trim_trailing = trim_trailing;

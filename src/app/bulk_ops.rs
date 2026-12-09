@@ -110,6 +110,7 @@ impl KindleThing {
         }
         self.pending_inspects
             .retain(|(id, _)| !remove_ids.contains(id));
+        let mut rm_dirs = Vec::new();
         for id in &remove_ids {
             // Leave `in_flight_inspects` intact; `finish_inspect` frees slots when workers finish.
             self.selected_queue_ids.remove(id);
@@ -117,8 +118,17 @@ impl KindleThing {
             self.book_toc_cache.remove(id);
             self.book_toc_loading.remove(id);
             if uuid::Uuid::parse_str(id).is_ok() {
-                let _ = std::fs::remove_dir_all(self.root.join("books").join(id));
+                rm_dirs.push(self.root.join("books").join(id));
             }
+        }
+        if !rm_dirs.is_empty() {
+            cx.background_executor()
+                .spawn(async move {
+                    for dir in rm_dirs {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                })
+                .detach();
         }
         if self
             .pending_live_preview_book_id

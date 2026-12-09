@@ -167,6 +167,36 @@ pub fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
     hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
+/// Zero-allocation case-insensitive substring check where `needle_lower` is already lowercased
+/// (fast ASCII byte scan with full Unicode fallback).
+#[inline]
+pub fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let last = hb.len() - nb.len();
+        for i in 0..=last {
+            if hb[i].to_ascii_lowercase() == first
+                && hb[i + 1..i + nb.len()]
+                    .iter()
+                    .zip(&nb[1..])
+                    .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 /// Strip raw `<...>` HTML tags and collapse whitespace into plain text.
 pub fn strip_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -337,6 +367,9 @@ mod tests {
         assert_eq!(percent_decode("hello%20world%2F1"), "hello world/1");
         assert_eq!(clean_filename_stem("dir/Dune-0123456789abcdef.kfx"), "Dune");
         assert!(contains_ascii_ignore_case("Hello World", "wOrLd"));
+        assert!(contains_ci("Hello World", "world"));
+        assert!(!contains_ci("Hello World", "planet"));
+        assert!(contains_ci("Café Müller", "müller"));
         assert_eq!(strip_html_tags("<p>Hello <b>World</b></p>"), "Hello World");
         assert_eq!(
             absolutize_url("https://example.com/", "/a/b"),

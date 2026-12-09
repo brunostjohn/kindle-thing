@@ -1,12 +1,12 @@
 use gpui_updater_core::CancelToken;
 #[cfg(any(not(feature = "fake-ui"), test))]
 use gpui_updater_core::{
-    BundleVersion, CodeSigning, EngineConfig, Error, ErrorKind, GitHubSource, UpdateEngine,
-    Verification, Version, VersionBinding,
+    BundleVersion, CodeSigning, EngineConfig, Error, ErrorKind, GitHubSource, InstallOptions,
+    MsiUi, UpdateEngine, Verification, Version, VersionBinding,
 };
 #[cfg(not(feature = "fake-ui"))]
 use gpui_updater_core::{Ownership, OwnershipHints, current_install_root, install};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 #[cfg(not(feature = "fake-ui"))]
 use std::time::Instant;
@@ -18,7 +18,7 @@ const DEFAULT_REPO_NAME: &str = "kindle-thing";
 #[cfg(any(not(feature = "fake-ui"), test))]
 const CHECKSUMS_ASSET: &str = "SHA256SUMS.txt";
 #[cfg(any(not(feature = "fake-ui"), test))]
-const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(not(feature = "fake-ui"))]
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(60);
 
@@ -76,11 +76,21 @@ pub enum UpdateEvent {
     Failed(String),
 }
 
-pub fn cleanup_leftovers() {
+pub fn cleanup_leftovers(data_root: &Path) {
     #[cfg(not(feature = "fake-ui"))]
-    if let Ok(root) = current_install_root() {
-        install::remove_leftovers(&root);
+    {
+        if let Ok(root) = current_install_root() {
+            install::remove_leftovers(&root);
+        }
+        if let Ok(current) = Version::parse(env!("CARGO_PKG_VERSION")) {
+            crate::updater_windows::cleanup_applied_msi_staging(
+                &data_root.join("updates"),
+                &current,
+            );
+        }
     }
+    #[cfg(feature = "fake-ui")]
+    let _ = data_root;
 }
 
 pub fn new_cancel_token() -> CancelToken {
@@ -105,7 +115,7 @@ fn run_update(download_dir: PathBuf, cancel: CancelToken, tx: &async_channel::Se
         return;
     }
 
-    let engine = match build_engine(download_dir) {
+    let engine = match build_engine(download_dir.clone()) {
         Ok(engine) => engine,
         Err(message) => {
             let _ = tx.send_blocking(UpdateEvent::Failed(message));
@@ -162,6 +172,8 @@ fn run_update(download_dir: PathBuf, cancel: CancelToken, tx: &async_channel::Se
     });
     match engine.install(&artifact) {
         Ok(installed) => {
+            #[cfg(target_os = "windows")]
+            crate::updater_windows::mark_applied_version(&download_dir, &version);
             let _ = tx.send_blocking(UpdateEvent::ReadyToRestart {
                 version,
                 restart_path: installed.restart_path,
@@ -273,8 +285,8 @@ pub fn platform_asset_patterns_for(os: &str, arch: &str) -> Option<Vec<String>> 
     let patterns: &[&str] = match (os, arch) {
         ("macos", "aarch64") => &["macos", "aarch64", ".dmg"],
         ("macos", "x86_64") => &["macos", "amd64", ".dmg"],
-        ("windows", "x86_64") => &["windows", "amd64", ".exe"],
-        ("windows", "aarch64") => &["windows", "aarch64", ".exe"],
+        ("windows", "x86_64") => &["windows", "amd64", ".msi"],
+        ("windows", "aarch64") => &["windows", "aarch64", ".msi"],
         ("linux", "x86_64") => &["linux", "amd64", ".AppImage"],
         ("linux", "aarch64") => &["linux", "aarch64", ".AppImage"],
         _ => return None,
@@ -306,7 +318,12 @@ fn build_engine(download_dir: PathBuf) -> Result<UpdateEngine<GitHubSource>, Str
         .download_dir(download_dir)
         .max_download_size(MAX_DOWNLOAD_BYTES)
         .bundle_version(BundleVersion::MustMatch)
-        .code_signing(CodeSigning::MatchInstalled);
+        .code_signing(CodeSigning::MatchInstalled)
+        .install_options(InstallOptions::new().msi_ui(MsiUi::Passive));
+    #[cfg(target_os = "windows")]
+    if let Some(relaunch_exe) = crate::updater_windows::windows_msi_relaunch_exe() {
+        config = config.install_root(relaunch_exe);
+    }
     if keys.is_empty() {
         config = config.verification(Verification::Checksum);
     } else {
@@ -365,32 +382,55 @@ mod tests {
 
     #[test]
     fn platform_patterns_uniquely_match_release_assets() {
+        // Primary assets precede .minisig sidecars, matching release.yml upload order.
         let all_assets = [
             "Kindle-Thing-macos-aarch64.dmg",
             "Kindle-Thing-macos-amd64.dmg",
+            "Kindle-Thing-windows-amd64.msi",
+            "Kindle-Thing-windows-aarch64.msi",
             "Kindle-Thing-windows-amd64.exe",
             "Kindle-Thing-windows-aarch64.exe",
             "Kindle-Thing-linux-amd64.AppImage",
             "Kindle-Thing-linux-aarch64.AppImage",
+            "Kindle-Thing-macos-aarch64.dmg.minisig",
+            "Kindle-Thing-macos-amd64.dmg.minisig",
+            "Kindle-Thing-windows-amd64.msi.minisig",
+            "Kindle-Thing-windows-aarch64.msi.minisig",
+            "Kindle-Thing-windows-amd64.exe.minisig",
+            "Kindle-Thing-windows-aarch64.exe.minisig",
+            "Kindle-Thing-linux-amd64.AppImage.minisig",
+            "Kindle-Thing-linux-aarch64.AppImage.minisig",
             "99-kindle-thing.rules",
             "SHA256SUMS.txt",
         ];
         let targets = [
             ("macos", "aarch64", "Kindle-Thing-macos-aarch64.dmg"),
             ("macos", "x86_64", "Kindle-Thing-macos-amd64.dmg"),
-            ("windows", "x86_64", "Kindle-Thing-windows-amd64.exe"),
-            ("windows", "aarch64", "Kindle-Thing-windows-aarch64.exe"),
+            ("windows", "x86_64", "Kindle-Thing-windows-amd64.msi"),
+            ("windows", "aarch64", "Kindle-Thing-windows-aarch64.msi"),
             ("linux", "x86_64", "Kindle-Thing-linux-amd64.AppImage"),
             ("linux", "aarch64", "Kindle-Thing-linux-aarch64.AppImage"),
         ];
         for (os, arch, expected) in targets {
             let patterns = platform_asset_patterns_for(os, arch).unwrap();
-            let matched: Vec<_> = all_assets
+            let first = all_assets
                 .iter()
                 .copied()
-                .filter(|name| matches_all(name, &patterns))
-                .collect();
-            assert_eq!(matched, vec![expected], "target {os}/{arch}");
+                .find(|name| matches_all(name, &patterns));
+            assert_eq!(first, Some(expected), "target {os}/{arch}");
+        }
+        // Legacy standalone Windows builds (<= 0.4.0) search for ["windows", arch, ".exe"]
+        // and must resolve to the migration bootstrapper .exe, never the .msi or .minisig.
+        for (arch, expected) in [
+            ("amd64", "Kindle-Thing-windows-amd64.exe"),
+            ("aarch64", "Kindle-Thing-windows-aarch64.exe"),
+        ] {
+            let legacy = vec!["windows".to_string(), arch.to_string(), ".exe".to_string()];
+            let first = all_assets
+                .iter()
+                .copied()
+                .find(|name| matches_all(name, &legacy));
+            assert_eq!(first, Some(expected), "legacy windows/{arch}");
         }
     }
 
