@@ -41,6 +41,18 @@ jobs:
           shared-key: rust-checks-linux-amd64
           cache-on-failure: true
 
+      - name: Cache ONNX Runtime binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ort-binaries-linux-amd64-${{ hashFiles('Cargo.lock') }}-v1
+
+      - name: Refresh ort-sys build script if ORT cache missed
+        run: |
+          if [ ! -d "$HOME/.cache/ort.pyke.io/dfbin" ]; then
+            rm -rf target/debug/build/ort-sys-* target/*/debug/build/ort-sys-*
+          fi
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
