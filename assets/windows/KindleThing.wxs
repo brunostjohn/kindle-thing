@@ -39,7 +39,6 @@
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
     <Property Id="ARPHELPLINK" Value="https://github.com/brunostjohn/kindle-thing" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/brunostjohn/kindle-thing" />
-    <Property Id="ARPNOMODIFY" Value="1" />
 
     <!-- Gracefully close a running instance during manual upgrades or uninstalls -->
     <util:CloseApplication Id="CloseKindleThing"
