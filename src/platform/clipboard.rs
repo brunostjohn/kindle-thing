@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use super::{clean_path, file_url_to_path};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use super::clean_path;
+use super::file_url_to_path;
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]

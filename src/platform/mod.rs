@@ -27,8 +27,11 @@ pub use kt_core::fs_util::{clean_path, release_unused_heap_memory, replace_file}
 pub use macos_picker::{
     prompt_for_books_or_folders, prompt_for_filtered_files, prompt_for_filtered_folders,
 };
+#[cfg(target_os = "macos")]
+pub use picker::folder_contains_supported_books;
+#[cfg(any(target_os = "macos", test))]
 pub use picker::{
-    FolderFilterKind, SUPPORTED_BOOK_SUFFIXES, SUPPORTED_COVER_SUFFIXES, SUPPORTED_FONT_SUFFIXES,
-    folder_contains_supported_books, path_matches_allowed_suffixes, validate_folder_selection,
+    FolderFilterKind, SUPPORTED_COVER_SUFFIXES, SUPPORTED_FONT_SUFFIXES, validate_folder_selection,
 };
+pub use picker::{SUPPORTED_BOOK_SUFFIXES, path_matches_allowed_suffixes};
 pub use shell::{open_folder, open_url, reveal_path};
