@@ -96,12 +96,16 @@ impl UsbMtpSession {
             };
             let ver_hint = (!mtp_info.device_version.trim().is_empty())
                 .then_some(mtp_info.device_version.as_str());
-            let detected_model =
-                KindleModel::detect_from_device_info(&product_hint, ver_hint, Some(usb_pid));
             let serial = Some(mtp_info.serial_number.trim())
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .or(usb_serial);
+            let detected_model = KindleModel::detect_from_device_info(
+                &product_hint,
+                ver_hint,
+                Some(usb_pid),
+                serial.as_deref(),
+            );
             Ok((
                 Self {
                     device: Some(device),

@@ -142,6 +142,29 @@ fn config_set_show_fields_and_invalid_key_exit_78() {
     assert_eq!(obj["kindle_model"], "colorsoft");
     assert_eq!(obj["smart_compression_profile"], "crisp");
 
+    let scribe = run_kt(&[
+        "--data-dir",
+        data_s,
+        "config",
+        "set",
+        "kindle_model=scribe_11",
+        "--json",
+    ]);
+    assert_eq!(scribe.status.code(), Some(0));
+    let scribe_show = run_kt(&[
+        "--data-dir",
+        data_s,
+        "config",
+        "show",
+        "--fields",
+        "kindle_model",
+        "--json",
+    ]);
+    assert_eq!(
+        parse_stdout_json(&scribe_show)["data"]["kindle_model"],
+        "scribe_11"
+    );
+
     let bad = run_kt(&[
         "--data-dir",
         data_s,

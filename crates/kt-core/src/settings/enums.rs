@@ -195,17 +195,20 @@ pub enum KindleModel {
     Paperwhite12,
     Colorsoft,
     Scribe,
+    #[serde(rename = "scribe_11", alias = "scribe11")]
+    Scribe11,
     ScribeColorsoft,
     Basic,
     Oasis,
 }
 
-const ALL_KINDLE_MODELS: [KindleModel; 8] = [
+const ALL_KINDLE_MODELS: [KindleModel; 9] = [
     KindleModel::Auto,
     KindleModel::Paperwhite12,
     KindleModel::Paperwhite11,
     KindleModel::Colorsoft,
     KindleModel::Scribe,
+    KindleModel::Scribe11,
     KindleModel::ScribeColorsoft,
     KindleModel::Basic,
     KindleModel::Oasis,
@@ -223,6 +226,7 @@ impl KindleModel {
             Self::Paperwhite12 => "paperwhite_12",
             Self::Colorsoft => "colorsoft",
             Self::Scribe => "scribe",
+            Self::Scribe11 => "scribe_11",
             Self::ScribeColorsoft => "scribe_colorsoft",
             Self::Basic => "basic",
             Self::Oasis => "oasis",
@@ -235,7 +239,8 @@ impl KindleModel {
             Self::Paperwhite11 => "Paperwhite 11th Gen (6.8\")",
             Self::Paperwhite12 => "Paperwhite 12th Gen (7\")",
             Self::Colorsoft => "Kindle Colorsoft (7\" Color)",
-            Self::Scribe => "Kindle Scribe (10.2\")",
+            Self::Scribe => "Kindle Scribe (10.2\", 2022/2024)",
+            Self::Scribe11 => "Kindle Scribe (11\" B&W, 2025)",
             Self::ScribeColorsoft => "Kindle Scribe Colorsoft (11\" Color)",
             Self::Basic => "Kindle Basic (6\")",
             Self::Oasis => "Kindle Oasis (7\")",
@@ -247,7 +252,7 @@ impl KindleModel {
             Self::Auto | Self::Paperwhite12 | Self::Colorsoft | Self::Oasis => (1264, 1680),
             Self::Paperwhite11 => (1236, 1648),
             Self::Scribe => (1860, 2480),
-            Self::ScribeColorsoft => (1980, 2640),
+            Self::Scribe11 | Self::ScribeColorsoft => (1980, 2640),
             Self::Basic => (1072, 1448),
         }
     }
@@ -270,6 +275,7 @@ impl KindleModel {
         product: &str,
         version_txt: Option<&str>,
         usb_pid: Option<u16>,
+        serial: Option<&str>,
     ) -> Option<Self> {
         let lower = product.to_ascii_lowercase();
         let ver_lower = version_txt.unwrap_or("").to_ascii_lowercase();
@@ -282,7 +288,16 @@ impl KindleModel {
             return Some(Self::Colorsoft);
         }
         if has_scribe {
-            return Some(Self::Scribe);
+            // The 10.2" and 11" B&W Scribes share the "Kindle Scribe" name and USB PID 0x9981,
+            // so the 11" panel is told apart by serial-number device-type prefix or name cues.
+            let is_scribe_11 = serial.is_some_and(is_scribe_11_serial)
+                || lower.contains("11\"")
+                || lower.contains("2025");
+            return Some(if is_scribe_11 {
+                Self::Scribe11
+            } else {
+                Self::Scribe
+            });
         }
         if lower.contains("oasis") || ver_lower.contains("oasis") {
             return Some(Self::Oasis);
@@ -316,6 +331,18 @@ impl KindleModel {
         }
         pid_model
     }
+}
+
+/// Serial-number device-type prefixes (first 4 chars) of the 2025 Kindle Scribe 11" B&W.
+const SCRIBE_11_SERIAL_PREFIXES: &[&str] = &["G6G4"];
+
+fn is_scribe_11_serial(serial: &str) -> bool {
+    let serial = serial.trim();
+    SCRIBE_11_SERIAL_PREFIXES.iter().any(|p| {
+        serial
+            .get(..p.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(p))
+    })
 }
 
 /// How Kindle Thing organizes copied books inside `documents/Kindle Thing/` on the Kindle.
