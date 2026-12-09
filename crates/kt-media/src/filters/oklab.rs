@@ -119,6 +119,17 @@ impl KaleidoColorParams {
             ColorProfile::Auto | ColorProfile::Standard => None,
         }
     }
+
+    pub(crate) fn for_profile_scaled(profile: ColorProfile, adaptive_scale: f32) -> Option<Self> {
+        let mut p = Self::for_profile(profile)?;
+        let s = if adaptive_scale.is_finite() && adaptive_scale > 0.0 {
+            adaptive_scale.clamp(0.75, 1.25)
+        } else {
+            1.0
+        };
+        p.vibrance_boost *= s;
+        Some(p)
+    }
 }
 
 /// Core per-pixel Oklab/Oklch Kaleido 3 enhancement (shared semantically with our WGSL shader).
@@ -138,7 +149,7 @@ pub(crate) fn enhance_oklab_pixel(
     let gamut_taper = 1.0 - 0.55 * smoothstep(0.14, 0.28, c);
 
     // 3. Hue-selective adjustments without `atan2`: unit chroma vector `(ca, cb) = (a/C, b/C)`.
-    let (skin_factor, cfa_factor) = if c > 1e-5 {
+    let (skin_factor, cfa_factor, cfa_shadow_mul) = if c > 1e-5 {
         let inv_c = 1.0 / c;
         let ca = ok_a * inv_c;
         let cb = ok_b * inv_c;
@@ -153,20 +164,25 @@ pub(crate) fn enhance_oklab_pixel(
         let green_cyan = (-ca).max(0.0);
         let gold_yellow = (cb * 0.94 + ca * 0.34).max(0.0);
         let cfa_f = 1.0 + 0.10 * green_cyan + 0.08 * gold_yellow * gold_yellow;
-        (skin_f, cfa_f)
+
+        // Physical Kaleido 3 CFA shadow reflectance floor: Amazon's shipped `clut2` treats R/G/B
+        // identically, while Blue CFA dye absorbs the most light (followed by Red/Crimson).
+        let blue_shadow = (-cb).max(0.0);
+        let red_shadow = ca.max(0.0);
+        let shadow_mul = 1.0 + 0.35 * blue_shadow + 0.16 * red_shadow;
+        (skin_f, cfa_f, shadow_mul)
     } else {
-        (1.0, 1.0)
+        (1.0, 1.0, 1.0)
     };
 
     let scale = 1.0 + p.vibrance_boost * neutral_guard * gamut_taper * skin_factor * cfa_factor;
     let out_a = ok_a * scale;
     let out_b = ok_b * scale;
 
-    // 4. Chromatic shadow luminance lift: prevents rich navy/crimson/forest shadows collapsing
-    //    into muddy charcoal on Kaleido 3's ~28% reflectance floor.
+    // 4. Chromatic shadow luminance lift (hue-weighted for Kaleido 3 CFA absorption).
     let shadow_bell = smoothstep(0.10, 0.34, ok_l) * (1.0 - smoothstep(0.42, 0.72, ok_l));
     let shadow_chroma = smoothstep(0.04, 0.13, c);
-    let lift = p.shadow_lift * shadow_bell * shadow_chroma;
+    let lift = p.shadow_lift * cfa_shadow_mul * shadow_bell * shadow_chroma;
 
     // 5. Gentle E-Ink S-curve in Oklab lightness (keeps L=0 and L=1 anchored exactly).
     let s_curve = p.midtone_contrast * (ok_l - 0.5) * ok_l * (1.0 - ok_l) * 4.0;

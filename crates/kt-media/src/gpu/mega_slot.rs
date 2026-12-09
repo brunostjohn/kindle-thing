@@ -32,6 +32,7 @@ pub(super) struct MegaGpuSlot {
     pub(super) mega_in_to_work: wgpu::BindGroup,
     pub(super) mega_in_to_out: wgpu::BindGroup,
     pub(super) mega_work_to_out: wgpu::BindGroup,
+    pub(super) mega_out_to_work: wgpu::BindGroup,
     pub(super) enh_in_to_work: wgpu::BindGroup,
     pub(super) enh_in_to_out: wgpu::BindGroup,
     pub(super) enh_work_to_out: wgpu::BindGroup,
@@ -151,6 +152,7 @@ impl GpuCompute {
         wgpu::BindGroup,
         wgpu::BindGroup,
         wgpu::BindGroup,
+        wgpu::BindGroup,
     ) {
         let fft_bg = Self::create_bind_group(
             &self.device,
@@ -191,6 +193,15 @@ impl GpuCompute {
             pairs_buf,
             fft_out_buf,
         );
+        let mega_out_to_work = self.create_mega_bg(
+            mega_params_buf,
+            out_buf,
+            luma_packed_buf,
+            luma_a_buf,
+            work_buf,
+            pairs_buf,
+            fft_out_buf,
+        );
         let enh_in_to_work =
             self.create_enhance_bg(enh_params_buf, in_buf, luma_a_buf, luma_b_buf, work_buf);
         let enh_in_to_out =
@@ -204,6 +215,7 @@ impl GpuCompute {
             mega_in_to_work,
             mega_in_to_out,
             mega_work_to_out,
+            mega_out_to_work,
             enh_in_to_work,
             enh_in_to_out,
             enh_work_to_out,
@@ -325,10 +337,11 @@ impl GpuCompute {
             mega_in_to_work: bgs.1,
             mega_in_to_out: bgs.2,
             mega_work_to_out: bgs.3,
-            enh_in_to_work: bgs.4,
-            enh_in_to_out: bgs.5,
-            enh_work_to_out: bgs.6,
-            enh_out_to_work: bgs.7,
+            mega_out_to_work: bgs.4,
+            enh_in_to_work: bgs.5,
+            enh_in_to_out: bgs.6,
+            enh_work_to_out: bgs.7,
+            enh_out_to_work: bgs.8,
         }
     }
 
@@ -424,10 +437,11 @@ impl GpuCompute {
             slot.mega_in_to_work = bgs.1;
             slot.mega_in_to_out = bgs.2;
             slot.mega_work_to_out = bgs.3;
-            slot.enh_in_to_work = bgs.4;
-            slot.enh_in_to_out = bgs.5;
-            slot.enh_work_to_out = bgs.6;
-            slot.enh_out_to_work = bgs.7;
+            slot.mega_out_to_work = bgs.4;
+            slot.enh_in_to_work = bgs.5;
+            slot.enh_in_to_out = bgs.6;
+            slot.enh_work_to_out = bgs.7;
+            slot.enh_out_to_work = bgs.8;
         }
         true
     }

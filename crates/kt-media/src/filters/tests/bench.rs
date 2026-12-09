@@ -86,6 +86,7 @@ fn bench_image_pipeline_6mp_gpu_vs_cpu() {
         gamma_pct: 100,
         paper_cast: VintagePaperCast::default(),
         soft_proof: PreviewSoftProof::Off,
+        ..RgbEnhanceParams::default()
     };
     let params_no_cl = RgbEnhanceParams {
         clarity_strength: 0.0,
@@ -243,6 +244,7 @@ fn bench_full_pipeline_stage_breakdown() {
         gamma_pct: 100,
         paper_cast: VintagePaperCast::default(),
         soft_proof: PreviewSoftProof::Off,
+        ..RgbEnhanceParams::default()
     };
     let gpu_avail = try_enhance_rgb_gpu(&mut color_src.clone(), enhance_params);
     eprintln!("\n=== HARDWARE GPU AVAILABLE: {gpu_avail} ===");

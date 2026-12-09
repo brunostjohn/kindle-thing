@@ -212,7 +212,7 @@ fn build_settings_json(
         custom_cover: custom_cover_sig.as_deref().unwrap_or(""),
         description: &job.description,
         direction: &job.direction,
-        engine_version: 15,
+        engine_version: 16,
         facing_pages: job.facing_pages,
         four_bit_png: job.four_bit_png,
         generate_wordwise: job.generate_wordwise,

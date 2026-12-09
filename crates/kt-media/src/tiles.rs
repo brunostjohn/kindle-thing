@@ -111,9 +111,11 @@ pub fn generate_hdv_tiles_from_rgb(
     let src_stride = (img_w as usize) * 3;
 
     // Zero-copy strided tile encode: reads directly from `rgb` at `(y0 * src_stride + x0 * 3)`
-    // with zero tile buffer copies and zero nested thread-pool oversubscription (page workers
-    // already saturate all CPU cores across pages).
-    let encode_one_tile = |y: u32, x: u32| -> Option<Vec<u8>> {
+    // with zero tile buffer copies. Monochrome tiles inside a color volume (margins, gutters,
+    // B&W panels, credits pages) automatically encode as 1-channel Grayscale Baseline JPEG
+    // (~30% smaller and mathematically immune to Kindle `clut2_vivid.bin` chroma amplification!).
+    let mut mono_tile_buf: Vec<u8> = Vec::new();
+    let mut encode_one_tile = |y: u32, x: u32| -> Option<Vec<u8>> {
         let top_pad = if y == 0 { 0 } else { padding };
         let bottom_pad = (padding as i64).min(img_h as i64 - (tile_h as i64) * (y as i64 + 1));
         let left_pad = if x == 0 { 0 } else { padding };
@@ -130,7 +132,31 @@ pub fn generate_hdv_tiles_from_rgb(
         let ch = ch.min(img_h.saturating_sub(y0));
 
         let start_off = (y0 as usize) * src_stride + (x0 as usize) * 3;
-        encode_smart_rgb_jpeg_strided(&src_raw[start_off..], src_stride, cw, ch, 88).ok()
+        let tile_slice = &src_raw[start_off..];
+        let cw_us = cw as usize;
+        let ch_us = ch as usize;
+        let mut is_mono = true;
+        'scan: for ry in 0..ch_us {
+            let row = &tile_slice[ry * src_stride..ry * src_stride + cw_us * 3];
+            for px in row.as_chunks::<3>().0 {
+                let hi = px[0].max(px[1]).max(px[2]);
+                let lo = px[0].min(px[1]).min(px[2]);
+                if hi - lo > 4 {
+                    is_mono = false;
+                    break 'scan;
+                }
+            }
+        }
+        if is_mono {
+            mono_tile_buf.resize(cw_us * ch_us, 0);
+            for ry in 0..ch_us {
+                let row = &tile_slice[ry * src_stride..ry * src_stride + cw_us * 3];
+                let dst_row = &mut mono_tile_buf[ry * cw_us..(ry + 1) * cw_us];
+                crate::simd::rgb_to_luma_simd(row, dst_row);
+            }
+            return encode_smart_luma_tile_jpeg_strided(&mono_tile_buf, cw_us, cw, ch, 88).ok();
+        }
+        encode_smart_rgb_jpeg_strided(tile_slice, src_stride, cw, ch, 88).ok()
     };
 
     let (sd_w, sd_h) = fit_dimensions(img_w, img_h, HDV_SD_MAX_EDGE, HDV_SD_MAX_EDGE);

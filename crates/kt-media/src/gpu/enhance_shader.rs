@@ -227,6 +227,7 @@ fn process_pixel(idx: u32) -> vec3<u32> {
         let gamut_taper = 1.0 - 0.55 * smoothstep_f(0.14, 0.28, c);
         var skin_f = 1.0;
         var cfa_f = 1.0;
+        var cfa_shadow_mul = 1.0;
         if (c > 1e-5) {
             let inv_c = 1.0 / c;
             let ca = ok.y * inv_c;
@@ -237,11 +238,14 @@ fn process_pixel(idx: u32) -> vec3<u32> {
             let green_cyan = max(-ca, 0.0);
             let gold_yellow = max(cb * 0.94 + ca * 0.34, 0.0);
             cfa_f = 1.0 + 0.10 * green_cyan + 0.08 * gold_yellow * gold_yellow;
+            let blue_shadow = max(-cb, 0.0);
+            let red_shadow = max(ca, 0.0);
+            cfa_shadow_mul = 1.0 + 0.35 * blue_shadow + 0.16 * red_shadow;
         }
         let scale = 1.0 + params.vibrance_boost * neutral_guard * gamut_taper * skin_f * cfa_f;
         let shadow_bell = smoothstep_f(0.10, 0.34, ok.x) * (1.0 - smoothstep_f(0.42, 0.72, ok.x));
         let shadow_chroma = smoothstep_f(0.04, 0.13, c);
-        let lift = params.shadow_lift * shadow_bell * shadow_chroma;
+        let lift = params.shadow_lift * cfa_shadow_mul * shadow_bell * shadow_chroma;
         let s_curve = params.midtone_contrast * (ok.x - 0.5) * ok.x * (1.0 - ok.x) * 4.0;
         ok = vec3<f32>(clamp(ok.x + lift + s_curve, 0.0, 1.0), ok.y * scale, ok.z * scale);
     }

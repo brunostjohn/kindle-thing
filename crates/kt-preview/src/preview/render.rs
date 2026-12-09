@@ -409,6 +409,12 @@ fn apply_comic_filters(rgb: &mut RgbImage, is_cover: bool, req: &ComicPreviewReq
         } else {
             ColorProfile::Standard
         };
+        let is_kaleido_interior = req.compress && req.kindle_model.is_color() && !is_cover;
+        let adaptive_vibrance = if resolved_profile.is_boosted() {
+            kt_media::filters::compute_adaptive_vibrance_scale(rgb)
+        } else {
+            1.0
+        };
         let enhance_params = RgbEnhanceParams {
             color_profile: resolved_profile,
             clarity_strength: if req.compress && req.local_contrast {
@@ -419,6 +425,9 @@ fn apply_comic_filters(rgb: &mut RgbImage, is_cover: bool, req: &ComicPreviewReq
             gamma_pct: effective_gamma,
             paper_cast,
             soft_proof: PreviewSoftProof::Off,
+            adaptive_vibrance,
+            chroma_denoise: is_kaleido_interior,
+            equiluminant_pop: is_kaleido_interior,
         };
         enhance_rgb_fast(rgb, enhance_params);
     }

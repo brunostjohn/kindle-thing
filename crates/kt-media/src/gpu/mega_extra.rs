@@ -9,13 +9,12 @@ use super::{
     GPU_ENHANCE_MIN_PIXELS, GpuCompute, MAX_GPU_SRC_BYTES,
     enhance_shader::ENHANCE_WG_SIZE,
     fft_screentone_shader::FFT_SCREENTONE_WGSL,
+    kaleido_opt_shader::build_luma_clarity_uniforms,
     luma_polish_shader::{
         LUMA_POLISH_FLAG_CARTA_CURVE, LUMA_POLISH_FLAG_DEADZONE, LUMA_POLISH_FLAG_DESPECKLE,
         LUMA_POLISH_WGSL,
     },
-    mega_dispatch::{
-        build_luma_clarity_uniforms, dispatch_1d_4px, fill_tile_pairs, record_half_clarity_blur,
-    },
+    mega_dispatch::{dispatch_1d_4px, fill_tile_pairs, record_half_clarity_blur},
     mega_shader::GpuMegaUniforms,
     mega_slot::MegaGpuSlot,
     palette_shader::PALETTE_MAP_WGSL,

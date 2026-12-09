@@ -1,4 +1,5 @@
 mod codecs;
+mod kaleido_v2;
 mod nextgen_compress;
 mod pipeline;
 

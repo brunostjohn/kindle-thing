@@ -148,90 +148,63 @@ pub(crate) fn enhance_rgb_row_neon(
         let v_pb = vdupq_n_f32(params.paper_cast.paper_b);
         let v_pstr = vdupq_n_f32(params.paper_cast.strength);
 
+        let (a, b, c) = (
+            vdupq_n_f32(0.412_221_46),
+            vdupq_n_f32(0.536_332_55),
+            vdupq_n_f32(0.051_445_995),
+        );
+        let (d, e, f) = (
+            vdupq_n_f32(0.211_903_5),
+            vdupq_n_f32(0.680_699_5),
+            vdupq_n_f32(0.107_396_96),
+        );
+        let (g, h, k) = (
+            vdupq_n_f32(0.088_302_46),
+            vdupq_n_f32(0.281_718_84),
+            vdupq_n_f32(0.629_978_7),
+        );
+
         while x + 4 <= w {
             let o = x * 3;
             let (r0, g0, b0) = (row[o], row[o + 1], row[o + 2]);
             let (r1, g1, b1) = (row[o + 3], row[o + 4], row[o + 5]);
             let (r2, g2, b2) = (row[o + 6], row[o + 7], row[o + 8]);
             let (r3, g3, b3) = (row[o + 9], row[o + 10], row[o + 11]);
-
-            let bw_all = ((r0 == 0 && g0 == 0 && b0 == 0) || (r0 == 255 && g0 == 255 && b0 == 255))
-                && ((r1 == 0 && g1 == 0 && b1 == 0) || (r1 == 255 && g1 == 255 && b1 == 255))
-                && ((r2 == 0 && g2 == 0 && b2 == 0) || (r2 == 255 && g2 == 255 && b2 == 255))
-                && ((r3 == 0 && g3 == 0 && b3 == 0) || (r3 == 255 && g3 == 255 && b3 == 255));
-            if bw_all {
+            let is_bw = |r: u8, g: u8, b: u8| {
+                (r == 0 && g == 0 && b == 0) || (r == 255 && g == 255 && b == 255)
+            };
+            if is_bw(r0, g0, b0) && is_bw(r1, g1, b1) && is_bw(r2, g2, b2) && is_bw(r3, g3, b3) {
                 x += 4;
                 continue;
             }
-
-            let lr = vld1q_f32(
-                [
-                    eotf[r0 as usize],
-                    eotf[r1 as usize],
-                    eotf[r2 as usize],
-                    eotf[r3 as usize],
-                ]
-                .as_ptr(),
+            let load_lin = |v0: u8, v1: u8, v2: u8, v3: u8| {
+                vld1q_f32(
+                    [
+                        eotf[v0 as usize],
+                        eotf[v1 as usize],
+                        eotf[v2 as usize],
+                        eotf[v3 as usize],
+                    ]
+                    .as_ptr(),
+                )
+            };
+            let (lr, lg, lb) = (
+                load_lin(r0, r1, r2, r3),
+                load_lin(g0, g1, g2, g3),
+                load_lin(b0, b1, b2, b3),
             );
-            let lg = vld1q_f32(
-                [
-                    eotf[g0 as usize],
-                    eotf[g1 as usize],
-                    eotf[g2 as usize],
-                    eotf[g3 as usize],
-                ]
-                .as_ptr(),
-            );
-            let lb = vld1q_f32(
-                [
-                    eotf[b0 as usize],
-                    eotf[b1 as usize],
-                    eotf[b2 as usize],
-                    eotf[b3 as usize],
-                ]
-                .as_ptr(),
-            );
-
-            // Linear sRGB -> LMS -> cbrt -> Oklab
-            let l = vmaxq_f32(
-                vfmaq_f32(
-                    vfmaq_f32(
-                        vmulq_f32(vdupq_n_f32(0.412_221_46), lr),
-                        vdupq_n_f32(0.536_332_55),
-                        lg,
-                    ),
-                    vdupq_n_f32(0.051_445_995),
-                    lb,
-                ),
+            let l_ = cbrt_fast_f32x4(vmaxq_f32(
+                vfmaq_f32(vfmaq_f32(vmulq_f32(a, lr), b, lg), c, lb),
                 zero,
-            );
-            let m = vmaxq_f32(
-                vfmaq_f32(
-                    vfmaq_f32(
-                        vmulq_f32(vdupq_n_f32(0.211_903_5), lr),
-                        vdupq_n_f32(0.680_699_5),
-                        lg,
-                    ),
-                    vdupq_n_f32(0.107_396_96),
-                    lb,
-                ),
+            ));
+            let m_ = cbrt_fast_f32x4(vmaxq_f32(
+                vfmaq_f32(vfmaq_f32(vmulq_f32(d, lr), e, lg), f, lb),
                 zero,
-            );
-            let s = vmaxq_f32(
-                vfmaq_f32(
-                    vfmaq_f32(
-                        vmulq_f32(vdupq_n_f32(0.088_302_46), lr),
-                        vdupq_n_f32(0.281_718_84),
-                        lg,
-                    ),
-                    vdupq_n_f32(0.629_978_7),
-                    lb,
-                ),
+            ));
+            let s_ = cbrt_fast_f32x4(vmaxq_f32(
+                vfmaq_f32(vfmaq_f32(vmulq_f32(g, lr), h, lg), k, lb),
                 zero,
-            );
-            let l_ = cbrt_fast_f32x4(l);
-            let m_ = cbrt_fast_f32x4(m);
-            let s_ = cbrt_fast_f32x4(s);
+            ));
 
             let mut ok_l = vfmsq_f32(
                 vfmaq_f32(
@@ -376,7 +349,14 @@ pub(crate) fn enhance_rgb_row_neon(
                     ),
                 );
                 let schr = smoothstep_f32x4(vdupq_n_f32(0.04), vdupq_n_f32(1.0 / 0.09), c);
-                let lift = vmulq_f32(v_slift, vmulq_f32(sbell, schr));
+                let bs = vmaxq_f32(vnegq_f32(cb), zero);
+                let rs = vmaxq_f32(ca, zero);
+                let cfa_sm = vbslq_f32(
+                    c_ok,
+                    vfmaq_f32(vfmaq_f32(one, vdupq_n_f32(0.35), bs), vdupq_n_f32(0.16), rs),
+                    one,
+                );
+                let lift = vmulq_f32(vmulq_f32(v_slift, cfa_sm), vmulq_f32(sbell, schr));
                 let scurve = vmulq_f32(
                     vmulq_f32(v_mcon, vsubq_f32(ok_l, half)),
                     vmulq_f32(vmulq_f32(ok_l, vsubq_f32(one, ok_l)), vdupq_n_f32(4.0)),
@@ -445,23 +425,30 @@ pub(crate) fn enhance_rgb_row_neon(
             vst1q_f32(ob_a.as_mut_ptr(), ob);
             let orig_px = [[r0, g0, b0], [r1, g1, b1], [r2, g2, b2], [r3, g3, b3]];
 
-            for lane in 0..4 {
-                let [pr, pg, pb] = orig_px[lane];
-                if (pr == 0 && pg == 0 && pb == 0) || (pr == 255 && pg == 255 && pb == 255) {
-                    continue;
-                }
-                let mut rr = linear_to_srgb_u8(or_a[lane], oetf);
-                let mut gg = linear_to_srgb_u8(og_a[lane], oetf);
-                let mut bb = linear_to_srgb_u8(ob_a[lane], oetf);
+            let write_px = |dst: &mut [u8], or_v: f32, og_v: f32, ob_v: f32| {
+                let mut rr = linear_to_srgb_u8(or_v, oetf);
+                let mut gg = linear_to_srgb_u8(og_v, oetf);
+                let mut bb = linear_to_srgb_u8(ob_v, oetf);
                 if let Some(glut) = gamma_lut {
                     rr = glut[rr as usize];
                     gg = glut[gg as usize];
                     bb = glut[bb as usize];
                 }
-                let idx = o + lane * 3;
-                row[idx] = rr;
-                row[idx + 1] = gg;
-                row[idx + 2] = bb;
+                dst[0] = rr;
+                dst[1] = gg;
+                dst[2] = bb;
+            };
+            for lane in 0..4 {
+                let [pr, pg, pb] = orig_px[lane];
+                if (pr == 0 && pg == 0 && pb == 0) || (pr == 255 && pg == 255 && pb == 255) {
+                    continue;
+                }
+                write_px(
+                    &mut row[o + lane * 3..o + lane * 3 + 3],
+                    or_a[lane],
+                    og_a[lane],
+                    ob_a[lane],
+                );
             }
             x += 4;
         }
@@ -483,17 +470,15 @@ pub(crate) fn enhance_rgb_row_neon(
                 eotf,
             );
             let (or, og, ob) = oklab_to_linear_srgb_gamut_clipped(ok_l, ok_a, ok_b);
-            let mut rr = linear_to_srgb_u8(or, oetf);
-            let mut gg = linear_to_srgb_u8(og, oetf);
-            let mut bb = linear_to_srgb_u8(ob, oetf);
+            let (mut rr, mut gg, mut bb) = (
+                linear_to_srgb_u8(or, oetf),
+                linear_to_srgb_u8(og, oetf),
+                linear_to_srgb_u8(ob, oetf),
+            );
             if let Some(glut) = gamma_lut {
-                rr = glut[rr as usize];
-                gg = glut[gg as usize];
-                bb = glut[bb as usize];
+                (rr, gg, bb) = (glut[rr as usize], glut[gg as usize], glut[bb as usize]);
             }
-            row[o] = rr;
-            row[o + 1] = gg;
-            row[o + 2] = bb;
+            (row[o], row[o + 1], row[o + 2]) = (rr, gg, bb);
         }
         x += 1;
     }

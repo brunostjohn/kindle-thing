@@ -9,6 +9,7 @@ use super::{
         save_pipeline_cache_bytes, shader_source_digest,
     },
     enhance_shader::ENHANCE_WGSL,
+    kaleido_opt_shader::KALEIDO_OPT_WGSL,
     mega_extra::compile_extra_pipelines,
     mega_shader::MEGA_WGSL,
     resize_shader::RESIZE_WGSL,
@@ -138,6 +139,7 @@ impl GpuCompute {
         let enh_mod = mk_mod("enhance-wgsl", ENHANCE_WGSL);
         let res_mod = mk_mod("resize-wgsl", RESIZE_WGSL);
         let mega_mod = mk_mod("mega-wgsl", MEGA_WGSL);
+        let kopt_mod = mk_mod("kaleido-opt-wgsl", KALEIDO_OPT_WGSL);
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rainbow-fft-bgl"),
@@ -281,6 +283,24 @@ impl GpuCompute {
             let m6 = s.spawn(|| {
                 compile_pipe(&device, &mega_pl, &mega_mod, "pass_unsharp_rgb", cache_ref)
             });
+            let m7 = s.spawn(|| {
+                compile_pipe(
+                    &device,
+                    &mega_pl,
+                    &kopt_mod,
+                    "pass_chroma_denoise_rgb",
+                    cache_ref,
+                )
+            });
+            let m8 = s.spawn(|| {
+                compile_pipe(
+                    &device,
+                    &mega_pl,
+                    &kopt_mod,
+                    "pass_equiluminant_pop_rgb",
+                    cache_ref,
+                )
+            });
             let extra = compile_extra_pipelines(&device, &fft_pl, &mega_pl, cache_ref);
             (
                 (f1.join().ok(), f2.join().ok(), f3.join().ok()),
@@ -307,6 +327,8 @@ impl GpuCompute {
                     m4.join().ok(),
                     m5.join().ok(),
                     m6.join().ok(),
+                    m7.join().ok(),
+                    m8.join().ok(),
                 ),
                 extra,
             )
@@ -349,6 +371,8 @@ impl GpuCompute {
             mega_apply_rainbow_rgb,
             mega_pack_luma_filt,
             mega_unsharp_rgb,
+            mega_chroma_denoise,
+            mega_equiluminant_pop,
         ) = (
             mega_pipes.0?,
             mega_pipes.1?,
@@ -356,6 +380,8 @@ impl GpuCompute {
             mega_pipes.3?,
             mega_pipes.4?,
             mega_pipes.5?,
+            mega_pipes.6?,
+            mega_pipes.7?,
         );
         let extra = extra_pipes?;
 
@@ -419,6 +445,8 @@ impl GpuCompute {
             mega_apply_rainbow_rgb,
             mega_pack_luma_filt,
             mega_unsharp_rgb,
+            mega_chroma_denoise,
+            mega_equiluminant_pop,
             extra,
             max_src_bytes,
             unified_memory,

@@ -4,6 +4,7 @@
 
 use super::{
     icc::{linear_to_srgb_lut, linear_to_srgb_u8, srgb_u8_to_linear_lut},
+    kaleido_opt::{cross_bilateral_chroma_rgb_cpu, equiluminant_luma_pop_rgb_cpu},
     oklab::{
         KaleidoColorParams, VintagePaperCast, enhance_oklab_pixel, linear_srgb_to_oklab,
         oklab_to_linear_srgb_gamut_clipped, smoothstep,
@@ -29,6 +30,12 @@ pub struct RgbEnhanceParams {
     pub paper_cast: VintagePaperCast,
     /// Optional desktop optical soft-proof mode (`Off` in production KFX conversion).
     pub soft_proof: PreviewSoftProof,
+    /// Per-page adaptive Kaleido 3 vibrance multiplier (`1.0` = neutral, `0.78..=1.18` adaptive).
+    pub adaptive_vibrance: f32,
+    /// Run 3×3 luma-guided cross-bilateral chroma denoise before Oklab Vivid (Kaleido 3 interior).
+    pub chroma_denoise: bool,
+    /// Run 4-connected equiluminant chroma-edge luma injection after Oklab (300 PPI Carta pop).
+    pub equiluminant_pop: bool,
 }
 
 impl Default for RgbEnhanceParams {
@@ -39,17 +46,24 @@ impl Default for RgbEnhanceParams {
             gamma_pct: 100,
             paper_cast: VintagePaperCast::default(),
             soft_proof: PreviewSoftProof::Off,
+            adaptive_vibrance: 1.0,
+            chroma_denoise: false,
+            equiluminant_pop: false,
         }
     }
 }
 
 impl RgbEnhanceParams {
+    pub fn has_core_enhance(self) -> bool {
+        self.color_profile.is_boosted()
+            || self.clarity_strength > 0.001
+            || (self.gamma_pct != 0 && self.gamma_pct != 100)
+            || self.paper_cast.strength > 0.001
+            || self.soft_proof != PreviewSoftProof::Off
+    }
+
     pub fn is_noop(self) -> bool {
-        !self.color_profile.is_boosted()
-            && self.clarity_strength <= 0.001
-            && (self.gamma_pct == 0 || self.gamma_pct == 100)
-            && self.paper_cast.strength <= 0.001
-            && self.soft_proof == PreviewSoftProof::Off
+        !self.has_core_enhance() && !self.chroma_denoise && !self.equiluminant_pop
     }
 
     pub fn needs_clarity_blur(self) -> bool {
@@ -250,6 +264,15 @@ pub fn enhance_rgb_cpu(rgb: &mut RgbImage, params: RgbEnhanceParams) {
     if w == 0 || h == 0 {
         return;
     }
+    if params.chroma_denoise {
+        cross_bilateral_chroma_rgb_cpu(rgb);
+    }
+    if !params.has_core_enhance() {
+        if params.equiluminant_pop {
+            equiluminant_luma_pop_rgb_cpu(rgb);
+        }
+        return;
+    }
 
     let blurred_half = params
         .needs_clarity_blur()
@@ -259,7 +282,8 @@ pub fn enhance_rgb_cpu(rgb: &mut RgbImage, params: RgbEnhanceParams) {
     } else {
         Vec::new()
     };
-    let kaleido = KaleidoColorParams::for_profile(params.color_profile);
+    let kaleido =
+        KaleidoColorParams::for_profile_scaled(params.color_profile, params.adaptive_vibrance);
     let gamma_exp = params.gamma_exponent();
     let has_gamma = (gamma_exp - 1.0).abs() > 1e-4;
     let has_paper = params.paper_cast.strength > 0.001
@@ -363,6 +387,9 @@ pub fn enhance_rgb_cpu(rgb: &mut RgbImage, params: RgbEnhanceParams) {
                 }
             }
         }
+    }
+    if params.equiluminant_pop {
+        equiluminant_luma_pop_rgb_cpu(rgb);
     }
 }
 

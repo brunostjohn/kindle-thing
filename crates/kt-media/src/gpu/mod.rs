@@ -11,6 +11,7 @@ mod cache;
 mod enhance_shader;
 mod fft_screentone_shader;
 mod init;
+mod kaleido_opt_shader;
 mod luma_polish_shader;
 mod mega_dispatch;
 mod mega_extra;
@@ -177,6 +178,8 @@ struct GpuCompute {
     mega_apply_rainbow_rgb: wgpu::ComputePipeline,
     mega_pack_luma_filt: wgpu::ComputePipeline,
     mega_unsharp_rgb: wgpu::ComputePipeline,
+    mega_chroma_denoise: wgpu::ComputePipeline,
+    mega_equiluminant_pop: wgpu::ComputePipeline,
     extra: mega_extra::ExtraPipelines,
     max_src_bytes: usize,
     unified_memory: bool,

@@ -12,6 +12,7 @@
 use super::png_enc::encode_packed_png;
 use anyhow::Result;
 use image::RgbImage;
+use kt_core::settings::SmartCompressionProfile;
 use std::cell::RefCell;
 
 struct ColorPngScratch {
@@ -227,6 +228,26 @@ fn pack_4bit_indices(indices: &[u8], w: usize, h: usize) -> (Vec<u8>, usize) {
 ///
 /// Returns `Ok(None)` in ~0.15 ms for photographic / painterly pages (zero wasted encoding work!).
 pub fn try_encode_color_palette_png(rgb: &RgbImage) -> Result<Option<Vec<u8>>> {
+    try_encode_color_palette_png_for_profile(rgb, false, SmartCompressionProfile::Crisp)
+}
+
+/// Kaleido-3–calibrated Indexed `PLTE` PNG encoder reserving occupied 16-level neutral Carta grays
+/// (`k * 17`) so speech bubbles, ink, and gray shading hit Kindle `cfa.ko`'s zero-dither 300 PPI
+/// Carta path with zero JPEG ringing or `4:2:0` ink bleed.
+pub fn try_encode_color_palette_png_for_profile(
+    rgb: &RgbImage,
+    kaleido_3: bool,
+    profile: SmartCompressionProfile,
+) -> Result<Option<Vec<u8>>> {
+    let (max_cells_98, min_psnr_db) = if kaleido_3 {
+        match profile {
+            SmartCompressionProfile::Crisp => (2200usize, 36.0f64),
+            SmartCompressionProfile::Default => (2800usize, 33.8f64),
+            SmartCompressionProfile::Compact => (3200usize, 32.0f64),
+        }
+    } else {
+        (2200usize, 36.0f64)
+    };
     let (width, height) = rgb.dimensions();
     let w = width as usize;
     let h = height as usize;
@@ -258,6 +279,7 @@ pub fn try_encode_color_palette_png(rgb: &RgbImage) -> Result<Option<Vec<u8>>> {
         let mut sampled_total: u64 = 0;
         let mut has_pure_black = false;
         let mut has_pure_white = false;
+        let mut neutral_carta_mask: u16 = 0;
 
         for &px in pixels.iter().step_by(sample_step) {
             sampled_total += 1;
@@ -265,6 +287,9 @@ pub fn try_encode_color_palette_png(rgb: &RgbImage) -> Result<Option<Vec<u8>>> {
                 has_pure_black = true;
             } else if px[0] >= 247 && px[1] >= 247 && px[2] >= 247 {
                 has_pure_white = true;
+            } else if kaleido_3 && px[0].abs_diff(px[1]) <= 3 && px[1].abs_diff(px[2]) <= 3 {
+                let lv = ((u16::from(px[1]) * 15 + 127) / 255).min(15);
+                neutral_carta_mask |= 1u16 << lv;
             }
             let c_idx = ((usize::from(px[0] >> 3)) << 10)
                 | ((usize::from(px[1] >> 3)) << 5)
@@ -313,7 +338,7 @@ pub fn try_encode_color_palette_png(rgb: &RgbImage) -> Result<Option<Vec<u8>>> {
                     break;
                 }
             }
-            if cells_for_98 > 2200 {
+            if cells_for_98 > max_cells_98 {
                 s.reset();
                 return (Vec::new(), Vec::new());
             }
@@ -347,7 +372,16 @@ pub fn try_encode_color_palette_png(rgb: &RgbImage) -> Result<Option<Vec<u8>>> {
                     b: (hist_b[ci] / c64) as u8,
                 });
             }
-            let target_colors = if bins.len() <= 16 { 16 } else { 254 };
+            let reserved_neutrals = if kaleido_3 {
+                (neutral_carta_mask & 0x7FFE).count_ones() as usize
+            } else {
+                0
+            };
+            let target_colors = if bins.len() <= 16 {
+                16
+            } else {
+                254usize.saturating_sub(reserved_neutrals).max(192)
+            };
             let mut boxes = vec![CutBox::from_slice(bins, 0, bins.len())];
             while boxes.len() < target_colors {
                 let Some((best_idx, best_box)) = boxes
@@ -406,6 +440,14 @@ pub fn try_encode_color_palette_png(rgb: &RgbImage) -> Result<Option<Vec<u8>>> {
             if has_pure_white && pal.len() < 256 {
                 pal.push([255, 255, 255]);
             }
+            if kaleido_3 {
+                for lv in 1..15u8 {
+                    if (neutral_carta_mask & (1u16 << lv)) != 0 && pal.len() < 256 {
+                        let g = lv * 17;
+                        pal.push([g, g, g]);
+                    }
+                }
+            }
             pal
         };
 
@@ -438,7 +480,7 @@ pub fn try_encode_color_palette_png(rgb: &RgbImage) -> Result<Option<Vec<u8>>> {
         let mse = sq_sum as f64 / (px_count as f64 * 3.0);
         10.0 * (255.0 * 255.0 / mse).log10()
     };
-    if psnr < 36.0 {
+    if psnr < min_psnr_db {
         return Ok(None);
     }
 

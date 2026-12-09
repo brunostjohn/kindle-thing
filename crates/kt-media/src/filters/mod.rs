@@ -7,6 +7,7 @@ pub(crate) mod clarity;
 mod crop;
 mod geometry;
 pub(crate) mod icc;
+pub(crate) mod kaleido_opt;
 mod linear_resize;
 mod luma_polish;
 pub(crate) mod oklab;
@@ -33,6 +34,9 @@ pub use geometry::{
     apply_spread_mode, apply_spread_mode_luma, slice_webtoon_strip, slice_webtoon_strip_luma,
 };
 pub use icc::{apply_icc_profile_bytes_to_srgb, convert_icc_to_srgb_in_place, extract_icc_profile};
+pub use kaleido_opt::{
+    compute_adaptive_vibrance_scale, cross_bilateral_chroma_rgb_cpu, equiluminant_luma_pop_rgb_cpu,
+};
 pub use linear_resize::{
     resize_gray_linear_fast, resize_gray_slice_linear_fast, resize_rgb_linear_fast,
 };

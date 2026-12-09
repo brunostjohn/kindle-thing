@@ -3,17 +3,15 @@
 
 use super::{
     GpuCompute,
-    enhance_shader::{ENHANCE_WG_SIZE, GpuEnhanceUniforms, VBLUR_TILE_X, VBLUR_TILE_Y},
+    enhance_shader::{ENHANCE_WG_SIZE, VBLUR_TILE_X, VBLUR_TILE_Y},
+    kaleido_opt_shader::{build_enhance_uniforms, build_luma_clarity_uniforms},
     mega_shader::GpuMegaUniforms,
     mega_slot::MegaGpuSlot,
     shader::{FFT_STRIDE, FFT_TILE, FftParams, MAX_BATCH_PAIRS, TilePair},
 };
-use crate::filters::{clarity::RgbEnhanceParams, oklab::KaleidoColorParams};
+use crate::filters::clarity::RgbEnhanceParams;
 use bytemuck::Zeroable as _;
 use image::RgbImage;
-use kt_core::settings::PreviewSoftProof;
-
-const CLARITY_HALF_RADIUS: u32 = 6;
 
 pub(super) fn dispatch_1d_4px(cpass: &mut wgpu::ComputePass<'_>, pixel_count: usize) {
     let groups = pixel_count.div_ceil(4);
@@ -21,78 +19,6 @@ pub(super) fn dispatch_1d_4px(cpass: &mut wgpu::ComputePass<'_>, pixel_count: us
     let wg_x = total_wg.clamp(1, 65535);
     let wg_y = total_wg.div_ceil(wg_x).max(1);
     cpass.dispatch_workgroups(wg_x, wg_y, 1);
-}
-
-fn build_enhance_uniforms(
-    w: u32,
-    h: u32,
-    px_count: usize,
-    enhance: RgbEnhanceParams,
-) -> GpuEnhanceUniforms {
-    let kaleido = KaleidoColorParams::for_profile(enhance.color_profile);
-    let gamma_exp = enhance.gamma_exponent();
-    let has_clarity = enhance.needs_clarity_blur();
-    let has_kaleido = kaleido.is_some();
-    let has_gamma = (gamma_exp - 1.0).abs() > 1e-4;
-    let has_paper = enhance.paper_cast.strength > 0.001
-        && (enhance.paper_cast.paper_a.abs() > 1e-4 || enhance.paper_cast.paper_b.abs() > 1e-4);
-    let flags = u32::from(has_clarity)
-        | (u32::from(has_kaleido) << 1)
-        | (u32::from(has_gamma) << 2)
-        | (u32::from(has_paper) << 3);
-    let kp = kaleido.unwrap_or(KaleidoColorParams {
-        vibrance_boost: 0.0,
-        shadow_lift: 0.0,
-        midtone_contrast: 0.0,
-    });
-    GpuEnhanceUniforms {
-        width: w,
-        height: h,
-        pixel_count: px_count as u32,
-        blur_radius: CLARITY_HALF_RADIUS,
-        vibrance_boost: kp.vibrance_boost,
-        shadow_lift: kp.shadow_lift,
-        midtone_contrast: kp.midtone_contrast,
-        clarity_strength: enhance.clarity_strength,
-        gamma_exp,
-        paper_a: enhance.paper_cast.paper_a,
-        paper_b: enhance.paper_cast.paper_b,
-        paper_strength: enhance.paper_cast.strength,
-        soft_proof_mode: match enhance.soft_proof {
-            PreviewSoftProof::Off => 0,
-            PreviewSoftProof::Kaleido3 => 1,
-            PreviewSoftProof::Carta16 => 2,
-        },
-        flags,
-        sharpen_amount: 0.0,
-        _pad1: 0,
-    }
-}
-
-pub(super) fn build_luma_clarity_uniforms(
-    w: u32,
-    h: u32,
-    px_count: usize,
-    strength: f32,
-) -> GpuEnhanceUniforms {
-    GpuEnhanceUniforms {
-        width: w,
-        height: h,
-        pixel_count: px_count as u32,
-        blur_radius: CLARITY_HALF_RADIUS,
-        vibrance_boost: 0.0,
-        shadow_lift: 0.0,
-        midtone_contrast: 0.0,
-        clarity_strength: strength,
-        gamma_exp: 1.0,
-        paper_a: 0.0,
-        paper_b: 0.0,
-        paper_strength: 0.0,
-        soft_proof_mode: 0,
-        flags: 1,
-        sharpen_amount: 0.0,
-        _pad1: 0,
-    }
 }
 
 fn mega_uniforms(
@@ -319,14 +245,21 @@ impl GpuCompute {
         if px_count == 0 || raw_len != px_count * 3 {
             return false;
         }
-        let do_enhance = !enhance.is_noop();
+        let do_chroma = enhance.chroma_denoise && w >= 3 && h >= 3;
+        let do_core = enhance.has_core_enhance();
+        let do_pop = enhance.equiluminant_pop && w >= 3 && h >= 3;
         let do_sharpen = sharpen_amount.is_finite() && sharpen_amount > 0.001 && w >= 3 && h >= 3;
-        let pass_count = u8::from(apply_rainbow) + u8::from(do_enhance) + u8::from(do_sharpen);
-        if pass_count == 0 {
+        let mut rem = u8::from(apply_rainbow)
+            + u8::from(do_chroma)
+            + u8::from(do_core)
+            + u8::from(do_pop)
+            + u8::from(do_sharpen);
+        if rem == 0 {
             return true;
         }
         let rgb_needed = px_count.div_ceil(4) * 12;
-        let luma_needed = if apply_rainbow || (do_enhance && enhance.needs_clarity_blur()) {
+        let has_clarity = do_core && enhance.needs_clarity_blur();
+        let luma_needed = if apply_rainbow || has_clarity {
             px_count.div_ceil(4) * 16
         } else {
             16
@@ -334,12 +267,10 @@ impl GpuCompute {
         if !self.ensure_mega_capacity(slot, rgb_needed, luma_needed) {
             return false;
         }
-        let has_clarity = do_enhance && enhance.needs_clarity_blur();
         let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
         if has_clarity && (hh > 65535 || hw.div_ceil(ENHANCE_WG_SIZE) > 65535) {
             return false;
         }
-
         if !self.upload_bytes_to_buf(&slot.in_buf, rgb.as_raw()) {
             return false;
         }
@@ -351,18 +282,52 @@ impl GpuCompute {
         let rainbow_tail = if apply_rainbow {
             Some(self.prepare_rainbow_fft(slot, w, h, px_count, amount_q12, true))
         } else {
-            if do_sharpen {
+            if do_chroma || do_pop || do_sharpen {
                 let sp = mega_uniforms(w, h, px_count, 0, amount_q12);
                 self.queue
                     .write_buffer(&slot.mega_params_buf, 0, bytemuck::bytes_of(&sp));
             }
             None
         };
-        if do_enhance {
+        if do_core {
             let eu = build_enhance_uniforms(w, h, px_count, enhance);
             self.queue
                 .write_buffer(&slot.enh_params_buf, 0, bytemuck::bytes_of(&eu));
         }
+
+        // Parity ping-pong: `0 = In, 1 = Work, 2 = Out`; always lands in `Out` on the final pass.
+        let mut cur = 0u8;
+        let pick_bg = |cur: &mut u8, rem: &mut u8, is_enh: bool| -> &wgpu::BindGroup {
+            let next = match *cur {
+                0 => {
+                    if (*rem & 1) == 1 {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                1 => 2,
+                _ => 1,
+            };
+            let prev = *cur;
+            *cur = next;
+            *rem -= 1;
+            if is_enh {
+                match (prev, next) {
+                    (0, 1) => &slot.enh_in_to_work,
+                    (0, 2) => &slot.enh_in_to_out,
+                    (1, 2) => &slot.enh_work_to_out,
+                    _ => &slot.enh_out_to_work,
+                }
+            } else {
+                match (prev, next) {
+                    (0, 1) => &slot.mega_in_to_work,
+                    (0, 2) => &slot.mega_in_to_out,
+                    (1, 2) => &slot.mega_work_to_out,
+                    _ => &slot.mega_out_to_work,
+                }
+            }
+        };
 
         let mut enc = self
             .device
@@ -378,36 +343,30 @@ impl GpuCompute {
                     dispatch_1d_4px(&mut cp, px_count);
                 }
                 self.record_fft_chunk(&mut cp, slot, last_np, last_nt);
-                let bg = if pass_count == 2 {
-                    &slot.mega_in_to_work
-                } else {
-                    &slot.mega_in_to_out
-                };
-                cp.set_bind_group(0, bg, &[]);
+                cp.set_bind_group(0, pick_bg(&mut cur, &mut rem, false), &[]);
                 cp.set_pipeline(&self.mega_apply_rainbow_rgb);
                 dispatch_1d_4px(&mut cp, px_count);
             }
-            if do_enhance {
-                let bg = match (apply_rainbow, do_sharpen) {
-                    (false, false) => &slot.enh_in_to_out,
-                    (false, true) => &slot.enh_in_to_work,
-                    (true, false) => &slot.enh_work_to_out,
-                    (true, true) => &slot.enh_out_to_work,
-                };
-                cp.set_bind_group(0, bg, &[]);
+            if do_chroma {
+                cp.set_bind_group(0, pick_bg(&mut cur, &mut rem, false), &[]);
+                cp.set_pipeline(&self.mega_chroma_denoise);
+                dispatch_1d_4px(&mut cp, px_count);
+            }
+            if do_core {
+                cp.set_bind_group(0, pick_bg(&mut cur, &mut rem, true), &[]);
                 if has_clarity {
                     record_half_clarity_blur(self, &mut cp, true, w, h);
                 }
                 cp.set_pipeline(&self.enhance_final);
                 dispatch_1d_4px(&mut cp, px_count);
             }
+            if do_pop {
+                cp.set_bind_group(0, pick_bg(&mut cur, &mut rem, false), &[]);
+                cp.set_pipeline(&self.mega_equiluminant_pop);
+                dispatch_1d_4px(&mut cp, px_count);
+            }
             if do_sharpen {
-                let bg = if pass_count == 1 {
-                    &slot.mega_in_to_out
-                } else {
-                    &slot.mega_work_to_out
-                };
-                cp.set_bind_group(0, bg, &[]);
+                cp.set_bind_group(0, pick_bg(&mut cur, &mut rem, false), &[]);
                 cp.set_pipeline(&self.mega_unsharp_rgb);
                 dispatch_1d_4px(&mut cp, px_count);
             }

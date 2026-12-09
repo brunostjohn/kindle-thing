@@ -10,6 +10,10 @@
 //! 5. Exact 2-pass optimal Huffman tables (100% standard Baseline SOF0 JPEG).
 
 use super::{
+    adaptive_dqt::{
+        PageSpectrum, collapse_flat_carta_blocks, empirical_jnd_scale, huff_ac_bit_costs,
+        huff_dc_bit_costs,
+    },
     huffman::{FastBitWriter, HuffTable, get_num_bits, write_dht, write_jfif_and_sof},
     luma_encode::estimate_psycho_q_from_fdct,
     luma_psnr::{
@@ -123,21 +127,24 @@ fn find_smart_psycho_luma_quality(
     let max_wsq_target = max_wsq_q4_for_psnr(wmass, p.edge_target_db);
     let max_sq_floor = max_sq_for_psnr(count, p.hard_floor_db);
 
+    let eval_q = |q: u8, m_sq: u64, m_wsq: u64| -> (u64, u64) {
+        eval_luma_weighted_sq_from_fdct(
+            luma,
+            w,
+            h,
+            fdct_blocks,
+            const_vals,
+            profiles,
+            psycho_luma_qtable(q),
+            m_sq,
+            m_wsq,
+        )
+    };
     let passes = |sq: u64, wsq: u64| sq <= max_sq_target && wsq <= max_wsq_target;
     let q_est =
         estimate_psycho_q_from_fdct(luma, w, h, fdct_blocks, const_vals, p.q_min, p.target_db)
             .clamp(p.q_min, p.q_max);
-    let (est_sq, est_wsq) = eval_luma_weighted_sq_from_fdct(
-        luma,
-        w,
-        h,
-        fdct_blocks,
-        const_vals,
-        profiles,
-        psycho_luma_qtable(q_est),
-        max_sq_target,
-        max_wsq_target,
-    );
+    let (est_sq, est_wsq) = eval_q(q_est, max_sq_target, max_wsq_target);
 
     let mut best_q: Option<(u8, u64)> = None;
     if passes(est_sq, est_wsq) {
@@ -148,17 +155,7 @@ fn find_smart_psycho_luma_quality(
             if hi < lo {
                 break;
             }
-            let (sq, wsq) = eval_luma_weighted_sq_from_fdct(
-                luma,
-                w,
-                h,
-                fdct_blocks,
-                const_vals,
-                profiles,
-                psycho_luma_qtable(hi),
-                max_sq_target,
-                max_wsq_target,
-            );
+            let (sq, wsq) = eval_q(hi, max_sq_target, max_wsq_target);
             if passes(sq, wsq) {
                 best_q = Some((hi, sq));
                 hi = hi.saturating_sub(1);
@@ -169,17 +166,7 @@ fn find_smart_psycho_luma_quality(
         }
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
-            let (sq, wsq) = eval_luma_weighted_sq_from_fdct(
-                luma,
-                w,
-                h,
-                fdct_blocks,
-                const_vals,
-                profiles,
-                psycho_luma_qtable(mid),
-                max_sq_target,
-                max_wsq_target,
-            );
+            let (sq, wsq) = eval_q(mid, max_sq_target, max_wsq_target);
             if passes(sq, wsq) {
                 best_q = Some((mid, sq));
                 hi = mid.saturating_sub(1);
@@ -194,17 +181,7 @@ fn find_smart_psycho_luma_quality(
             if lo > hi {
                 break;
             }
-            let (sq, wsq) = eval_luma_weighted_sq_from_fdct(
-                luma,
-                w,
-                h,
-                fdct_blocks,
-                const_vals,
-                profiles,
-                psycho_luma_qtable(lo),
-                max_sq_target,
-                max_wsq_target,
-            );
+            let (sq, wsq) = eval_q(lo, max_sq_target, max_wsq_target);
             if passes(sq, wsq) {
                 best_q = Some((lo, sq));
                 hi = lo.saturating_sub(1);
@@ -214,17 +191,7 @@ fn find_smart_psycho_luma_quality(
         }
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
-            let (sq, wsq) = eval_luma_weighted_sq_from_fdct(
-                luma,
-                w,
-                h,
-                fdct_blocks,
-                const_vals,
-                profiles,
-                psycho_luma_qtable(mid),
-                max_sq_target,
-                max_wsq_target,
-            );
+            let (sq, wsq) = eval_q(mid, max_sq_target, max_wsq_target);
             if passes(sq, wsq) {
                 best_q = Some((mid, sq));
                 hi = mid.saturating_sub(1);
@@ -239,17 +206,7 @@ fn find_smart_psycho_luma_quality(
     }
 
     for q in [p.q_max.max(82), 88u8, 92, 96, 100] {
-        let (sq, _) = eval_luma_weighted_sq_from_fdct(
-            luma,
-            w,
-            h,
-            fdct_blocks,
-            const_vals,
-            profiles,
-            psycho_luma_qtable(q),
-            max_sq_floor,
-            u64::MAX,
-        );
+        let (sq, _) = eval_q(q, max_sq_floor, u64::MAX);
         if psnr_from_sq_sum(sq, count) >= p.hard_floor_db {
             return Some((q, sq, max_sq_floor));
         }
@@ -257,8 +214,102 @@ fn find_smart_psycho_luma_quality(
     None
 }
 
-/// Run full spatially-adaptive Viterbi DP AC Trellis + DC Trellis + 2-pass optimal Huffman
-/// directly from precomputed `fdct_blocks` and `profiles`.
+fn count_luma_huff_tables(
+    zz_blocks: &[[i16; 64]],
+    last_nz_vec: &[u8],
+) -> (HuffTable, HuffTable, [u32; 257]) {
+    let mut dc_freq = [0u32; 257];
+    dc_freq[256] = 1;
+    let mut ac_freq = [0u32; 257];
+    ac_freq[256] = 1;
+    let mut prev_dc = 0i16;
+    for (zz, &lnz) in zz_blocks.iter().zip(last_nz_vec.iter()) {
+        let dc = zz[0];
+        dc_freq[get_num_bits(dc - prev_dc) as usize] += 1;
+        prev_dc = dc;
+        if lnz == 0 {
+            ac_freq[0] += 1;
+            continue;
+        }
+        let mut zero_run = 0u8;
+        for &val in &zz[1..=(lnz as usize)] {
+            if val == 0 {
+                zero_run += 1;
+            } else {
+                while zero_run > 15 {
+                    ac_freq[0xF0] += 1;
+                    zero_run -= 16;
+                }
+                ac_freq[((zero_run << 4) | get_num_bits(val)) as usize] += 1;
+                zero_run = 0;
+            }
+        }
+        if lnz < 63 {
+            ac_freq[0] += 1;
+        }
+    }
+    (
+        HuffTable::new_optimized(dc_freq),
+        HuffTable::new_optimized(ac_freq),
+        ac_freq,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_luma_trellis_pass(
+    fdct_blocks: &[[i16; 64]],
+    const_vals: &[i16],
+    profiles: &[BlockProfile],
+    dc_raw: &mut [i16],
+    zz_blocks: &mut [[i16; 64]],
+    last_nz_vec: &mut [u8],
+    qt_luma: &QTable,
+    ac_bits: &[u8; 256],
+    dc_bits: &[u8; 16],
+    base_jnd_weight: f32,
+    budget_64x: u64,
+    skip_trivial: bool,
+) -> u64 {
+    let dc_recip = qt_luma.recip[0];
+    let dc_corr = qt_luma.corr[0];
+    let mut used_extra_sq: u64 = 0;
+    for i in 0..fdct_blocks.len() {
+        let fdct_blk = &fdct_blocks[i];
+        dc_raw[i] = fdct_blk[0];
+        if const_vals[i] >= 0 {
+            zz_blocks[i] = [0i16; 64];
+            zz_blocks[i][0] = quantize_coeff(i32::from(fdct_blk[0]), dc_recip, dc_corr);
+            last_nz_vec[i] = 0;
+            continue;
+        }
+        if skip_trivial && last_nz_vec[i] <= 5 {
+            continue;
+        }
+        let prof = profiles.get(i).copied().unwrap_or(BlockProfile::NORMAL);
+        let jw = if used_extra_sq >= budget_64x {
+            base_jnd_weight * 6.0
+        } else {
+            base_jnd_weight * (256.0 / f32::from(prof.lambda_q8.max(32)))
+        };
+        let (lnz, delta_64x) =
+            trellis_quantize_ac_block(fdct_blk, qt_luma, ac_bits, jw, &mut zz_blocks[i]);
+        last_nz_vec[i] = lnz;
+        used_extra_sq = used_extra_sq.saturating_add(delta_64x);
+    }
+    if used_extra_sq < budget_64x {
+        trellis_refine_dc_chain(
+            dc_raw,
+            profiles,
+            zz_blocks,
+            qt_luma,
+            dc_bits,
+            base_jnd_weight * 1.4,
+        );
+    }
+    used_extra_sq
+}
+
+/// Run 2-pass Empirical-Huffman Coupled Viterbi DP AC/DC Trellis + optimal Huffman emit.
 #[allow(clippy::too_many_arguments)]
 fn write_trellis_luma_jpeg(
     fdct_blocks: &[[i16; 64]],
@@ -275,93 +326,52 @@ fn write_trellis_luma_jpeg(
     extra_sq_budget: u64,
 ) -> (Vec<u8>, u64) {
     let costs = default_trellis_bit_costs();
-    let dc_recip = qt_luma.recip[0];
-    let dc_corr = qt_luma.corr[0];
     let n = fdct_blocks.len();
-
     zz_blocks.resize(n, [0i16; 64]);
     last_nz_vec.resize(n, 0);
     dc_raw.resize(n, 0);
-
-    let mut used_extra_sq: u64 = 0;
     let budget_64x = extra_sq_budget.saturating_mul(64);
 
-    // Pass 1: Spatially-adaptive Viterbi DP AC Trellis quantization per 8×8 block
-    for i in 0..n {
-        let fdct_blk = &fdct_blocks[i];
-        let cv = const_vals[i];
-        dc_raw[i] = fdct_blk[0];
-        if cv >= 0 {
-            let dc = quantize_coeff(i32::from(fdct_blk[0]), dc_recip, dc_corr);
-            zz_blocks[i][0] = dc;
-            last_nz_vec[i] = 0;
-            continue;
-        }
+    // Pass 1: Trellis against default Annex-K bit costs -> build page's empirical Huffman tables.
+    let _ = run_luma_trellis_pass(
+        fdct_blocks,
+        const_vals,
+        profiles,
+        dc_raw,
+        zz_blocks,
+        last_nz_vec,
+        qt_luma,
+        &costs.luma_ac,
+        &costs.luma_dc,
+        base_jnd_weight,
+        budget_64x,
+        false,
+    );
+    let (dc_p1, ac_p1, ac_freq_p1) = count_luma_huff_tables(zz_blocks, last_nz_vec);
 
-        let prof = profiles.get(i).copied().unwrap_or(BlockProfile::NORMAL);
-        let jw = if used_extra_sq >= budget_64x {
-            // Budget spent -> switch to ultra-strict trellis (virtually exact rounding)
-            base_jnd_weight * 6.0
-        } else {
-            base_jnd_weight * (256.0 / f32::from(prof.lambda_q8.max(32)))
-        };
+    // Pass 1.5: Re-run trellis on active blocks (`lnz > 1`) coupled to THIS page's exact empirical
+    // Huffman bit lengths, with Lagrange `jnd_weight` scaled by exact code-length ratio so the
+    // perceptual distortion point stays locked while shifting bits off rare long symbols!
+    let emp_ac = huff_ac_bit_costs(&ac_p1);
+    let emp_dc = huff_dc_bit_costs(&dc_p1);
+    let emp_scale = empirical_jnd_scale(&ac_freq_p1, &costs.luma_ac, &emp_ac);
+    let used_extra_sq = run_luma_trellis_pass(
+        fdct_blocks,
+        const_vals,
+        profiles,
+        dc_raw,
+        zz_blocks,
+        last_nz_vec,
+        qt_luma,
+        &emp_ac,
+        &emp_dc,
+        base_jnd_weight * emp_scale,
+        budget_64x,
+        true,
+    );
+    let (dc_table, ac_table, _) = count_luma_huff_tables(zz_blocks, last_nz_vec);
 
-        let (lnz, delta_64x) =
-            trellis_quantize_ac_block(fdct_blk, qt_luma, &costs.luma_ac, jw, &mut zz_blocks[i]);
-        last_nz_vec[i] = lnz;
-        used_extra_sq = used_extra_sq.saturating_add(delta_64x);
-    }
-
-    // Pass 1B: Fast 1D DC trellis refinement (skips text-edge blocks automatically)
-    if used_extra_sq < budget_64x {
-        trellis_refine_dc_chain(
-            dc_raw,
-            profiles,
-            zz_blocks,
-            qt_luma,
-            &costs.luma_dc,
-            base_jnd_weight * 1.4,
-        );
-    }
-
-    // Pass 2A: Exact symbol frequency histogram over the final trellis-optimized blocks
-    let mut dc_freq = [0u32; 257];
-    dc_freq[256] = 1;
-    let mut ac_freq = [0u32; 257];
-    ac_freq[256] = 1;
-    let mut prev_dc = 0i16;
-    for (zz, &lnz) in zz_blocks.iter().zip(last_nz_vec.iter()) {
-        let dc = zz[0];
-        let diff = dc - prev_dc;
-        dc_freq[get_num_bits(diff) as usize] += 1;
-        prev_dc = dc;
-        if lnz == 0 {
-            ac_freq[0] += 1;
-            continue;
-        }
-        let mut zero_run = 0u8;
-        for &val in &zz[1..=(lnz as usize)] {
-            if val == 0 {
-                zero_run += 1;
-            } else {
-                while zero_run > 15 {
-                    ac_freq[0xF0] += 1;
-                    zero_run -= 16;
-                }
-                let sym = (zero_run << 4) | get_num_bits(val);
-                ac_freq[sym as usize] += 1;
-                zero_run = 0;
-            }
-        }
-        if lnz < 63 {
-            ac_freq[0] += 1;
-        }
-    }
-
-    let dc_table = HuffTable::new_optimized(dc_freq);
-    let ac_table = HuffTable::new_optimized(ac_freq);
-
-    // Pass 2B: Emit Baseline SOF0 JPEG with psychovisual DQT + 2-pass optimal Huffman
+    // Pass 2: Emit 100% Baseline SOF0 JPEG with page-adapted DQT + empirical optimal Huffman.
     let est = ((usize::from(width) * usize::from(height)) / 6).clamp(4096, 2 * 1024 * 1024);
     let mut out = Vec::with_capacity(est);
     write_jfif_and_sof(&mut out, width, height, &[(0, 0x11, 0)], qt_luma, qt_chroma);
@@ -418,9 +428,13 @@ pub fn encode_smart_luma_jpeg_with_profile(
             let mut aux = aux_cell.borrow_mut();
             let SmartLumaAuxScratch { profiles, dc_raw } = &mut *aux;
             compute_luma_block_profiles(luma, w, h, const_vals, profiles);
+            let _flat_sq =
+                collapse_flat_carta_blocks(luma, w, h, fdct_blocks, const_vals, profiles, profile);
+            let spectrum = PageSpectrum::from_luma_fdct(fdct_blocks, const_vals);
 
             let (q, exact_sq, _) =
                 find_smart_psycho_luma_quality(luma, w, h, fdct_blocks, const_vals, profiles, p)?;
+            let qt_luma = spectrum.adapt_qtable(psycho_luma_qtable(q), profile);
 
             let floor_db = if psnr_from_sq_sum(exact_sq, count) >= p.post_floor_db {
                 p.post_floor_db
@@ -430,7 +444,6 @@ pub fn encode_smart_luma_jpeg_with_profile(
             let max_sq_after = max_sq_for_psnr(count, floor_db);
             let extra_budget = max_sq_after.saturating_sub(exact_sq);
 
-            let qt_luma = psycho_luma_qtable(q);
             let qt_chroma = psycho_chroma_qtable(q);
             let (bytes, extra_sq) = write_trellis_luma_jpeg(
                 fdct_blocks,
@@ -441,7 +454,7 @@ pub fn encode_smart_luma_jpeg_with_profile(
                 last_nz,
                 w16,
                 h16,
-                qt_luma,
+                &qt_luma,
                 qt_chroma,
                 p.base_jnd,
                 extra_budget,

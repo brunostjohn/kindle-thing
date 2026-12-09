@@ -275,6 +275,7 @@ fn gpu_enhance_rgb_with_paper_cast_and_gamma_matches_cpu() {
             strength: 0.72,
         },
         soft_proof: PreviewSoftProof::Off,
+        ..RgbEnhanceParams::default()
     };
     let mut gpu = src.clone();
     if !try_enhance_rgb_gpu(&mut gpu, params) {
@@ -304,6 +305,9 @@ fn gpu_mega_postprocess_rgb_matches_cpu_sequence() {
             strength: 0.65,
         },
         soft_proof: PreviewSoftProof::Off,
+        adaptive_vibrance: 1.08,
+        chroma_denoise: true,
+        equiluminant_pop: true,
     };
     let sharpen = 0.35;
     let mut gpu = src.clone();

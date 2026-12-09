@@ -32,6 +32,27 @@ const PSYCHOVISUAL_CHROMA: [u16; 64] = [
     99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
 ];
 
+/// Firmware-validated Kaleido 3 CFA luminance quantization table (natural 8×8).
+/// Identical to `PSYCHOVISUAL_LUMA` across DC, low/mid 4×4, and pure H/V axes (`r == 0 || c == 0`)
+/// so 300 PPI black ink & lettering stays razor-sharp, while attenuating high-frequency diagonal
+/// dust (`r+c >= 6 && r >= 2 && c >= 2`) that falls below Kaleido 3's 150 PPI CFA + 4-bit dither.
+const KALEIDO_LUMA: [u16; 64] = [
+    14, 12, 12, 17, 26, 42, 62, 88, 12, 13, 16, 22, 32, 54, 68, 82, 12, 16, 20, 28, 48, 76, 108,
+    144, 17, 22, 28, 42, 68, 102, 136, 176, 26, 32, 48, 68, 96, 136, 172, 210, 42, 54, 76, 102,
+    136, 172, 210, 240, 62, 68, 108, 136, 172, 210, 240, 255, 88, 82, 144, 176, 210, 240, 255, 255,
+];
+
+/// Firmware-validated Kaleido 3 CFA chrominance quantization table (natural 8×8).
+/// Preserves DC and fundamental `[0,1]/[1,0]` chroma cleanly so solid fills never shift hue under
+/// Kindle `clut2_vivid.bin` (while speech bubbles are already locked exact `0` by Neutral-MCU Gate),
+/// and crushes high-frequency chroma (`u+v >= 3`) above Kaleido 3's 150 PPI diagonal CFA Nyquist.
+const KALEIDO_CHROMA: [u16; 64] = [
+    18, 22, 32, 56, 128, 176, 220, 250, 22, 28, 42, 76, 148, 196, 236, 255, 32, 42, 74, 124, 180,
+    224, 250, 255, 56, 76, 124, 176, 220, 248, 255, 255, 128, 148, 180, 220, 250, 255, 255, 255,
+    176, 196, 224, 248, 255, 255, 255, 255, 220, 236, 250, 255, 255, 255, 255, 255, 250, 255, 255,
+    255, 255, 255, 255, 255,
+];
+
 /// ITU-T T.81 Figure A.6 zig-zag scan order (maps zigzag index -> natural 8×8 index).
 pub(super) const ZIGZAG: [u8; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
@@ -175,12 +196,57 @@ pub(super) fn psycho_luma_qtable(quality: u8) -> &'static QTable {
     &all[quality.clamp(1, 100) as usize]
 }
 
+pub(super) fn build_qtable_from_raw(raw_in: [u8; 64]) -> QTable {
+    let mut raw = [1u8; 64];
+    let mut recip = [0i32; 64];
+    let mut corr = [0i32; 64];
+    let mut inv_step8 = [0.0f32; 64];
+    for i in 0..64 {
+        let v = u32::from(raw_in[i].max(1));
+        raw[i] = v as u8;
+        let (r, c) = compute_reciprocal(v << 3);
+        recip[i] = r;
+        corr[i] = c;
+        inv_step8[i] = 1.0 / ((v << 3) as f32);
+    }
+    QTable {
+        raw,
+        recip,
+        corr,
+        inv_step8,
+    }
+}
+
 pub(super) fn psycho_chroma_qtable(quality: u8) -> &'static QTable {
     static TABLES: OnceLock<Box<[QTable; 101]>> = OnceLock::new();
     let all = TABLES.get_or_init(|| {
         let mut v = Vec::with_capacity(101);
         for q in 0..=100u8 {
             v.push(build_qtable(&PSYCHOVISUAL_CHROMA, q));
+        }
+        v.into_boxed_slice().try_into().ok().unwrap()
+    });
+    &all[quality.clamp(1, 100) as usize]
+}
+
+pub(super) fn kaleido_luma_qtable(quality: u8) -> &'static QTable {
+    static TABLES: OnceLock<Box<[QTable; 101]>> = OnceLock::new();
+    let all = TABLES.get_or_init(|| {
+        let mut v = Vec::with_capacity(101);
+        for q in 0..=100u8 {
+            v.push(build_qtable(&KALEIDO_LUMA, q));
+        }
+        v.into_boxed_slice().try_into().ok().unwrap()
+    });
+    &all[quality.clamp(1, 100) as usize]
+}
+
+pub(super) fn kaleido_chroma_qtable(quality: u8) -> &'static QTable {
+    static TABLES: OnceLock<Box<[QTable; 101]>> = OnceLock::new();
+    let all = TABLES.get_or_init(|| {
+        let mut v = Vec::with_capacity(101);
+        for q in 0..=100u8 {
+            v.push(build_qtable(&KALEIDO_CHROMA, q));
         }
         v.into_boxed_slice().try_into().ok().unwrap()
     });

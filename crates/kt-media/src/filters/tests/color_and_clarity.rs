@@ -337,6 +337,7 @@ fn gpu_fused_enhance_matches_cpu_within_1_lsb_across_all_modes() {
                     strength: 0.9,
                 },
                 soft_proof: PreviewSoftProof::Off,
+                ..RgbEnhanceParams::default()
             },
         ),
         (
@@ -347,6 +348,7 @@ fn gpu_fused_enhance_matches_cpu_within_1_lsb_across_all_modes() {
                 gamma_pct: 100,
                 paper_cast: VintagePaperCast::default(),
                 soft_proof: PreviewSoftProof::Kaleido3,
+                ..RgbEnhanceParams::default()
             },
         ),
         (
@@ -357,6 +359,7 @@ fn gpu_fused_enhance_matches_cpu_within_1_lsb_across_all_modes() {
                 gamma_pct: 110,
                 paper_cast: VintagePaperCast::default(),
                 soft_proof: PreviewSoftProof::Carta16,
+                ..RgbEnhanceParams::default()
             },
         ),
     ];

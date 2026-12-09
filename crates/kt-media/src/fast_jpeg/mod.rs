@@ -1,6 +1,7 @@
 //! Pure-Rust, zero-`unsafe`, SIMD-friendly JPEG encoder and exact `zune-jpeg` PSNR oracle
 //! that is **100% bit-for-bit identical** to `jpeg-encoder 0.7` + `zune-jpeg 0.5`.
 
+mod adaptive_dqt;
 mod fdct;
 mod huffman;
 mod idct;
@@ -12,6 +13,7 @@ mod rgb;
 mod rgb_simd;
 mod rgb_smart;
 mod rgb_smart_444;
+mod sharp_yuv;
 mod tables;
 #[cfg(test)]
 mod tests;

@@ -5,7 +5,7 @@
 //!   pyramids (skipping 20-tile HDV duplication completely whenever crisp `PLTE` PNG wins!).
 
 use super::{
-    color_png::try_encode_color_palette_png,
+    color_png::try_encode_color_palette_png_for_profile,
     encode::{encode_color_page_jpeg_into, encode_opaque_jpeg_rgb_444},
     jpeg_inspect::is_baseline_jpeg,
     page_decode::compute_derived_from_rgb,
@@ -43,9 +43,18 @@ pub(super) fn finish_smart_color_encode(
     let (width, height) = sub_rgb.dimensions();
     let pixel_count = u64::from(width).saturating_mul(u64::from(height));
 
+    let comp = if args.options.smart_bw_compression {
+        args.options.smart_compression_profile
+    } else {
+        SmartCompressionProfile::Crisp
+    };
     // Optional flat/cel-shaded color `PLTE` PNG candidate (~0.15 ms reject on painted/photo art!)
     let color_png = if !args.is_cover && args.options.smart_bw_compression {
-        try_encode_color_palette_png(&sub_rgb)?
+        try_encode_color_palette_png_for_profile(
+            &sub_rgb,
+            args.options.kindle_model.is_color(),
+            comp,
+        )?
     } else {
         None
     };
@@ -164,11 +173,6 @@ pub(super) fn finish_smart_color_encode(
         ));
     }
 
-    let comp = if args.options.smart_bw_compression {
-        args.options.smart_compression_profile
-    } else {
-        SmartCompressionProfile::Crisp
-    };
     let (plte_ratio, min_psnr) = match comp {
         SmartCompressionProfile::Default => (103usize, 31.5f64),
         SmartCompressionProfile::Crisp => (108usize, 33.0f64),

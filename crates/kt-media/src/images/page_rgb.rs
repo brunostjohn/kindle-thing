@@ -10,8 +10,9 @@ use super::spool::{DecodeBudget, MediaBlob, MediaSpool, store_or_passthrough_blo
 use super::types::{ImageOptions, PassthroughSourceRef, PreparedPage};
 use crate::filters::{
     RgbEnhanceParams, VintagePaperCast, apply_gamma_rgb, apply_spread_mode, auto_deskew_rgb,
-    clean_comic_scan_rgb_extract_luma, crop_page_margins, detect_vintage_newsprint_cast,
-    enhance_rgb_fast, erase_rainbow_rgb, sharpen_rgb, slice_webtoon_strip,
+    clean_comic_scan_rgb_extract_luma, compute_adaptive_vibrance_scale, crop_page_margins,
+    detect_vintage_newsprint_cast, enhance_rgb_fast, erase_rainbow_rgb, sharpen_rgb,
+    slice_webtoon_strip,
 };
 use crate::tiles::PrecomputedPageAssets;
 use anyhow::{Result, bail};
@@ -330,6 +331,13 @@ pub(super) fn prepare_decoded_rgb_pages(
             } else {
                 VintagePaperCast::default()
             };
+            let is_kaleido_interior =
+                options.compress && options.kindle_model.is_color() && !is_cover;
+            let adaptive_vibrance = if needs_color_profile {
+                compute_adaptive_vibrance_scale(&sub_rgb)
+            } else {
+                1.0
+            };
             let enhance_params = RgbEnhanceParams {
                 color_profile: if needs_color_profile {
                     resolved_profile
@@ -344,6 +352,9 @@ pub(super) fn prepare_decoded_rgb_pages(
                 gamma_pct: options.comic_gamma_pct,
                 paper_cast,
                 soft_proof: PreviewSoftProof::Off,
+                adaptive_vibrance,
+                chroma_denoise: is_kaleido_interior,
+                equiluminant_pop: is_kaleido_interior,
             };
             let sharpen_amt = if needs_sharpen {
                 options.comic_sharpen.amount()
