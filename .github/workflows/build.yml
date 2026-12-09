@@ -262,23 +262,14 @@ jobs:
           $Arch = $env:ARCH
           $CargoProfile = $env:CARGO_PROFILE
 
-          # Prefer LLVM's lld-link (bundled with rustup or preinstalled LLVM/VS) for 3-8x faster
-          # PE32+ linking with identical runtime codegen to MSVC link.exe.
+          # Use Rust's bundled LLVM rust-lld.exe (rustc passes `-flavor link` automatically on
+          # Windows MSVC, giving 3-8x faster PE32+ linking with identical runtime codegen).
           $Sysroot = (& rustc --print sysroot).Trim()
-          $LldCandidates = @(
-            (Join-Path $Sysroot "lib\rustlib\$Target\bin\gcc-ld\lld-link.exe"),
-            (Get-Command lld-link.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1),
-            "C:\Program Files\LLVM\bin\lld-link.exe"
-          ) | Where-Object { $_ -and (Test-Path $_) }
-          $LldLink = $LldCandidates | Select-Object -First 1
-          if (-not $LldLink) {
-            $VsLld = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio" -Filter "lld-link.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($VsLld) { $LldLink = $VsLld.FullName }
-          }
-          if ($LldLink) {
+          $RustLld = Join-Path $Sysroot "lib\rustlib\$Target\bin\rust-lld.exe"
+          if (Test-Path $RustLld) {
             $TargetEnvKey = "CARGO_TARGET_" + ($Target.ToUpperInvariant() -replace '-', '_') + "_LINKER"
-            Set-Item -Path "Env:$TargetEnvKey" -Value $LldLink
-            Write-Host "Using fast Windows linker ($TargetEnvKey): $LldLink"
+            Set-Item -Path "Env:$TargetEnvKey" -Value $RustLld
+            Write-Host "Using fast Windows linker ($TargetEnvKey): $RustLld"
           }
 
           if (-not $env:GPUI_FXC_PATH) {
