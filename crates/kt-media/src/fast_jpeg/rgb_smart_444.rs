@@ -370,7 +370,12 @@ pub(super) fn write_smart_rgb_huff_jpeg(
     let mut p_cb = 0i16;
     let mut p_cr = 0i16;
     if is_420 {
-        for (zb, mb) in zz_blocks.chunks_exact(6).zip(nz_masks.chunks_exact(6)) {
+        for (zb, mb) in zz_blocks
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .zip(nz_masks.as_chunks::<6>().0)
+        {
             for i in 0..4 {
                 p_y = writer.write_block_masked(&zb[i], mb[i], p_y, &y_dc_tbl, &y_ac_tbl);
             }
@@ -378,7 +383,12 @@ pub(super) fn write_smart_rgb_huff_jpeg(
             p_cr = writer.write_block_masked(&zb[5], mb[5], p_cr, &c_dc_tbl, &c_ac_tbl);
         }
     } else {
-        for (zb, mb) in zz_blocks.chunks_exact(3).zip(nz_masks.chunks_exact(3)) {
+        for (zb, mb) in zz_blocks
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(nz_masks.as_chunks::<3>().0)
+        {
             p_y = writer.write_block_masked(&zb[0], mb[0], p_y, &y_dc_tbl, &y_ac_tbl);
             p_cb = writer.write_block_masked(&zb[1], mb[1], p_cb, &c_dc_tbl, &c_ac_tbl);
             p_cr = writer.write_block_masked(&zb[2], mb[2], p_cr, &c_dc_tbl, &c_ac_tbl);

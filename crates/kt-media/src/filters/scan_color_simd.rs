@@ -106,7 +106,7 @@ pub(super) unsafe fn accum_interior_neon(
 
             let mut lv = [0u8; 16];
             vst1q_u8(lv.as_mut_ptr(), luma);
-            for c in lv.chunks_exact(4) {
+            for c in lv.as_chunks::<4>().0 {
                 hist0[c[0] as usize] += 1;
                 hist1[c[1] as usize] += 1;
                 hist2[c[2] as usize] += 1;

@@ -88,8 +88,8 @@ fn build_combined_srgb_lut_words() -> Vec<u32> {
     for &v in eotf {
         words.push(v.to_bits());
     }
-    for chunk in oetf.chunks_exact(4) {
-        words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in oetf.as_chunks::<4>().0 {
+        words.push(u32::from_le_bytes(chunk));
     }
     words
 }

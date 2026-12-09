@@ -228,8 +228,8 @@ pub fn try_palette_map_rgb_gpu(
 
     let err_byte_off = err_u32_offset * 4;
     let mut sq_sum: u64 = 0;
-    for chunk in out_buf[err_byte_off..].chunks_exact(4) {
-        sq_sum += u64::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in out_buf[err_byte_off..].as_chunks::<4>().0 {
+        sq_sum += u64::from(u32::from_le_bytes(chunk));
     }
     out_buf.truncate(px_count);
     Some((out_buf, sq_sum))

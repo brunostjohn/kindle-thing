@@ -57,7 +57,9 @@ sha2 = "0.11"
 hex = "0.4"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-libdeflater = "1.27"
+# Pinned to 1.26.1: libdeflate-sys 1.27.0 introduced `<stdatomic.h>` without `.std("c11")`
+# in build.rs, breaking MSVC 14.52+ (`fatal error C1189: C atomics require C11 or later`).
+libdeflater = "=1.26.1"
 rars = { version = "0.13", default-features = false, features = ["cjk-names"] }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
 roxmltree = "0.21"

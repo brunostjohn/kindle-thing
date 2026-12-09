@@ -456,7 +456,7 @@ pub(super) fn refine_rgb_420_dc_and_recount(
     freqs.c_dc = [0u32; 257];
     freqs.c_dc[256] = 1;
     let (mut py, mut pcb, mut pcr) = (0i16, 0i16, 0i16);
-    for zb in zz_blocks.chunks_exact(6) {
+    for zb in zz_blocks.as_chunks::<6>().0 {
         for blk in &zb[..4] {
             let dc = blk[0];
             freqs.y_dc[get_num_bits(dc - py) as usize] += 1;
