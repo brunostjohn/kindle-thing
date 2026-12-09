@@ -185,7 +185,7 @@ pub fn try_palette_map_rgb_gpu(
     if !gpu.ensure_mega_capacity(&mut slot, rgb_needed, 16) {
         return None;
     }
-    if !gpu.upload_bytes_to_buf(&slot.in_buf, rgb) {
+    if !gpu.upload_slot_in(&mut slot, rgb) {
         return None;
     }
 
@@ -222,7 +222,7 @@ pub fn try_palette_map_rgb_gpu(
     }
 
     let mut out_buf = vec![0u8; out_bytes_needed];
-    if !gpu.submit_and_readback(&slot, enc, &mut out_buf) {
+    if !gpu.submit_and_readback(&mut slot, enc, &mut out_buf) {
         return None;
     }
 

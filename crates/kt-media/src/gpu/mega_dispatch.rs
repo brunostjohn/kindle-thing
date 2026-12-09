@@ -7,7 +7,7 @@ use super::{
     kaleido_opt_shader::{build_enhance_uniforms, build_luma_clarity_uniforms},
     mega_shader::GpuMegaUniforms,
     mega_slot::MegaGpuSlot,
-    shader::{FFT_STRIDE, FFT_TILE, FftParams, MAX_BATCH_PAIRS, TilePair},
+    shader::{FFT_STRIDE, FFT_TILE, FftParams, MAX_BATCH_PAIRS, TilePair, fill_tile_pairs},
 };
 use crate::filters::clarity::RgbEnhanceParams;
 use bytemuck::Zeroable as _;
@@ -38,28 +38,6 @@ fn mega_uniforms(
         ink_strength_q12: 0,
         _pad2: 0,
     }
-}
-
-pub(super) fn fill_tile_pairs(
-    chunk: &[(usize, usize)],
-    pair_buf: &mut [TilePair; MAX_BATCH_PAIRS],
-) -> usize {
-    let num_pairs = chunk.len().div_ceil(2);
-    for (pi, ps) in chunk.chunks(2).enumerate() {
-        let (xa, ya) = ps[0];
-        let (xb, yb) = if ps.len() == 2 {
-            (ps[1].0 as u32, ps[1].1 as u32)
-        } else {
-            (u32::MAX, 0)
-        };
-        pair_buf[pi] = TilePair {
-            xa: xa as u32,
-            ya: ya as u32,
-            xb,
-            yb,
-        };
-    }
-    num_pairs
 }
 
 pub(super) fn record_half_clarity_blur(
@@ -214,7 +192,7 @@ impl GpuCompute {
 
     pub(super) fn submit_and_readback(
         &self,
-        slot: &MegaGpuSlot,
+        slot: &mut MegaGpuSlot,
         mut enc: wgpu::CommandEncoder,
         dst: &mut [u8],
     ) -> bool {
@@ -226,7 +204,54 @@ impl GpuCompute {
             &slot.out_buf
         };
         let submission = self.queue.submit(Some(enc.finish()));
-        self.readback_bytes_from_buf(read_buf, submission, dst)
+        if !self.unified_memory {
+            return self.readback_bytes_from_buf(read_buf, submission, dst);
+        }
+        let copy_bytes = ((dst.len() + 3) & !3) as u64;
+        let out_slice = read_buf.slice(..copy_bytes);
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        out_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = out_tx.send(res);
+        });
+        let in_rx = (!slot.in_mapped).then(|| {
+            let (in_tx, rx) = std::sync::mpsc::channel();
+            slot.in_buf
+                .slice(..)
+                .map_async(wgpu::MapMode::Write, move |res| {
+                    let _ = in_tx.send(res);
+                });
+            rx
+        });
+        if self
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(30)),
+            })
+            .is_err()
+        {
+            read_buf.unmap();
+            slot.in_buf.unmap();
+            slot.in_mapped = false;
+            return false;
+        }
+        if let Some(rx) = in_rx {
+            if matches!(rx.try_recv(), Ok(Ok(()))) {
+                slot.in_mapped = true;
+            } else {
+                slot.in_buf.unmap();
+                slot.in_mapped = false;
+            }
+        }
+        if !matches!(out_rx.recv(), Ok(Ok(()))) {
+            return false;
+        }
+        {
+            let mapped = out_slice.get_mapped_range();
+            dst.copy_from_slice(&mapped[..dst.len()]);
+        }
+        read_buf.unmap();
+        true
     }
 
     pub(super) fn run_postprocess_rgb_in_slot(
@@ -271,7 +296,7 @@ impl GpuCompute {
         if has_clarity && (hh > 65535 || hw.div_ceil(ENHANCE_WG_SIZE) > 65535) {
             return false;
         }
-        if !self.upload_bytes_to_buf(&slot.in_buf, rgb.as_raw()) {
+        if !self.upload_slot_in(slot, rgb.as_raw()) {
             return false;
         }
         let amount_q12 = if do_sharpen {
@@ -403,7 +428,7 @@ impl GpuCompute {
             return false;
         }
 
-        if !self.upload_bytes_to_buf(&slot.in_buf, luma) {
+        if !self.upload_slot_in(slot, luma) {
             return false;
         }
         let rainbow_tail =

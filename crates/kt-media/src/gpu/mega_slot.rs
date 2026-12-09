@@ -26,6 +26,7 @@ pub(super) struct MegaGpuSlot {
     pub(super) fft_buf_b: wgpu::Buffer,
     pub(super) fft_out_buf: wgpu::Buffer,
     pub(super) staging_buf: Option<wgpu::Buffer>,
+    pub(super) in_mapped: bool,
     pub(super) rgb_cap: usize,
     pub(super) luma_cap: usize,
     pub(super) fft_bg: wgpu::BindGroup,
@@ -269,7 +270,12 @@ impl GpuCompute {
             std::mem::size_of::<GpuEnhanceUniforms>(),
             u_usage,
         );
-        let in_buf = mk("mega-in", rgb_cap, self.mega_in_usage());
+        let in_buf = d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mega-in"),
+            size: rgb_cap as u64,
+            usage: self.mega_in_usage(),
+            mapped_at_creation: self.unified_memory,
+        });
         let work_buf = mk("mega-work", rgb_cap, priv_s);
         let out_buf = mk("mega-out", rgb_cap, self.mega_out_usage());
         let luma_packed_buf = mk(
@@ -331,6 +337,7 @@ impl GpuCompute {
             fft_buf_b,
             fft_out_buf,
             staging_buf,
+            in_mapped: self.unified_memory,
             rgb_cap,
             luma_cap,
             fft_bg: bgs.0,
@@ -366,8 +373,9 @@ impl GpuCompute {
                 label: Some("mega-in"),
                 size: cap as u64,
                 usage: self.mega_in_usage(),
-                mapped_at_creation: false,
+                mapped_at_creation: self.unified_memory,
             });
+            slot.in_mapped = self.unified_memory;
             slot.work_buf = d.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mega-work"),
                 size: cap as u64,
@@ -444,5 +452,27 @@ impl GpuCompute {
             slot.enh_out_to_work = bgs.8;
         }
         true
+    }
+
+    /// Upload `src` into `slot.in_buf`, writing straight into pre-mapped UMA memory with zero
+    /// `map_async` and zero `device.poll` lock contention whenever `slot.in_mapped` is active.
+    pub(super) fn upload_slot_in(&self, slot: &mut MegaGpuSlot, src: &[u8]) -> bool {
+        let aligned = (src.len() + 3) & !3;
+        if aligned == 0 {
+            return true;
+        }
+        if self.unified_memory && slot.in_mapped {
+            {
+                let mut mapped = slot.in_buf.slice(..aligned as u64).get_mapped_range_mut();
+                mapped.slice(..src.len()).copy_from_slice(src);
+                if aligned > src.len() {
+                    mapped.slice(src.len()..aligned).fill(0);
+                }
+            }
+            slot.in_buf.unmap();
+            slot.in_mapped = false;
+            return true;
+        }
+        self.upload_bytes_to_buf(&slot.in_buf, src)
     }
 }

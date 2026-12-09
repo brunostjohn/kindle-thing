@@ -74,9 +74,9 @@ fn clean_comic_scan_rgb_core(
             let flattened =
                 flatten_uneven_paper_luma(&mut luma, w_usize, h_usize, &stats.hist, stats.total);
             let (bp, wp) = if flattened {
-                let (new_hist, new_border_hist, new_border_total) =
+                let (new_hist, new_total, new_border_hist, new_border_total) =
                     compute_luma_hists(&luma, w_usize, h_usize);
-                detect_scan_levels(&new_hist, stats.total, &new_border_hist, new_border_total)
+                detect_scan_levels(&new_hist, new_total, &new_border_hist, new_border_total)
             } else {
                 detect_scan_levels(
                     &stats.hist,
@@ -201,8 +201,7 @@ pub fn clean_comic_scan_luma(luma: &mut [u8], width: u32, height: u32) -> ScanCl
         return ScanCleanReport::default();
     }
 
-    let total = pixel_count as u64;
-    let (hist, border_hist, border_total) = compute_luma_hists(luma, w, h);
+    let (hist, total, border_hist, border_total) = compute_luma_hists(luma, w, h);
 
     let p01 = histogram_percentile(&hist, total, 1, 100);
     let p99 = histogram_percentile(&hist, total, 99, 100);
@@ -213,8 +212,9 @@ pub fn clean_comic_scan_luma(luma: &mut [u8], width: u32, height: u32) -> ScanCl
     let flattened = flatten_uneven_paper_luma(luma, w, h, &hist, total);
 
     let (black_point, white_point, active_hist) = if flattened {
-        let (new_hist, new_border_hist, new_border_total) = compute_luma_hists(luma, w, h);
-        let (bp, wp) = detect_scan_levels(&new_hist, total, &new_border_hist, new_border_total);
+        let (new_hist, new_total, new_border_hist, new_border_total) =
+            compute_luma_hists(luma, w, h);
+        let (bp, wp) = detect_scan_levels(&new_hist, new_total, &new_border_hist, new_border_total);
         (bp, wp, new_hist)
     } else {
         let (bp, wp) = detect_scan_levels(&hist, total, &border_hist, border_total);

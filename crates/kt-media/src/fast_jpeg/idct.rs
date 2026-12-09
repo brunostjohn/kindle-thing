@@ -351,3 +351,98 @@ pub(super) fn zune_idct_4blocks_soa(
         }
     }
 }
+
+/// Bit-exact 4-block NEON quantize + dequantize (`deq[k][lane] = quant(b_lane[k]) * qt.raw[k]`)
+/// with 4×4 register transpose and per-lane AC non-zero OR masks.
+#[inline(always)]
+pub(super) fn dequant_4blocks_soa_fast(
+    b0: &[i16; 64],
+    b1: &[i16; 64],
+    b2: &[i16; 64],
+    b3: &[i16; 64],
+    qt: &super::tables::QTable,
+    deq: &mut [[i32; 4]; 64],
+) -> [i32; 4] {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut ac_or = vdupq_n_s32(0);
+        let q4 = |c: int32x4_t, corr: int32x4_t, recip: int32x4_t, step: int32x4_t| -> int32x4_t {
+            let prod = vshrq_n_s32::<15>(vmulq_s32(vaddq_s32(vabsq_s32(c), corr), recip));
+            let sign = vshrq_n_s32::<31>(c);
+            vmulq_s32(vsubq_s32(veorq_s32(prod, sign), sign), step)
+        };
+        for k in (0..64usize).step_by(8) {
+            let r8 = vmovl_u8(vld1_u8(qt.raw.as_ptr().add(k)));
+            let v0 = vld1q_s16(b0.as_ptr().add(k));
+            let v1 = vld1q_s16(b1.as_ptr().add(k));
+            let v2 = vld1q_s16(b2.as_ptr().add(k));
+            let v3 = vld1q_s16(b3.as_ptr().add(k));
+            for half in 0..2usize {
+                let kh = k + half * 4;
+                let corr = vld1q_s32(qt.corr.as_ptr().add(kh));
+                let recip = vld1q_s32(qt.recip.as_ptr().add(kh));
+                let step = vreinterpretq_s32_u32(vmovl_u16(if half == 0 {
+                    vget_low_u16(r8)
+                } else {
+                    vget_high_u16(r8)
+                }));
+                let (c0, c1, c2, c3) = if half == 0 {
+                    (
+                        vmovl_s16(vget_low_s16(v0)),
+                        vmovl_s16(vget_low_s16(v1)),
+                        vmovl_s16(vget_low_s16(v2)),
+                        vmovl_s16(vget_low_s16(v3)),
+                    )
+                } else {
+                    (
+                        vmovl_s16(vget_high_s16(v0)),
+                        vmovl_s16(vget_high_s16(v1)),
+                        vmovl_s16(vget_high_s16(v2)),
+                        vmovl_s16(vget_high_s16(v3)),
+                    )
+                };
+                let (d0, d1, d2, d3) = (
+                    q4(c0, corr, recip, step),
+                    q4(c1, corr, recip, step),
+                    q4(c2, corr, recip, step),
+                    q4(c3, corr, recip, step),
+                );
+                let (t0, t1) = (vzip1q_s32(d0, d2), vzip2q_s32(d0, d2));
+                let (t2, t3) = (vzip1q_s32(d1, d3), vzip2q_s32(d1, d3));
+                let (o0, o1) = (vzip1q_s32(t0, t2), vzip2q_s32(t0, t2));
+                let (o2, o3) = (vzip1q_s32(t1, t3), vzip2q_s32(t1, t3));
+                vst1q_s32(deq.get_unchecked_mut(kh).as_mut_ptr(), o0);
+                vst1q_s32(deq.get_unchecked_mut(kh + 1).as_mut_ptr(), o1);
+                vst1q_s32(deq.get_unchecked_mut(kh + 2).as_mut_ptr(), o2);
+                vst1q_s32(deq.get_unchecked_mut(kh + 3).as_mut_ptr(), o3);
+                ac_or = vorrq_s32(ac_or, vorrq_s32(o1, vorrq_s32(o2, o3)));
+                if kh > 0 {
+                    ac_or = vorrq_s32(ac_or, o0);
+                }
+            }
+        }
+        let mut out = [0i32; 4];
+        vst1q_s32(out.as_mut_ptr(), ac_or);
+        out
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut ac_or = [0i32; 4];
+        for k in 0..64 {
+            let (rec, cor, step) = (qt.recip[k], qt.corr[k], i32::from(qt.raw[k]));
+            let q0 = i32::from(super::tables::quantize_coeff(i32::from(b0[k]), rec, cor)) * step;
+            let q1 = i32::from(super::tables::quantize_coeff(i32::from(b1[k]), rec, cor)) * step;
+            let q2 = i32::from(super::tables::quantize_coeff(i32::from(b2[k]), rec, cor)) * step;
+            let q3 = i32::from(super::tables::quantize_coeff(i32::from(b3[k]), rec, cor)) * step;
+            deq[k] = [q0, q1, q2, q3];
+            if k > 0 {
+                ac_or[0] |= q0;
+                ac_or[1] |= q1;
+                ac_or[2] |= q2;
+                ac_or[3] |= q3;
+            }
+        }
+        ac_or
+    }
+}

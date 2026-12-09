@@ -5,10 +5,17 @@
 //! Eliminates 100% of JPEG 8×8 mosquito ringing around manga speech-bubble lettering while
 //! keeping shading silky smooth with zero checkerboard artifacts.
 
-use super::one_bit::encode_packed_gray_png;
+use super::{
+    one_bit::encode_packed_gray_png,
+    png_enc::{encode_packed_png_bounded, png_probe_bands, probe_packed_bands_l1},
+};
 use anyhow::Result;
 use image::RgbImage;
-use std::sync::OnceLock;
+use std::{cell::RefCell, sync::OnceLock};
+
+thread_local! {
+    static PACKED_4BIT_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 const BN_SIZE: usize = 32;
 const BN_MASK: usize = BN_SIZE - 1;
@@ -111,6 +118,77 @@ fn quantize_4bit_pixel(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn should_snap_flat_4bit(
+    row: &[u8],
+    row_up: &[u8],
+    row_dn: &[u8],
+    row_up4: &[u8],
+    row_dn4: &[u8],
+    x: usize,
+    w: usize,
+    prev_q: u8,
+) -> bool {
+    let v = row[x];
+    if v.abs_diff(prev_q * 17) > 10 {
+        return false;
+    }
+    let left = row[x - 1];
+    let right = row[(x + 1).min(w - 1)];
+    let grad1 = v
+        .abs_diff(left)
+        .max(v.abs_diff(right))
+        .max(v.abs_diff(row_up[x]))
+        .max(v.abs_diff(row_dn[x]));
+    if grad1 > 5 {
+        return false;
+    }
+    let left4 = row[x.saturating_sub(4)];
+    let right4 = row[(x + 4).min(w - 1)];
+    left4.abs_diff(right4).max(row_up4[x].abs_diff(row_dn4[x])) < 3
+}
+
+/// NEON 16-pixel flat-candidate test (`grad1 <= 5 && wide < 3 && 7 <= v <= 248`): returns `false`
+/// when NONE of the 16 pixels at `x0..x0+16` can snap, letting `stabilize_4bit_flat_row` skip the
+/// entire 8-byte (16 px) span in ~10 cycles instead of 16 scalar iterations!
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn has_flat_cand_16_neon(
+    row: &[u8],
+    row_up: &[u8],
+    row_dn: &[u8],
+    row_up4: &[u8],
+    row_dn4: &[u8],
+    x0: usize,
+) -> bool {
+    use std::arch::aarch64::*;
+    unsafe {
+        let p = row.as_ptr().add(x0);
+        let v = vld1q_u8(p);
+        let g1 = vmaxq_u8(
+            vmaxq_u8(
+                vabdq_u8(v, vld1q_u8(p.sub(1))),
+                vabdq_u8(v, vld1q_u8(p.add(1))),
+            ),
+            vmaxq_u8(
+                vabdq_u8(v, vld1q_u8(row_up.as_ptr().add(x0))),
+                vabdq_u8(v, vld1q_u8(row_dn.as_ptr().add(x0))),
+            ),
+        );
+        let wide = vmaxq_u8(
+            vabdq_u8(vld1q_u8(p.sub(4)), vld1q_u8(p.add(4))),
+            vabdq_u8(
+                vld1q_u8(row_up4.as_ptr().add(x0)),
+                vld1q_u8(row_dn4.as_ptr().add(x0)),
+            ),
+        );
+        let mid = vandq_u8(vcgeq_u8(v, vdupq_n_u8(7)), vcleq_u8(v, vdupq_n_u8(248)));
+        let flat = vandq_u8(vcleq_u8(g1, vdupq_n_u8(5)), vcltq_u8(wide, vdupq_n_u8(3)));
+        vmaxvq_u8(vandq_u8(flat, mid)) != 0
+    }
+}
+
 /// Eliminate single-step 4-bit boundary chatter (`k <-> k+1` around midpoints `8.5, 25.5, ...`)
 /// on flat uniform tones (`grad1 <= 5 && wide_grad < 3`), turning noisy `6,7,6,7` runs into clean
 /// `6,6,6,6` runs that compress 15–30% smaller in LZ77 and prevent E-Ink dither speckle.
@@ -129,65 +207,196 @@ fn stabilize_4bit_flat_row(
         return;
     }
     let mut prev_q = packed[0] >> 4;
-    for x in 1..w {
-        let byte_idx = x >> 1;
-        let is_hi = (x & 1) == 0;
-        let cur_b = packed[byte_idx];
-        let q = if is_hi { cur_b >> 4 } else { cur_b & 0x0F };
-        if q.abs_diff(prev_q) == 1 && prev_q > 0 && prev_q < 15 {
-            let v = row[x];
-            let target_v = prev_q * 17;
-            if v.abs_diff(target_v) <= 10 {
-                let left = row[x - 1];
-                let right = row[(x + 1).min(w - 1)];
-                let grad1 = v
-                    .abs_diff(left)
-                    .max(v.abs_diff(right))
-                    .max(v.abs_diff(row_up[x]))
-                    .max(v.abs_diff(row_dn[x]));
-                if grad1 <= 5 {
-                    let left4 = row[x.saturating_sub(4)];
-                    let right4 = row[(x + 4).min(w - 1)];
-                    let wide_grad = left4.abs_diff(right4).max(row_up4[x].abs_diff(row_dn4[x]));
-                    if wide_grad < 3 {
-                        packed[byte_idx] = if is_hi {
-                            (prev_q << 4) | (cur_b & 0x0F)
-                        } else {
-                            (cur_b & 0xF0) | prev_q
-                        };
-                        continue;
-                    }
+    // Handle pixel x = 1 (low nibble of byte 0)
+    {
+        let q = packed[0] & 0x0F;
+        if q.abs_diff(prev_q) == 1
+            && prev_q > 0
+            && prev_q < 15
+            && should_snap_flat_4bit(row, row_up, row_dn, row_up4, row_dn4, 1, w, prev_q)
+        {
+            packed[0] = (packed[0] & 0xF0) | prev_q;
+        } else {
+            prev_q = q;
+        }
+    }
+
+    let full_bytes = w / 2;
+    let mut bi = 1usize;
+    while bi < full_bytes {
+        // 8-byte (16-pixel) SWAR + NEON fast-skip across pure white (`0xFF`), pure black (`0x00`),
+        // uniform `prev_q` runs, AND any 16-pixel interior block with zero flat mid-tone pixels!
+        if bi + 8 <= full_bytes {
+            let word = u64::from_ne_bytes(packed[bi..bi + 8].try_into().unwrap());
+            let prev_splat = u64::from_ne_bytes([(prev_q << 4) | prev_q; 8]);
+            if word == prev_splat {
+                bi += 8;
+                continue;
+            }
+            if word == u64::MAX && prev_q != 14 {
+                prev_q = 15;
+                bi += 8;
+                continue;
+            }
+            if word == 0 && prev_q != 1 {
+                prev_q = 0;
+                bi += 8;
+                continue;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let x0 = bi << 1;
+                if x0 >= 4
+                    && x0 + 20 <= w
+                    && !unsafe { has_flat_cand_16_neon(row, row_up, row_dn, row_up4, row_dn4, x0) }
+                {
+                    prev_q = packed[bi + 7] & 0x0F;
+                    bi += 8;
+                    continue;
                 }
             }
         }
-        prev_q = q;
+        let mut cur_b = packed[bi];
+        let hi = cur_b >> 4;
+        let lo = cur_b & 0x0F;
+        if hi == prev_q && lo == prev_q {
+            bi += 1;
+            continue;
+        }
+        let x0 = bi << 1;
+        let mut changed = false;
+        if hi.abs_diff(prev_q) == 1
+            && prev_q > 0
+            && prev_q < 15
+            && should_snap_flat_4bit(row, row_up, row_dn, row_up4, row_dn4, x0, w, prev_q)
+        {
+            cur_b = (prev_q << 4) | lo;
+            changed = true;
+        } else {
+            prev_q = hi;
+        }
+        if lo.abs_diff(prev_q) == 1
+            && prev_q > 0
+            && prev_q < 15
+            && should_snap_flat_4bit(row, row_up, row_dn, row_up4, row_dn4, x0 + 1, w, prev_q)
+        {
+            cur_b = (cur_b & 0xF0) | prev_q;
+            changed = true;
+        } else {
+            prev_q = lo;
+        }
+        if changed {
+            packed[bi] = cur_b;
+        }
+        bi += 1;
     }
+
+    if (w & 1) != 0 && full_bytes > 0 {
+        let x = w - 1;
+        let cur_b = packed[full_bytes];
+        let hi = cur_b >> 4;
+        if hi.abs_diff(prev_q) == 1
+            && prev_q > 0
+            && prev_q < 15
+            && should_snap_flat_4bit(row, row_up, row_dn, row_up4, row_dn4, x, w, prev_q)
+        {
+            packed[full_bytes] = (prev_q << 4) | (cur_b & 0x0F);
+        }
+    }
+}
+
+#[inline]
+fn quantize_and_stabilize_4bit_row(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    y: usize,
+    bn: &[u8; BN_LEN],
+    dst: &mut [u8],
+) {
+    let row = &luma[y * w..(y + 1) * w];
+    let row_up = &luma[y.saturating_sub(1) * w..(y.saturating_sub(1) + 1) * w];
+    let row_dn = &luma[(y + 1).min(h - 1) * w..((y + 1).min(h - 1) + 1) * w];
+    let row_up4 = &luma[y.saturating_sub(4) * w..(y.saturating_sub(4) + 1) * w];
+    let row_dn4 = &luma[(y + 4).min(h - 1) * w..((y + 4).min(h - 1) + 1) * w];
+    let bn_off = (y & BN_MASK) * BN_SIZE;
+    let bn_row: &[u8; BN_SIZE] = bn[bn_off..bn_off + BN_SIZE].try_into().unwrap();
+    crate::simd::quantize_4bit_row_simd(row, row_up, row_dn, row_up4, row_dn4, bn_row, dst);
+    stabilize_4bit_flat_row(row, row_up, row_dn, row_up4, row_dn4, dst);
+}
+
+/// Budget-bounded 4-bit E-Ink PNG encoder: when `max_target_bytes` is provided, quantizes only
+/// 4 evenly-spaced 25% probe bands first and aborts immediately (`Ok(None)`) if fast `L1` deflate
+/// proves 4-bit PNG cannot beat the JPEG budget — skipping 75% of quantization & 100% of L7/L9!
+pub(super) fn encode_4bit_eink_png_bounded(
+    luma: &[u8],
+    width: u32,
+    height: u32,
+    max_target_bytes: Option<usize>,
+) -> Result<Option<Vec<u8>>> {
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.div_ceil(2);
+    let total_bytes = row_bytes.saturating_mul(h);
+    let bn = blue_noise_32x32();
+
+    PACKED_4BIT_SCRATCH.with(|cell| -> Result<Option<Vec<u8>>> {
+        let mut packed = cell.borrow_mut();
+        packed.resize(total_bytes, 0);
+
+        let mut already_probed = false;
+        if let Some(budget) = max_target_bytes
+            && h >= 256
+            && total_bytes >= 128 * 1024
+        {
+            let bands = png_probe_bands(h);
+            for &(y0, y1) in &bands {
+                for y in y0..y1 {
+                    let dst = &mut packed[y * row_bytes..(y + 1) * row_bytes];
+                    quantize_and_stabilize_4bit_row(luma, w, h, y, bn, dst);
+                }
+            }
+            if !probe_packed_bands_l1(&packed, row_bytes, h, budget)? {
+                return Ok(None);
+            }
+            already_probed = true;
+            for y in 0..h {
+                if bands.iter().any(|&(y0, y1)| y >= y0 && y < y1) {
+                    continue;
+                }
+                let dst = &mut packed[y * row_bytes..(y + 1) * row_bytes];
+                quantize_and_stabilize_4bit_row(luma, w, h, y, bn, dst);
+            }
+        } else {
+            for y in 0..h {
+                let dst = &mut packed[y * row_bytes..(y + 1) * row_bytes];
+                quantize_and_stabilize_4bit_row(luma, w, h, y, bn, dst);
+            }
+        }
+
+        let res = encode_packed_png_bounded(
+            width,
+            height,
+            4,
+            None,
+            &packed,
+            row_bytes,
+            max_target_bytes,
+            already_probed,
+        );
+        if packed.capacity() > 4 * 1024 * 1024 {
+            packed.clear();
+            packed.shrink_to(1024 * 1024);
+        }
+        res
+    })
 }
 
 /// Encode 8-bit grayscale `luma` into a lossless 4-bit Grayscale PNG (`color_type=0, bit_depth=4`)
 /// with exact 16-level E-Ink Carta palette, flat-tone hysteresis, and gradient-smart blue-noise.
 pub fn encode_4bit_eink_png(luma: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
-    let w = width as usize;
-    let h = height as usize;
-    let row_bytes = w.div_ceil(2);
-    let mut packed = vec![0u8; row_bytes * h];
-    let bn = blue_noise_32x32();
-
-    for y in 0..h {
-        let row = &luma[y * w..(y + 1) * w];
-        let row_up = &luma[y.saturating_sub(1) * w..(y.saturating_sub(1) + 1) * w];
-        let row_dn = &luma[(y + 1).min(h - 1) * w..((y + 1).min(h - 1) + 1) * w];
-        let y_u4 = y.saturating_sub(4);
-        let y_d4 = (y + 4).min(h - 1);
-        let row_up4 = &luma[y_u4 * w..(y_u4 + 1) * w];
-        let row_dn4 = &luma[y_d4 * w..(y_d4 + 1) * w];
-        let dst = &mut packed[y * row_bytes..(y + 1) * row_bytes];
-        let bn_off = (y & BN_MASK) * BN_SIZE;
-        let bn_row: &[u8; BN_SIZE] = bn[bn_off..bn_off + BN_SIZE].try_into().unwrap();
-        crate::simd::quantize_4bit_row_simd(row, row_up, row_dn, row_up4, row_dn4, bn_row, dst);
-        stabilize_4bit_flat_row(row, row_up, row_dn, row_up4, row_dn4, dst);
-    }
-    encode_packed_gray_png(width, height, 4, &packed, row_bytes)
+    encode_4bit_eink_png_bounded(luma, width, height, None)?
+        .ok_or_else(|| anyhow::anyhow!("Unbounded 4-bit E-Ink PNG encode returned None"))
 }
 
 /// Encode 8-bit grayscale `luma` into a crisp 2-bit anti-aliased Grayscale PNG

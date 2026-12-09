@@ -15,67 +15,26 @@ use super::{
         huff_dc_bit_costs,
     },
     huffman::{FastBitWriter, HuffTable, get_num_bits, write_dht, write_jfif_and_sof},
-    luma_encode::estimate_psycho_q_from_fdct,
     luma_psnr::{
-        LUMA_FAST_SCRATCH, LumaFastScratch, compute_all_luma_fdct, eval_luma_weighted_sq_from_fdct,
-        max_sq_for_psnr, psnr_from_sq_sum,
+        LUMA_FAST_SCRATCH, LumaFastScratch, compute_all_luma_fdct, max_sq_for_psnr,
+        psnr_from_sq_sum,
     },
+    luma_quality::{find_smart_psycho_luma_quality, luma_profile_params},
+    rgb_smart_444::{count_block_ac_huff_masked, count_block_huff_masked},
     tables::{QTable, psycho_chroma_qtable, psycho_luma_qtable, quantize_coeff},
     trellis::{
-        BlockProfile, compute_luma_block_profiles, default_trellis_bit_costs,
-        trellis_quantize_ac_block, trellis_refine_dc_chain,
+        AcBitCosts, BlockProfile, compute_luma_block_profiles, default_trellis_bit_costs,
+        trellis_refine_ac_i16_masked, trellis_refine_dc_chain,
     },
 };
 use anyhow::{Context, Result};
 use kt_core::settings::SmartCompressionProfile;
 use std::cell::RefCell;
 
-#[derive(Clone, Copy)]
-struct SmartLumaProfileParams {
-    target_db: f64,
-    edge_target_db: f64,
-    post_floor_db: f64,
-    hard_floor_db: f64,
-    q_min: u8,
-    q_max: u8,
-    base_jnd: f32,
-}
-
-const fn luma_profile_params(profile: SmartCompressionProfile) -> SmartLumaProfileParams {
-    match profile {
-        SmartCompressionProfile::Default => SmartLumaProfileParams {
-            target_db: 31.8,
-            edge_target_db: 33.0,
-            post_floor_db: 29.0,
-            hard_floor_db: 28.5,
-            q_min: 42,
-            q_max: 86,
-            base_jnd: 16.0,
-        },
-        SmartCompressionProfile::Crisp => SmartLumaProfileParams {
-            target_db: 34.4,
-            edge_target_db: 35.0,
-            post_floor_db: 34.05,
-            hard_floor_db: 33.0,
-            q_min: 52,
-            q_max: 86,
-            base_jnd: 22.0,
-        },
-        SmartCompressionProfile::Compact => SmartLumaProfileParams {
-            target_db: 29.2,
-            edge_target_db: 30.8,
-            post_floor_db: 25.5,
-            hard_floor_db: 25.0,
-            q_min: 32,
-            q_max: 86,
-            base_jnd: 11.0,
-        },
-    }
-}
-
 struct SmartLumaAuxScratch {
     profiles: Vec<BlockProfile>,
     dc_raw: Vec<i16>,
+    nz_masks: Vec<u64>,
 }
 
 thread_local! {
@@ -83,175 +42,107 @@ thread_local! {
         RefCell::new(SmartLumaAuxScratch {
             profiles: Vec::new(),
             dc_raw: Vec::new(),
+            nz_masks: Vec::new(),
         })
     };
 }
 
-/// Compute total weighted pixel mass (`sum(block_pixels * weight_q4)`).
-fn total_weighted_mass_q4(w: usize, h: usize, profiles: &[BlockProfile]) -> u64 {
-    let bw = w.div_ceil(8);
-    let bh = h.div_ceil(8);
-    let mut mass: u64 = 0;
-    for by_i in 0..bh {
-        let valid_h = (h - by_i * 8).min(8) as u64;
-        let row_base = by_i * bw;
-        for bx_i in 0..bw {
-            let valid_w = (w - bx_i * 8).min(8) as u64;
-            mass += valid_h * valid_w * u64::from(profiles[row_base + bx_i].weight_q4);
+/// Quantize a single 8×8 natural-order `[i16; 64]` FDCT block into zigzag order using 4-wide NEON
+/// with 8-lane all-zero vector skipping (writes `out_zz[0]` + non-zero AC lanes only; readers use
+/// `nz_mask`, eliminating 128-byte block memsets across ~30,000 blocks/page).
+#[inline(always)]
+fn quantize_1block_i16_masked_fast(
+    fdct_nat: &[i16; 64],
+    qt: &QTable,
+    out_zz: &mut [i16; 64],
+) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use super::tables::NAT_TO_ZIGZAG;
+        use std::arch::aarch64::*;
+        out_zz[0] = 0;
+        let mut nz_mask = 0u64;
+        for nat in (0..64usize).step_by(8) {
+            let v16 = vld1q_s16(fdct_nat.as_ptr().add(nat));
+            let (c_lo, c_hi) = (vmovl_s16(vget_low_s16(v16)), vmovl_s16(vget_high_s16(v16)));
+            let p_lo = vshrq_n_s32::<15>(vmulq_s32(
+                vaddq_s32(vabsq_s32(c_lo), vld1q_s32(qt.corr.as_ptr().add(nat))),
+                vld1q_s32(qt.recip.as_ptr().add(nat)),
+            ));
+            let s_lo = vshrq_n_s32::<31>(c_lo);
+            let q_lo = vsubq_s32(veorq_s32(p_lo, s_lo), s_lo);
+            let p_hi = vshrq_n_s32::<15>(vmulq_s32(
+                vaddq_s32(vabsq_s32(c_hi), vld1q_s32(qt.corr.as_ptr().add(nat + 4))),
+                vld1q_s32(qt.recip.as_ptr().add(nat + 4)),
+            ));
+            let s_hi = vshrq_n_s32::<31>(c_hi);
+            let q_hi = vsubq_s32(veorq_s32(p_hi, s_hi), s_hi);
+            let q8 = vcombine_s16(vmovn_s32(q_lo), vmovn_s32(q_hi));
+            if vmaxvq_u16(vreinterpretq_u16_s16(vabsq_s16(q8))) != 0 {
+                let mut tmp = [0i16; 8];
+                vst1q_s16(tmp.as_mut_ptr(), q8);
+                for (lane, &qv) in tmp.iter().enumerate() {
+                    if qv != 0 {
+                        let zi = *NAT_TO_ZIGZAG.get_unchecked(nat + lane) as usize;
+                        *out_zz.get_unchecked_mut(zi) = qv;
+                        nz_mask |= 1u64 << zi;
+                    }
+                }
+            }
         }
+        nz_mask
     }
-    mass
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        super::rgb_simd::quantize_1block_masked::<false>(fdct_nat, qt, out_zz).0
+    }
 }
 
-fn max_wsq_q4_for_psnr(weight_mass_q4: u64, target_db: f64) -> u64 {
-    if weight_mass_q4 == 0 {
-        return 0;
+fn count_luma_dc_table(zz_blocks: &[[i16; 64]]) -> HuffTable {
+    let mut dc_freq = [0u32; 257];
+    dc_freq[256] = 1;
+    let mut prev_dc = 0i16;
+    for zz in zz_blocks {
+        let dc = zz[0];
+        dc_freq[get_num_bits(dc - prev_dc) as usize] += 1;
+        prev_dc = dc;
     }
-    let max_mse = (255.0 * 255.0) / 10.0f64.powf(target_db / 10.0);
-    ((weight_mass_q4 as f64) * max_mse).ceil() as u64 + 1
+    HuffTable::new_optimized(dc_freq)
 }
 
-/// Edge/text-weighted psychovisual quality search tuned per `SmartCompressionProfile`.
-fn find_smart_psycho_luma_quality(
-    luma: &[u8],
-    w: usize,
-    h: usize,
+/// Fast 25%-sampled empirical Huffman estimator (NEON pre-quant + count only, ZERO Viterbi DP)
+/// so the single Viterbi pass couples directly to THIS page's empirical Huffman lengths & JND scale.
+fn estimate_page_empirical_costs(
     fdct_blocks: &[[i16; 64]],
     const_vals: &[i16],
-    profiles: &[BlockProfile],
-    p: SmartLumaProfileParams,
-) -> Option<(u8, u64, u64)> {
-    let count = luma.len();
-    let wmass = total_weighted_mass_q4(w, h, profiles);
-    let max_sq_target = max_sq_for_psnr(count, p.target_db);
-    let max_wsq_target = max_wsq_q4_for_psnr(wmass, p.edge_target_db);
-    let max_sq_floor = max_sq_for_psnr(count, p.hard_floor_db);
-
-    let eval_q = |q: u8, m_sq: u64, m_wsq: u64| -> (u64, u64) {
-        eval_luma_weighted_sq_from_fdct(
-            luma,
-            w,
-            h,
-            fdct_blocks,
-            const_vals,
-            profiles,
-            psycho_luma_qtable(q),
-            m_sq,
-            m_wsq,
-        )
-    };
-    let passes = |sq: u64, wsq: u64| sq <= max_sq_target && wsq <= max_wsq_target;
-    let q_est =
-        estimate_psycho_q_from_fdct(luma, w, h, fdct_blocks, const_vals, p.q_min, p.target_db)
-            .clamp(p.q_min, p.q_max);
-    let (est_sq, est_wsq) = eval_q(q_est, max_sq_target, max_wsq_target);
-
-    let mut best_q: Option<(u8, u64)> = None;
-    if passes(est_sq, est_wsq) {
-        best_q = Some((q_est, est_sq));
-        let mut lo: u8 = p.q_min;
-        let mut hi: u8 = q_est.saturating_sub(1);
-        for _ in 0..2 {
-            if hi < lo {
-                break;
-            }
-            let (sq, wsq) = eval_q(hi, max_sq_target, max_wsq_target);
-            if passes(sq, wsq) {
-                best_q = Some((hi, sq));
-                hi = hi.saturating_sub(1);
-            } else {
-                lo = hi + 1;
-                break;
-            }
-        }
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let (sq, wsq) = eval_q(mid, max_sq_target, max_wsq_target);
-            if passes(sq, wsq) {
-                best_q = Some((mid, sq));
-                hi = mid.saturating_sub(1);
-            } else {
-                lo = mid + 1;
-            }
-        }
-    } else {
-        let mut lo: u8 = q_est.saturating_add(1);
-        let mut hi: u8 = p.q_max;
-        for _ in 0..2 {
-            if lo > hi {
-                break;
-            }
-            let (sq, wsq) = eval_q(lo, max_sq_target, max_wsq_target);
-            if passes(sq, wsq) {
-                best_q = Some((lo, sq));
-                hi = lo.saturating_sub(1);
-                break;
-            }
-            lo = lo.saturating_add(1);
-        }
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let (sq, wsq) = eval_q(mid, max_sq_target, max_wsq_target);
-            if passes(sq, wsq) {
-                best_q = Some((mid, sq));
-                hi = mid.saturating_sub(1);
-            } else {
-                lo = mid + 1;
-            }
-        }
-    }
-
-    if let Some((q, sq)) = best_q {
-        return Some((q, sq, max_sq_target));
-    }
-
-    for q in [p.q_max.max(82), 88u8, 92, 96, 100] {
-        let (sq, _) = eval_q(q, max_sq_floor, u64::MAX);
-        if psnr_from_sq_sum(sq, count) >= p.hard_floor_db {
-            return Some((q, sq, max_sq_floor));
-        }
-    }
-    None
-}
-
-fn count_luma_huff_tables(
-    zz_blocks: &[[i16; 64]],
-    last_nz_vec: &[u8],
-) -> (HuffTable, HuffTable, [u32; 257]) {
+    qt_luma: &QTable,
+    annex_ac: &[u8; 256],
+) -> (AcBitCosts, [u8; 16], f32) {
     let mut dc_freq = [0u32; 257];
     dc_freq[256] = 1;
     let mut ac_freq = [0u32; 257];
     ac_freq[256] = 1;
+    let (dc_recip, dc_corr) = (qt_luma.recip[0], qt_luma.corr[0]);
+    let step = if fdct_blocks.len() >= 1024 { 4 } else { 1 };
     let mut prev_dc = 0i16;
-    for (zz, &lnz) in zz_blocks.iter().zip(last_nz_vec.iter()) {
-        let dc = zz[0];
-        dc_freq[get_num_bits(dc - prev_dc) as usize] += 1;
-        prev_dc = dc;
-        if lnz == 0 {
-            ac_freq[0] += 1;
-            continue;
-        }
-        let mut zero_run = 0u8;
-        for &val in &zz[1..=(lnz as usize)] {
-            if val == 0 {
-                zero_run += 1;
-            } else {
-                while zero_run > 15 {
-                    ac_freq[0xF0] += 1;
-                    zero_run -= 16;
-                }
-                ac_freq[((zero_run << 4) | get_num_bits(val)) as usize] += 1;
-                zero_run = 0;
-            }
-        }
-        if lnz < 63 {
-            ac_freq[0] += 1;
-        }
+    let mut zz = [0i16; 64];
+    for i in (0..fdct_blocks.len()).step_by(step) {
+        let m = if const_vals[i] >= 0 {
+            zz[0] = quantize_coeff(i32::from(fdct_blocks[i][0]), dc_recip, dc_corr);
+            u64::from(zz[0] != 0)
+        } else {
+            quantize_1block_i16_masked_fast(&fdct_blocks[i], qt_luma, &mut zz)
+        };
+        count_block_huff_masked(&zz, m, &mut prev_dc, &mut dc_freq, &mut ac_freq);
     }
+    let dc_t = HuffTable::new_optimized(dc_freq);
+    let ac_t = HuffTable::new_optimized(ac_freq);
+    let emp_ac_raw = huff_ac_bit_costs(&ac_t);
+    let emp_scale = empirical_jnd_scale(&ac_freq, annex_ac, &emp_ac_raw);
     (
-        HuffTable::new_optimized(dc_freq),
-        HuffTable::new_optimized(ac_freq),
-        ac_freq,
+        AcBitCosts::from_raw(&emp_ac_raw),
+        huff_dc_bit_costs(&dc_t),
+        emp_scale,
     )
 }
 
@@ -262,38 +153,42 @@ fn run_luma_trellis_pass(
     profiles: &[BlockProfile],
     dc_raw: &mut [i16],
     zz_blocks: &mut [[i16; 64]],
-    last_nz_vec: &mut [u8],
+    nz_masks: &mut [u64],
     qt_luma: &QTable,
-    ac_bits: &[u8; 256],
+    ac_costs: &AcBitCosts,
     dc_bits: &[u8; 16],
     base_jnd_weight: f32,
     budget_64x: u64,
-    skip_trivial: bool,
+    ac_freq: &mut [u32; 257],
 ) -> u64 {
-    let dc_recip = qt_luma.recip[0];
-    let dc_corr = qt_luma.corr[0];
+    let (dc_recip, dc_corr) = (qt_luma.recip[0], qt_luma.corr[0]);
     let mut used_extra_sq: u64 = 0;
     for i in 0..fdct_blocks.len() {
         let fdct_blk = &fdct_blocks[i];
         dc_raw[i] = fdct_blk[0];
         if const_vals[i] >= 0 {
-            zz_blocks[i] = [0i16; 64];
-            zz_blocks[i][0] = quantize_coeff(i32::from(fdct_blk[0]), dc_recip, dc_corr);
-            last_nz_vec[i] = 0;
+            let dc = quantize_coeff(i32::from(fdct_blk[0]), dc_recip, dc_corr);
+            zz_blocks[i][0] = dc;
+            nz_masks[i] = u64::from(dc != 0);
+            ac_freq[0] += 1;
             continue;
         }
-        if skip_trivial && last_nz_vec[i] <= 5 {
-            continue;
-        }
-        let prof = profiles.get(i).copied().unwrap_or(BlockProfile::NORMAL);
-        let jw = if used_extra_sq >= budget_64x {
-            base_jnd_weight * 6.0
+        let m0 = quantize_1block_i16_masked_fast(fdct_blk, qt_luma, &mut zz_blocks[i]);
+        let (new_mask, delta_64x) = if (m0 & !1u64) == 0 {
+            (m0, 0)
         } else {
-            base_jnd_weight * (256.0 / f32::from(prof.lambda_q8.max(32)))
+            let prof = profiles.get(i).copied().unwrap_or(BlockProfile::NORMAL);
+            let jw = if used_extra_sq >= budget_64x {
+                base_jnd_weight * 6.0
+            } else {
+                base_jnd_weight * (256.0 / f32::from(prof.lambda_q8.max(32)))
+            };
+            trellis_refine_ac_i16_masked(fdct_blk, qt_luma, ac_costs, jw, &mut zz_blocks[i], m0)
         };
-        let (lnz, delta_64x) =
-            trellis_quantize_ac_block(fdct_blk, qt_luma, ac_bits, jw, &mut zz_blocks[i]);
-        last_nz_vec[i] = lnz;
+        nz_masks[i] = new_mask;
+        // Count AC Huffman frequencies inline while `zz_blocks[i]` is L1-hot (DC trellis never
+        // touches AC coefficients, eliminating a full 3.2 MB second-pass scan over `zz_blocks`).
+        count_block_ac_huff_masked(&zz_blocks[i], new_mask, ac_freq);
         used_extra_sq = used_extra_sq.saturating_add(delta_64x);
     }
     if used_extra_sq < budget_64x {
@@ -309,7 +204,7 @@ fn run_luma_trellis_pass(
     used_extra_sq
 }
 
-/// Run 2-pass Empirical-Huffman Coupled Viterbi DP AC/DC Trellis + optimal Huffman emit.
+/// Run empirical-Huffman pre-sampled single-pass Viterbi DP AC/DC Trellis + optimal Huffman emit.
 #[allow(clippy::too_many_arguments)]
 fn write_trellis_luma_jpeg(
     fdct_blocks: &[[i16; 64]],
@@ -317,7 +212,7 @@ fn write_trellis_luma_jpeg(
     profiles: &[BlockProfile],
     dc_raw: &mut Vec<i16>,
     zz_blocks: &mut Vec<[i16; 64]>,
-    last_nz_vec: &mut Vec<u8>,
+    nz_masks: &mut Vec<u64>,
     width: u16,
     height: u16,
     qt_luma: &QTable,
@@ -328,50 +223,32 @@ fn write_trellis_luma_jpeg(
     let costs = default_trellis_bit_costs();
     let n = fdct_blocks.len();
     zz_blocks.resize(n, [0i16; 64]);
-    last_nz_vec.resize(n, 0);
+    nz_masks.resize(n, 0);
     dc_raw.resize(n, 0);
     let budget_64x = extra_sq_budget.saturating_mul(64);
 
-    // Pass 1: Trellis against default Annex-K bit costs -> build page's empirical Huffman tables.
-    let _ = run_luma_trellis_pass(
-        fdct_blocks,
-        const_vals,
-        profiles,
-        dc_raw,
-        zz_blocks,
-        last_nz_vec,
-        qt_luma,
-        &costs.luma_ac,
-        &costs.luma_dc,
-        base_jnd_weight,
-        budget_64x,
-        false,
-    );
-    let (dc_p1, ac_p1, ac_freq_p1) = count_luma_huff_tables(zz_blocks, last_nz_vec);
-
-    // Pass 1.5: Re-run trellis on active blocks (`lnz > 1`) coupled to THIS page's exact empirical
-    // Huffman bit lengths, with Lagrange `jnd_weight` scaled by exact code-length ratio so the
-    // perceptual distortion point stays locked while shifting bits off rare long symbols!
-    let emp_ac = huff_ac_bit_costs(&ac_p1);
-    let emp_dc = huff_dc_bit_costs(&dc_p1);
-    let emp_scale = empirical_jnd_scale(&ac_freq_p1, &costs.luma_ac, &emp_ac);
+    let (emp_ac_fast, emp_dc, emp_scale) =
+        estimate_page_empirical_costs(fdct_blocks, const_vals, qt_luma, &costs.luma_ac);
+    let mut ac_freq = [0u32; 257];
+    ac_freq[256] = 1;
     let used_extra_sq = run_luma_trellis_pass(
         fdct_blocks,
         const_vals,
         profiles,
         dc_raw,
         zz_blocks,
-        last_nz_vec,
+        nz_masks,
         qt_luma,
-        &emp_ac,
+        &emp_ac_fast,
         &emp_dc,
         base_jnd_weight * emp_scale,
         budget_64x,
-        true,
+        &mut ac_freq,
     );
-    let (dc_table, ac_table, _) = count_luma_huff_tables(zz_blocks, last_nz_vec);
+    let dc_table = count_luma_dc_table(zz_blocks);
+    let ac_table = HuffTable::new_optimized(ac_freq);
 
-    // Pass 2: Emit 100% Baseline SOF0 JPEG with page-adapted DQT + empirical optimal Huffman.
+    // Pass 2: Emit 100% Baseline SOF0 JPEG using CTZ-masked bitstream writer.
     let est = ((usize::from(width) * usize::from(height)) / 6).clamp(4096, 2 * 1024 * 1024);
     let mut out = Vec::with_capacity(est);
     write_jfif_and_sof(&mut out, width, height, &[(0, 0x11, 0)], qt_luma, qt_chroma);
@@ -381,8 +258,8 @@ fn write_trellis_luma_jpeg(
 
     let mut bw = FastBitWriter::new(&mut out);
     let mut prev_dc = 0i16;
-    for (zz, &lnz) in zz_blocks.iter().zip(last_nz_vec.iter()) {
-        prev_dc = bw.write_block_bounded(zz, lnz, prev_dc, &dc_table, &ac_table);
+    for (zz, &mask) in zz_blocks.iter().zip(nz_masks.iter()) {
+        prev_dc = bw.write_block_masked(zz, mask, prev_dc, &dc_table, &ac_table);
     }
     bw.finalize();
     out.extend_from_slice(&[0xFF, 0xD9]);
@@ -420,13 +297,17 @@ pub fn encode_smart_luma_jpeg_with_profile(
             fdct_blocks,
             const_vals,
             zz_blocks,
-            last_nz,
+            ..
         } = &mut *scratch;
         compute_all_luma_fdct(luma, w, h, fdct_blocks, const_vals);
 
         SMART_LUMA_AUX.with(|aux_cell| {
             let mut aux = aux_cell.borrow_mut();
-            let SmartLumaAuxScratch { profiles, dc_raw } = &mut *aux;
+            let SmartLumaAuxScratch {
+                profiles,
+                dc_raw,
+                nz_masks,
+            } = &mut *aux;
             compute_luma_block_profiles(luma, w, h, const_vals, profiles);
             let _flat_sq =
                 collapse_flat_carta_blocks(luma, w, h, fdct_blocks, const_vals, profiles, profile);
@@ -451,7 +332,7 @@ pub fn encode_smart_luma_jpeg_with_profile(
                 profiles,
                 dc_raw,
                 zz_blocks,
-                last_nz,
+                nz_masks,
                 w16,
                 h16,
                 &qt_luma,

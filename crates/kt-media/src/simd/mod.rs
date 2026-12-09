@@ -342,20 +342,28 @@ pub(crate) fn bleed_prescan_simd(luma: &[u8]) -> (usize, usize) {
     }
 }
 
-/// Fast 16-byte predicate: `true` iff any byte in `chunk` lies in `205..=244`.
+/// Returns a 16-bit bleed candidate mask: bit `k` is set iff `r_mid[x+k] in 205..=244` and
+/// `bg_row[(x+k) >> 1] >= 246` (requires even `x` and `x + 16 <= r_mid.len()`).
 #[inline(always)]
-pub(crate) fn bleed_has_candidate_16_simd(chunk: &[u8; 16]) -> bool {
+pub(crate) fn bleed_cand_mask_16_simd(r_mid: &[u8], bg_row: &[u8], x: usize) -> u16 {
     #[cfg(target_arch = "aarch64")]
     {
-        neon_manga::bleed_has_candidate_16_neon(chunk)
+        neon_manga::bleed_cand_mask_16_neon(r_mid, bg_row, x)
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_arch = "aarch64"))]
     {
-        x86::bleed_has_candidate_16_x86(chunk)
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        chunk.iter().any(|&v| (205..=244).contains(&v))
+        #[cfg(target_arch = "x86_64")]
+        if !x86::bleed_has_candidate_16_x86(r_mid[x..x + 16].try_into().unwrap()) {
+            return 0;
+        }
+        let mut mask = 0u16;
+        for k in 0..16usize {
+            let cx = x + k;
+            if (205..=244).contains(&r_mid[cx]) && bg_row[cx >> 1] >= 246 {
+                mask |= 1u16 << k;
+            }
+        }
+        mask
     }
 }
 
@@ -371,12 +379,9 @@ pub(crate) fn apply_eink_ink_curve_simd(luma: &mut [u8], lut: &[u8; 256]) -> boo
             return false;
         }
         let (mut w_cnt, mut k_cnt) = (0usize, 0usize);
-        for &v in luma.iter() {
-            if v >= 240 {
-                w_cnt += 1;
-            } else if v <= 28 {
-                k_cnt += 1;
-            }
+        for &v in luma {
+            w_cnt += usize::from(v >= 240);
+            k_cnt += usize::from(v <= 28);
         }
         if w_cnt * 20 < luma.len() * 3 || k_cnt * 100 < luma.len() {
             return false;
@@ -415,42 +420,39 @@ pub(crate) fn speech_bubble_prescan_simd(luma: &[u8]) -> (usize, bool) {
     }
 }
 
-/// Returns `true` iff all 16 bytes across 5 dark-mask rows at `x` are zero.
+/// Returns a 16-bit candidate mask where bit `k` is set iff `(d0|d1|d2|d3|d4)[x+k] != 0` and
+/// `s_mid[x+k] in 218..=253`.
 #[inline(always)]
-pub(crate) fn dark_ring_empty_16_simd(
+pub(crate) fn speech_bubble_cand_mask_16_simd(
+    s_mid: &[u8],
     d0: &[u8],
     d1: &[u8],
     d2: &[u8],
     d3: &[u8],
     d4: &[u8],
     x: usize,
-) -> bool {
+) -> u16 {
     #[cfg(target_arch = "aarch64")]
     {
-        neon_manga::dark_ring_empty_16_neon(d0, d1, d2, d3, d4, x)
+        neon_manga::speech_bubble_cand_mask_16_neon(s_mid, d0, d1, d2, d3, d4, x)
     }
     #[cfg(target_arch = "x86_64")]
     {
-        x86::dark_ring_empty_16_x86(d0, d1, d2, d3, d4, x)
+        x86::speech_bubble_cand_mask_16_x86(s_mid, d0, d1, d2, d3, d4, x)
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        for off in [0usize, 8usize] {
-            let p = x + off;
-            let w0 = u64::from_ne_bytes(d0[p..p + 8].try_into().unwrap());
-            let w1 = u64::from_ne_bytes(d1[p..p + 8].try_into().unwrap());
-            let w2 = u64::from_ne_bytes(d2[p..p + 8].try_into().unwrap());
-            let w3 = u64::from_ne_bytes(d3[p..p + 8].try_into().unwrap());
-            let w4 = u64::from_ne_bytes(d4[p..p + 8].try_into().unwrap());
-            if (w0 | w1 | w2 | w3 | w4) != 0 {
-                return false;
+        let mut mask = 0u16;
+        for k in 0..16usize {
+            let p = x + k;
+            if (d0[p] | d1[p] | d2[p] | d3[p] | d4[p]) != 0 && (218..=253).contains(&s_mid[p]) {
+                mask |= 1u16 << k;
             }
         }
-        true
+        mask
     }
 }
 
-/// Hardware SIMD RGB margin row checker matching `crop.rs` exact thresholds.
 #[inline]
 pub(crate) fn row_is_margin_rgb_simd(row: &[u8], is_light: bool, max_outliers: u32) -> bool {
     #[cfg(target_arch = "aarch64")]
@@ -460,12 +462,10 @@ pub(crate) fn row_is_margin_rgb_simd(row: &[u8], is_light: bool, max_outliers: u
     #[cfg(not(target_arch = "aarch64"))]
     {
         let mut outliers = 0u32;
-        for px in row.as_chunks::<3>().0 {
-            let (r, g, b) = (px[0], px[1], px[2]);
+        for &[r, g, b] in row.as_chunks::<3>().0 {
             let chroma = r.max(g).max(b) - r.min(g).min(b);
             let luma = ((77u32 * r as u32 + 150 * g as u32 + 29 * b as u32 + 128) >> 8) as u8;
-            let ok = chroma <= 28 && if is_light { luma >= 224 } else { luma <= 32 };
-            if !ok {
+            if chroma > 28 || if is_light { luma < 224 } else { luma > 32 } {
                 outliers += 1;
                 if outliers > max_outliers {
                     return false;
@@ -476,7 +476,6 @@ pub(crate) fn row_is_margin_rgb_simd(row: &[u8], is_light: bool, max_outliers: u
     }
 }
 
-/// Hardware SIMD grayscale margin row checker matching `crop.rs` exact thresholds.
 #[inline]
 pub(crate) fn row_is_margin_luma_simd(row: &[u8], is_light: bool, max_outliers: u32) -> bool {
     #[cfg(target_arch = "aarch64")]
@@ -487,8 +486,7 @@ pub(crate) fn row_is_margin_luma_simd(row: &[u8], is_light: bool, max_outliers: 
     {
         let mut outliers = 0u32;
         for &v in row {
-            let ok = if is_light { v >= 224 } else { v <= 32 };
-            if !ok {
+            if if is_light { v < 224 } else { v > 32 } {
                 outliers += 1;
                 if outliers > max_outliers {
                     return false;

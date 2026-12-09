@@ -353,7 +353,7 @@ impl GpuCompute {
         if !self.ensure_mega_capacity(&mut slot, buf_needed, luma_needed) {
             return false;
         }
-        if !self.upload_bytes_to_buf(&slot.in_buf, raw) {
+        if !self.upload_slot_in(&mut slot, raw) {
             return false;
         }
 
@@ -395,7 +395,7 @@ impl GpuCompute {
             });
             dispatch_1d_4px(&mut cp, px_count);
         }
-        self.submit_and_readback(&slot, enc, raw)
+        self.submit_and_readback(&mut slot, enc, raw)
     }
 }
 

@@ -90,6 +90,34 @@ fn store_blob(bytes: Vec<u8>, spool: Option<&Mutex<MediaSpool>>) -> Option<Media
     }
 }
 
+#[inline]
+fn is_tile_mono_rgb(tile_slice: &[u8], src_stride: usize, cw: usize, ch: usize) -> bool {
+    for ry in 0..ch {
+        let row = &tile_slice[ry * src_stride..ry * src_stride + cw * 3];
+        let mut x = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let c4 = vdupq_n_u8(4);
+            while x + 16 <= cw {
+                let rgb = vld3q_u8(row.as_ptr().add(x * 3));
+                let hi = vmaxq_u8(vmaxq_u8(rgb.0, rgb.1), rgb.2);
+                let lo = vminq_u8(vminq_u8(rgb.0, rgb.1), rgb.2);
+                if vmaxvq_u8(vcgtq_u8(vsubq_u8(hi, lo), c4)) != 0 {
+                    return false;
+                }
+                x += 16;
+            }
+        }
+        for px in row[x * 3..].as_chunks::<3>().0 {
+            if px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]) > 4 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn generate_hdv_tiles_from_rgb(
     rgb: &RgbImage,
     tile_w: u32,
@@ -135,19 +163,7 @@ pub fn generate_hdv_tiles_from_rgb(
         let tile_slice = &src_raw[start_off..];
         let cw_us = cw as usize;
         let ch_us = ch as usize;
-        let mut is_mono = true;
-        'scan: for ry in 0..ch_us {
-            let row = &tile_slice[ry * src_stride..ry * src_stride + cw_us * 3];
-            for px in row.as_chunks::<3>().0 {
-                let hi = px[0].max(px[1]).max(px[2]);
-                let lo = px[0].min(px[1]).min(px[2]);
-                if hi - lo > 4 {
-                    is_mono = false;
-                    break 'scan;
-                }
-            }
-        }
-        if is_mono {
+        if is_tile_mono_rgb(tile_slice, src_stride, cw_us, ch_us) {
             mono_tile_buf.resize(cw_us * ch_us, 0);
             for ry in 0..ch_us {
                 let row = &tile_slice[ry * src_stride..ry * src_stride + cw_us * 3];

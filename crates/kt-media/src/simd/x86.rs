@@ -419,21 +419,29 @@ unsafe fn bleed_has_candidate_16_sse2(chunk: &[u8; 16]) -> bool {
 }
 
 #[target_feature(enable = "sse2")]
-unsafe fn dark_ring_empty_16_sse2(
+unsafe fn speech_bubble_cand_mask_16_sse2(
+    s_mid: &[u8],
     d0: &[u8],
     d1: &[u8],
     d2: &[u8],
     d3: &[u8],
     d4: &[u8],
     x: usize,
-) -> bool {
+) -> u16 {
     let v0 = unsafe { _mm_loadu_si128(d0.as_ptr().add(x) as *const __m128i) };
     let v1 = unsafe { _mm_loadu_si128(d1.as_ptr().add(x) as *const __m128i) };
     let v2 = unsafe { _mm_loadu_si128(d2.as_ptr().add(x) as *const __m128i) };
     let v3 = unsafe { _mm_loadu_si128(d3.as_ptr().add(x) as *const __m128i) };
     let v4 = unsafe { _mm_loadu_si128(d4.as_ptr().add(x) as *const __m128i) };
     let all = _mm_or_si128(_mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3)), v4);
-    _mm_movemask_epi8(_mm_cmpeq_epi8(all, _mm_setzero_si128())) == 0xFFFF
+    let v = unsafe { _mm_loadu_si128(s_mid.as_ptr().add(x) as *const __m128i) };
+    // Unsigned `218..=253` == signed `-38..=-3`, i.e. `v > -39 && v < -2`.
+    let in_rng = _mm_and_si128(
+        _mm_cmpgt_epi8(v, _mm_set1_epi8(-39)),
+        _mm_cmplt_epi8(v, _mm_set1_epi8(-2)),
+    );
+    let cand = _mm_andnot_si128(_mm_cmpeq_epi8(all, _mm_setzero_si128()), in_rng);
+    _mm_movemask_epi8(cand) as u16
 }
 
 pub(crate) fn mse_sq_sum_u8_x86(a: &[u8], b: &[u8]) -> u64 {
@@ -477,13 +485,14 @@ pub(crate) fn box_blur_v_step_x86(
 pub(crate) fn bleed_has_candidate_16_x86(chunk: &[u8; 16]) -> bool {
     unsafe { bleed_has_candidate_16_sse2(chunk) }
 }
-pub(crate) fn dark_ring_empty_16_x86(
+pub(crate) fn speech_bubble_cand_mask_16_x86(
+    s_mid: &[u8],
     d0: &[u8],
     d1: &[u8],
     d2: &[u8],
     d3: &[u8],
     d4: &[u8],
     x: usize,
-) -> bool {
-    unsafe { dark_ring_empty_16_sse2(d0, d1, d2, d3, d4, x) }
+) -> u16 {
+    unsafe { speech_bubble_cand_mask_16_sse2(s_mid, d0, d1, d2, d3, d4, x) }
 }

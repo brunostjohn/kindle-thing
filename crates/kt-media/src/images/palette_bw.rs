@@ -6,13 +6,18 @@
 //! 4-bit pages match their exact tonal histogram without wasting unused gray steps.
 
 use super::{
-    four_bit::{blue_noise_32x32, encode_2bit_eink_png, encode_4bit_eink_png},
-    one_bit::encode_1bit_atkinson_png,
-    png_enc::encode_packed_png,
-    smart_bw::BwSmartTier,
+    four_bit::{blue_noise_32x32, encode_4bit_eink_png_bounded},
+    png_enc::{
+        encode_packed_png, encode_packed_png_bounded, png_probe_bands, probe_packed_bands_l1,
+    },
 };
 use anyhow::Result;
 use kt_core::settings::SmartCompressionProfile;
+use std::cell::RefCell;
+
+thread_local! {
+    static CUSTOM_4BIT_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Optimal2BitBw {
@@ -23,21 +28,44 @@ pub(super) struct Optimal2BitBw {
     pub(super) use_linear_gray: bool,
 }
 
-/// Fast 256-bin grayscale histogram (subsampled 2× on pages > 2 MP for < 0.04 ms speed).
+/// Fast 4-way unrolled 256-bin grayscale histogram (eliminates store-to-load forwarding stalls on
+/// white/black manga runs; subsamples 2× on pages > 2 MP). Shared by both tonal profiling and
+/// Lloyd-Max palette analysis so `luma` is scanned only ONCE.
 pub(super) fn luma_histogram(luma: &[u8]) -> ([u32; 256], u64) {
-    let mut hist = [0u32; 256];
-    let step = if luma.len() > 2_000_000 { 2 } else { 1 };
-    let mut total = 0u64;
-    if step == 1 {
-        for &v in luma {
-            hist[v as usize] += 1;
+    let mut h0 = [0u32; 256];
+    let mut h1 = [0u32; 256];
+    let mut h2 = [0u32; 256];
+    let mut h3 = [0u32; 256];
+    let total: u64 = if luma.len() > 2_000_000 {
+        let (octs, tail) = luma.as_chunks::<8>();
+        for &c in octs {
+            h0[c[0] as usize] += 1;
+            h1[c[2] as usize] += 1;
+            h2[c[4] as usize] += 1;
+            h3[c[6] as usize] += 1;
         }
-        total = luma.len() as u64;
+        let mut t_cnt = octs.len() as u64 * 4;
+        for &v in tail.iter().step_by(2) {
+            h0[v as usize] += 1;
+            t_cnt += 1;
+        }
+        t_cnt
     } else {
-        for &v in luma.iter().step_by(2) {
-            hist[v as usize] += 1;
-            total += 1;
+        let (quads, tail) = luma.as_chunks::<4>();
+        for &[a, b, c, d] in quads {
+            h0[a as usize] += 1;
+            h1[b as usize] += 1;
+            h2[c as usize] += 1;
+            h3[d as usize] += 1;
         }
+        for &v in tail {
+            h0[v as usize] += 1;
+        }
+        luma.len() as u64
+    };
+    let mut hist = [0u32; 256];
+    for i in 0..256 {
+        hist[i] = h0[i] + h1[i] + h2[i] + h3[i];
     }
     (hist, total)
 }
@@ -129,8 +157,7 @@ pub(super) fn find_optimal_2bit_bw_palette(hist: &[u32; 256], total: u64) -> Opt
         (u16::from(shades[2]) + u16::from(shades[3])).div_ceil(2) as u8,
     ];
 
-    let mut sq = 0u64;
-    let mut uncovered = 0u64;
+    let (mut sq, mut uncovered) = (0u64, 0u64);
     for (v, &cnt) in hist.iter().enumerate() {
         if cnt == 0 {
             continue;
@@ -142,17 +169,12 @@ pub(super) fn find_optimal_2bit_bw_palette(hist: &[u32; 256], total: u64) -> Opt
         let d = u64::from(vb.abs_diff(shades[idx]));
         let w = u64::from(cnt);
         sq += w * d * d;
-        if d > 16 {
-            uncovered += w;
-        }
+        uncovered += u64::from(d > 16) * w;
     }
-
-    let linear = [0u8, 85, 170, 255];
     let use_linear_gray = shades
         .iter()
-        .zip(linear.iter())
+        .zip([0u8, 85, 170, 255].iter())
         .all(|(&a, &b)| a.abs_diff(b) <= 5);
-
     Optimal2BitBw {
         shades,
         thresholds,
@@ -170,8 +192,7 @@ pub(super) fn encode_optimal_2bit_bw_png(
     height: u32,
     opt: Optimal2BitBw,
 ) -> Result<Vec<u8>> {
-    let w = width as usize;
-    let h = height as usize;
+    let (w, h) = (width as usize, height as usize);
     let row_bytes = w.div_ceil(4);
     let mut packed = vec![0u8; row_bytes * h];
     let thresholds = if opt.use_linear_gray {
@@ -180,21 +201,15 @@ pub(super) fn encode_optimal_2bit_bw_png(
         opt.thresholds
     };
     for y in 0..h {
-        let row = &luma[y * w..(y + 1) * w];
-        let dst = &mut packed[y * row_bytes..(y + 1) * row_bytes];
-        crate::simd::quantize_2bit_thresh_row_simd(row, thresholds, dst);
+        crate::simd::quantize_2bit_thresh_row_simd(
+            &luma[y * w..(y + 1) * w],
+            thresholds,
+            &mut packed[y * row_bytes..(y + 1) * row_bytes],
+        );
     }
-    if opt.use_linear_gray {
-        encode_packed_png(width, height, 2, None, &packed, row_bytes)
-    } else {
-        let pal = [
-            [opt.shades[0]; 3],
-            [opt.shades[1]; 3],
-            [opt.shades[2]; 3],
-            [opt.shades[3]; 3],
-        ];
-        encode_packed_png(width, height, 2, Some(&pal), &packed, row_bytes)
-    }
+    let pal = opt.shades.map(|s| [s; 3]);
+    let pal_ref = (!opt.use_linear_gray).then_some(pal.as_slice());
+    encode_packed_png(width, height, 2, pal_ref, &packed, row_bytes)
 }
 
 /// Evaluate whether a custom 16-shade 4-bit `PLTE` beats fixed linear Carta (`0, 17, ..., 255`)
@@ -203,27 +218,22 @@ pub(super) fn find_optimal_4bit_bw_palette(hist: &[u32; 256], total: u64) -> Opt
     if total == 0 {
         return None;
     }
-    // Baseline linear 4-bit Carta PSNR
     let mut lin_sq = 0u64;
     for (v, &cnt) in hist.iter().enumerate() {
-        if cnt == 0 {
-            continue;
+        if cnt != 0 {
+            let q = ((v as u16 * 15 + 127) / 255) as u8;
+            let d = u64::from((v as u8).abs_diff(q * 17));
+            lin_sq += u64::from(cnt) * d * d;
         }
-        let q = ((v as u16 * 15 + 127) / 255) as u8;
-        let d = u64::from((v as u8).abs_diff(q * 17));
-        lin_sq += u64::from(cnt) * d * d;
     }
     let lin_psnr = psnr_from_sq(lin_sq, total);
     if lin_psnr >= 46.0 {
         return None;
     }
 
-    // Initialize 16 centroids via histogram quantiles (CDF) anchored at 0 and 255 when present.
     let has_black = hist[0..=12].iter().any(|&c| c > 0);
     let has_white = hist[243..=255].iter().any(|&c| c > 0);
-    let mut c = [0.0f64; 16];
-    let mut cdf = 0u64;
-    let mut v_idx = 0usize;
+    let (mut c, mut cdf, mut v_idx) = ([0.0f64; 16], 0u64, 0usize);
     for (k, slot) in c.iter_mut().enumerate() {
         let target = (total * k as u64) / 15;
         while v_idx < 255 && cdf + u64::from(hist[v_idx]) < target {
@@ -239,20 +249,15 @@ pub(super) fn find_optimal_4bit_bw_palette(hist: &[u32; 256], total: u64) -> Opt
         c[15] = 255.0;
     }
 
-    // 8 Lloyd-Max iterations over 256 bins (~15 µs)
     for _ in 0..8 {
         let mut bounds = [0usize; 17];
         bounds[16] = 256;
         for k in 1..16 {
             bounds[k] = ((c[k - 1] + c[k]) * 0.5).round().clamp(0.0, 255.0) as usize;
         }
-        let lo_k = usize::from(has_black);
-        let hi_k = if has_white { 15 } else { 16 };
-        for k in lo_k..hi_k {
-            let lo = bounds[k];
-            let hi = bounds[k + 1].max(lo);
-            let mut sv = 0u64;
-            let mut sw = 0u64;
+        for k in usize::from(has_black)..(if has_white { 15 } else { 16 }) {
+            let (lo, hi) = (bounds[k], bounds[k + 1].max(bounds[k]));
+            let (mut sv, mut sw) = (0u64, 0u64);
             for (off, &cnt) in hist[lo..hi].iter().enumerate() {
                 let w = u64::from(cnt);
                 sw += w;
@@ -264,10 +269,7 @@ pub(super) fn find_optimal_4bit_bw_palette(hist: &[u32; 256], total: u64) -> Opt
         }
     }
 
-    let mut shades = [0u8; 16];
-    for (k, slot) in shades.iter_mut().enumerate() {
-        *slot = c[k].round().clamp(0.0, 255.0) as u8;
-    }
+    let mut shades = c.map(|v| v.round().clamp(0.0, 255.0) as u8);
     shades.sort_unstable();
     if has_black {
         shades[0] = 0;
@@ -278,141 +280,184 @@ pub(super) fn find_optimal_4bit_bw_palette(hist: &[u32; 256], total: u64) -> Opt
 
     let mut opt_sq = 0u64;
     for (v, &cnt) in hist.iter().enumerate() {
-        if cnt == 0 {
-            continue;
+        if cnt != 0 {
+            let vb = v as u8;
+            let best_d = shades.iter().map(|&s| vb.abs_diff(s)).min().unwrap_or(0);
+            opt_sq += u64::from(cnt) * u64::from(best_d) * u64::from(best_d);
         }
-        let vb = v as u8;
-        let mut best_d = u8::MAX;
-        for &s in &shades {
-            let d = vb.abs_diff(s);
-            if d < best_d {
-                best_d = d;
-            }
-        }
-        opt_sq += u64::from(cnt) * u64::from(best_d) * u64::from(best_d);
     }
-    let opt_psnr = psnr_from_sq(opt_sq, total);
-    if opt_psnr >= lin_psnr + 1.5 {
-        Some(shades)
-    } else {
-        None
+    (psnr_from_sq(opt_sq, total) >= lin_psnr + 1.5).then_some(shades)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn quantize_custom_4bit_row(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    y: usize,
+    shades: &[u8; 16],
+    lut: &[u8; 256],
+    bn: &[u8; 1024],
+    avg_step: i16,
+    dst: &mut [u8],
+) {
+    let row = &luma[y * w..(y + 1) * w];
+    let row_up = &luma[y.saturating_sub(1) * w..(y.saturating_sub(1) + 1) * w];
+    let row_dn = &luma[(y + 1).min(h - 1) * w..((y + 1).min(h - 1) + 1) * w];
+    let row_up4 = &luma[y.saturating_sub(4) * w..(y.saturating_sub(4) + 1) * w];
+    let row_dn4 = &luma[(y + 4).min(h - 1) * w..((y + 4).min(h - 1) + 1) * w];
+    let bn_off = (y & 31) * 32;
+    let lo_snap = (shades[1] / 2).min(10);
+    let hi_snap = (255 - (255 - shades[14]) / 2).max(245);
+    for x in 0..w {
+        let v = row[x];
+        let q = if v <= lo_snap && shades[0] == 0 {
+            0
+        } else if v >= hi_snap && shades[15] == 255 {
+            15
+        } else {
+            let grad1 = v
+                .abs_diff(row[x.saturating_sub(1)])
+                .max(v.abs_diff(row[(x + 1).min(w - 1)]))
+                .max(v.abs_diff(row_up[x]))
+                .max(v.abs_diff(row_dn[x]));
+            let wide = row[x.saturating_sub(4)]
+                .abs_diff(row[(x + 4).min(w - 1)])
+                .max(row_up4[x].abs_diff(row_dn4[x]));
+            if grad1 > 24 || wide < 3 {
+                lut[v as usize]
+            } else {
+                let n = i16::from(bn[bn_off + (x & 31)]) - 128;
+                let adj = (i16::from(v) + ((n * avg_step) >> 8)).clamp(0, 255) as usize;
+                lut[adj]
+            }
+        };
+        if (x & 1) == 0 {
+            dst[x >> 1] = q << 4;
+        } else {
+            dst[x >> 1] |= q;
+        }
     }
 }
 
-/// Encode 8-bit grayscale `luma` into a custom 16-shade 4-bit `PLTE` PNG (`color_type=3,
-/// bit_depth=4`) with gradient-smart blue-noise dithering on smooth shading ramps.
+/// Budget-bounded custom 16-shade 4-bit `PLTE` PNG encoder with 25% 4-band L1 pre-probe.
+pub(super) fn encode_custom_4bit_bw_plte_png_bounded(
+    luma: &[u8],
+    width: u32,
+    height: u32,
+    shades: [u8; 16],
+    max_target_bytes: Option<usize>,
+) -> Result<Option<Vec<u8>>> {
+    let mut lut = [0u8; 256];
+    for (v, slot) in lut.iter_mut().enumerate() {
+        let vb = v as u8;
+        let (mut best_i, mut best_d) = (0u8, u8::MAX);
+        for (i, &s) in shades.iter().enumerate() {
+            let d = vb.abs_diff(s);
+            if d < best_d {
+                (best_d, best_i) = (d, i as u8);
+            }
+        }
+        *slot = best_i;
+    }
+
+    let (w, h) = (width as usize, height as usize);
+    let row_bytes = w.div_ceil(2);
+    let total_bytes = row_bytes.saturating_mul(h);
+    let bn = blue_noise_32x32();
+    let avg_step = ((i16::from(shades[15]) - i16::from(shades[0])).max(15)) / 15;
+    let pal: [[u8; 3]; 16] = std::array::from_fn(|i| [shades[i]; 3]);
+
+    CUSTOM_4BIT_SCRATCH.with(|cell| -> Result<Option<Vec<u8>>> {
+        let mut packed = cell.borrow_mut();
+        packed.resize(total_bytes, 0);
+        let mut already_probed = false;
+        let run_row = |y: usize, buf: &mut [u8]| {
+            let dst = &mut buf[y * row_bytes..(y + 1) * row_bytes];
+            quantize_custom_4bit_row(luma, w, h, y, &shades, &lut, bn, avg_step, dst);
+        };
+        if let Some(budget) = max_target_bytes
+            && h >= 256
+            && total_bytes >= 128 * 1024
+        {
+            let bands = png_probe_bands(h);
+            for &(y0, y1) in &bands {
+                for y in y0..y1 {
+                    run_row(y, &mut packed);
+                }
+            }
+            if !probe_packed_bands_l1(&packed, row_bytes, h, budget)? {
+                return Ok(None);
+            }
+            already_probed = true;
+            for y in 0..h {
+                if !bands.iter().any(|&(y0, y1)| y >= y0 && y < y1) {
+                    run_row(y, &mut packed);
+                }
+            }
+        } else {
+            for y in 0..h {
+                run_row(y, &mut packed);
+            }
+        }
+        let res = encode_packed_png_bounded(
+            width,
+            height,
+            4,
+            Some(&pal),
+            &packed,
+            row_bytes,
+            max_target_bytes,
+            already_probed,
+        );
+        if packed.capacity() > 4 * 1024 * 1024 {
+            packed.clear();
+            packed.shrink_to(1024 * 1024);
+        }
+        res
+    })
+}
+
+#[cfg(test)]
 pub(super) fn encode_custom_4bit_bw_plte_png(
     luma: &[u8],
     width: u32,
     height: u32,
     shades: [u8; 16],
 ) -> Result<Vec<u8>> {
-    let mut lut = [0u8; 256];
-    for (v, slot) in lut.iter_mut().enumerate() {
-        let vb = v as u8;
-        let mut best_i = 0u8;
-        let mut best_d = u8::MAX;
-        for (i, &s) in shades.iter().enumerate() {
-            let d = vb.abs_diff(s);
-            if d < best_d {
-                best_d = d;
-                best_i = i as u8;
-            }
-        }
-        *slot = best_i;
-    }
-
-    let w = width as usize;
-    let h = height as usize;
-    let row_bytes = w.div_ceil(2);
-    let mut packed = vec![0u8; row_bytes * h];
-    let bn = blue_noise_32x32();
-    let avg_step = ((i16::from(shades[15]) - i16::from(shades[0])).max(15)) / 15;
-
-    for y in 0..h {
-        let row = &luma[y * w..(y + 1) * w];
-        let row_up = &luma[y.saturating_sub(1) * w..(y.saturating_sub(1) + 1) * w];
-        let row_dn = &luma[(y + 1).min(h - 1) * w..((y + 1).min(h - 1) + 1) * w];
-        let row_up4 = &luma[y.saturating_sub(4) * w..(y.saturating_sub(4) + 1) * w];
-        let row_dn4 = &luma[(y + 4).min(h - 1) * w..((y + 4).min(h - 1) + 1) * w];
-        let dst = &mut packed[y * row_bytes..(y + 1) * row_bytes];
-        let bn_off = (y & 31) * 32;
-        for x in 0..w {
-            let v = row[x];
-            let lo_snap = (shades[1] / 2).min(10);
-            let hi_snap = (255 - (255 - shades[14]) / 2).max(245);
-            let q = if v <= lo_snap && shades[0] == 0 {
-                0
-            } else if v >= hi_snap && shades[15] == 255 {
-                15
-            } else {
-                let grad1 = v
-                    .abs_diff(row[x.saturating_sub(1)])
-                    .max(v.abs_diff(row[(x + 1).min(w - 1)]))
-                    .max(v.abs_diff(row_up[x]))
-                    .max(v.abs_diff(row_dn[x]));
-                let wide = row[x.saturating_sub(4)]
-                    .abs_diff(row[(x + 4).min(w - 1)])
-                    .max(row_up4[x].abs_diff(row_dn4[x]));
-                if grad1 > 24 || wide < 3 {
-                    lut[v as usize]
-                } else {
-                    let n = i16::from(bn[bn_off + (x & 31)]) - 128;
-                    let adj = (i16::from(v) + ((n * avg_step) >> 8)).clamp(0, 255) as usize;
-                    lut[adj]
-                }
-            };
-            if (x & 1) == 0 {
-                dst[x >> 1] = q << 4;
-            } else {
-                dst[x >> 1] |= q;
-            }
-        }
-    }
-    let mut pal = [[0u8; 3]; 16];
-    for (dst, &s) in pal.iter_mut().zip(shades.iter()) {
-        *dst = [s, s, s];
-    }
-    encode_packed_png(width, height, 4, Some(&pal), &packed, row_bytes)
+    encode_custom_4bit_bw_plte_png_bounded(luma, width, height, shades, None)?
+        .ok_or_else(|| anyhow::anyhow!("Unbounded custom 4-bit PLTE PNG returned None"))
 }
 
-/// Encode the optimal B&W PNG candidate for `tier`, automatically upgrading pages with non-linear
-/// dominant screentone/AA grays from 4-bit to 2-bit custom `PLTE` PNG (or custom 4-bit `PLTE`
-/// when it beats linear Carta by >= 1.5 dB).
-pub(super) fn encode_smart_bw_png_candidate(
+/// Check whether a `FourBitVsJpeg` page qualifies for the fast 2-bit optimal `PLTE` upgrade
+/// directly from its already-computed 256-bin histogram (~5 µs).
+pub(super) fn qualifies_optimal_2bit_upgrade(
+    hist: &[u32; 256],
+    total_px: u64,
+    profile: SmartCompressionProfile,
+) -> Option<Optimal2BitBw> {
+    let opt2 = find_optimal_2bit_bw_palette(hist, total_px);
+    let (min_psnr, max_uncov) = match profile {
+        SmartCompressionProfile::Default => (33.2, 35),
+        SmartCompressionProfile::Crisp => (35.8, 18),
+        SmartCompressionProfile::Compact => (30.5, 65),
+    };
+    (opt2.psnr_db >= min_psnr && opt2.uncovered_permille <= max_uncov).then_some(opt2)
+}
+
+/// Budget-bounded 4-bit B&W PNG encoder (custom 16-shade `PLTE` if `>= +1.5 dB`, else Carta 4-bit).
+pub(super) fn encode_4bit_bw_candidate_bounded(
     luma: &[u8],
     width: u32,
     height: u32,
-    tier: BwSmartTier,
-    profile: SmartCompressionProfile,
-) -> Result<(Vec<u8>, BwSmartTier)> {
-    match tier {
-        BwSmartTier::OneBit => Ok((encode_1bit_atkinson_png(luma, width, height)?, tier)),
-        BwSmartTier::TwoBitAa => Ok((encode_2bit_eink_png(luma, width, height)?, tier)),
-        BwSmartTier::FourBitVsJpeg => {
-            let (hist, total_px) = luma_histogram(luma);
-            let opt2 = find_optimal_2bit_bw_palette(&hist, total_px);
-            let (min_psnr, max_uncov) = match profile {
-                SmartCompressionProfile::Default => (33.2, 35),
-                SmartCompressionProfile::Crisp => (35.8, 18),
-                SmartCompressionProfile::Compact => (30.5, 65),
-            };
-            if opt2.psnr_db >= min_psnr && opt2.uncovered_permille <= max_uncov {
-                Ok((
-                    encode_optimal_2bit_bw_png(luma, width, height, opt2)?,
-                    BwSmartTier::TwoBitAa,
-                ))
-            } else if let Some(shades4) = find_optimal_4bit_bw_palette(&hist, total_px) {
-                Ok((
-                    encode_custom_4bit_bw_plte_png(luma, width, height, shades4)?,
-                    BwSmartTier::FourBitVsJpeg,
-                ))
-            } else {
-                Ok((
-                    encode_4bit_eink_png(luma, width, height)?,
-                    BwSmartTier::FourBitVsJpeg,
-                ))
-            }
-        }
+    hist: &[u32; 256],
+    total_px: u64,
+    max_target_bytes: Option<usize>,
+) -> Result<Option<Vec<u8>>> {
+    if let Some(shades4) = find_optimal_4bit_bw_palette(hist, total_px) {
+        encode_custom_4bit_bw_plte_png_bounded(luma, width, height, shades4, max_target_bytes)
+    } else {
+        encode_4bit_eink_png_bounded(luma, width, height, max_target_bytes)
     }
 }

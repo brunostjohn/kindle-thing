@@ -125,6 +125,15 @@ unsafe fn quantize_4blocks_soa_neon<const TRACK_ERR: bool>(
             let corr = vdupq_n_s32(*qt.corr.get_unchecked(idx));
             let recip = vdupq_n_s32(*qt.recip.get_unchecked(idx));
             let prod = vshrq_n_s32::<15>(vmulq_s32(vaddq_s32(abs_c, corr), recip));
+            if zi > 0 && vmaxvq_u32(vreinterpretq_u32_s32(prod)) == 0 {
+                if TRACK_ERR {
+                    let c_lo = vget_low_s32(c);
+                    let c_hi = vget_high_s32(c);
+                    err_lo = vmlal_s32(err_lo, c_lo, c_lo);
+                    err_hi = vmlal_s32(err_hi, c_hi, c_hi);
+                }
+                continue;
+            }
             let sign = vshrq_n_s32::<31>(c);
             let q = vsubq_s32(veorq_s32(prod, sign), sign);
 

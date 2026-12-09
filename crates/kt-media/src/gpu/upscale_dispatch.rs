@@ -29,7 +29,7 @@ impl GpuCompute {
         if !self.ensure_mega_capacity(slot, buf_needed, 16) {
             return false;
         }
-        if !self.upload_bytes_to_buf(&slot.in_buf, raw) {
+        if !self.upload_slot_in(slot, raw) {
             return false;
         }
         let mp = GpuMegaUniforms {

@@ -4,8 +4,7 @@ use super::encode::encode_jpeg_with_guard_into;
 use super::jpeg_inspect::is_baseline_jpeg;
 use super::page_decode::compute_derived_from_rgb;
 use super::page_luma::{LumaSubpageCtx, finish_luma_subpage};
-use super::smart_bw::resize_or_upscale_rgb;
-use super::smart_color::{SmartColorEncodeArgs, finish_smart_color_encode};
+use super::smart_color::{SmartColorEncodeArgs, finish_smart_color_encode, resize_or_upscale_rgb};
 use super::spool::{DecodeBudget, MediaBlob, MediaSpool, store_or_passthrough_blob};
 use super::types::{ImageOptions, PassthroughSourceRef, PreparedPage};
 use crate::filters::{

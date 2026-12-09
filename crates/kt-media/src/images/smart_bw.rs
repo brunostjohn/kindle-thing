@@ -3,9 +3,14 @@
 
 use super::{
     encode::encode_smart_luma_jpeg,
+    four_bit::encode_2bit_eink_png,
     jpeg_inspect::is_baseline_jpeg,
+    one_bit::encode_1bit_atkinson_png,
     page_decode::compute_derived_from_luma,
-    palette_bw::encode_smart_bw_png_candidate,
+    palette_bw::{
+        encode_4bit_bw_candidate_bounded, encode_optimal_2bit_bw_png, luma_histogram,
+        qualifies_optimal_2bit_upgrade,
+    },
     spool::{MediaBlob, MediaSpool, store_or_passthrough_blob},
     types::{
         ImageOptions, PreparedPage, target_dimensions_for_model,
@@ -17,13 +22,12 @@ use crate::{
         LumaPolishParams, apply_clarity_luma, apply_eink_ink_curve_luma,
         denoise_speech_bubbles_luma, erase_rainbow_luma, has_screentone_activity,
         is_light_paper_bw_page, polish_luma_cpu, prefilter_screentones_gray,
-        prefilter_screentones_rgb, remove_bleed_through_luma, resize_gray_linear_fast,
-        resize_rgb_linear_fast, upscale_comic_gray, upscale_comic_rgb,
+        remove_bleed_through_luma, resize_gray_linear_fast, upscale_comic_gray,
     },
     tiles::PrecomputedPageAssets,
 };
 use anyhow::Result;
-use image::{GrayImage, RgbImage};
+use image::GrayImage;
 use kt_core::settings::{ComicUpscale, InkWeight, SmartCompressionProfile};
 use pic_scale::ResamplingFunction;
 use std::{path::Path, sync::Mutex};
@@ -53,12 +57,13 @@ pub fn analyze_bw_tonal_profile(luma: &[u8]) -> BwTonalProfile {
     analyze_bw_tonal_profile_for(luma, SmartCompressionProfile::Default)
 }
 
-/// Profile-aware tonal classifier (`Default` / `Crisp` / `Compact`).
-pub fn analyze_bw_tonal_profile_for(
-    luma: &[u8],
+/// Profile-aware tonal classifier operating in O(256) (~0.3 µs) on a precomputed 256-bin histogram.
+pub(super) fn analyze_bw_tonal_from_hist(
+    hist: &[u32; 256],
+    total: u64,
     profile: SmartCompressionProfile,
 ) -> BwTonalProfile {
-    if luma.is_empty() {
+    if total == 0 {
         return BwTonalProfile {
             non_bw_permille: 0,
             rich_midtone_permille: 0,
@@ -67,52 +72,48 @@ pub fn analyze_bw_tonal_profile_for(
             tier: BwSmartTier::OneBit,
         };
     }
-    let step = if luma.len() > 2_000_000 { 2 } else { 1 };
-    let mut total: u64 = 0;
     let mut non_bw: u64 = 0;
     let mut rich_midtone: u64 = 0;
     let mut sq1: u64 = 0;
     let mut sq2: u64 = 0;
 
-    for &v in luma.iter().step_by(step) {
-        total += 1;
+    for (vi, &cnt_u32) in hist.iter().enumerate() {
+        if cnt_u32 == 0 {
+            continue;
+        }
+        let v = vi as u8;
+        let cnt = u64::from(cnt_u32);
         let q1: u8 = if v >= 128 { 255 } else { 0 };
         let d1 = u64::from(v.abs_diff(q1));
-        sq1 += d1 * d1;
+        sq1 += cnt * d1 * d1;
 
-        let q2: u8 = if v < 43 {
-            0
-        } else if v < 128 {
-            85
-        } else if v < 213 {
-            170
-        } else {
-            255
+        let q2: u8 = match v {
+            0..=42 => 0,
+            43..=127 => 85,
+            128..=212 => 170,
+            _ => 255,
         };
         let d2 = u64::from(v.abs_diff(q2));
-        sq2 += d2 * d2;
+        sq2 += cnt * d2 * d2;
 
         if v > 12 && v < 243 {
-            non_bw += 1;
-            let near_aa = (68..=102).contains(&v) || (153..=187).contains(&v);
-            if !near_aa {
-                rich_midtone += 1;
+            non_bw += cnt;
+            if !((68..=102).contains(&v) || (153..=187).contains(&v)) {
+                rich_midtone += cnt;
             }
         }
     }
 
-    let non_bw_permille = ((non_bw * 1000) / total.max(1)) as u32;
-    let rich_midtone_permille = ((rich_midtone * 1000) / total.max(1)) as u32;
-    let psnr = |sq: u64| -> f64 {
+    let non_bw_permille = ((non_bw * 1000) / total) as u32;
+    let rich_midtone_permille = ((rich_midtone * 1000) / total) as u32;
+    let psnr = |sq: u64| {
         if sq == 0 {
             99.0
         } else {
-            let mse = sq as f64 / total.max(1) as f64;
-            10.0 * (255.0 * 255.0 / mse).log10()
+            10.0 * (255.0 * 255.0 / (sq as f64 / total as f64)).log10()
         }
     };
-    let psnr_1bit_db = psnr(sq1);
-    let psnr_2bit_db = psnr(sq2);
+    let (psnr_1bit_db, psnr_2bit_db) = (psnr(sq1), psnr(sq2));
 
     let (max_1b, min_1b_db, max_2b, min_2b_db) = match profile {
         SmartCompressionProfile::Default => (8, 34.0, 45, 33.5),
@@ -134,6 +135,15 @@ pub fn analyze_bw_tonal_profile_for(
         psnr_2bit_db,
         tier,
     }
+}
+
+/// Profile-aware tonal classifier (`Default` / `Crisp` / `Compact`).
+pub fn analyze_bw_tonal_profile_for(
+    luma: &[u8],
+    profile: SmartCompressionProfile,
+) -> BwTonalProfile {
+    let (hist, total) = luma_histogram(luma);
+    analyze_bw_tonal_from_hist(&hist, total, profile)
 }
 
 /// Run the fused B&W cleanup + GPU/CPU 2D-FFT Screentone/Rainbow + Clarity + Luma Polish pass.
@@ -222,48 +232,6 @@ pub(super) fn postprocess_luma_subpage(
     (luma_modified, sharpen_handled)
 }
 
-/// Resize (downscale with screentone prefilter, or upscale with GPU Fast / ONNX AI 2×) an RGB
-/// page to match `options.kindle_model`. Returns `(img, resized)`.
-pub(super) fn resize_or_upscale_rgb(
-    mut img: RgbImage,
-    is_cover: bool,
-    options: &ImageOptions,
-    decode_buf: &mut Vec<u8>,
-) -> (RgbImage, bool) {
-    if !options.compress {
-        return (img, false);
-    }
-    let (w, h) = img.dimensions();
-    if let Some((nw, nh)) = target_dimensions_for_model(w, h, options.kindle_model) {
-        let scale = (nw as f32 / w as f32).min(nh as f32 / h as f32);
-        if !is_cover && scale <= 0.90 {
-            prefilter_screentones_rgb(&mut img, scale);
-        }
-        let filter = if is_cover {
-            ResamplingFunction::Lanczos3
-        } else {
-            ResamplingFunction::CatmullRom
-        };
-        let resized_img = resize_rgb_linear_fast(&img, nw, nh, filter);
-        let raw = img.into_raw();
-        if raw.capacity() > decode_buf.capacity() && raw.capacity() <= 64 * 1024 * 1024 {
-            *decode_buf = raw;
-        }
-        return (resized_img, true);
-    }
-    if options.comic_upscale != ComicUpscale::Off
-        && let Some((uw, uh)) = target_upscale_dimensions_for_model(w, h, options.kindle_model)
-    {
-        let up = upscale_comic_rgb(&img, uw, uh, options.comic_upscale);
-        let raw = img.into_raw();
-        if raw.capacity() > decode_buf.capacity() && raw.capacity() <= 64 * 1024 * 1024 {
-            *decode_buf = raw;
-        }
-        return (up, true);
-    }
-    (img, false)
-}
-
 /// Resize (downscale with screentone prefilter, or upscale with GPU Fast / ONNX AI 2×) a grayscale
 /// page to match `options.kindle_model`. Returns `(img, resized)`.
 pub(super) fn resize_or_upscale_gray(
@@ -335,6 +303,35 @@ fn build_bw_page(
     }
 }
 
+fn finish_bw_png(
+    args: SmartBwEncodeArgs<'_>,
+    png_bytes: Vec<u8>,
+    pre: PrecomputedPageAssets,
+) -> Result<(PreparedPage, PrecomputedPageAssets)> {
+    let out_len = png_bytes.len() as u64;
+    let blob = store_or_passthrough_blob(png_bytes, None, args.spool, false)?;
+    Ok((build_bw_page(args, blob, out_len, "png", 99.0), pre))
+}
+
+fn finish_bw_jpg_or_png(
+    args: SmartBwEncodeArgs<'_>,
+    png_opt: Option<Vec<u8>>,
+    jpg_bytes: Vec<u8>,
+    score: f64,
+    png_ratio_pct: usize,
+    pre: PrecomputedPageAssets,
+) -> Result<(PreparedPage, PrecomputedPageAssets)> {
+    if let Some(png_bytes) = png_opt
+        && png_bytes.len().saturating_mul(100) <= jpg_bytes.len().saturating_mul(png_ratio_pct)
+    {
+        finish_bw_png(args, png_bytes, pre)
+    } else {
+        let len = jpg_bytes.len() as u64;
+        let b = store_or_passthrough_blob(jpg_bytes, None, args.spool, false)?;
+        Ok((build_bw_page(args, b, len, "jpg", score), pre))
+    }
+}
+
 /// Crispness-first Smart B&W per-page encoder (`1-bit` / `2-bit AA` / `4-bit Gradient-Smart` /
 /// `Smart Trellis L8 JPEG`). Picks the smallest artifact-free format and avoids lossy 20-tile
 /// HDV JPEG slicing whenever a crisp compact E-Ink PNG wins.
@@ -344,10 +341,22 @@ pub(super) fn finish_smart_bw_encode(
     original_opt: &mut Option<Vec<u8>>,
 ) -> Result<(PreparedPage, PrecomputedPageAssets)> {
     let comp = args.options.smart_compression_profile;
-    let profile = analyze_bw_tonal_profile_for(&luma, comp);
+    let (hist, total_px) = luma_histogram(&luma);
+    let profile = analyze_bw_tonal_from_hist(&hist, total_px, comp);
     let pixel_count = u64::from(args.width).saturating_mul(u64::from(args.height));
-    let (png_bytes, effective_tier) =
-        encode_smart_bw_png_candidate(&luma, args.width, args.height, profile.tier, comp)?;
+    let needs_hdv =
+        args.options
+            .derived
+            .needs_hdv_for(args.index, args.sub_idx, args.width, args.height);
+
+    let opt2_upgrade = (profile.tier == BwSmartTier::FourBitVsJpeg)
+        .then(|| qualifies_optimal_2bit_upgrade(&hist, total_px, comp))
+        .flatten();
+    let effective_tier = if opt2_upgrade.is_some() {
+        BwSmartTier::TwoBitAa
+    } else {
+        profile.tier
+    };
 
     let png_ratio_pct: usize = match (comp, effective_tier) {
         (SmartCompressionProfile::Crisp, BwSmartTier::OneBit | BwSmartTier::TwoBitAa) => 118,
@@ -357,6 +366,63 @@ pub(super) fn finish_smart_bw_encode(
         (SmartCompressionProfile::Compact, BwSmartTier::OneBit | BwSmartTier::TwoBitAa) => 100,
         (SmartCompressionProfile::Compact, BwSmartTier::FourBitVsJpeg) => 94,
     };
+
+    // Fast path for non-HDV `FourBitVsJpeg` pages (~90% of manga): encode Smart Trellis Luma JPEG
+    // FIRST, then run budget-bounded 4-bit PNG (25% 4-band L1 pre-probe aborts non-competitive
+    // 4-bit encodes before quantizing 75% of rows or running 5-filter/L7/L9 deflate!).
+    if effective_tier == BwSmartTier::FourBitVsJpeg && !needs_hdv {
+        let pre = compute_derived_from_luma(
+            &luma,
+            args.width,
+            args.height,
+            args.index,
+            args.sub_idx,
+            args.options.derived,
+            args.spool,
+        );
+        let (mut jpg_bytes, mut score) =
+            encode_smart_luma_jpeg(&luma, args.width, args.height, comp, args.label)?;
+        if args.can_passthrough_orig
+            && let Some(orig) = original_opt.take()
+            && orig.len() <= jpg_bytes.len()
+            && is_baseline_jpeg(&orig)
+        {
+            (jpg_bytes, score) = (orig, 99.0);
+        }
+        let png_budget = jpg_bytes.len().saturating_mul(png_ratio_pct) / 100;
+        let png_opt = encode_4bit_bw_candidate_bounded(
+            &luma,
+            args.width,
+            args.height,
+            &hist,
+            total_px,
+            Some(png_budget),
+        )?;
+        drop(luma);
+        return finish_bw_jpg_or_png(args, png_opt, jpg_bytes, score, png_ratio_pct, pre);
+    }
+
+    // PNG-first path: 1-bit / 2-bit pages (tiny & fast!) OR HDV-sized 4-bit pages.
+    let png_bytes = match profile.tier {
+        BwSmartTier::OneBit => encode_1bit_atkinson_png(&luma, args.width, args.height)?,
+        BwSmartTier::TwoBitAa => encode_2bit_eink_png(&luma, args.width, args.height)?,
+        BwSmartTier::FourBitVsJpeg => {
+            if let Some(opt2) = opt2_upgrade {
+                encode_optimal_2bit_bw_png(&luma, args.width, args.height, opt2)?
+            } else {
+                encode_4bit_bw_candidate_bounded(
+                    &luma,
+                    args.width,
+                    args.height,
+                    &hist,
+                    total_px,
+                    None,
+                )?
+                .ok_or_else(|| anyhow::anyhow!("Unbounded 4-bit PNG returned None"))?
+            }
+        }
+    };
+
     let fast_div: u64 = match (comp, effective_tier) {
         (_, BwSmartTier::OneBit) => 28,
         (SmartCompressionProfile::Crisp, BwSmartTier::TwoBitAa) => 32,
@@ -366,23 +432,14 @@ pub(super) fn finish_smart_bw_encode(
         (SmartCompressionProfile::Compact, BwSmartTier::FourBitVsJpeg) => 66,
     };
 
-    let orig_len_opt = if args.can_passthrough_orig
-        && !args
-            .options
-            .derived
-            .needs_hdv_for(args.index, args.sub_idx, args.width, args.height)
-    {
-        original_opt
+    let passthrough_beats_png = args.can_passthrough_orig
+        && !needs_hdv
+        && original_opt
             .as_ref()
             .filter(|o| is_baseline_jpeg(o))
-            .map(|o| o.len())
-    } else {
-        None
-    };
-
-    let passthrough_beats_png = orig_len_opt.is_some_and(|orig_len| {
-        png_bytes.len().saturating_mul(100) > orig_len.saturating_mul(png_ratio_pct)
-    });
+            .is_some_and(|o| {
+                png_bytes.len().saturating_mul(100) > o.len().saturating_mul(png_ratio_pct)
+            });
 
     if !passthrough_beats_png && (png_bytes.len() as u64).saturating_mul(fast_div) < pixel_count {
         let mut derived_no_hdv = args.options.derived;
@@ -398,9 +455,7 @@ pub(super) fn finish_smart_bw_encode(
         );
         drop(luma);
         let _ = original_opt.take();
-        let out_len = png_bytes.len() as u64;
-        let blob = store_or_passthrough_blob(png_bytes, None, args.spool, false)?;
-        return Ok((build_bw_page(args, blob, out_len, "png", 99.0), pre));
+        return finish_bw_png(args, png_bytes, pre);
     }
 
     let mut pre = compute_derived_from_luma(
@@ -415,18 +470,14 @@ pub(super) fn finish_smart_bw_encode(
 
     if let Some(ref tiled) = pre.hdv_tiles {
         let hdv_len = tiled.total_bytes();
+        drop(luma);
+        let _ = original_opt.take();
         if (png_bytes.len() as u64).saturating_mul(100)
             <= hdv_len.saturating_mul(png_ratio_pct as u64)
         {
             pre.hdv_tiles = None;
-            drop(luma);
-            let _ = original_opt.take();
-            let out_len = png_bytes.len() as u64;
-            let blob = store_or_passthrough_blob(png_bytes, None, args.spool, false)?;
-            return Ok((build_bw_page(args, blob, out_len, "png", 99.0), pre));
+            return finish_bw_png(args, png_bytes, pre);
         }
-        drop(luma);
-        let _ = original_opt.take();
         return Ok((
             build_bw_page(args, MediaBlob::Memory(Vec::new()), hdv_len, "jpg", 99.0),
             pre,
@@ -441,20 +492,7 @@ pub(super) fn finish_smart_bw_encode(
         && orig.len() <= jpg_bytes.len()
         && is_baseline_jpeg(&orig)
     {
-        jpg_bytes = orig;
-        score = 99.0;
+        (jpg_bytes, score) = (orig, 99.0);
     }
-
-    let (blob, out_len, final_psnr, fmt) =
-        if png_bytes.len().saturating_mul(100) <= jpg_bytes.len().saturating_mul(png_ratio_pct) {
-            let len = png_bytes.len() as u64;
-            let b = store_or_passthrough_blob(png_bytes, None, args.spool, false)?;
-            (b, len, 99.0, "png")
-        } else {
-            let len = jpg_bytes.len() as u64;
-            let b = store_or_passthrough_blob(jpg_bytes, None, args.spool, false)?;
-            (b, len, score, "jpg")
-        };
-
-    Ok((build_bw_page(args, blob, out_len, fmt, final_psnr), pre))
+    finish_bw_jpg_or_png(args, Some(png_bytes), jpg_bytes, score, png_ratio_pct, pre)
 }

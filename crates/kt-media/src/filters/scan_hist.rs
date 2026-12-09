@@ -212,7 +212,11 @@ pub(super) fn build_levels_lut(black_point: u8, white_point: u8) -> [u8; 256] {
     lut
 }
 
-pub(super) fn compute_luma_hists(luma: &[u8], w: usize, h: usize) -> ([u64; 256], [u64; 256], u64) {
+pub(super) fn compute_luma_hists(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+) -> ([u64; 256], u64, [u64; 256], u64) {
     let bx = (w / 25).max(1);
     let by = (h / 25).max(1);
     let left_end = bx.min(w);
@@ -222,41 +226,48 @@ pub(super) fn compute_luma_hists(luma: &[u8], w: usize, h: usize) -> ([u64; 256]
     let mut hist2 = [0u32; 256];
     let mut hist3 = [0u32; 256];
     let mut border_hist32 = [0u32; 256];
+    let mut total = 0u64;
     let mut border_total = 0u64;
+    // On high-res pages (>= 600K px), step interior rows by 2 for 2× faster histogramming while
+    // keeping top/bottom border bands exact for margin/gutter white-point estimation.
+    let y_step = if w.saturating_mul(h) >= 600_000 { 2 } else { 1 };
+    let top_end = by.min(h);
+    let bot_start = h.saturating_sub(by).max(top_end);
 
-    for y in 0..h {
-        let row_is_border = y < by || y >= h.saturating_sub(by);
+    for y in (0..top_end).chain(bot_start..h) {
         let row = &luma[y * w..(y + 1) * w];
-        if row_is_border {
-            for &v in row {
-                hist0[v as usize] += 1;
-                border_hist32[v as usize] += 1;
-            }
-            border_total += w as u64;
-        } else {
-            let left = &row[..left_end];
-            let center = &row[left_end..right_start];
-            let right = &row[right_start..];
-            for &v in left {
-                hist0[v as usize] += 1;
-                border_hist32[v as usize] += 1;
-            }
-            let (quads, tail) = center.as_chunks::<4>();
-            for &[v0, v1, v2, v3] in quads {
-                hist0[v0 as usize] += 1;
-                hist1[v1 as usize] += 1;
-                hist2[v2 as usize] += 1;
-                hist3[v3 as usize] += 1;
-            }
-            for &v in tail {
-                hist0[v as usize] += 1;
-            }
-            for &v in right {
-                hist0[v as usize] += 1;
-                border_hist32[v as usize] += 1;
-            }
-            border_total += (left.len() + right.len()) as u64;
+        for &v in row {
+            hist0[v as usize] += 1;
+            border_hist32[v as usize] += 1;
         }
+        total += w as u64;
+        border_total += w as u64;
+    }
+    for y in (top_end..bot_start).step_by(y_step) {
+        let row = &luma[y * w..(y + 1) * w];
+        let left = &row[..left_end];
+        let center = &row[left_end..right_start];
+        let right = &row[right_start..];
+        for &v in left {
+            hist0[v as usize] += 1;
+            border_hist32[v as usize] += 1;
+        }
+        let (quads, tail) = center.as_chunks::<4>();
+        for &[v0, v1, v2, v3] in quads {
+            hist0[v0 as usize] += 1;
+            hist1[v1 as usize] += 1;
+            hist2[v2 as usize] += 1;
+            hist3[v3 as usize] += 1;
+        }
+        for &v in tail {
+            hist0[v as usize] += 1;
+        }
+        for &v in right {
+            hist0[v as usize] += 1;
+            border_hist32[v as usize] += 1;
+        }
+        total += w as u64;
+        border_total += (left.len() + right.len()) as u64;
     }
 
     let mut hist = [0u64; 256];
@@ -266,7 +277,7 @@ pub(super) fn compute_luma_hists(luma: &[u8], w: usize, h: usize) -> ([u64; 256]
             u64::from(hist0[i]) + u64::from(hist1[i]) + u64::from(hist2[i]) + u64::from(hist3[i]);
         border_hist[i] = u64::from(border_hist32[i]);
     }
-    (hist, border_hist, border_total)
+    (hist, total, border_hist, border_total)
 }
 
 pub(super) fn detect_scan_levels(

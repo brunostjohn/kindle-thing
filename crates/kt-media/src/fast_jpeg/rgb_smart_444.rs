@@ -26,53 +26,8 @@ pub(super) fn rgb_to_cbcr_px(r: u8, g: u8, b: u8) -> (u8, u8) {
     (cb as u8, cr as u8)
 }
 
-/// Accumulate exact 2×2 box-averaged 4:2:0 subsampling RGB squared error on one 2-row band.
-/// Uses the exact identity `Δc = (c_ij - y_ij) - (c_avg - y_avg)`.
-#[inline]
-pub(super) fn accum_box_420_subsampling_err_band(
-    src0: &[u8],
-    src1: &[u8],
-    y0: &[u8],
-    y1: &[u8],
-    pairs: usize,
-) -> u64 {
-    let mut sq = 0u64;
-    for p in 0..pairs {
-        let x0 = p * 2;
-        let o0 = x0 * 3;
-        let o1 = o0 + 3;
-        let y00 = i32::from(y0[x0]);
-        let y10 = i32::from(y0[x0 + 1]);
-        let y01 = i32::from(y1[x0]);
-        let y11 = i32::from(y1[x0 + 1]);
-        for ch in 0..3 {
-            let d00 = i32::from(src0[o0 + ch]) - y00;
-            let d10 = i32::from(src0[o1 + ch]) - y10;
-            let d01 = i32::from(src1[o0 + ch]) - y01;
-            let d11 = i32::from(src1[o1 + ch]) - y11;
-            let avg = (d00 + d10 + d01 + d11 + 2) >> 2;
-            let e0 = d00 - avg;
-            let e1 = d10 - avg;
-            let e2 = d01 - avg;
-            let e3 = d11 - avg;
-            sq += (e0 * e0 + e1 * e1 + e2 * e2 + e3 * e3) as u64;
-        }
-    }
-    sq
-}
-
 #[inline(always)]
-pub(super) fn count_block_huff_masked(
-    zz: &[i16; 64],
-    nz_mask: u64,
-    prev_dc: &mut i16,
-    dc_freq: &mut [u32; 257],
-    ac_freq: &mut [u32; 257],
-) {
-    let dc = zz[0];
-    let diff = dc - *prev_dc;
-    dc_freq[get_num_bits(diff) as usize] += 1;
-    *prev_dc = dc;
+pub(super) fn count_block_ac_huff_masked(zz: &[i16; 64], nz_mask: u64, ac_freq: &mut [u32; 257]) {
     let mut mask = nz_mask & !1u64;
     if mask == 0 {
         ac_freq[0] += 1;
@@ -96,14 +51,24 @@ pub(super) fn count_block_huff_masked(
     }
 }
 
+#[inline(always)]
+pub(super) fn count_block_huff_masked(
+    zz: &[i16; 64],
+    nz_mask: u64,
+    prev_dc: &mut i16,
+    dc_freq: &mut [u32; 257],
+    ac_freq: &mut [u32; 257],
+) {
+    let dc = zz[0];
+    let diff = dc - *prev_dc;
+    dc_freq[get_num_bits(diff) as usize] += 1;
+    *prev_dc = dc;
+    count_block_ac_huff_masked(zz, nz_mask, ac_freq);
+}
+
 /// Exact Parseval `64×` squared error of a quantized zigzag block against a 4-block SoA FDCT lane.
 #[inline(always)]
-pub(super) fn soa_lane_parseval_sq_64x(
-    soa: &[[i32; 4]; 64],
-    lane: usize,
-    zz: &[i16; 64],
-    qt: &QTable,
-) -> u64 {
+fn soa_lane_parseval_sq_64x(soa: &[[i32; 4]; 64], lane: usize, zz: &[i16; 64], qt: &QTable) -> u64 {
     let mut sq = 0u64;
     for zi in 0..64usize {
         let nat = ZIGZAG[zi] as usize;
@@ -289,7 +254,7 @@ pub(super) fn encode_smart_rgb_444_blocks(
                             &y_soa,
                             lane,
                             qt_y,
-                            &costs.luma_ac,
+                            &costs.luma_ac_fast,
                             jw_y,
                             &mut y_zz[lane],
                             my,
@@ -315,7 +280,7 @@ pub(super) fn encode_smart_rgb_444_blocks(
                     &cb_soa,
                     lane,
                     qt_c,
-                    &costs.chroma_ac,
+                    &costs.chroma_ac_fast,
                     jw_c,
                     &mut cb_zz[lane],
                     cb_masks[lane],
@@ -338,7 +303,7 @@ pub(super) fn encode_smart_rgb_444_blocks(
                     &cr_soa,
                     lane,
                     qt_c,
-                    &costs.chroma_ac,
+                    &costs.chroma_ac_fast,
                     jw_c,
                     &mut cr_zz[lane],
                     cr_masks[lane],

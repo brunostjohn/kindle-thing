@@ -51,9 +51,9 @@ use std::{
     },
 };
 
-/// 8 concurrent GPU slots saturate the GPU (~600 pages/sec on Apple Silicon) while cutting cold
-/// VRAM & buffer allocation overhead in half; a condvar free-list hands the very next returned
-/// slot immediately to any waiting worker with zero head-of-line blocking or CPU fallback.
+/// 8 concurrent GPU slots balance Metal/Vulkan saturation with minimal `wgpu` queue-submit lock
+/// contention and bounded cold VRAM; a condvar free-list hands returned slots directly to waiting
+/// workers with zero CPU fallback.
 pub(super) const MAX_GPU_SLOTS: usize = 8;
 
 struct PoolState<T> {

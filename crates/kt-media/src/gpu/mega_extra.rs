@@ -14,12 +14,14 @@ use super::{
         LUMA_POLISH_FLAG_CARTA_CURVE, LUMA_POLISH_FLAG_DEADZONE, LUMA_POLISH_FLAG_DESPECKLE,
         LUMA_POLISH_WGSL,
     },
-    mega_dispatch::{dispatch_1d_4px, fill_tile_pairs, record_half_clarity_blur},
+    mega_dispatch::{dispatch_1d_4px, record_half_clarity_blur},
     mega_shader::GpuMegaUniforms,
     mega_slot::MegaGpuSlot,
     palette_shader::PALETTE_MAP_WGSL,
     screentone_shader::SCREENTONE_WGSL,
-    shader::{FFT_HALO, FFT_STRIDE, FFT_TILE, FftParams, MAX_BATCH_PAIRS, TilePair},
+    shader::{
+        FFT_HALO, FFT_STRIDE, FFT_TILE, FftParams, MAX_BATCH_PAIRS, TilePair, fill_tile_pairs,
+    },
     upscale_shader::UPSCALE_WGSL,
 };
 use crate::filters::LumaPolishParams;
@@ -364,7 +366,7 @@ impl GpuCompute {
         if do_clarity && (hh > 65535 || hw.div_ceil(ENHANCE_WG_SIZE) > 65535) {
             return false;
         }
-        if !self.upload_bytes_to_buf(&slot.in_buf, luma) {
+        if !self.upload_slot_in(slot, luma) {
             return false;
         }
 

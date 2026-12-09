@@ -60,6 +60,17 @@ pub(super) const ZIGZAG: [u8; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+/// Inverse of [`ZIGZAG`] (maps natural 8×8 index -> zigzag index `0..64`).
+pub(super) const NAT_TO_ZIGZAG: [u8; 64] = {
+    let mut inv = [0u8; 64];
+    let mut zi = 0usize;
+    while zi < 64 {
+        inv[ZIGZAG[zi] as usize] = zi as u8;
+        zi += 1;
+    }
+    inv
+};
+
 // Default Annex K.3 Huffman tables matching `jpeg-encoder 0.7`.
 pub(super) const DEFAULT_LUMA_DC_LENGTHS: [u8; 16] = [
     0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,

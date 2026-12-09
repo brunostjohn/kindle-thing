@@ -1,5 +1,6 @@
 mod analyze;
 mod color_png;
+mod color_png_map;
 mod cover_enhance;
 mod covers;
 mod discovery;

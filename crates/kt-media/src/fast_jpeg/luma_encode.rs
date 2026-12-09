@@ -4,14 +4,12 @@ use super::{
     huffman::{
         FastBitWriter, HuffTable, default_huff_tables, get_num_bits, write_dht, write_jfif_and_sof,
     },
-    idct::zune_idct_1block,
     luma_psnr::{
         LUMA_FAST_SCRATCH, LumaFastScratch, compute_all_luma_fdct, eval_luma_sq_sum_from_fdct,
         max_sq_for_psnr, psnr_from_sq_sum,
     },
-    tables::{
-        chroma_qtable, luma_qtable, psycho_luma_qtable, quantize_coeff, quantize_zigzag_tracked,
-    },
+    luma_quality::estimate_q_from_fdct,
+    tables::{chroma_qtable, luma_qtable, quantize_coeff, quantize_zigzag_tracked},
 };
 use anyhow::{Context, Result};
 
@@ -227,128 +225,6 @@ pub fn encode_luma_jpeg_with_guard_fast(
         );
         Some((bytes, psnr100))
     }))
-}
-
-/// Fast sampled exact-`zune_idct_1block` quality predictor operating directly on already-computed
-/// `fdct` blocks (samples up to 384 interior 8×8 blocks in ~0.08 ms).
-pub(super) fn estimate_q_from_fdct(
-    luma: &[u8],
-    w: usize,
-    h: usize,
-    fdct_blocks: &[[i16; 64]],
-    const_vals: &[i16],
-) -> u8 {
-    estimate_q_core(luma, w, h, fdct_blocks, const_vals, false, 58, 84, 34.5)
-}
-
-pub(super) fn estimate_psycho_q_from_fdct(
-    luma: &[u8],
-    w: usize,
-    h: usize,
-    fdct_blocks: &[[i16; 64]],
-    const_vals: &[i16],
-    q_lo: u8,
-    target_db: f64,
-) -> u8 {
-    estimate_q_core(
-        luma,
-        w,
-        h,
-        fdct_blocks,
-        const_vals,
-        true,
-        q_lo,
-        86,
-        target_db,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn estimate_q_core(
-    luma: &[u8],
-    w: usize,
-    h: usize,
-    fdct_blocks: &[[i16; 64]],
-    const_vals: &[i16],
-    use_psycho: bool,
-    q_lo: u8,
-    q_hi: u8,
-    target_db: f64,
-) -> u8 {
-    let bw = w.div_ceil(8);
-    let full_bw = w / 8;
-    let full_bh = h / 8;
-    let n_full = full_bw * full_bh;
-    if n_full == 0 {
-        return 71;
-    }
-    const TARGET_SAMPLES: usize = 384;
-    let step = (n_full / TARGET_SAMPLES).max(1);
-    let mut lo = q_lo;
-    let mut hi = q_hi;
-    let mut est = q_hi;
-
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let qt = if use_psycho {
-            psycho_luma_qtable(mid)
-        } else {
-            luma_qtable(mid)
-        };
-        let dc_recip = qt.recip[0];
-        let dc_corr = qt.corr[0];
-        let dc_step = i32::from(qt.raw[0]);
-
-        let mut sq_err = 0u64;
-        let mut sampled = 0usize;
-        let mut idx = 0usize;
-        while idx < n_full && sampled < TARGET_SAMPLES {
-            let by_i = idx / full_bw;
-            let bx_i = idx % full_bw;
-            let b_idx = by_i * bw + bx_i;
-            let cv = const_vals[b_idx];
-            let blk = &fdct_blocks[b_idx];
-            if cv >= 0 {
-                let dc = ((i32::from(quantize_coeff(i32::from(blk[0]), dc_recip, dc_corr))
-                    * dc_step
-                    + 1028)
-                    >> 3)
-                    .clamp(0, 255) as u8;
-                let d = (cv as u8).abs_diff(dc) as u64;
-                sq_err += 64 * d * d;
-            } else {
-                let mut deq = [0i32; 64];
-                for k in 0..64 {
-                    deq[k] = i32::from(quantize_coeff(i32::from(blk[k]), qt.recip[k], qt.corr[k]))
-                        * i32::from(qt.raw[k]);
-                }
-                let mut rec_px = [0u8; 64];
-                zune_idct_1block(&mut deq, &mut rec_px);
-                let bx = bx_i * 8;
-                let by = by_i * 8;
-                let mut b_sq = 0u32;
-                for r in 0..8 {
-                    let src_row = &luma[(by + r) * w + bx..(by + r) * w + bx + 8];
-                    let rec_row = &rec_px[r * 8..r * 8 + 8];
-                    for c in 0..8 {
-                        let d = src_row[c].abs_diff(rec_row[c]) as u32;
-                        b_sq += d * d;
-                    }
-                }
-                sq_err += u64::from(b_sq);
-            }
-            sampled += 1;
-            idx += step;
-        }
-        let psnr = psnr_from_sq_sum(sq_err, sampled * 64);
-        if psnr >= target_db {
-            est = mid;
-            hi = mid.saturating_sub(1);
-        } else {
-            lo = mid + 1;
-        }
-    }
-    est
 }
 
 /// Shared exact-IDCT adaptive quality search returning `(q, exact_sq_sum, floor_max_sq)`.

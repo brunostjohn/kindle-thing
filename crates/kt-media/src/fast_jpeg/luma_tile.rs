@@ -147,7 +147,7 @@ pub fn encode_smart_luma_tile_jpeg_strided(
                                 &y_soa,
                                 lane,
                                 qt_y,
-                                &costs.luma_ac,
+                                &costs.luma_ac_fast,
                                 jw,
                                 &mut y_zz[lane],
                                 m,

@@ -395,3 +395,25 @@ pub(super) fn build_radix4_twiddle_bytes() -> Vec<GpuRadix4Twiddle> {
     }
     out
 }
+
+pub(super) fn fill_tile_pairs(
+    chunk: &[(usize, usize)],
+    pair_buf: &mut [TilePair; MAX_BATCH_PAIRS],
+) -> usize {
+    let num_pairs = chunk.len().div_ceil(2);
+    for (pi, ps) in chunk.chunks(2).enumerate() {
+        let (xa, ya) = ps[0];
+        let (xb, yb) = if ps.len() == 2 {
+            (ps[1].0 as u32, ps[1].1 as u32)
+        } else {
+            (u32::MAX, 0)
+        };
+        pair_buf[pi] = TilePair {
+            xa: xa as u32,
+            ya: ya as u32,
+            xb,
+            yb,
+        };
+    }
+    num_pairs
+}

@@ -112,14 +112,25 @@ pub(crate) fn bleed_prescan_neon(luma: &[u8]) -> (usize, usize) {
     (white_cnt, ghost_cnt)
 }
 
-/// Returns `true` iff any byte in `chunk` lies in `205..=244` (3 NEON instructions!).
+/// Returns a 16-bit candidate mask where bit `k` is set iff `r_mid[x+k] in 205..=244` AND
+/// `bg_row[(x+k) >> 1] >= 246` (requires even `x` and `x + 16 <= r_mid.len()`).
 #[inline(always)]
-pub(crate) fn bleed_has_candidate_16_neon(chunk: &[u8; 16]) -> bool {
-    // SAFETY: `chunk` is 16 bytes; `aarch64` always supports NEON.
+pub(crate) fn bleed_cand_mask_16_neon(r_mid: &[u8], bg_row: &[u8], x: usize) -> u16 {
+    debug_assert_eq!(x & 1, 0);
+    // SAFETY: Caller guarantees even `x`, `x + 16 <= r_mid.len()`, and `(x >> 1) + 8 <= bg_row.len()`.
     unsafe {
-        let v = vld1q_u8(chunk.as_ptr());
-        let m = vandq_u8(vcgeq_u8(v, vdupq_n_u8(205)), vcleq_u8(v, vdupq_n_u8(244)));
-        vmaxvq_u8(m) != 0
+        let v = vld1q_u8(r_mid.as_ptr().add(x));
+        let in_rng = vandq_u8(vcgeq_u8(v, vdupq_n_u8(205)), vcleq_u8(v, vdupq_n_u8(244)));
+        let bg8 = vld1_u8(bg_row.as_ptr().add(x >> 1));
+        let bg_dup = vcombine_u8(bg8, bg8);
+        let bg16 = vzip1q_u8(bg_dup, bg_dup);
+        let cand = vandq_u8(in_rng, vcgeq_u8(bg16, vdupq_n_u8(246)));
+        if vmaxvq_u8(cand) == 0 {
+            return 0;
+        }
+        const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let masked = vandq_u8(cand, vld1q_u8(BITS.as_ptr()));
+        (vaddv_u8(vget_low_u8(masked)) as u16) | ((vaddv_u8(vget_high_u8(masked)) as u16) << 8)
     }
 }
 
@@ -170,22 +181,41 @@ pub(crate) fn apply_eink_ink_curve_neon(luma: &mut [u8], lut: &[u8; 256]) -> boo
 
     let mut changed = false;
     let mut j = 0usize;
-    // `lut[v] == v` for `v == 0` and all `v >= 102`: skip 16-byte paper/midtone/solid-black chunks!
+    // `lut[v] == v` for `v == 0` and all `v >= 102`: map all 16 lanes branchlessly via two 64-byte
+    // NEON `vqtbl4q_u8` register tables (`0..64` and `64..128`), skipping clean paper/black chunks.
     unsafe {
+        let lp = lut.as_ptr();
+        let t_lo = uint8x16x4_t(
+            vld1q_u8(lp),
+            vld1q_u8(lp.add(16)),
+            vld1q_u8(lp.add(32)),
+            vld1q_u8(lp.add(48)),
+        );
+        let t_hi = uint8x16x4_t(
+            vld1q_u8(lp.add(64)),
+            vld1q_u8(lp.add(80)),
+            vld1q_u8(lp.add(96)),
+            vld1q_u8(lp.add(112)),
+        );
+        let v64 = vdupq_n_u8(64);
+        let v128 = vdupq_n_u8(128);
+        let mut any_diff = vdupq_n_u8(0);
         while j + 16 <= n {
-            let v = vld1q_u8(luma.as_ptr().add(j));
+            let ptr = luma.as_mut_ptr().add(j);
+            let v = vld1q_u8(ptr);
             if vminvq_u8(v) >= 102 || vmaxvq_u8(v) == 0 {
                 j += 16;
                 continue;
             }
-            for px in &mut luma[j..j + 16] {
-                let next = *lut.get_unchecked(*px as usize);
-                if next != *px {
-                    *px = next;
-                    changed = true;
-                }
-            }
+            let r0 = vqtbl4q_u8(t_lo, v);
+            let r1 = vqtbl4q_u8(t_hi, vsubq_u8(v, v64));
+            let mapped = vbslq_u8(vcltq_u8(v, v128), vorrq_u8(r0, r1), v);
+            any_diff = vorrq_u8(any_diff, veorq_u8(v, mapped));
+            vst1q_u8(ptr, mapped);
             j += 16;
+        }
+        if vmaxvq_u8(any_diff) != 0 {
+            changed = true;
         }
     }
     for px in &mut luma[j..] {
@@ -236,17 +266,19 @@ pub(crate) fn speech_bubble_prescan_neon(luma: &[u8]) -> (usize, bool) {
     (white_cnt, has_dark)
 }
 
-/// Returns `true` iff all 16 bytes across all 5 dark-mask ring rows at offset `x` are zero.
+/// Returns a 16-bit candidate bitmask: bit `k` is set iff `(d0|d1|d2|d3|d4)[x+k] != 0` AND
+/// `s_mid[x+k] in 218..=253`. Skips >99% of manga columns in 10 NEON instructions!
 #[inline(always)]
-pub(crate) fn dark_ring_empty_16_neon(
+pub(crate) fn speech_bubble_cand_mask_16_neon(
+    s_mid: &[u8],
     d0: &[u8],
     d1: &[u8],
     d2: &[u8],
     d3: &[u8],
     d4: &[u8],
     x: usize,
-) -> bool {
-    // SAFETY: Caller guarantees `x + 16 <= d*.len()`.
+) -> u16 {
+    // SAFETY: Caller guarantees `x + 16 <= s_mid.len()` and `d*.len()`.
     unsafe {
         let m0 = vld1q_u8(d0.as_ptr().add(x));
         let m1 = vld1q_u8(d1.as_ptr().add(x));
@@ -254,7 +286,18 @@ pub(crate) fn dark_ring_empty_16_neon(
         let m3 = vld1q_u8(d3.as_ptr().add(x));
         let m4 = vld1q_u8(d4.as_ptr().add(x));
         let any = vorrq_u8(vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3)), m4);
-        vmaxvq_u8(any) == 0
+        let v = vld1q_u8(s_mid.as_ptr().add(x));
+        let in_rng = vandq_u8(vcgeq_u8(v, vdupq_n_u8(218)), vcleq_u8(v, vdupq_n_u8(253)));
+        let has_dark = vmvnq_u8(vceqq_u8(any, vdupq_n_u8(0)));
+        let cand = vandq_u8(in_rng, has_dark);
+        if vmaxvq_u8(cand) == 0 {
+            return 0;
+        }
+        const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let masked = vandq_u8(cand, vld1q_u8(BITS.as_ptr()));
+        let lo = vaddv_u8(vget_low_u8(masked)) as u16;
+        let hi = vaddv_u8(vget_high_u8(masked)) as u16;
+        lo | (hi << 8)
     }
 }
 

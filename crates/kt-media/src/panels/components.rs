@@ -211,92 +211,160 @@ pub(super) fn fill_interior_holes_into(
     }
 }
 
-/// Exact 8-connected scanline-span connected components extraction (identical boxes, pixel counts,
-/// and lexicographic discovery order to pixel-by-pixel DFS, with 50–100× fewer stack pushes).
+#[inline(always)]
+fn has_zero_byte(v: u64) -> bool {
+    (v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080) != 0
+}
+
+#[derive(Clone, Copy)]
+struct RunSpan {
+    xl: u32,
+    xr: u32,
+    lbl: u32,
+}
+
+#[derive(Clone, Copy)]
+struct CclComp {
+    min_x: u32,
+    max_x: u32,
+    min_y: u32,
+    max_y: u32,
+    count: u64,
+}
+
+#[inline(always)]
+fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+    let mut r = x;
+    while parent[r as usize] != r {
+        r = parent[r as usize];
+    }
+    while parent[x as usize] != r {
+        let next = parent[x as usize];
+        parent[x as usize] = r;
+        x = next;
+    }
+    r
+}
+
+#[inline(always)]
+fn uf_union_min(parent: &mut [u32], a: u32, b: u32) -> u32 {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra == rb {
+        return ra;
+    }
+    let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+    parent[hi as usize] = lo;
+    lo
+}
+
+/// Exact single-pass 8-connected Scanline Run-Length Union-Find connected components extraction
+/// (100% identical boxes, pixel counts, and lexicographic discovery order to DFS, with zero
+/// `visited` array traffic and 8-byte SWAR skipping across empty gutters and solid interiors).
 pub(super) fn extract_connected_boxes_into(
     mask: &[u8],
     w: usize,
     h: usize,
-    visited: &mut Vec<u8>,
-    stack: &mut Vec<u32>,
+    _visited: &mut Vec<u8>,
+    _stack: &mut Vec<u32>,
 ) -> Vec<(PanelRect, u64)> {
-    let n = w * h;
-    visited.resize(n, 0);
-    let vis = &mut visited[..n];
-    vis.fill(0);
-    stack.clear();
-
     let mut boxes = Vec::new();
     if w == 0 || h == 0 {
         return boxes;
     }
-    let last_x = w - 1;
-    let last_y = h - 1;
+    let mut prev_runs: Vec<RunSpan> = Vec::with_capacity(64);
+    let mut curr_runs: Vec<RunSpan> = Vec::with_capacity(64);
+    let mut parent: Vec<u32> = Vec::with_capacity(256);
+    let mut comps: Vec<CclComp> = Vec::with_capacity(256);
 
     for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let start = row + x;
-            if mask[start] == 0 || vis[start] != 0 {
-                continue;
+        curr_runs.clear();
+        let srow = &mask[y * w..(y + 1) * w];
+        let y32 = y as u32;
+        let mut p = 0usize;
+        let mut x = 0usize;
+        while x < w {
+            while x + 8 <= w && u64::from_ne_bytes(srow[x..x + 8].try_into().unwrap()) == 0 {
+                x += 8;
             }
-            stack.push(((y as u32) << 16) | (x as u32));
-            let (mut min_x, mut max_x) = (x, x);
-            let (mut min_y, mut max_y) = (y, y);
-            let mut px_count = 0u64;
-            while let Some(packed) = stack.pop() {
-                let sx = (packed & 0xFFFF) as usize;
-                let cy = (packed >> 16) as usize;
-                let crow = cy * w;
-                if mask[crow + sx] == 0 || vis[crow + sx] != 0 {
-                    continue;
-                }
-                let mut xl = sx;
-                while xl > 0 && mask[crow + xl - 1] != 0 && vis[crow + xl - 1] == 0 {
-                    xl -= 1;
-                }
-                let mut xr = sx;
-                while xr < last_x && mask[crow + xr + 1] != 0 && vis[crow + xr + 1] == 0 {
-                    xr += 1;
-                }
-                vis[crow + xl..=crow + xr].fill(1);
-                px_count += (xr - xl + 1) as u64;
-                min_x = min_x.min(xl);
-                max_x = max_x.max(xr);
-                min_y = min_y.min(cy);
-                max_y = max_y.max(cy);
+            while x < w && srow[x] == 0 {
+                x += 1;
+            }
+            if x >= w {
+                break;
+            }
+            let xl = x as u32;
+            while x + 8 <= w
+                && !has_zero_byte(u64::from_ne_bytes(srow[x..x + 8].try_into().unwrap()))
+            {
+                x += 8;
+            }
+            while x < w && srow[x] != 0 {
+                x += 1;
+            }
+            let xr = (x - 1) as u32;
 
-                // 8-connectivity: check [xl-1 ..= xr+1] on row above and row below for unvisited runs.
-                let n_xl = xl.saturating_sub(1);
-                let n_xr = (xr + 1).min(last_x);
-                for ny in [cy.checked_sub(1), (cy < last_y).then_some(cy + 1)]
-                    .into_iter()
-                    .flatten()
-                {
-                    let nrow = ny * w;
-                    let ny_hi = (ny as u32) << 16;
-                    let mut in_span = false;
-                    for nx in n_xl..=n_xr {
-                        let open = mask[nrow + nx] != 0 && vis[nrow + nx] == 0;
-                        if open {
-                            if !in_span {
-                                stack.push(ny_hi | (nx as u32));
-                                in_span = true;
-                            }
-                        } else {
-                            in_span = false;
-                        }
-                    }
-                }
+            while p < prev_runs.len() && prev_runs[p].xr + 1 < xl {
+                p += 1;
             }
+            let mut q = p;
+            let mut lbl = u32::MAX;
+            while q < prev_runs.len() && prev_runs[q].xl <= xr + 1 {
+                let pl = prev_runs[q].lbl;
+                lbl = if lbl == u32::MAX {
+                    uf_find(&mut parent, pl)
+                } else {
+                    uf_union_min(&mut parent, lbl, pl)
+                };
+                q += 1;
+            }
+            if q > p {
+                p = q - 1;
+            }
+            if lbl == u32::MAX {
+                lbl = comps.len() as u32;
+                parent.push(lbl);
+                comps.push(CclComp {
+                    min_x: xl,
+                    max_x: xr,
+                    min_y: y32,
+                    max_y: y32,
+                    count: u64::from(xr - xl + 1),
+                });
+            } else {
+                let c = &mut comps[lbl as usize];
+                c.min_x = c.min_x.min(xl);
+                c.max_x = c.max_x.max(xr);
+                c.max_y = y32;
+                c.count += u64::from(xr - xl + 1);
+            }
+            curr_runs.push(RunSpan { xl, xr, lbl });
+        }
+        std::mem::swap(&mut prev_runs, &mut curr_runs);
+    }
+
+    for i in 0..comps.len() {
+        let r = uf_find(&mut parent, i as u32) as usize;
+        if r != i {
+            let child = comps[i];
+            let root = &mut comps[r];
+            root.min_x = root.min_x.min(child.min_x);
+            root.max_x = root.max_x.max(child.max_x);
+            root.min_y = root.min_y.min(child.min_y);
+            root.max_y = root.max_y.max(child.max_y);
+            root.count += child.count;
+        }
+    }
+    for (i, c) in comps.iter().enumerate() {
+        if parent[i] as usize == i {
             boxes.push((
                 PanelRect {
-                    x: min_x as u32,
-                    y: min_y as u32,
-                    width: (max_x - min_x + 1) as u32,
-                    height: (max_y - min_y + 1) as u32,
+                    x: c.min_x,
+                    y: c.min_y,
+                    width: c.max_x - c.min_x + 1,
+                    height: c.max_y - c.min_y + 1,
                 },
-                px_count,
+                c.count,
             ));
         }
     }

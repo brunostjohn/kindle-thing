@@ -3,6 +3,7 @@
 //! mid-radius Clarity, ICC color conversion, linear-light SIMD resizing, screentone protection,
 //! auto-deskew, bleed-through cleanup, gamma/sharpen, and comic scan cleanup.
 
+pub(crate) mod bleed;
 pub(crate) mod clarity;
 mod crop;
 mod geometry;
@@ -16,6 +17,7 @@ mod rainbow_fft;
 mod resize;
 mod scan_clean;
 mod scan_color;
+mod scan_color_simd;
 mod scan_flatten;
 mod scan_geom;
 mod scan_hist;
@@ -24,6 +26,8 @@ mod screentone;
 mod tests;
 mod tone;
 mod upscale;
+
+pub use bleed::{denoise_speech_bubbles_luma, remove_bleed_through_luma};
 
 pub use clarity::{
     RgbEnhanceParams, apply_clarity_luma, apply_eink_ink_curve_luma, enhance_rgb_cpu,
@@ -55,12 +59,10 @@ pub use scan_clean::{
     clean_comic_scan_luma, clean_comic_scan_rgb, clean_comic_scan_rgb_extract_luma,
 };
 pub use scan_geom::{
-    auto_deskew_gray, auto_deskew_rgb, detect_skew_angle_luma, remove_bleed_through_luma,
-    rotate_gray_bilinear, rotate_rgb_bilinear,
+    auto_deskew_gray, auto_deskew_rgb, detect_skew_angle_luma, rotate_gray_bilinear,
+    rotate_rgb_bilinear,
 };
 pub use scan_hist::ScanCleanReport;
-pub use screentone::{
-    denoise_speech_bubbles_luma, prefilter_screentones_gray, prefilter_screentones_rgb,
-};
+pub use screentone::{prefilter_screentones_gray, prefilter_screentones_rgb};
 pub use tone::{apply_gamma_luma, apply_gamma_rgb, sharpen_luma, sharpen_rgb};
 pub use upscale::{needs_comic_upscale, upscale_comic_gray, upscale_comic_rgb};

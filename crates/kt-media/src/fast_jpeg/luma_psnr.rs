@@ -2,7 +2,7 @@
 
 use super::{
     fdct::{fdct_1block, fdct_4blocks_soa},
-    idct::{zune_idct_1block, zune_idct_4blocks_soa},
+    idct::{dequant_4blocks_soa_fast, zune_idct_1block, zune_idct_4blocks_soa},
     rgb_simd::load_4rows_to_soa,
     tables::{QTable, luma_qtable, quantize_coeff},
     trellis::BlockProfile,
@@ -86,14 +86,9 @@ pub(super) fn compute_all_luma_fdct(
     out_fdct: &mut Vec<[i16; 64]>,
     out_const: &mut Vec<i16>,
 ) {
-    let bw = w.div_ceil(8);
-    let bh = h.div_ceil(8);
-    let total = bw * bh;
-    out_fdct.resize(total, [0i16; 64]);
-    out_const.resize(total, -1);
-
-    let full_bw = w / 8;
-    let full_bh = h / 8;
+    let (bw, bh, full_bw, full_bh) = (w.div_ceil(8), h.div_ceil(8), w / 8, h / 8);
+    out_fdct.resize(bw * bh, [0i16; 64]);
+    out_const.resize(bw * bh, -1);
 
     for by_i in 0..bh {
         let by = by_i * 8;
@@ -184,9 +179,6 @@ pub(super) fn max_sq_for_psnr(count: usize, target_db: f64) -> u64 {
     ((count as f64) * max_mse).ceil() as u64 + 1
 }
 
-/// Evaluate the **exact** `zune-jpeg` decoded squared-error sum (`u64`) for a given quality `q`
-/// from precomputed `fdct_blocks` (zero Huffman encode, zero Huffman decode, bit-exact `sq_sum`),
-/// aborting early if `total_sq` strictly exceeds `max_sq`.
 pub(super) fn eval_luma_sq_sum_from_fdct(
     luma: &[u8],
     w: usize,
@@ -206,12 +198,12 @@ pub(super) fn eval_luma_sq_sum_from_fdct(
         luma_qtable(q),
         max_sq,
         u64::MAX,
+        0,
+        1,
     )
     .0
 }
 
-/// Evaluate exact `zune-jpeg` decoded `(unweighted_sq, edge_weighted_sq_q4)` for any `&QTable`
-/// (e.g. `psycho_luma_qtable`) with per-block perceptual weights in one single 4-block SoA pass.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_luma_weighted_sq_from_fdct(
     luma: &[u8],
@@ -223,6 +215,8 @@ pub(super) fn eval_luma_weighted_sq_from_fdct(
     qt: &QTable,
     max_unweighted_sq: u64,
     max_weighted_sq_q4: u64,
+    row_start: usize,
+    row_step: usize,
 ) -> (u64, u64) {
     eval_luma_sq_core(
         luma,
@@ -234,7 +228,67 @@ pub(super) fn eval_luma_weighted_sq_from_fdct(
         qt,
         max_unweighted_sq,
         max_weighted_sq_q4,
+        row_start,
+        row_step,
     )
+}
+
+/// Bit-exact 4-block NEON `vld4_u8` squared-error diff between `luma[by..by+8, base_x..base_x+32]`
+/// and interleaved `rec_px: &[[u8; 4]; 64]` (hardware 4-way deinterleave + `vmull_u8`!).
+#[inline(always)]
+fn diff_sq_4blocks_soa_fast(
+    luma: &[u8],
+    w: usize,
+    by: usize,
+    base_x: usize,
+    rec_px: &[[u8; 4]; 64],
+) -> (u32, u32, u32, u32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut a0 = vdupq_n_u32(0);
+        let mut a1 = vdupq_n_u32(0);
+        let mut a2 = vdupq_n_u32(0);
+        let mut a3 = vdupq_n_u32(0);
+        for r in 0..8usize {
+            let sp = luma.as_ptr().add((by + r) * w + base_x);
+            let rp = rec_px.as_ptr().add(r * 8) as *const u8;
+            let rec = vld4_u8(rp);
+            let d0 = vabd_u8(vld1_u8(sp), rec.0);
+            let d1 = vabd_u8(vld1_u8(sp.add(8)), rec.1);
+            let d2 = vabd_u8(vld1_u8(sp.add(16)), rec.2);
+            let d3 = vabd_u8(vld1_u8(sp.add(24)), rec.3);
+            a0 = vpadalq_u16(a0, vmull_u8(d0, d0));
+            a1 = vpadalq_u16(a1, vmull_u8(d1, d1));
+            a2 = vpadalq_u16(a2, vmull_u8(d2, d2));
+            a3 = vpadalq_u16(a3, vmull_u8(d3, d3));
+        }
+        (
+            vaddvq_u32(a0),
+            vaddvq_u32(a1),
+            vaddvq_u32(a2),
+            vaddvq_u32(a3),
+        )
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let (mut a0, mut a1, mut a2, mut a3) = (0u32, 0u32, 0u32, 0u32);
+        for r in 0..8 {
+            let src_row = &luma[(by + r) * w + base_x..];
+            let o = r * 8;
+            for c in 0..8 {
+                let d0 = src_row[c].abs_diff(rec_px[o + c][0]) as u32;
+                let d1 = src_row[8 + c].abs_diff(rec_px[o + c][1]) as u32;
+                let d2 = src_row[16 + c].abs_diff(rec_px[o + c][2]) as u32;
+                let d3 = src_row[24 + c].abs_diff(rec_px[o + c][3]) as u32;
+                a0 += d0 * d0;
+                a1 += d1 * d1;
+                a2 += d2 * d2;
+                a3 += d3 * d3;
+            }
+        }
+        (a0, a1, a2, a3)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -248,19 +302,15 @@ fn eval_luma_sq_core(
     qt: &QTable,
     max_sq: u64,
     max_wsq_q4: u64,
+    row_start: usize,
+    row_step: usize,
 ) -> (u64, u64) {
-    let dc_recip = qt.recip[0];
-    let dc_corr = qt.corr[0];
-    let dc_step = i32::from(qt.raw[0]);
-    let bw = w.div_ceil(8);
-    let bh = h.div_ceil(8);
-    let full_bw = w / 8;
-    let full_bh = h / 8;
+    let (dc_recip, dc_corr, dc_step) = (qt.recip[0], qt.corr[0], i32::from(qt.raw[0]));
+    let (bw, bh, full_bw, full_bh) = (w.div_ceil(8), h.div_ceil(8), w / 8, h / 8);
+    let step = row_step.max(1);
+    let (mut total_sq, mut total_wsq_q4) = (0u64, 0u64);
 
-    let mut total_sq: u64 = 0;
-    let mut total_wsq_q4: u64 = 0;
-
-    for by_i in 0..bh {
+    for by_i in (row_start..bh).step_by(step) {
         let by = by_i * 8;
         let row_base = by_i * bw;
         let y_full = by_i < full_bh;
@@ -280,72 +330,29 @@ fn eval_luma_sq_core(
                 let b3 = &fdct_blocks[row_base + bx_i + 3];
 
                 let (s0, s1, s2, s3) = if (c0 | c1 | c2 | c3) >= 0 {
-                    let dc0 = ((i32::from(quantize_coeff(i32::from(b0[0]), dc_recip, dc_corr))
-                        * dc_step
-                        + 1028)
-                        >> 3)
-                        .clamp(0, 255) as u8;
-                    let dc1 = ((i32::from(quantize_coeff(i32::from(b1[0]), dc_recip, dc_corr))
-                        * dc_step
-                        + 1028)
-                        >> 3)
-                        .clamp(0, 255) as u8;
-                    let dc2 = ((i32::from(quantize_coeff(i32::from(b2[0]), dc_recip, dc_corr))
-                        * dc_step
-                        + 1028)
-                        >> 3)
-                        .clamp(0, 255) as u8;
-                    let dc3 = ((i32::from(quantize_coeff(i32::from(b3[0]), dc_recip, dc_corr))
-                        * dc_step
-                        + 1028)
-                        >> 3)
-                        .clamp(0, 255) as u8;
-                    let d0 = (c0 as u8).abs_diff(dc0) as u32;
-                    let d1 = (c1 as u8).abs_diff(dc1) as u32;
-                    let d2 = (c2 as u8).abs_diff(dc2) as u32;
-                    let d3 = (c3 as u8).abs_diff(dc3) as u32;
-                    (64 * d0 * d0, 64 * d1 * d1, 64 * d2 * d2, 64 * d3 * d3)
+                    let const_sq = |b: &[i16; 64], c: i16| -> u32 {
+                        let dc = ((i32::from(quantize_coeff(i32::from(b[0]), dc_recip, dc_corr))
+                            * dc_step
+                            + 1028)
+                            >> 3)
+                            .clamp(0, 255) as u8;
+                        let d = (c as u8).abs_diff(dc) as u32;
+                        64 * d * d
+                    };
+                    (
+                        const_sq(b0, c0),
+                        const_sq(b1, c1),
+                        const_sq(b2, c2),
+                        const_sq(b3, c3),
+                    )
                 } else {
                     let mut deq = [[0i32; 4]; 64];
-                    let mut ac_or = [0i32; 4];
-                    for k in 0..64 {
-                        let rec = qt.recip[k];
-                        let cor = qt.corr[k];
-                        let step = i32::from(qt.raw[k]);
-                        let q0 = i32::from(quantize_coeff(i32::from(b0[k]), rec, cor)) * step;
-                        let q1 = i32::from(quantize_coeff(i32::from(b1[k]), rec, cor)) * step;
-                        let q2 = i32::from(quantize_coeff(i32::from(b2[k]), rec, cor)) * step;
-                        let q3 = i32::from(quantize_coeff(i32::from(b3[k]), rec, cor)) * step;
-                        deq[k] = [q0, q1, q2, q3];
-                        if k > 0 {
-                            ac_or[0] |= q0;
-                            ac_or[1] |= q1;
-                            ac_or[2] |= q2;
-                            ac_or[3] |= q3;
-                        }
-                    }
-
+                    let ac_or = dequant_4blocks_soa_fast(b0, b1, b2, b3, qt, &mut deq);
                     let base_x = bx_i * 8;
                     if (ac_or[0] | ac_or[1] | ac_or[2] | ac_or[3]) == 0 {
-                        let dc0 = ((deq[0][0].wrapping_add(1028)) >> 3).clamp(0, 255) as u8;
-                        let dc1 = ((deq[0][1].wrapping_add(1028)) >> 3).clamp(0, 255) as u8;
-                        let dc2 = ((deq[0][2].wrapping_add(1028)) >> 3).clamp(0, 255) as u8;
-                        let dc3 = ((deq[0][3].wrapping_add(1028)) >> 3).clamp(0, 255) as u8;
-                        let (mut a0, mut a1, mut a2, mut a3) = (0u32, 0u32, 0u32, 0u32);
-                        for r in 0..8 {
-                            let src_row = &luma[(by + r) * w + base_x..];
-                            for c in 0..8 {
-                                let d0 = src_row[c].abs_diff(dc0) as u32;
-                                let d1 = src_row[8 + c].abs_diff(dc1) as u32;
-                                let d2 = src_row[16 + c].abs_diff(dc2) as u32;
-                                let d3 = src_row[24 + c].abs_diff(dc3) as u32;
-                                a0 += d0 * d0;
-                                a1 += d1 * d1;
-                                a2 += d2 * d2;
-                                a3 += d3 * d3;
-                            }
-                        }
-                        (a0, a1, a2, a3)
+                        let dc = [0, 1, 2, 3]
+                            .map(|l| ((deq[0][l].wrapping_add(1028)) >> 3).clamp(0, 255) as u8);
+                        diff_sq_4blocks_soa_fast(luma, w, by, base_x, &[dc; 64])
                     } else {
                         let mut rec_px = [[0u8; 4]; 64];
                         zune_idct_4blocks_soa(
@@ -353,22 +360,7 @@ fn eval_luma_sq_core(
                             [ac_or[0] == 0, ac_or[1] == 0, ac_or[2] == 0, ac_or[3] == 0],
                             &mut rec_px,
                         );
-                        let (mut a0, mut a1, mut a2, mut a3) = (0u32, 0u32, 0u32, 0u32);
-                        for r in 0..8 {
-                            let src_row = &luma[(by + r) * w + base_x..];
-                            let o = r * 8;
-                            for c in 0..8 {
-                                let d0 = src_row[c].abs_diff(rec_px[o + c][0]) as u32;
-                                let d1 = src_row[8 + c].abs_diff(rec_px[o + c][1]) as u32;
-                                let d2 = src_row[16 + c].abs_diff(rec_px[o + c][2]) as u32;
-                                let d3 = src_row[24 + c].abs_diff(rec_px[o + c][3]) as u32;
-                                a0 += d0 * d0;
-                                a1 += d1 * d1;
-                                a2 += d2 * d2;
-                                a3 += d3 * d3;
-                            }
-                        }
-                        (a0, a1, a2, a3)
+                        diff_sq_4blocks_soa_fast(luma, w, by, base_x, &rec_px)
                     }
                 };
                 row_sq += s0 + s1 + s2 + s3;
@@ -437,6 +429,5 @@ pub(super) fn psnr_from_sq_sum(sq_sum: u64, count: usize) -> f64 {
     if count == 0 || sq_sum == 0 {
         return 99.0;
     }
-    let mse = sq_sum as f64 / count as f64;
-    10.0 * (255.0 * 255.0 / mse).log10()
+    10.0 * (255.0 * 255.0 / (sq_sum as f64 / count as f64)).log10()
 }

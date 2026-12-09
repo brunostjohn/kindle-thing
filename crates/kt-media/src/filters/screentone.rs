@@ -5,7 +5,7 @@
 //! - **Speech-bubble mosquito denoise**: hardware SIMD `dark_mask_row_simd` + 16-byte fast reject
 //!   cleaning faint 8×8 JPEG DCT ringing fuzz inside white speech bubbles without touching shading.
 
-use crate::simd::{dark_mask_row_simd, rgb_to_luma_simd, score_tile_8x8_fast_reject_simd};
+use crate::simd::{rgb_to_luma_simd, score_tile_8x8_fast_reject_simd};
 use image::{GrayImage, RgbImage};
 
 const TILE: usize = 8;
@@ -394,105 +394,6 @@ pub(crate) fn prefilter_screentones_rgb_cpu(rgb: &mut RgbImage, scale: f32) -> b
         px[1] = (i16::from(px[1]) + delta).clamp(0, 255) as u8;
         px[2] = (i16::from(px[2]) + delta).clamp(0, 255) as u8;
         modified = true;
-    }
-    modified
-}
-
-/// Clean faint JPEG 8×8 DCT mosquito ringing (`luma in 218..=253`) inside white speech bubbles
-/// and gutters surrounding crisp dark ink/text, leaving mid-gray screentones & shading untouched.
-pub fn denoise_speech_bubbles_luma(luma: &mut [u8], width: u32, height: u32) -> bool {
-    let (w, h) = (width as usize, height as usize);
-    if w < 16 || h < 16 || luma.len() != w.saturating_mul(h) {
-        return false;
-    }
-
-    let (bright_white, has_dark) = crate::simd::speech_bubble_prescan_simd(luma);
-    if bright_white.saturating_mul(10) < luma.len() || !has_dark {
-        return false;
-    }
-
-    // L1-resident flat 5-row ring buffers (~10 KB instead of a 2–8 MB `luma.to_vec()` clone!).
-    let mut src_ring = vec![0u8; 5 * w];
-    let mut dark_ring = vec![0u8; 5 * w];
-    for r in 0..5.min(h) {
-        let dst_off = r * w;
-        src_ring[dst_off..dst_off + w].copy_from_slice(&luma[r * w..(r + 1) * w]);
-        dark_mask_row_simd(
-            &src_ring[dst_off..dst_off + w],
-            &mut dark_ring[dst_off..dst_off + w],
-        );
-    }
-
-    let mut modified = false;
-    for y in 2..h - 2 {
-        if y > 2 {
-            let nr = y + 2;
-            let slot_off = (nr % 5) * w;
-            src_ring[slot_off..slot_off + w].copy_from_slice(&luma[nr * w..(nr + 1) * w]);
-            dark_mask_row_simd(
-                &src_ring[slot_off..slot_off + w],
-                &mut dark_ring[slot_off..slot_off + w],
-            );
-        }
-        let offs = [
-            ((y - 2) % 5) * w,
-            ((y - 1) % 5) * w,
-            (y % 5) * w,
-            ((y + 1) % 5) * w,
-            ((y + 2) % 5) * w,
-        ];
-        let d_rows = offs.map(|o| &dark_ring[o..o + w]);
-        let s_rows = offs.map(|o| &src_ring[o..o + w]);
-        let (d0, d1, d2, d3, d4) = (d_rows[0], d_rows[1], d_rows[2], d_rows[3], d_rows[4]);
-        let row_dst = &mut luma[y * w..(y + 1) * w];
-
-        // 16-byte NEON fast-skip across open paper & gutters: skips >95% of columns 16 px at once!
-        let mut x = 2usize;
-        while x < w - 2 {
-            if x + 16 <= w - 2 && crate::simd::dark_ring_empty_16_simd(d0, d1, d2, d3, d4, x) {
-                x += 16;
-                continue;
-            }
-            let x_end = (x + 16).min(w - 2);
-            for cx in x..x_end {
-                if (d0[cx] | d1[cx] | d2[cx] | d3[cx] | d4[cx]) == 0 {
-                    continue;
-                }
-                let v = s_rows[2][cx];
-                if !(218..=253).contains(&v) {
-                    continue;
-                }
-                let mut paper_cnt = 0u8;
-                let mut pure_white_cnt = 0u8;
-                let mut mid_cnt = 0u8;
-                for r in s_rows {
-                    for &nb in &r[cx - 2..=cx + 2] {
-                        if nb >= 244 {
-                            pure_white_cnt += 1;
-                            paper_cnt += 1;
-                        } else if nb >= 218 {
-                            paper_cnt += 1;
-                        } else if nb > 95 {
-                            mid_cnt += 1;
-                        }
-                    }
-                }
-                if paper_cnt >= 11 && pure_white_cnt >= 4 && mid_cnt <= 2 {
-                    let cleaned = if v >= 235 {
-                        255
-                    } else {
-                        let t = (u16::from(v - 218) * 255) / 17;
-                        let blend = u16::from(v) + ((255 - u16::from(v)) * t) / 255;
-                        blend.min(255) as u8
-                    };
-                    if cleaned != v {
-                        row_dst[cx] = cleaned;
-                        modified = true;
-                    }
-                }
-            }
-            x = x_end;
-        }
     }
     modified
 }

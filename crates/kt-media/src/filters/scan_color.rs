@@ -1,5 +1,7 @@
 //! Color vs monochrome scan classification and conservative color-interior level detection.
 
+#[cfg(target_arch = "aarch64")]
+use super::scan_color_simd::accum_interior_neon;
 use super::scan_hist::{
     color_tone_value, enforce_level_span, find_ink_floor_peak, histogram_percentile, rgb_luma,
     smooth_histogram,
@@ -22,17 +24,16 @@ pub(super) struct ScanColorStats {
 pub(super) fn classify_scan_color(rgb: &RgbImage) -> ScanColorStats {
     let w = rgb.width() as usize;
     let h = rgb.height() as usize;
-    let total = (w as u64) * (h as u64);
     let bx = (w / 25).max(1);
     let by = (h / 25).max(1);
     let left_end = bx.min(w);
     let right_start = w.saturating_sub(bx).max(left_end);
     let y_interior_end = h.saturating_sub(by);
 
-    let mut hist0 = [0u64; 256];
-    let mut hist1 = [0u64; 256];
-    let mut hist2 = [0u64; 256];
-    let mut hist3 = [0u64; 256];
+    let mut hist0 = [0u32; 256];
+    let mut hist1 = [0u32; 256];
+    let mut hist2 = [0u32; 256];
+    let mut hist3 = [0u32; 256];
     // Delta from `hist` -> `tone_hist` only for saturated pixels (`chroma > 20`), halving L1
     // histogram traffic on neutral/pastel pixels where `color_tone_value == luma`.
     let mut tone_delta = [0i64; 256];
@@ -50,7 +51,7 @@ pub(super) fn classify_scan_color(rgb: &RgbImage) -> ScanColorStats {
     #[inline]
     fn accum_border_slice(
         slice: &[[u8; 3]],
-        hist0: &mut [u64; 256],
+        hist0: &mut [u32; 256],
         tone_delta: &mut [i64; 256],
         border_hist: &mut [u64; 256],
         border_total: &mut u64,
@@ -104,8 +105,17 @@ pub(super) fn classify_scan_color(rgb: &RgbImage) -> ScanColorStats {
 
     let raw = rgb.as_raw();
     let row_stride = w * 3;
+    let y_step = if w >= 1400 && h >= 1400 {
+        4usize
+    } else if w >= 900 && h >= 900 {
+        2usize
+    } else {
+        1usize
+    };
+    let mut sampled_total = 0u64;
 
-    for y in 0..h {
+    for y in (0..h).step_by(y_step) {
+        sampled_total += w as u64;
         let row = &raw[y * row_stride..(y + 1) * row_stride];
         let row_px = row.as_chunks::<3>().0;
         if y < by || y >= y_interior_end {
@@ -143,94 +153,50 @@ pub(super) fn classify_scan_color(rgb: &RgbImage) -> ScanColorStats {
                 &mut chroma_ge_20,
             );
 
-            let (quads, tail) = center.as_chunks::<4>();
-            for &[[r0, g0, b0], [r1, g1, b1], [r2, g2, b2], [r3, g3, b3]] in quads {
-                let l0 = rgb_luma(r0, g0, b0);
-                let max0 = r0.max(g0).max(b0);
-                let c0 = max0 - r0.min(g0).min(b0);
-                hist0[l0 as usize] += 1;
-                chroma_ge_20 += u64::from(c0 >= 20);
-                if l0 <= 76 {
-                    if c0 > 20 {
-                        let t0 = color_tone_value(l0, max0, c0);
-                        tone_delta[t0 as usize] += 1;
-                        tone_delta[l0 as usize] -= 1;
-                    }
-                    dark_sum[0] += r0 as u64;
-                    dark_sum[1] += g0 as u64;
-                    dark_sum[2] += b0 as u64;
-                    dark_count += 1;
-                } else if l0 >= 180 {
-                    light_sum[0] += r0 as u64;
-                    light_sum[1] += g0 as u64;
-                    light_sum[2] += b0 as u64;
-                    light_count += 1;
-                }
+            #[cfg(target_arch = "aarch64")]
+            let done = unsafe {
+                accum_interior_neon(
+                    center,
+                    &mut hist0,
+                    &mut hist1,
+                    &mut hist2,
+                    &mut hist3,
+                    &mut tone_delta,
+                    &mut dark_sum,
+                    &mut dark_count,
+                    &mut light_sum,
+                    &mut light_count,
+                    &mut chroma_ge_20,
+                )
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let done = 0usize;
 
-                let l1 = rgb_luma(r1, g1, b1);
-                let max1 = r1.max(g1).max(b1);
-                let c1 = max1 - r1.min(g1).min(b1);
-                hist1[l1 as usize] += 1;
-                chroma_ge_20 += u64::from(c1 >= 20);
-                if l1 <= 76 {
-                    if c1 > 20 {
-                        let t1 = color_tone_value(l1, max1, c1);
-                        tone_delta[t1 as usize] += 1;
-                        tone_delta[l1 as usize] -= 1;
+            let (quads, tail) = center[done..].as_chunks::<4>();
+            for &px4 in quads {
+                let hists = [&mut hist0, &mut hist1, &mut hist2, &mut hist3];
+                for ([r, g, b], hist) in px4.into_iter().zip(hists) {
+                    let l = rgb_luma(r, g, b);
+                    let max_c = r.max(g).max(b);
+                    let c = max_c - r.min(g).min(b);
+                    hist[l as usize] += 1;
+                    chroma_ge_20 += u64::from(c >= 20);
+                    if l <= 76 {
+                        if c > 20 {
+                            let t = color_tone_value(l, max_c, c);
+                            tone_delta[t as usize] += 1;
+                            tone_delta[l as usize] -= 1;
+                        }
+                        dark_sum[0] += r as u64;
+                        dark_sum[1] += g as u64;
+                        dark_sum[2] += b as u64;
+                        dark_count += 1;
+                    } else if l >= 180 {
+                        light_sum[0] += r as u64;
+                        light_sum[1] += g as u64;
+                        light_sum[2] += b as u64;
+                        light_count += 1;
                     }
-                    dark_sum[0] += r1 as u64;
-                    dark_sum[1] += g1 as u64;
-                    dark_sum[2] += b1 as u64;
-                    dark_count += 1;
-                } else if l1 >= 180 {
-                    light_sum[0] += r1 as u64;
-                    light_sum[1] += g1 as u64;
-                    light_sum[2] += b1 as u64;
-                    light_count += 1;
-                }
-
-                let l2 = rgb_luma(r2, g2, b2);
-                let max2 = r2.max(g2).max(b2);
-                let c2 = max2 - r2.min(g2).min(b2);
-                hist2[l2 as usize] += 1;
-                chroma_ge_20 += u64::from(c2 >= 20);
-                if l2 <= 76 {
-                    if c2 > 20 {
-                        let t2 = color_tone_value(l2, max2, c2);
-                        tone_delta[t2 as usize] += 1;
-                        tone_delta[l2 as usize] -= 1;
-                    }
-                    dark_sum[0] += r2 as u64;
-                    dark_sum[1] += g2 as u64;
-                    dark_sum[2] += b2 as u64;
-                    dark_count += 1;
-                } else if l2 >= 180 {
-                    light_sum[0] += r2 as u64;
-                    light_sum[1] += g2 as u64;
-                    light_sum[2] += b2 as u64;
-                    light_count += 1;
-                }
-
-                let l3 = rgb_luma(r3, g3, b3);
-                let max3 = r3.max(g3).max(b3);
-                let c3 = max3 - r3.min(g3).min(b3);
-                hist3[l3 as usize] += 1;
-                chroma_ge_20 += u64::from(c3 >= 20);
-                if l3 <= 76 {
-                    if c3 > 20 {
-                        let t3 = color_tone_value(l3, max3, c3);
-                        tone_delta[t3 as usize] += 1;
-                        tone_delta[l3 as usize] -= 1;
-                    }
-                    dark_sum[0] += r3 as u64;
-                    dark_sum[1] += g3 as u64;
-                    dark_sum[2] += b3 as u64;
-                    dark_count += 1;
-                } else if l3 >= 180 {
-                    light_sum[0] += r3 as u64;
-                    light_sum[1] += g3 as u64;
-                    light_sum[2] += b3 as u64;
-                    light_count += 1;
                 }
             }
             for &[r, g, b] in tail {
@@ -274,10 +240,12 @@ pub(super) fn classify_scan_color(rgb: &RgbImage) -> ScanColorStats {
         }
     }
 
+    let total = sampled_total;
     let mut hist = [0u64; 256];
     let mut tone_hist = [0u64; 256];
     for i in 0..256 {
-        let h = hist0[i] + hist1[i] + hist2[i] + hist3[i];
+        let h =
+            u64::from(hist0[i]) + u64::from(hist1[i]) + u64::from(hist2[i]) + u64::from(hist3[i]);
         hist[i] = h;
         tone_hist[i] = (h as i64 + tone_delta[i]) as u64;
     }

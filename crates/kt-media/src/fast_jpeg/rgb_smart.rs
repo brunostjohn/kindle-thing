@@ -12,21 +12,21 @@ use super::{
     rgb_simd::{load_4rows_to_soa, quantize_4blocks_soa},
     rgb_smart_444::{
         SmartHuffFreqs, compute_smart_rgb_psnr, count_block_huff_masked,
-        encode_smart_rgb_444_blocks, soa_lane_parseval_sq_64x, write_smart_rgb_huff_jpeg,
+        encode_smart_rgb_444_blocks, write_smart_rgb_huff_jpeg,
     },
-    sharp_yuv::{SmartRgbCfg, SmartRgbScratch, fill_420_sharp_yuv_band, is_neutral_chroma_mcu},
+    rgb_smart_api::{SmartRgbCfg, SmartRgbScratch, is_neutral_chroma_mcu},
+    sharp_yuv::fill_420_sharp_yuv_band,
     tables::{
         kaleido_chroma_qtable, kaleido_luma_qtable, psycho_chroma_qtable, psycho_luma_qtable,
         quantize_coeff,
     },
     trellis::{
         BlockProfile, classify_luma_strip_block, default_trellis_bit_costs,
-        trellis_refine_ac_soa_masked,
+        trellis_refine_ac_soa_masked, trellis_refine_ac_soa_masked_tracked,
     },
 };
 use anyhow::{Context, Result};
 use jpeg_encoder::SamplingFactor;
-use kt_core::settings::SmartCompressionProfile;
 use std::cell::RefCell;
 
 thread_local! {
@@ -35,7 +35,7 @@ thread_local! {
 
 /// Core 2-pass optimal Huffman + SharpYUV + Neutral-MCU Chroma Gate + spatially-adaptive Viterbi
 /// DP AC/DC Trellis RGB Baseline JPEG encoder.
-fn encode_smart_rgb_core(
+pub(super) fn encode_smart_rgb_core(
     rgb: &[u8],
     row_stride: usize,
     width: u32,
@@ -142,6 +142,7 @@ fn encode_smart_rgb_core(
                     let mut c_soa = [[0i32; 4]; 64];
                     let mut c_zz = [[0i16; 64]; 4];
                     let mut c_masks = [0u64; 4];
+                    let mut c_errs = [0u64; 4];
                     if !(n0 && n1) {
                         // Batch [Cb0, Cr0, Cb1, Cr1] on 4-wide NEON FDCT + NEON quantize!
                         for r in 0..8 {
@@ -156,8 +157,12 @@ fn encode_smart_rgb_core(
                             );
                         }
                         fdct_4blocks_soa(&mut c_soa);
-                        let (cm, _) = quantize_4blocks_soa::<false>(&c_soa, qt_c, &mut c_zz);
-                        c_masks = cm;
+                        let (cm, ce) = if track_psnr {
+                            quantize_4blocks_soa::<true>(&c_soa, qt_c, &mut c_zz)
+                        } else {
+                            quantize_4blocks_soa::<false>(&c_soa, qt_c, &mut c_zz)
+                        };
+                        (c_masks, c_errs) = (cm, ce);
                     }
 
                     let batch_len = if has_pair { 2 } else { 1 };
@@ -187,7 +192,6 @@ fn encode_smart_rgb_core(
                                 let v = snapped[lane].unwrap_or(y_strip[sy * mcu_w + sx]);
                                 let raw_d = (i32::from(v) - 128) * 64;
                                 let dc = quantize_coeff(raw_d, qt_y.recip[0], qt_y.corr[0]);
-                                zz_blocks[blk_idx] = [0i16; 64];
                                 zz_blocks[blk_idx][0] = dc;
                                 nz_masks[blk_idx] = u64::from(dc != 0);
                                 dc_raw[blk_idx] = raw_d as i16;
@@ -220,45 +224,71 @@ fn encode_smart_rgb_core(
                                 );
                             }
                             fdct_4blocks_soa(&mut y_soa);
-                            let mut y_zz = [[0i16; 64]; 4];
-                            let (y_masks, _) =
-                                quantize_4blocks_soa::<false>(&y_soa, qt_y, &mut y_zz);
+                            let y_zz: &mut [[i16; 64]; 4] =
+                                (&mut zz_blocks[blk_idx..blk_idx + 4]).try_into().unwrap();
+                            let (y_masks, y_errs) = if track_psnr {
+                                quantize_4blocks_soa::<true>(&y_soa, qt_y, y_zz)
+                            } else {
+                                quantize_4blocks_soa::<false>(&y_soa, qt_y, y_zz)
+                            };
                             for (lane, prof) in profs.iter().enumerate() {
                                 min_c_lambda = min_c_lambda.min(prof.lambda_q8);
+                                let zz_slot = &mut zz_blocks[blk_idx];
                                 let m = if let Some(v) = snapped[lane] {
                                     let raw_d = (i32::from(v) - 128) * 64;
                                     let dc = quantize_coeff(raw_d, qt_y.recip[0], qt_y.corr[0]);
-                                    y_zz[lane] = [0i16; 64];
-                                    y_zz[lane][0] = dc;
+                                    zz_slot[0] = dc;
                                     y_soa[0][lane] = raw_d;
+                                    if track_psnr {
+                                        let d0 = i32::from(qt_y.raw[0]) << 3;
+                                        let e0 = i64::from(raw_d) - i64::from(dc) * i64::from(d0);
+                                        let mut sq = (e0 * e0) as u64;
+                                        for row in &y_soa[1..] {
+                                            let c = i64::from(row[lane]);
+                                            sq += (c * c) as u64;
+                                        }
+                                        y_quant_err_64x += sq;
+                                    }
                                     u64::from(dc != 0)
                                 } else if *prof != BlockProfile::CONSTANT
                                     && (y_masks[lane] & !1u64) != 0
                                 {
                                     let jw =
                                         base_jnd_y * (256.0 / f32::from(prof.lambda_q8.max(32)));
-                                    trellis_refine_ac_soa_masked(
-                                        &y_soa,
-                                        lane,
-                                        qt_y,
-                                        &costs.luma_ac,
-                                        jw,
-                                        &mut y_zz[lane],
-                                        y_masks[lane],
-                                    )
+                                    if track_psnr {
+                                        let (m, d_sq) = trellis_refine_ac_soa_masked_tracked(
+                                            &y_soa,
+                                            lane,
+                                            qt_y,
+                                            &costs.luma_ac_fast,
+                                            jw,
+                                            zz_slot,
+                                            y_masks[lane],
+                                        );
+                                        y_quant_err_64x += y_errs[lane] + d_sq;
+                                        m
+                                    } else {
+                                        trellis_refine_ac_soa_masked(
+                                            &y_soa,
+                                            lane,
+                                            qt_y,
+                                            &costs.luma_ac_fast,
+                                            jw,
+                                            zz_slot,
+                                            y_masks[lane],
+                                        )
+                                    }
                                 } else {
+                                    if track_psnr {
+                                        y_quant_err_64x += y_errs[lane];
+                                    }
                                     y_masks[lane]
                                 };
-                                zz_blocks[blk_idx] = y_zz[lane];
                                 nz_masks[blk_idx] = m;
                                 dc_raw[blk_idx] = y_soa[0][lane] as i16;
                                 dc_skip[blk_idx] = prof.is_text_edge || prof.lambda_q8 < 192;
-                                if track_psnr {
-                                    y_quant_err_64x +=
-                                        soa_lane_parseval_sq_64x(&y_soa, lane, &y_zz[lane], qt_y);
-                                }
                                 count_block_huff_masked(
-                                    &zz_blocks[blk_idx],
+                                    zz_slot,
                                     m,
                                     &mut prev_y_dc,
                                     &mut freqs.y_dc,
@@ -272,29 +302,39 @@ fn encode_smart_rgb_core(
                         let jw_c = base_jnd_c * (256.0 / f32::from(min_c_lambda.clamp(96, 540)));
                         for (c_off, prev_dc) in [(0usize, &mut prev_cb_dc), (1, &mut prev_cr_dc)] {
                             if is_neutral {
-                                zz_blocks[blk_idx] = [0i16; 64];
+                                zz_blocks[blk_idx][0] = 0;
                                 nz_masks[blk_idx] = 0;
                                 dc_raw[blk_idx] = 0;
                                 dc_skip[blk_idx] = true;
                             } else {
                                 let lane = sub * 2 + c_off;
-                                let m = trellis_refine_ac_soa_masked(
-                                    &c_soa,
-                                    lane,
-                                    qt_c,
-                                    &costs.chroma_ac,
-                                    jw_c,
-                                    &mut c_zz[lane],
-                                    c_masks[lane],
-                                );
+                                let m = if track_psnr {
+                                    let (m, d_sq) = trellis_refine_ac_soa_masked_tracked(
+                                        &c_soa,
+                                        lane,
+                                        qt_c,
+                                        &costs.chroma_ac_fast,
+                                        jw_c,
+                                        &mut c_zz[lane],
+                                        c_masks[lane],
+                                    );
+                                    c_quant_err_64x += c_errs[lane] + d_sq;
+                                    m
+                                } else {
+                                    trellis_refine_ac_soa_masked(
+                                        &c_soa,
+                                        lane,
+                                        qt_c,
+                                        &costs.chroma_ac_fast,
+                                        jw_c,
+                                        &mut c_zz[lane],
+                                        c_masks[lane],
+                                    )
+                                };
                                 zz_blocks[blk_idx] = c_zz[lane];
                                 nz_masks[blk_idx] = m;
                                 dc_raw[blk_idx] = c_soa[0][lane] as i16;
                                 dc_skip[blk_idx] = c_zz[lane][0] == 0 && (m & !1u64) == 0;
-                                if track_psnr {
-                                    c_quant_err_64x +=
-                                        soa_lane_parseval_sq_64x(&c_soa, lane, &c_zz[lane], qt_c);
-                                }
                             }
                             count_block_huff_masked(
                                 &zz_blocks[blk_idx],
@@ -347,137 +387,4 @@ fn encode_smart_rgb_core(
 
         (out, psnr)
     }))
-}
-
-/// Smart color interior JPEG encoder with SharpYUV 4:2:0, psychovisual DQT,
-/// spatially-adaptive Viterbi DP Trellis, 2-pass optimal Huffman, and Kaleido 3 CFA mode.
-pub fn encode_smart_rgb_jpeg_with_guard(
-    rgb: &[u8],
-    width: u32,
-    height: u32,
-    quality: u8,
-    kaleido_3: bool,
-) -> Result<(Vec<u8>, f64)> {
-    encode_smart_rgb_jpeg_with_profile(
-        rgb,
-        width,
-        height,
-        quality,
-        kaleido_3,
-        SmartCompressionProfile::Default,
-    )
-}
-
-/// Profile-aware smart color interior JPEG encoder (`Default` / `Crisp` / `Compact`).
-pub fn encode_smart_rgb_jpeg_with_profile(
-    rgb: &[u8],
-    width: u32,
-    height: u32,
-    quality: u8,
-    kaleido_3: bool,
-    profile: SmartCompressionProfile,
-) -> Result<(Vec<u8>, f64)> {
-    let stride = (width as usize).saturating_mul(3);
-    let (q_sub, qc_sub, jy, jc, guard_db, nth, fy) = match profile {
-        SmartCompressionProfile::Default => (4u8, 9u8, 18.0f32, 13.5f32, 31.8f64, 1u8, 4u8),
-        SmartCompressionProfile::Crisp => (0u8, 5u8, 24.0f32, 18.5f32, 33.5f64, 1u8, 2u8),
-        SmartCompressionProfile::Compact => (10u8, 15u8, 13.0f32, 9.5f32, 29.8f64, 2u8, 6u8),
-    };
-    let q = quality.saturating_sub(q_sub).clamp(68, 92);
-    let run = |cfg| encode_smart_rgb_core(rgb, stride, width, height, cfg);
-    let f420 = SamplingFactor::F_2_2;
-    let f444 = SamplingFactor::F_1_1;
-    if kaleido_3 {
-        let qc = q.saturating_sub(qc_sub).clamp(46, 86);
-        let (bytes, psnr) = run(SmartRgbCfg::new(q, qc, f420, jy, jc, true, nth, fy, true))?;
-        if psnr >= guard_db {
-            return Ok((bytes, psnr));
-        }
-        return run(SmartRgbCfg::new(
-            q.max(88),
-            q.max(84),
-            f444,
-            32.0,
-            26.0,
-            true,
-            0,
-            0,
-            true,
-        ));
-    }
-    let (b420, p420) = run(SmartRgbCfg::new(
-        q,
-        q,
-        f420,
-        jy + 2.0,
-        jc + 3.0,
-        false,
-        nth.min(2),
-        fy.min(2),
-        true,
-    ))?;
-    if p420 >= guard_db {
-        return Ok((b420, p420));
-    }
-    let (b444, p444) = run(SmartRgbCfg::new(
-        q.max(88),
-        q.max(88),
-        f444,
-        32.0,
-        28.0,
-        false,
-        0,
-        0,
-        true,
-    ))?;
-    if p444 >= (guard_db - 0.5) {
-        return Ok((b444, p444));
-    }
-    run(SmartRgbCfg::new(
-        98, 98, f444, 64.0, 64.0, false, 0, 0, true,
-    ))
-}
-
-/// Crispness-preserving Smart `4:4:4` RGB JPEG encoder for covers & lockscreen thumbnails.
-pub fn encode_smart_rgb_jpeg_444(
-    rgb: &[u8],
-    width: u32,
-    height: u32,
-    quality: u8,
-) -> Result<Vec<u8>> {
-    let cfg = SmartRgbCfg::new(
-        quality,
-        quality,
-        SamplingFactor::F_1_1,
-        36.0,
-        32.0,
-        false,
-        0,
-        0,
-        false,
-    );
-    Ok(encode_smart_rgb_core(rgb, (width as usize).saturating_mul(3), width, height, cfg)?.0)
-}
-
-/// Zero-copy strided Smart RGB JPEG encoder for HDV 512×512 tiles & SD fallbacks.
-pub fn encode_smart_rgb_jpeg_strided(
-    rgb: &[u8],
-    row_stride: usize,
-    width: u32,
-    height: u32,
-    quality: u8,
-) -> Result<Vec<u8>> {
-    let qc = quality.saturating_sub(9).clamp(56, 84);
-    let cfg = SmartRgbCfg::new(
-        quality,
-        qc,
-        SamplingFactor::F_2_2,
-        20.0,
-        14.0,
-        true,
-        1,
-        4,
-        false,
-    );
-    Ok(encode_smart_rgb_core(rgb, row_stride, width, height, cfg)?.0)
 }
