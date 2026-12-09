@@ -37,13 +37,13 @@ use std::{
 /// `UpCUNet` (`scale = 2, offset = 36` output px = `18` input px border per side).
 /// Using `TILE_IN = 384` (`TILE_FULL_IN = 420`, divisible by 4 -> `TILE_OUT = 768`) cuts border
 /// padding waste >2x and keeps CoreML MLProgram ANE/Metal saturation high (~200-350 ms/page).
-#[cfg(any(not(all(target_os = "macos", target_arch = "x86_64")), test))]
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 const TILE_IN: usize = 384;
-#[cfg(any(not(all(target_os = "macos", target_arch = "x86_64")), test))]
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 const TILE_PAD_IN: usize = 18;
-#[cfg(any(not(all(target_os = "macos", target_arch = "x86_64")), test))]
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 const TILE_FULL_IN: usize = TILE_IN + 2 * TILE_PAD_IN; // 420 (divisible by 4!)
-#[cfg(any(not(all(target_os = "macos", target_arch = "x86_64")), test))]
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 const TILE_OUT: usize = TILE_IN * 2; // 768
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 const MAX_NEURAL_SESSIONS: usize = 4;
@@ -415,7 +415,7 @@ pub fn prewarm_neural_if_cached() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_os = "macos", target_arch = "x86_64"))))]
 pub(crate) fn verify_file_sha256(path: &std::path::Path) -> anyhow::Result<String> {
     paths::sha256_file(path)
 }

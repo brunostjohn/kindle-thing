@@ -379,7 +379,7 @@ pub(crate) fn apply_eink_ink_curve_simd(luma: &mut [u8], lut: &[u8; 256]) -> boo
             return false;
         }
         let (mut w_cnt, mut k_cnt) = (0usize, 0usize);
-        for &v in luma {
+        for &v in luma.iter() {
             w_cnt += usize::from(v >= 240);
             k_cnt += usize::from(v <= 28);
         }

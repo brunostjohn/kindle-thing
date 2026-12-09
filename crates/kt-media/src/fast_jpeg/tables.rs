@@ -61,6 +61,7 @@ pub(super) const ZIGZAG: [u8; 64] = [
 ];
 
 /// Inverse of [`ZIGZAG`] (maps natural 8×8 index -> zigzag index `0..64`).
+#[cfg(target_arch = "aarch64")]
 pub(super) const NAT_TO_ZIGZAG: [u8; 64] = {
     let mut inv = [0u8; 64];
     let mut zi = 0usize;

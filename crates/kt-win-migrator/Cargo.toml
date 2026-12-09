@@ -10,9 +10,11 @@ name = "kindle-thing-migrator"
 path = "src/main.rs"
 
 [dependencies]
-directories = { workspace = true }
 gpui-updater-core = { workspace = true }
 ureq = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+directories = { workspace = true }
 
 [lints]
 workspace = true

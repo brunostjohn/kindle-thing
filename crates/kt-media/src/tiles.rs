@@ -94,22 +94,29 @@ fn store_blob(bytes: Vec<u8>, spool: Option<&Mutex<MediaSpool>>) -> Option<Media
 fn is_tile_mono_rgb(tile_slice: &[u8], src_stride: usize, cw: usize, ch: usize) -> bool {
     for ry in 0..ch {
         let row = &tile_slice[ry * src_stride..ry * src_stride + cw * 3];
-        let mut x = 0usize;
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            use std::arch::aarch64::*;
-            let c4 = vdupq_n_u8(4);
-            while x + 16 <= cw {
-                let rgb = vld3q_u8(row.as_ptr().add(x * 3));
-                let hi = vmaxq_u8(vmaxq_u8(rgb.0, rgb.1), rgb.2);
-                let lo = vminq_u8(vminq_u8(rgb.0, rgb.1), rgb.2);
-                if vmaxvq_u8(vcgtq_u8(vsubq_u8(hi, lo), c4)) != 0 {
-                    return false;
+        let start_x = {
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+                let mut x = 0usize;
+                let c4 = vdupq_n_u8(4);
+                while x + 16 <= cw {
+                    let rgb = vld3q_u8(row.as_ptr().add(x * 3));
+                    let hi = vmaxq_u8(vmaxq_u8(rgb.0, rgb.1), rgb.2);
+                    let lo = vminq_u8(vminq_u8(rgb.0, rgb.1), rgb.2);
+                    if vmaxvq_u8(vcgtq_u8(vsubq_u8(hi, lo), c4)) != 0 {
+                        return false;
+                    }
+                    x += 16;
                 }
-                x += 16;
+                x
             }
-        }
-        for px in row[x * 3..].as_chunks::<3>().0 {
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                0usize
+            }
+        };
+        for px in row[start_x * 3..].as_chunks::<3>().0 {
             if px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]) > 4 {
                 return false;
             }
