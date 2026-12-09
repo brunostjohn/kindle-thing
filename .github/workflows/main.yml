@@ -22,7 +22,8 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       artifact_prefix: main
-      cache_prefix: rust
+      cache_prefix: rust-ci
+      cargo_profile: ci-release
       retention_days: 30
 
   bundle:

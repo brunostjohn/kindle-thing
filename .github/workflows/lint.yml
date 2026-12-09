@@ -10,6 +10,8 @@ jobs:
   rust-checks:
     name: Rust Format, Clippy & Tests
     runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
 
@@ -18,6 +20,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            mold \
             libfontconfig1-dev \
             libfreetype-dev \
             libxkbcommon-dev \
@@ -50,7 +53,7 @@ jobs:
       - name: Refresh ort-sys build script if ORT cache missed
         run: |
           if [ ! -d "$HOME/.cache/ort.pyke.io/dfbin" ]; then
-            rm -rf target/debug/build/ort-sys-* target/*/debug/build/ort-sys-*
+            rm -rf target/debug/build/ort-sys target/debug/build/ort-sys-* target/*/debug/build/ort-sys target/*/debug/build/ort-sys-*
           fi
 
       - name: Check formatting

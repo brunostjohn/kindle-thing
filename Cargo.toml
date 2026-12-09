@@ -143,3 +143,15 @@ strip = true
 [profile.release.package."*"]
 opt-level = 3
 codegen-units = 1
+
+# Fast optimized build for PR and `main` push CI: full opt-level=3 + parallel codegen
+# and Thin LTO (~4-6x faster compile & link while staying within ~1-2% of fat LTO perf).
+# Tagged releases (`release.yml`) continue using `--profile release` (full fat LTO, CGU=1).
+[profile.ci-release]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
+[profile.ci-release.package."*"]
+opt-level = 3
+codegen-units = 16

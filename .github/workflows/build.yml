@@ -11,6 +11,10 @@ on:
         description: Shared prefix for Rust cargo cache keys
         type: string
         default: rust
+      cargo_profile:
+        description: Cargo profile to build (ci-release for PR/main, release for tagged releases)
+        type: string
+        default: ci-release
       retention_days:
         description: Artifact retention in days
         type: number
@@ -27,12 +31,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS (aarch64 & amd64)
+          - name: macOS aarch64
             os: macos
-            arch: all
+            arch: aarch64
             runner: macos-15
-            target: aarch64-apple-darwin, x86_64-apple-darwin
-            artifact: dist/Kindle-Thing-macos-*.dmg
+            target: aarch64-apple-darwin
+            artifact: dist/Kindle-Thing-macos-aarch64.dmg
+
+          - name: macOS amd64
+            os: macos
+            arch: amd64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            artifact: dist/Kindle-Thing-macos-amd64.dmg
 
           - name: Windows amd64
             os: windows
@@ -71,6 +82,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            mold \
             libfontconfig1-dev \
             libfreetype-dev \
             libxkbcommon-dev \
@@ -132,21 +144,25 @@ jobs:
           path: ~/.cache/appimagetool
           key: appimagetool-${{ matrix.arch }}-v1
 
-      - name: Package macOS disk images
+      - name: Package macOS disk image
         if: matrix.os == 'macos'
         shell: bash
         env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          CARGO_PROFILE: ${{ inputs.cargo_profile }}
           KINDLE_THING_UPDATE_REPO: ${{ github.repository }}
           KINDLE_THING_MINISIGN_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           export MACOSX_DEPLOYMENT_TARGET=12.0
+          # macOS 15 / Xcode 16+ uses Apple's multi-threaded ld-prime by default (native parallel
+          # linking & ad-hoc codesign with zero SDK/Gatekeeper friction).
           export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=. --remap-path-prefix=$HOME=~"
 
           python3 scripts/fetch_models.py --out-dir "$PWD/target/bundled-models"
 
-          cargo build --locked --profile release --target aarch64-apple-darwin -p kindle-thing -p kt-cli --bin kindle-thing --bin kt
-          cargo build --locked --profile release --target x86_64-apple-darwin -p kindle-thing -p kt-cli --bin kindle-thing --bin kt
+          cargo build --locked --profile "$CARGO_PROFILE" --target "$TARGET" -p kindle-thing -p kt-cli --bin kindle-thing --bin kt
 
           version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
           if [[ -z "$version" ]]; then
@@ -154,7 +170,7 @@ jobs:
             exit 1
           fi
 
-          # Compile assets/AppIcon.icon once with preinstalled Xcode 26 on macos-15 so the bundle
+          # Compile assets/AppIcon.icon with preinstalled Xcode 26 on macos-15 so the bundle
           # gets both the macOS 26 Liquid Glass Assets.car and backwards-compatible AppIcon.icns.
           icon_dir="$PWD/target/macos-icon-resources"
           rm -rf "$icon_dir"
@@ -182,57 +198,53 @@ jobs:
           ls -lh "$icon_dir"
 
           mkdir -p "$PWD/dist"
-          for pair in "aarch64:aarch64-apple-darwin" "amd64:x86_64-apple-darwin"; do
-            arch="${pair%%:*}"
-            target="${pair#*:}"
-            binary_path="target/${target}/release/kindle-thing"
-            cli_binary_path="target/${target}/release/kt"
-            bundle_root="$PWD/target/macos-bundle-${arch}"
-            bundle_path="${bundle_root}/Kindle Thing.app"
-            rm -rf "$bundle_root"
-            mkdir -p "$bundle_path/Contents/MacOS" "$bundle_path/Contents/Resources/models"
-            cp "$binary_path" "$bundle_path/Contents/MacOS/kindle-thing"
-            cp "$cli_binary_path" "$bundle_path/Contents/MacOS/kt"
-            chmod +x "$bundle_path/Contents/MacOS/kindle-thing" "$bundle_path/Contents/MacOS/kt"
-            cp assets/Info.plist "$bundle_path/Contents/Info.plist"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$bundle_path/Contents/Info.plist"
-            cp "$icon_dir/AppIcon.icns" "$bundle_path/Contents/Resources/AppIcon.icns"
-            if [[ -s "$icon_dir/Assets.car" ]]; then
-              cp "$icon_dir/Assets.car" "$bundle_path/Contents/Resources/Assets.car"
-            else
-              /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$bundle_path/Contents/Info.plist" 2>/dev/null || true
+          binary_path="target/${TARGET}/${CARGO_PROFILE}/kindle-thing"
+          cli_binary_path="target/${TARGET}/${CARGO_PROFILE}/kt"
+          bundle_root="$PWD/target/macos-bundle-${ARCH}"
+          bundle_path="${bundle_root}/Kindle Thing.app"
+          rm -rf "$bundle_root"
+          mkdir -p "$bundle_path/Contents/MacOS" "$bundle_path/Contents/Resources/models"
+          cp "$binary_path" "$bundle_path/Contents/MacOS/kindle-thing"
+          cp "$cli_binary_path" "$bundle_path/Contents/MacOS/kt"
+          chmod +x "$bundle_path/Contents/MacOS/kindle-thing" "$bundle_path/Contents/MacOS/kt"
+          cp assets/Info.plist "$bundle_path/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$bundle_path/Contents/Info.plist"
+          cp "$icon_dir/AppIcon.icns" "$bundle_path/Contents/Resources/AppIcon.icns"
+          if [[ -s "$icon_dir/Assets.car" ]]; then
+            cp "$icon_dir/Assets.car" "$bundle_path/Contents/Resources/Assets.car"
+          else
+            /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$bundle_path/Contents/Info.plist" 2>/dev/null || true
+          fi
+          cp -R "$PWD/target/bundled-models/." "$bundle_path/Contents/Resources/models/"
+          ls -lh "$bundle_path/Contents/Resources" "$bundle_path/Contents/Resources/models"
+          codesign --force --deep --sign - "$bundle_path"
+          codesign --verify --deep --strict "$bundle_path"
+
+          dmg_stage="$PWD/target/dmg-stage-${ARCH}"
+          rm -rf "$dmg_stage"
+          mkdir -p "$dmg_stage"
+          ditto "$bundle_path" "$dmg_stage/Kindle Thing.app"
+          ln -s /Applications "$dmg_stage/Applications"
+
+          dmg_path="$PWD/dist/Kindle-Thing-macos-${ARCH}.dmg"
+          rm -f "$dmg_path"
+          for attempt in 1 2 3; do
+            if hdiutil create \
+              -volname "Kindle Thing" \
+              -srcfolder "$dmg_stage" \
+              -ov \
+              -format UDZO \
+              "$dmg_path"; then
+              break
             fi
-            cp -R "$PWD/target/bundled-models/." "$bundle_path/Contents/Resources/models/"
-            ls -lh "$bundle_path/Contents/Resources" "$bundle_path/Contents/Resources/models"
-            codesign --force --deep --sign - "$bundle_path"
-            codesign --verify --deep --strict "$bundle_path"
-
-            dmg_stage="$PWD/target/dmg-stage-${arch}"
-            rm -rf "$dmg_stage"
-            mkdir -p "$dmg_stage"
-            ditto "$bundle_path" "$dmg_stage/Kindle Thing.app"
-            ln -s /Applications "$dmg_stage/Applications"
-
-            dmg_path="$PWD/dist/Kindle-Thing-macos-${arch}.dmg"
-            rm -f "$dmg_path"
-            for attempt in 1 2 3; do
-              if hdiutil create \
-                -volname "Kindle Thing" \
-                -srcfolder "$dmg_stage" \
-                -ov \
-                -format UDZO \
-                "$dmg_path"; then
-                break
-              fi
-              if [[ "$attempt" -eq 3 ]]; then
-                echo "hdiutil create failed after 3 attempts for ${arch}" >&2
-                exit 1
-              fi
-              sleep 2
-            done
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "hdiutil create failed after 3 attempts for ${ARCH}" >&2
+              exit 1
+            fi
+            sleep 2
           done
 
-          ls -lh "$PWD/dist"/Kindle-Thing-macos-*.dmg
+          ls -lh "$dmg_path"
 
       - name: Package Windows MSI installer and legacy migration bootstrapper
         if: matrix.os == 'windows'
@@ -240,6 +252,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
+          CARGO_PROFILE: ${{ inputs.cargo_profile }}
           KINDLE_THING_UPDATE_REPO: ${{ github.repository }}
           KINDLE_THING_MINISIGN_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
         run: |
@@ -247,6 +260,26 @@ jobs:
           $RepoRoot = (Get-Location).Path
           $Target = $env:TARGET
           $Arch = $env:ARCH
+          $CargoProfile = $env:CARGO_PROFILE
+
+          # Prefer LLVM's lld-link (bundled with rustup or preinstalled LLVM/VS) for 3-8x faster
+          # PE32+ linking with identical runtime codegen to MSVC link.exe.
+          $Sysroot = (& rustc --print sysroot).Trim()
+          $LldCandidates = @(
+            (Join-Path $Sysroot "lib\rustlib\$Target\bin\gcc-ld\lld-link.exe"),
+            (Get-Command lld-link.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1),
+            "C:\Program Files\LLVM\bin\lld-link.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $LldLink = $LldCandidates | Select-Object -First 1
+          if (-not $LldLink) {
+            $VsLld = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio" -Filter "lld-link.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($VsLld) { $LldLink = $VsLld.FullName }
+          }
+          if ($LldLink) {
+            $TargetEnvKey = "CARGO_TARGET_" + ($Target.ToUpperInvariant() -replace '-', '_') + "_LINKER"
+            Set-Item -Path "Env:$TargetEnvKey" -Value $LldLink
+            Write-Host "Using fast Windows linker ($TargetEnvKey): $LldLink"
+          }
 
           if (-not $env:GPUI_FXC_PATH) {
             $kitsBin = "C:\Program Files (x86)\Windows Kits\10\bin"
@@ -288,7 +321,13 @@ jobs:
             $env:RUSTFLAGS = $remapFlags
           }
 
-          & cargo build --locked --profile release --target $Target -p kindle-thing -p kt-cli -p kt-win-migrator --bin kindle-thing --bin kt --bin kindle-thing-migrator
+          $ReleaseDir = Join-Path $RepoRoot "target\$Target\$CargoProfile"
+          if (-not (Test-Path (Join-Path $ReleaseDir "DirectML.dll"))) {
+            Get-ChildItem -Path (Join-Path $ReleaseDir "build") -Filter "ort-sys*" -ErrorAction SilentlyContinue |
+              Remove-Item -Recurse -Force
+          }
+
+          & cargo build --locked --profile $CargoProfile --target $Target -p kindle-thing -p kt-cli -p kt-win-migrator --bin kindle-thing --bin kt --bin kindle-thing-migrator
           if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
           }
@@ -303,7 +342,6 @@ jobs:
           while ($VerParts.Count -lt 4) { $VerParts += "0" }
           $MsiVersion = ($VerParts[0..3] -join '.')
 
-          $ReleaseDir = Join-Path $RepoRoot "target\$Target\release"
           $BinaryPath = Join-Path $ReleaseDir "kindle-thing.exe"
           $CliBinaryPath = Join-Path $ReleaseDir "kt.exe"
           $MigratorPath = Join-Path $ReleaseDir "kindle-thing-migrator.exe"
@@ -398,18 +436,19 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
+          CARGO_PROFILE: ${{ inputs.cargo_profile }}
           KINDLE_THING_UPDATE_REPO: ${{ github.repository }}
           KINDLE_THING_MINISIGN_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
         run: |
           set -euo pipefail
-          export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=. --remap-path-prefix=$HOME=~"
+          export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=mold --remap-path-prefix=$PWD=. --remap-path-prefix=$HOME=~"
 
           python3 scripts/fetch_models.py --out-dir "$PWD/target/bundled-models"
 
-          cargo build --locked --profile release --target "$TARGET" -p kindle-thing -p kt-cli --bin kindle-thing --bin kt
+          cargo build --locked --profile "$CARGO_PROFILE" --target "$TARGET" -p kindle-thing -p kt-cli --bin kindle-thing --bin kt
 
-          binary_path="target/$TARGET/release/kindle-thing"
-          cli_binary_path="target/$TARGET/release/kt"
+          binary_path="target/$TARGET/$CARGO_PROFILE/kindle-thing"
+          cli_binary_path="target/$TARGET/$CARGO_PROFILE/kt"
           case "$TARGET" in
             x86_64-unknown-linux-gnu)  appimage_arch="x86_64" ;;
             aarch64-unknown-linux-gnu) appimage_arch="aarch64" ;;

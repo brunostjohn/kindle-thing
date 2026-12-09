@@ -46,7 +46,8 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       artifact_prefix: release
-      cache_prefix: rust
+      cache_prefix: rust-release
+      cargo_profile: release
       retention_days: 90
 
   publish:

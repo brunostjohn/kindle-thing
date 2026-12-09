@@ -21,7 +21,8 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       artifact_prefix: pr-${{ github.event.pull_request.number }}
-      cache_prefix: rust
+      cache_prefix: rust-ci
+      cargo_profile: ci-release
       retention_days: 7
 
   summary:
