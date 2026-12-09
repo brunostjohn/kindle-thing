@@ -1,0 +1,19 @@
+[package]
+name = "kt-ion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fake-ui = []
+
+[dependencies]
+anyhow = { workspace = true }
+rustc-hash = { workspace = true }
+
+[dev-dependencies]
+hex = { workspace = true }
+
+[lints]
+workspace = true

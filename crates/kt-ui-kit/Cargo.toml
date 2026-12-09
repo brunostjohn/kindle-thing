@@ -1,0 +1,32 @@
+[package]
+name = "kt-ui-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fake-ui = [
+    "gpui-kit/profiler",
+    "kt-core/fake-ui",
+    "kt-media/fake-ui",
+    "kt-metadata/fake-ui",
+    "kt-device/fake-ui",
+    "kt-epub/fake-ui",
+]
+
+[dependencies]
+kt-core = { workspace = true }
+kt-media = { workspace = true }
+kt-metadata = { workspace = true }
+kt-device = { workspace = true }
+kt-epub = { workspace = true }
+gpui-kit = { workspace = true }
+image = { workspace = true }
+pic-scale = { workspace = true }
+serde = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true

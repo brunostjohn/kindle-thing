@@ -1,0 +1,23 @@
+[package]
+name = "kt-sidecars"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fake-ui = ["kt-core/fake-ui", "kt-media/fake-ui"]
+
+[dependencies]
+kt-core = { workspace = true }
+kt-media = { workspace = true }
+anyhow = { workspace = true }
+image = { workspace = true }
+pic-scale = { workspace = true }
+rusqlite = { workspace = true }
+rustc-hash = { workspace = true }
+sha1 = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true

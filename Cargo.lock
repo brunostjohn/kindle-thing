@@ -3850,46 +3850,23 @@ dependencies = [
  "anyhow",
  "async-channel",
  "block2 0.6.2",
- "bytemuck",
- "bytes",
- "chrono",
- "directories",
- "flate2",
- "futures",
  "gpui-fps",
  "gpui-kit",
  "gpui-updater-core",
- "hayro",
- "hex",
- "html5ever",
  "image",
- "jpeg-encoder",
- "markup5ever_rcdom",
- "mtp-rs",
- "nusb",
+ "kt-core",
+ "kt-engine",
+ "kt-ui-kit",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pic-scale",
- "rars",
- "regex",
- "reqwest",
- "roxmltree 0.21.2",
- "rusqlite",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
- "sevenz-rust2",
- "sha1",
- "sha2 0.11.1",
- "smol",
  "tokio",
- "ureq",
  "url",
  "uuid",
- "wgpu",
- "zip",
- "zune-jpeg 0.5.15",
 ]
 
 [[package]]
@@ -3910,6 +3887,369 @@ checksum = "07293a4e297ac234359b510362495713f75ea345d5307140414f20c69ffeb087"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
+]
+
+[[package]]
+name = "kt-books"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "image",
+ "kt-core",
+ "kt-doc-formats",
+ "kt-epub",
+ "kt-ion",
+ "kt-kfx",
+ "kt-media",
+ "kt-metadata",
+ "kt-online",
+ "kt-pdf",
+ "kt-sidecars",
+ "pic-scale",
+ "rars",
+ "roxmltree 0.21.2",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sevenz-rust2",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "kt-core"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "hex",
+ "html5ever",
+ "markup5ever_rcdom",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "url",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "kt-device"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "bytes",
+ "chrono",
+ "directories",
+ "futures",
+ "hex",
+ "image",
+ "kt-core",
+ "kt-ion",
+ "kt-kfx",
+ "kt-media",
+ "kt-metadata",
+ "kt-sidecars",
+ "mtp-rs",
+ "nusb",
+ "pic-scale",
+ "regex",
+ "roxmltree 0.21.2",
+ "rusqlite",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "smol",
+ "ureq",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "kt-doc-formats"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "html5ever",
+ "image",
+ "kt-core",
+ "kt-epub",
+ "kt-ion",
+ "kt-kfx",
+ "kt-media",
+ "kt-metadata",
+ "kt-sidecars",
+ "markup5ever_rcdom",
+ "roxmltree 0.21.2",
+ "rustc-hash 2.1.3",
+ "sha2 0.11.1",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "kt-engine"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "bytes",
+ "chrono",
+ "directories",
+ "flate2",
+ "futures",
+ "image",
+ "kt-books",
+ "kt-core",
+ "kt-device",
+ "kt-doc-formats",
+ "kt-epub",
+ "kt-ion",
+ "kt-kfx",
+ "kt-kvg",
+ "kt-media",
+ "kt-metadata",
+ "kt-online",
+ "kt-pdf",
+ "kt-preview",
+ "kt-sidecars",
+ "nusb",
+ "pic-scale",
+ "rars",
+ "roxmltree 0.21.2",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sevenz-rust2",
+ "smol",
+ "url",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "kt-epub"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "hex",
+ "html5ever",
+ "image",
+ "kt-core",
+ "kt-ion",
+ "kt-kfx",
+ "kt-kvg",
+ "kt-media",
+ "kt-metadata",
+ "kt-sidecars",
+ "markup5ever_rcdom",
+ "pic-scale",
+ "roxmltree 0.21.2",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "url",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "kt-ion"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "rustc-hash 2.1.3",
+]
+
+[[package]]
+name = "kt-kfx"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "hex",
+ "image",
+ "kt-core",
+ "kt-ion",
+ "kt-kvg",
+ "kt-media",
+ "kt-metadata",
+ "pic-scale",
+ "rustc-hash 2.1.3",
+ "serde",
+ "sha1",
+ "sha2 0.11.1",
+ "url",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "kt-kvg"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "html5ever",
+ "kt-core",
+ "kt-ion",
+ "markup5ever_rcdom",
+ "rustc-hash 2.1.3",
+]
+
+[[package]]
+name = "kt-media"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "directories",
+ "flate2",
+ "hex",
+ "image",
+ "jpeg-encoder",
+ "kt-core",
+ "pic-scale",
+ "rars",
+ "serde",
+ "serde_json",
+ "sevenz-rust2",
+ "sha2 0.11.1",
+ "smol",
+ "ureq",
+ "uuid",
+ "wgpu",
+ "zip",
+ "zune-jpeg 0.5.15",
+]
+
+[[package]]
+name = "kt-metadata"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "kt-core",
+ "regex",
+ "roxmltree 0.21.2",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "kt-online"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "bytes",
+ "directories",
+ "futures",
+ "hex",
+ "html5ever",
+ "image",
+ "kt-core",
+ "kt-media",
+ "kt-metadata",
+ "markup5ever_rcdom",
+ "regex",
+ "reqwest",
+ "roxmltree 0.21.2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tokio",
+ "ureq",
+ "url",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "kt-pdf"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "flate2",
+ "hayro",
+ "hex",
+ "image",
+ "kt-core",
+ "kt-doc-formats",
+ "kt-epub",
+ "kt-ion",
+ "kt-kfx",
+ "kt-media",
+ "kt-sidecars",
+ "pic-scale",
+ "rustc-hash 2.1.3",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "kt-preview"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "html5ever",
+ "image",
+ "kt-core",
+ "kt-doc-formats",
+ "kt-epub",
+ "kt-ion",
+ "kt-kfx",
+ "kt-media",
+ "kt-metadata",
+ "kt-online",
+ "kt-pdf",
+ "markup5ever_rcdom",
+ "pic-scale",
+ "roxmltree 0.21.2",
+ "serde",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "kt-sidecars"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "image",
+ "kt-core",
+ "kt-media",
+ "pic-scale",
+ "rusqlite",
+ "rustc-hash 2.1.3",
+ "sha1",
+ "uuid",
+]
+
+[[package]]
+name = "kt-ui-kit"
+version = "0.4.0"
+dependencies = [
+ "gpui-kit",
+ "image",
+ "kt-core",
+ "kt-device",
+ "kt-epub",
+ "kt-media",
+ "kt-metadata",
+ "pic-scale",
+ "serde",
+ "url",
+ "uuid",
 ]
 
 [[package]]

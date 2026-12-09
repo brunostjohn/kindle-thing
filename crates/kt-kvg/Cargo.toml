@@ -1,0 +1,20 @@
+[package]
+name = "kt-kvg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fake-ui = ["kt-core/fake-ui", "kt-ion/fake-ui"]
+
+[dependencies]
+kt-core = { workspace = true }
+kt-ion = { workspace = true }
+anyhow = { workspace = true }
+html5ever = { workspace = true }
+markup5ever_rcdom = { workspace = true }
+rustc-hash = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,37 @@
+[package]
+name = "kt-online"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fake-ui = ["kt-core/fake-ui", "kt-media/fake-ui", "kt-metadata/fake-ui"]
+
+[dependencies]
+kt-core = { workspace = true }
+kt-media = { workspace = true }
+kt-metadata = { workspace = true }
+anyhow = { workspace = true }
+async-channel = { workspace = true }
+bytes = { workspace = true }
+directories = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+html5ever = { workspace = true }
+image = { workspace = true }
+markup5ever_rcdom = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+roxmltree = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+ureq = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+zip = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,38 @@
+[package]
+name = "kt-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fake-ui = ["kt-core/fake-ui"]
+
+[dependencies]
+kt-core = { workspace = true }
+anyhow = { workspace = true }
+bytemuck = { workspace = true }
+directories = { workspace = true }
+flate2 = { workspace = true }
+hex = { workspace = true }
+image = { workspace = true }
+jpeg-encoder = { workspace = true }
+pic-scale = { workspace = true }
+rars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sevenz-rust2 = { workspace = true }
+sha2 = { workspace = true }
+smol = { workspace = true }
+ureq = { workspace = true }
+uuid = { workspace = true }
+wgpu = { workspace = true }
+zip = { workspace = true }
+zune-jpeg = { workspace = true }
+
+[dev-dependencies]
+rars = { version = "0.13", default-features = false, features = ["write", "cjk-names"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate", "ppmd", "compress"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,41 @@
+[package]
+name = "kt-doc-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fake-ui = [
+    "kt-core/fake-ui",
+    "kt-ion/fake-ui",
+    "kt-sidecars/fake-ui",
+    "kt-kfx/fake-ui",
+    "kt-epub/fake-ui",
+    "kt-media/fake-ui",
+    "kt-metadata/fake-ui",
+]
+
+[dependencies]
+kt-core = { workspace = true }
+kt-ion = { workspace = true }
+kt-sidecars = { workspace = true }
+kt-kfx = { workspace = true }
+kt-epub = { workspace = true }
+kt-media = { workspace = true }
+kt-metadata = { workspace = true }
+anyhow = { workspace = true }
+hex = { workspace = true }
+html5ever = { workspace = true }
+markup5ever_rcdom = { workspace = true }
+roxmltree = { workspace = true }
+rustc-hash = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true }
+
+[lints]
+workspace = true

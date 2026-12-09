@@ -1,0 +1,41 @@
+[package]
+name = "kt-device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fake-ui = ["kt-core/fake-ui", "kt-ion/fake-ui", "kt-sidecars/fake-ui", "kt-media/fake-ui", "kt-metadata/fake-ui", "kt-kfx/fake-ui"]
+
+[dependencies]
+kt-core = { workspace = true }
+kt-ion = { workspace = true }
+kt-sidecars = { workspace = true }
+kt-media = { workspace = true }
+kt-metadata = { workspace = true }
+kt-kfx = { workspace = true }
+anyhow = { workspace = true }
+async-channel = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+directories = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+image = { workspace = true }
+mtp-rs = { workspace = true }
+nusb = { workspace = true }
+pic-scale = { workspace = true }
+regex = { workspace = true }
+roxmltree = { workspace = true }
+rusqlite = { workspace = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+smol = { workspace = true }
+ureq = { workspace = true }
+uuid = { workspace = true }
+zip = { workspace = true }
+
+[lints]
+workspace = true

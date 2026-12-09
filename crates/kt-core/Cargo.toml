@@ -1,0 +1,25 @@
+[package]
+name = "kt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fake-ui = []
+
+[dependencies]
+anyhow = { workspace = true }
+directories = { workspace = true }
+hex = { workspace = true }
+html5ever = { workspace = true }
+markup5ever_rcdom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+zip = { workspace = true }
+
+[lints]
+workspace = true

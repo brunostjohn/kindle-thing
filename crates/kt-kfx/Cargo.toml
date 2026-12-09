@@ -1,0 +1,31 @@
+[package]
+name = "kt-kfx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+fake-ui = ["kt-core/fake-ui", "kt-ion/fake-ui", "kt-kvg/fake-ui", "kt-media/fake-ui", "kt-metadata/fake-ui"]
+
+[dependencies]
+kt-core = { workspace = true }
+kt-ion = { workspace = true }
+kt-kvg = { workspace = true }
+kt-media = { workspace = true }
+kt-metadata = { workspace = true }
+anyhow = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+image = { workspace = true }
+pic-scale = { workspace = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+zip = { workspace = true }
+
+[lints]
+workspace = true
