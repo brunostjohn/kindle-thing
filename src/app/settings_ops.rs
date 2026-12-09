@@ -2,6 +2,7 @@ use super::*;
 
 impl KindleThing {
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.refresh_agent_cli_status();
         self.settings_view = true;
         cx.notify();
     }

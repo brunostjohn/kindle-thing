@@ -18,6 +18,8 @@
     &middot;
     <a href="#getting-started">Getting started</a>
     &middot;
+    <a href="#cli--ai-agent-support">CLI &amp; Agents</a>
+    &middot;
     <a href="#building">Building</a>
   </p>
 </div>
@@ -27,6 +29,7 @@
   <ol>
     <li><a href="#about-the-project">About the project</a></li>
     <li><a href="#getting-started">Getting started</a></li>
+    <li><a href="#cli--ai-agent-support">CLI &amp; AI agent support</a></li>
     <li><a href="#building">Building</a></li>
     <li><a href="#contributing">Contributing</a></li>
     <li><a href="#sponsors">Sponsors</a></li>
@@ -73,6 +76,22 @@ Platform USB notes:
   sudo cp assets/linux/99-kindle-thing.rules /etc/udev/rules.d/
   sudo udevadm control --reload-rules && sudo udevadm trigger
   ```
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+## CLI & AI agent support
+
+Kindle Thing bundles its headless, GPU/SIMD-accelerated CLI (`kt`, crate `crates/kt-cli`, zero GUI dependencies) directly inside every macOS `.dmg`, Windows `.msi` (automatically added to `PATH`), and Linux `.AppImage` release — and updates it alongside the app:
+
+```sh
+cargo build --release -p kt-cli
+./target/release/kt --help
+```
+
+- **Global AI agent skill installer:** open **Settings → CLI & AI agents → Install skill** (or run `kt config install-skill`) to install the `kindle-thing-cli` skill globally into `~/.agents/skills/` and `~/.claude/skills/`. Once installed, it automatically stays in sync whenever Kindle Thing updates.
+- **Dual-mode output contract:** `stdout` emits clean human tables on a TTY and a single structured JSON envelope (`--json` or auto-detected when piped, with `--ndjson` and `--fields` projection). `stderr` streams live animated progress bars on a TTY or throttled **NDJSON progress events** (`start`, `item_start`, `progress` with `pct`/`pages/s`/`MB/s`/`eta_ms`, `item_done`, `done`) when piped or passed `--progress ndjson`.
+- **Full end-to-end capabilities:** `kt book` (`inspect`, `convert`, `merge`, `split`, `fetch-url`), `kt device` (`status`, `books`, `send`, `delete`, `meta`, `auto-group`, `pull`, `clippings`, `vocab`, `backup`, `fonts`, `eject`), `kt online` (`search`, `comic-info`, `download`, `auth`), `kt calibre`, `kt metadata`, `kt config` (`doctor`, `set`, `show`, `install-skill`), `kt models`, plus runtime self-description via `kt schema --json` and `kt guide`.
+- **Docs & Agent Skill:** See [docs/CLI.md](docs/CLI.md) for the full reference and [skills/kindle-thing-cli/SKILL.md](skills/kindle-thing-cli/SKILL.md) for the ready-to-use Agent Skill.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

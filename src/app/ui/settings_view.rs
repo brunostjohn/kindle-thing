@@ -68,6 +68,9 @@ impl KindleThing {
         }
         self.settings.zlib_domain.hash(&mut hasher);
         self.settings.max_parallel_downloads.hash(&mut hasher);
+        self.agent_skill_status.hash(&mut hasher);
+        self.cli_install_status.hash(&mut hasher);
+        self.agent_cli_feedback.hash(&mut hasher);
         let before_layout_key = hasher.finish();
 
         let page = sticky_virtual_page(
@@ -93,7 +96,7 @@ impl KindleThing {
         .before_blocks(
             cx.entity().clone(),
             before_layout_key,
-            7,
+            8,
             px(20.),
             if total_presets > 0 { px(4.) } else { px(0.) },
             |this, block_ix, _window, cx| this.settings_before_block(block_ix, cx),
@@ -177,6 +180,7 @@ impl KindleThing {
             3 => self.settings_comic_processing_card(cx),
             4 => self.settings_comic_layout_card(cx),
             5 => self.settings_books_pdf_card(cx),
+            6 => self.settings_agent_cli_card(cx),
             _ => self.settings_presets_header(cx),
         }
     }

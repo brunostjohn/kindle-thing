@@ -197,6 +197,9 @@ impl KindleThing {
             update_cancel: None,
             update_restart_path: None,
             update_generation: 0,
+            agent_skill_status: kt_core::agent_skill::AgentSkillStatus::default(),
+            cli_install_status: kt_core::agent_skill::CliInstallStatus::default(),
+            agent_cli_feedback: None,
             #[cfg(not(feature = "fake-ui"))]
             _instance_lock: Some(instance_lock),
             #[cfg(not(feature = "fake-ui"))]
@@ -256,6 +259,7 @@ impl KindleThing {
             }
         })
         .detach();
+        app.sync_agent_skills_on_launch();
         app.invalidate_book_caches();
         if !imports.is_empty() {
             app.import_paths(imports, window, cx);

@@ -1,0 +1,33 @@
+[package]
+name = "kt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Agent-friendly CLI for Kindle Thing — convert, organize, download, and manage Kindle books & comics"
+publish = false
+
+[[bin]]
+name = "kt"
+path = "src/main.rs"
+
+[dependencies]
+kt-core = { workspace = true }
+kt-books = { workspace = true }
+kt-device = { workspace = true }
+kt-doc-formats = { workspace = true }
+kt-kfx = { workspace = true }
+kt-media = { workspace = true }
+kt-metadata = { workspace = true }
+kt-online = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+clap_complete = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true

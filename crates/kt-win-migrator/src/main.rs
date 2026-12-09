@@ -15,6 +15,8 @@ const REG_KEY: &str = r"HKCU\Software\Kindle Thing";
 #[cfg(any(target_os = "windows", test))]
 const APP_EXE_NAME: &str = "kindle-thing.exe";
 #[cfg(any(target_os = "windows", test))]
+const CLI_EXE_NAME: &str = "kt.exe";
+#[cfg(any(target_os = "windows", test))]
 const DIRECTML_DLL_NAME: &str = "DirectML.dll";
 #[cfg(target_os = "windows")]
 const APPLIED_VERSION_FILE: &str = ".applied-version";
@@ -80,7 +82,10 @@ fn is_complete_install(dir: &Path) -> bool {
             })
         })
     });
-    dir.join(APP_EXE_NAME).is_file() && dir.join(DIRECTML_DLL_NAME).is_file() && has_model
+    dir.join(APP_EXE_NAME).is_file()
+        && dir.join(CLI_EXE_NAME).is_file()
+        && dir.join(DIRECTML_DLL_NAME).is_file()
+        && has_model
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -328,6 +333,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!is_complete_install(&dir));
         std::fs::write(dir.join(APP_EXE_NAME), b"exe").unwrap();
+        assert!(!is_complete_install(&dir));
+        std::fs::write(dir.join(CLI_EXE_NAME), b"cli").unwrap();
         assert!(!is_complete_install(&dir));
         std::fs::write(dir.join(DIRECTML_DLL_NAME), b"dll").unwrap();
         assert!(!is_complete_install(&dir));

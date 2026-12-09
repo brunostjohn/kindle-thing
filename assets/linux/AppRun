@@ -96,4 +96,16 @@ if [ -d "$HERE/usr/lib" ]; then
   fi
 fi
 
+# Multi-call dispatch: when invoked via a `kt` symlink (e.g. ~/.local/bin/kt -> Kindle-Thing.AppImage)
+# or as `Kindle-Thing.AppImage kt ...`, run the bundled `kt` CLI directly with full GPU & model access.
+case "$(basename "${ARGV0:-$0}")" in
+  kt)
+    exec "$HERE/usr/bin/kt" "$@"
+    ;;
+esac
+if [ "${1:-}" = "kt" ]; then
+  shift
+  exec "$HERE/usr/bin/kt" "$@"
+fi
+
 exec "$HERE/usr/bin/kindle-thing" "$@"

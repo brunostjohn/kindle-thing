@@ -73,6 +73,8 @@ url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 regex = "1"
 rusqlite = { version = "0.35", features = ["bundled"] }
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

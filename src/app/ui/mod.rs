@@ -13,6 +13,7 @@ mod overlays;
 mod queue_view;
 mod selection_bar;
 mod selection_bar_wrap;
+mod settings_agent_cli;
 mod settings_books_pdf;
 mod settings_comic_pdf;
 mod settings_kindle;

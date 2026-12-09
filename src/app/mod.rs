@@ -257,6 +257,9 @@ pub struct KindleThing {
     update_cancel: Option<gpui_updater_core::CancelToken>,
     update_restart_path: Option<PathBuf>,
     update_generation: u64,
+    agent_skill_status: kt_core::agent_skill::AgentSkillStatus,
+    cli_install_status: kt_core::agent_skill::CliInstallStatus,
+    agent_cli_feedback: Option<String>,
     #[cfg(not(feature = "fake-ui"))]
     _instance_lock: Option<std::fs::File>,
     #[cfg(not(feature = "fake-ui"))]
