@@ -2,8 +2,8 @@
 
 use crate::{
     device::{
-        KindleDevice, is_kindle_usb_device, kindle_device_name, scan_mounted_kindle_volumes,
-        volume_storage_info,
+        KindleDevice, is_kindle_usb_device, kindle_device_name, kindle_device_serial,
+        scan_mounted_kindle_volumes, volume_storage_info,
     },
     event::{Event, emit},
     request::Request,
@@ -64,9 +64,14 @@ fn detect_passive_kindle_model(
     let version_txt = volumes.first().and_then(|(vol_path, _)| {
         fs::read_to_string(vol_path.join("system").join("version.txt")).ok()
     });
+    let first_serial = kindles.first().and_then(|(_, _, s)| s.as_deref());
     if let Some((_, vol_name)) = volumes.first()
-        && let Some(model) =
-            KindleModel::detect_from_device_info(vol_name, version_txt.as_deref(), None)
+        && let Some(model) = KindleModel::detect_from_device_info(
+            vol_name,
+            version_txt.as_deref(),
+            None,
+            first_serial,
+        )
     {
         return Some(model);
     }
@@ -74,18 +79,25 @@ fn detect_passive_kindle_model(
         for dev in list {
             if is_kindle_usb_device(&dev) {
                 let product = kindle_device_name(&dev);
+                let serial = kindle_device_serial(&dev);
                 if let Some(model) = KindleModel::detect_from_device_info(
                     &product,
                     version_txt.as_deref(),
                     Some(dev.product_id()),
+                    serial.as_deref(),
                 ) {
                     return Some(model);
                 }
             }
         }
     }
-    kindles.first().and_then(|(_, usb_name, _)| {
-        KindleModel::detect_from_device_info(usb_name, version_txt.as_deref(), None)
+    kindles.first().and_then(|(_, usb_name, serial)| {
+        KindleModel::detect_from_device_info(
+            usb_name,
+            version_txt.as_deref(),
+            None,
+            serial.as_deref(),
+        )
     })
 }
 

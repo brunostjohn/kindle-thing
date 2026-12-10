@@ -145,20 +145,64 @@ fn defaults_and_round_trip_persistence() {
     assert_eq!(reloaded_off.comic_upscale, ComicUpscale::Fast);
 
     assert_eq!(
-        KindleModel::detect_from_device_info("Kindle Scribe Colorsoft", None, None),
+        KindleModel::detect_from_device_info("Kindle Scribe Colorsoft", None, None, None),
         Some(KindleModel::ScribeColorsoft)
     );
     assert_eq!(KindleModel::ScribeColorsoft.dimensions(), (1980, 2640));
     assert!(KindleModel::ScribeColorsoft.is_color());
 
+    assert_eq!(KindleModel::Scribe11.dimensions(), (1980, 2640));
+    assert!(!KindleModel::Scribe11.is_color());
     assert_eq!(
-        KindleModel::detect_from_device_info("Kindle Paperwhite", None, Some(0x9980)),
+        KindleModel::detect_from_device_info(
+            "Kindle Scribe",
+            None,
+            Some(0x9981),
+            Some("G6G4XXXXXXXXXXXX"),
+        ),
+        Some(KindleModel::Scribe11)
+    );
+    assert_eq!(
+        KindleModel::detect_from_device_info(
+            "Kindle Scribe",
+            None,
+            Some(0x9981),
+            Some("G8S1XXXXXXXXXXXX"),
+        ),
+        Some(KindleModel::Scribe)
+    );
+    assert_eq!(
+        KindleModel::detect_from_device_info("Kindle Scribe", None, Some(0x9981), None),
+        Some(KindleModel::Scribe)
+    );
+    assert_eq!(
+        KindleModel::detect_from_device_info(
+            "Kindle Scribe Colorsoft",
+            None,
+            None,
+            Some("G6G4XXXXXXXXXXXX"),
+        ),
+        Some(KindleModel::ScribeColorsoft)
+    );
+    assert_eq!(
+        serde_json::from_str::<KindleModel>("\"scribe\"").unwrap(),
+        KindleModel::Scribe
+    );
+    assert_eq!(
+        serde_json::from_str::<KindleModel>("\"scribe_11\"").unwrap(),
+        KindleModel::Scribe11
+    );
+    assert_eq!(KindleModel::Scribe11.as_str(), "scribe_11");
+
+    assert_eq!(
+        KindleModel::detect_from_device_info("Kindle Paperwhite", None, Some(0x9980), None),
         Some(KindleModel::Paperwhite12)
     );
     assert_eq!(
         KindleModel::detect_from_device_info(
             "Kindle Paperwhite",
             Some("Kindle 5.12.2 (Paperwhite 11th Gen)"),
+            None,
             None,
         ),
         Some(KindleModel::Paperwhite11)

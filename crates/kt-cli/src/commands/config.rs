@@ -111,13 +111,14 @@ fn apply_setting_pair(settings: &mut Settings, key: &str, val: &str) -> CliResul
                 "paperwhite12" | "paperwhite_12" => KindleModel::Paperwhite12,
                 "colorsoft" => KindleModel::Colorsoft,
                 "scribe" => KindleModel::Scribe,
+                "scribe_11" | "scribe11" => KindleModel::Scribe11,
                 "scribe_colorsoft" | "scribecolorsoft" => KindleModel::ScribeColorsoft,
                 "basic" => KindleModel::Basic,
                 "oasis" => KindleModel::Oasis,
                 _ => {
                     return Err(CliError::config(
                         format!("Invalid kindle_model '{v}'."),
-                        "Valid: auto, paperwhite_11, paperwhite_12, colorsoft, scribe, scribe_colorsoft, basic, oasis.",
+                        "Valid: auto, paperwhite_11, paperwhite_12, colorsoft, scribe, scribe_11, scribe_colorsoft, basic, oasis.",
                     ));
                 }
             };

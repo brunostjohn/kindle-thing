@@ -69,17 +69,25 @@ impl UsbMassStorageSession {
             })
         });
         let serial = usb_info.as_ref().and_then(|(_, _, s)| s.clone());
-        let detected_model =
-            KindleModel::detect_from_device_info(&vol_name, version_txt.as_deref(), None).or_else(
-                || {
-                    let (usb_name, usb_pid) = match usb_info.as_ref() {
-                        Some((name, pid, _)) => (Some(name.as_str()), Some(*pid)),
-                        None => (None, None),
-                    };
-                    let product = usb_name.unwrap_or(&vol_name);
-                    KindleModel::detect_from_device_info(product, version_txt.as_deref(), usb_pid)
-                },
-            );
+        let detected_model = KindleModel::detect_from_device_info(
+            &vol_name,
+            version_txt.as_deref(),
+            None,
+            serial.as_deref(),
+        )
+        .or_else(|| {
+            let (usb_name, usb_pid) = match usb_info.as_ref() {
+                Some((name, pid, _)) => (Some(name.as_str()), Some(*pid)),
+                None => (None, None),
+            };
+            let product = usb_name.unwrap_or(&vol_name);
+            KindleModel::detect_from_device_info(
+                product,
+                version_txt.as_deref(),
+                usb_pid,
+                serial.as_deref(),
+            )
+        });
         Ok(Self {
             root,
             canon_root,

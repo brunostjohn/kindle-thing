@@ -10,7 +10,9 @@ use gpui_kit::{
 
 pub(super) fn viewport_for_kindle_model(model: KindleModel) -> PreviewViewport {
     match model {
-        KindleModel::Scribe | KindleModel::ScribeColorsoft => PreviewViewport::Scribe,
+        KindleModel::Scribe | KindleModel::Scribe11 | KindleModel::ScribeColorsoft => {
+            PreviewViewport::Scribe
+        }
         KindleModel::Basic => PreviewViewport::Basic,
         KindleModel::Auto
         | KindleModel::Paperwhite11
