@@ -287,23 +287,26 @@ impl KindleModel {
         if has_colorsoft {
             return Some(Self::Colorsoft);
         }
-        if has_scribe {
+        let resolve_scribe = || {
             // The 10.2" and 11" B&W Scribes share the "Kindle Scribe" name and USB PID 0x9981,
             // so the 11" panel is told apart by serial-number device-type prefix or name cues.
             let is_scribe_11 = serial.is_some_and(is_scribe_11_serial)
                 || lower.contains("11\"")
                 || lower.contains("2025");
-            return Some(if is_scribe_11 {
+            if is_scribe_11 {
                 Self::Scribe11
             } else {
                 Self::Scribe
-            });
+            }
+        };
+        if has_scribe {
+            return Some(resolve_scribe());
         }
         if lower.contains("oasis") || ver_lower.contains("oasis") {
             return Some(Self::Oasis);
         }
         let pid_model = match usb_pid {
-            Some(0x9981 | 0x0971 | 0x0972) => Some(Self::Scribe),
+            Some(0x9981 | 0x0971 | 0x0972) => Some(resolve_scribe()),
             Some(0x9982 | 0x9983) => Some(Self::Colorsoft),
             Some(0x9980 | 0x0524) => Some(Self::Paperwhite12),
             Some(0x0004 | 0x0006 | 0x0324) => Some(Self::Paperwhite11),

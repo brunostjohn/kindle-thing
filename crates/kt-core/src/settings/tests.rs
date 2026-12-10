@@ -164,6 +164,15 @@ fn defaults_and_round_trip_persistence() {
     );
     assert_eq!(
         KindleModel::detect_from_device_info(
+            "Kindle",
+            None,
+            Some(0x9981),
+            Some("G6G4XXXXXXXXXXXX"),
+        ),
+        Some(KindleModel::Scribe11)
+    );
+    assert_eq!(
+        KindleModel::detect_from_device_info(
             "Kindle Scribe",
             None,
             Some(0x9981),
