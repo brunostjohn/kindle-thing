@@ -1,10 +1,10 @@
 export const SITE_NAME = 'Kindle Thing'
 export const SITE_TITLE =
-  'Kindle Thing: Drag and drop e-books, comics, and manga onto your Kindle.'
+  'Kindle Thing: Drag & drop books, comics, and manga onto your Kindle'
 export const SITE_DESCRIPTION =
-  'Drag and drop e-books, comics, and manga straight onto your Kindle over USB without juggling Calibre, KCC, and Kindle Previewer. Free for macOS, Windows, and Linux.'
+  'Skip Calibre, KCC, and Kindle Previewer. Convert up to 400 pages/sec on your GPU with Kaleido 3 color calibration, Guided View panels, AI upscaling, and smaller native KFX files.'
 export const OG_IMAGE_ALT =
-  'Kindle Thing: Drag and drop e-books, comics, and manga straight onto your Kindle without juggling Calibre, KCC, and Kindle Previewer.'
+  'Kindle Thing desktop app showing Death Note Vol. 4, Dune, and Designing Data-Intensive Applications queued for native KFX conversion.'
 
 function normalizeOrigin(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '')

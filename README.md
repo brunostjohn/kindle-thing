@@ -42,11 +42,7 @@
 ## About the project
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/screenshot-light.png">
-    <img src="assets/screenshot-dark.png" alt="Kindle Thing desktop app" width="840">
-  </picture>
+  <img src="assets/screenshot-dark.png" alt="Kindle Thing desktop app" width="840">
 </p>
 
 Kindle Thing is a fast, standalone native desktop app (macOS, Windows, and Linux on `aarch64` & `amd64`) built in pure Rust and GPUI. Everything runs locally in-process, with no Calibre, Kindle Previewer, KindleGen, Python, or cloud uploads.

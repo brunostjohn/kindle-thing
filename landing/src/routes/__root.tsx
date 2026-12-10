@@ -61,6 +61,8 @@ export const Route = createRootRoute({
           name: 'viewport',
           content: 'width=device-width, initial-scale=1, viewport-fit=cover',
         },
+        { name: 'page-type', content: 'software' },
+        { name: 'site-kind', content: 'software' },
         { title: SITE_TITLE },
         { name: 'description', content: SITE_DESCRIPTION },
         { name: 'application-name', content: SITE_NAME },
@@ -147,7 +149,7 @@ function RootComponent() {
 
 function RootDocument({ children }: Readonly<{ children: ReactNode }>) {
   return (
-    <html lang="en">
+    <html lang="en" data-type="software">
       <head>
         <HeadContent />
       </head>
