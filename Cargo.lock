@@ -3957,7 +3957,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kindle-thing"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4003,7 +4003,7 @@ dependencies = [
 
 [[package]]
 name = "kt-books"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4031,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "kt-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4054,7 +4054,7 @@ dependencies = [
 
 [[package]]
 name = "kt-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -4071,7 +4071,7 @@ dependencies = [
 
 [[package]]
 name = "kt-device"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4104,7 +4104,7 @@ dependencies = [
 
 [[package]]
 name = "kt-doc-formats"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -4127,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "kt-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4167,7 +4167,7 @@ dependencies = [
 
 [[package]]
 name = "kt-epub"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4195,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "kt-ion"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -4204,7 +4204,7 @@ dependencies = [
 
 [[package]]
 name = "kt-kfx"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4227,7 +4227,7 @@ dependencies = [
 
 [[package]]
 name = "kt-kvg"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "html5ever",
@@ -4239,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "kt-media"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4267,7 +4267,7 @@ dependencies = [
 
 [[package]]
 name = "kt-metadata"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "kt-core",
@@ -4282,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "kt-online"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4311,7 +4311,7 @@ dependencies = [
 
 [[package]]
 name = "kt-pdf"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4335,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "kt-preview"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4360,7 +4360,7 @@ dependencies = [
 
 [[package]]
 name = "kt-sidecars"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "image",
@@ -4373,7 +4373,7 @@ dependencies = [
 
 [[package]]
 name = "kt-ui-kit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "gpui-kit",
  "image",
@@ -4390,7 +4390,7 @@ dependencies = [
 
 [[package]]
 name = "kt-win-migrator"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "directories",
  "gpui-updater-core",
