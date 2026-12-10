@@ -141,6 +141,7 @@ impl From<CliColorProfile> for ColorProfile {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum CliUpscale {
+    Auto,
     Off,
     Fast,
     Ai,
@@ -149,6 +150,7 @@ pub enum CliUpscale {
 impl From<CliUpscale> for ComicUpscale {
     fn from(v: CliUpscale) -> Self {
         match v {
+            CliUpscale::Auto => Self::Auto,
             CliUpscale::Off => Self::Off,
             CliUpscale::Fast => Self::Fast,
             CliUpscale::Ai => Self::Ai,

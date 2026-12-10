@@ -290,9 +290,9 @@ impl BookDetailsWindow {
                     "book-win-ovr-one-bit-bw-on",
                     "book-win-ovr-one-bit-bw-off",
                 ],
-                title: "1-bit B&W manga",
+                title: "Force 1-bit B&W PNG",
                 description: Some(
-                    "Shrink B&W/grayscale pages ~60–70% as 1-bit PNG (keeps color pages & smooth art)",
+                    "Override Smart compression to force 1-bit PNG on B&W pages (~60–70% smaller; keeps color & covers)",
                 ),
                 global_val: snap.settings.one_bit_bw,
                 current: overrides.one_bit_bw,
@@ -305,9 +305,9 @@ impl BookDetailsWindow {
                     "book-win-ovr-four-bit-png-on",
                     "book-win-ovr-four-bit-png-off",
                 ],
-                title: "4-bit lossless E-Ink PNG",
+                title: "Force 4-bit E-Ink PNG",
                 description: Some(
-                    "16-level blue-noise PNG with zero JPEG speech-bubble mosquito noise",
+                    "Override Smart compression to force 16-level E-Ink PNG on B&W pages (zero speech-bubble ringing)",
                 ),
                 global_val: snap.settings.four_bit_png,
                 current: overrides.four_bit_png,

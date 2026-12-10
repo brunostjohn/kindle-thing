@@ -177,7 +177,7 @@ pub struct KindleDeviceProfile {
     pub four_bit_png: bool,
     #[serde(default)]
     pub color_profile: super::image_enums::ColorProfile,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_stitch_spreads: bool,
     #[serde(default)]
     pub series_title_format: SeriesTitleFormat,

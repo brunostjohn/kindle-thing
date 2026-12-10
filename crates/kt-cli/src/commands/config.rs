@@ -151,13 +151,14 @@ fn apply_setting_pair(settings: &mut Settings, key: &str, val: &str) -> CliResul
         }
         "comic_upscale" => {
             settings.comic_upscale = match vl.as_str() {
+                "auto" => ComicUpscale::Auto,
                 "off" => ComicUpscale::Off,
                 "fast" => ComicUpscale::Fast,
                 "ai" => ComicUpscale::Ai,
                 _ => {
                     return Err(CliError::config(
                         format!("Invalid comic_upscale '{v}'."),
-                        "Valid: off, fast, ai.",
+                        "Valid: auto, off, fast, ai.",
                     ));
                 }
             };

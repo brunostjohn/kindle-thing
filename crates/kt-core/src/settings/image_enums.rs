@@ -170,16 +170,23 @@ impl InkWeight {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ComicUpscale {
+    /// Automatically picks `AI 2×` when hardware GPU/ANE neural acceleration is available
+    /// (Apple Silicon CoreML or Windows DirectML GPU), and `GPU Fast` otherwise.
+    #[default]
+    Auto,
     Off,
     /// Pure-WGSL GPU 8×8 JPEG deblocking + structure-tensor edge-directed line sharpening (~2 ms).
-    #[default]
     Fast,
     /// Pre-trained ONNX Waifu2x CUNet 2× (CoreML / DirectML / SIMD CPU; falls back to `Fast` offline).
     Ai,
 }
 
-const ALL_COMIC_UPSCALES: [ComicUpscale; 3] =
-    [ComicUpscale::Off, ComicUpscale::Fast, ComicUpscale::Ai];
+const ALL_COMIC_UPSCALES: [ComicUpscale; 4] = [
+    ComicUpscale::Auto,
+    ComicUpscale::Off,
+    ComicUpscale::Fast,
+    ComicUpscale::Ai,
+];
 
 impl ComicUpscale {
     pub const fn all() -> &'static [Self] {
@@ -188,6 +195,7 @@ impl ComicUpscale {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Off => "off",
             Self::Fast => "fast",
             Self::Ai => "ai",
@@ -196,6 +204,7 @@ impl ComicUpscale {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Auto => "Auto",
             Self::Off => "Off",
             Self::Fast => "GPU Fast",
             Self::Ai => "AI 2×",

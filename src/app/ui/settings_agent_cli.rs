@@ -155,12 +155,12 @@ impl KindleThing {
         let skill = &self.agent_skill_status;
         let cli = &self.cli_install_status;
 
-        let skill_dot_color = if skill.all_current() {
-            colors.success
-        } else if skill.any_installed() {
-            colors.warning
+        let skill_badge: Option<(&'static str, Hsla)> = if skill.all_current() {
+            Some(("Already installed", colors.success))
+        } else if skill.any_outdated() {
+            Some(("Update available", colors.warning))
         } else {
-            colors.muted_foreground
+            None
         };
         let skill_subtitle = if skill.all_current() {
             "Installed globally in ~/.agents/skills/kindle-thing-cli and ~/.claude/skills/kindle-thing-cli · auto-updates when Kindle Thing updates."
@@ -197,12 +197,12 @@ impl KindleThing {
                 .into_any_element()
         };
 
-        let cli_dot_color = if cli.on_path && cli.points_to_bundled {
-            colors.success
-        } else if cli.on_path || cli.linked_path.is_some() || cli.bundled_path.is_some() {
-            colors.warning
+        let cli_badge: Option<(&'static str, Hsla)> = if cli.on_path {
+            Some(("Already installed", colors.success))
+        } else if cli.needs_shell_path_export {
+            Some(("Add to PATH", colors.warning))
         } else {
-            colors.muted_foreground
+            None
         };
         let cli_subtitle = if cli.on_path && cli.points_to_bundled {
             let loc = cli
@@ -333,17 +333,23 @@ impl KindleThing {
                                         .gap_2()
                                         .child(
                                             div()
-                                                .size_2()
-                                                .rounded_full()
-                                                .bg(skill_dot_color)
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            div()
                                                 .text_sm()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child("Global AI agent skill"),
-                                        ),
+                                        )
+                                        .when_some(skill_badge, |row, (label, accent)| {
+                                            row.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(accent.opacity(0.14))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(accent)
+                                                    .child(label),
+                                            )
+                                        }),
                                 )
                                 .child(muted(skill_subtitle, cx)),
                         )
@@ -393,17 +399,23 @@ impl KindleThing {
                                         .gap_2()
                                         .child(
                                             div()
-                                                .size_2()
-                                                .rounded_full()
-                                                .bg(cli_dot_color)
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            div()
                                                 .text_sm()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child("Command-line tool (kt)"),
-                                        ),
+                                        )
+                                        .when_some(cli_badge, |row, (label, accent)| {
+                                            row.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(accent.opacity(0.14))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(accent)
+                                                    .child(label),
+                                            )
+                                        }),
                                 )
                                 .child(muted(cli_subtitle, cx)),
                         )

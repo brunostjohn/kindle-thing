@@ -87,7 +87,7 @@ impl BookDetailsWindow {
             self.save_gen = self.save_gen.wrapping_add(1);
             self.more_meta_open = has_extra_metadata(&snapshot.book);
             self.overrides_open = !snapshot.book.overrides.is_empty();
-            self.toc_open = snapshot.toc_loaded && !snapshot.toc.is_empty();
+            self.toc_open = !snapshot.toc_loaded || !snapshot.toc.is_empty();
             crate::app::window_vlist::scroll_handle_to_top(&self.scroll_handle);
         } else if self.metadata_dirty {
             self.preserve_dirty_fields(&mut snapshot.book);
@@ -146,7 +146,7 @@ impl BookDetailsWindow {
         self.snapshot = snapshot;
         let book = self.snapshot.book.clone();
         if !was_toc_loaded && self.snapshot.toc_loaded {
-            self.toc_open = true;
+            self.toc_open = !self.snapshot.toc.is_empty();
         }
         self.cover_view
             .update(cx, |v, cx| v.set_cover(book.cover.clone(), cx));

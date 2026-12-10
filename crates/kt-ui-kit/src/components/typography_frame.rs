@@ -224,37 +224,26 @@ pub(super) fn render_eink_screen(
 }
 
 pub(super) fn render_kindle_device_frame(viewport: PreviewViewport, screen: Div) -> AnyElement {
-    let chassis_bg = rgb(0x18191C);
-    let chassis_border = rgb(0x32343A);
-    let wordmark_color = hsla(0., 0., 1., 0.30);
-
     match viewport {
         PreviewViewport::Paperwhite => {
-            // Kindle Paperwhite: flush matte black front glass, slim symmetric top/sides,
-            // signature bottom chin with centered `kindle` wordmark.
+            // Kindle Paperwhite (12th Gen, 7"): flush matte-black front glass, slim uniform
+            // top/side bezels, tall bottom chin with centered `kindle` wordmark.
             div()
                 .rounded(px(15.))
                 .border_1()
-                .border_color(chassis_border)
-                .bg(chassis_bg)
+                .border_color(rgb(0x2D3036))
+                .bg(rgb(0x111214))
                 .shadow_md()
-                .pt(px(10.))
-                .px(px(10.))
+                .pt(px(9.))
+                .px(px(9.))
                 .pb(px(0.))
                 .flex()
                 .flex_col()
                 .items_center()
+                .child(div().rounded(px(1.5)).overflow_hidden().child(screen))
                 .child(
                     div()
-                        .rounded(px(2.))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(hsla(0., 0., 1., 0.06))
-                        .child(screen),
-                )
-                .child(
-                    div()
-                        .h(px(24.))
+                        .h(px(28.))
                         .w_full()
                         .flex()
                         .items_center()
@@ -263,74 +252,93 @@ pub(super) fn render_kindle_device_frame(viewport: PreviewViewport, screen: Div)
                             div()
                                 .text_size(px(8.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(wordmark_color)
+                                .text_color(hsla(0., 0., 1., 0.33))
                                 .child("kindle"),
                         ),
                 )
                 .into_any_element()
         }
         PreviewViewport::Scribe => {
-            // Kindle Scribe: signature wide asymmetric left grip bezel for pen/hand hold,
-            // slim top/right/bottom flush bezels, sleek metallic graphite outer rim.
+            // Kindle Scribe (2025/Colorsoft): symmetrical slim matte charcoal bezels on all
+            // sides, metallic graphite chamfer rim, flush glass, subtle bottom-right wordmark.
             div()
                 .rounded(px(12.))
                 .border_1()
-                .border_color(rgb(0x454850))
-                .bg(chassis_bg)
+                .border_color(rgb(0x4E525A))
+                .bg(rgb(0x222428))
                 .shadow_md()
-                .py(px(9.))
-                .pr(px(9.))
-                .pl(px(24.))
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .rounded(px(2.))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(hsla(0., 0., 1., 0.07))
-                        .child(screen),
-                )
-                .into_any_element()
-        }
-        PreviewViewport::Basic => {
-            // Kindle Basic (6"): compact footprint, thicker bezel, recessed non-flush screen well,
-            // bottom chin with `kindle` wordmark.
-            div()
-                .rounded(px(13.))
-                .border_1()
-                .border_color(chassis_border)
-                .bg(rgb(0x1D1F22))
-                .shadow_md()
-                .pt(px(12.))
-                .px(px(12.))
+                .pt(px(10.))
+                .px(px(10.))
                 .pb(px(0.))
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(
-                    // Recessed screen bevel
-                    div()
-                        .p(px(2.))
-                        .rounded(px(3.))
-                        .bg(rgb(0x0D0E10))
-                        .border_1()
-                        .border_color(rgb(0x2B2D32))
-                        .child(div().rounded(px(1.)).overflow_hidden().child(screen)),
-                )
+                .child(div().rounded(px(1.5)).overflow_hidden().child(screen))
                 .child(
                     div()
-                        .h(px(24.))
+                        .h(px(14.))
                         .w_full()
+                        .pr(px(3.))
                         .flex()
                         .items_center()
-                        .justify_center()
+                        .justify_end()
                         .child(
                             div()
-                                .text_size(px(8.0))
+                                .text_size(px(6.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(wordmark_color)
+                                .text_color(hsla(0., 0., 1., 0.22))
                                 .child("kindle"),
+                        ),
+                )
+                .into_any_element()
+        }
+        PreviewViewport::Basic => {
+            // Kindle Basic (11th Gen, 6"): rounded molded plastic shell, wider outer bezels,
+            // recessed screen well with visibly rounded inner corners, tall bottom chin.
+            div()
+                .rounded(px(17.))
+                .border_1()
+                .border_color(rgb(0x3D4049))
+                .bg(rgb(0x25272C))
+                .shadow_md()
+                .p(px(1.5))
+                .child(
+                    div()
+                        .rounded(px(15.5))
+                        .border_1()
+                        .border_color(hsla(0., 0., 1., 0.05))
+                        .bg(rgb(0x282A30))
+                        .pt(px(11.))
+                        .px(px(11.))
+                        .pb(px(0.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(
+                            div()
+                                .rounded(px(6.))
+                                .pt(px(2.))
+                                .px(px(1.5))
+                                .pb(px(1.))
+                                .bg(rgb(0x131417))
+                                .border_1()
+                                .border_color(rgb(0x181A1F))
+                                .child(div().rounded(px(4.)).overflow_hidden().child(screen)),
+                        )
+                        .child(
+                            div()
+                                .h(px(31.))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(hsla(0., 0., 1., 0.29))
+                                        .child("kindle"),
+                                ),
                         ),
                 )
                 .into_any_element()

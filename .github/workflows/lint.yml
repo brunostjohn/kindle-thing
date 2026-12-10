@@ -60,16 +60,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (default)
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run Clippy (fake-ui)
-        run: cargo clippy --locked --all-targets --features fake-ui -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --features fake-ui -- -D warnings
 
       - name: Run test suite (default)
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
       - name: Run test suite (fake-ui)
-        run: cargo test --locked --features fake-ui
+        run: cargo test --locked --workspace --features fake-ui
 
   landing-checks:
     name: Landing Format, Lint & Typecheck

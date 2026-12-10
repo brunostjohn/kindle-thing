@@ -339,14 +339,14 @@ impl BookDetailsWindow {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .when(toc_loaded, |el| {
+                                .when(toc_loaded && !snap.toc.is_empty(), |el| {
                                     el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
                                         this.toc_open = !this.toc_open;
                                         cx.notify();
                                     }))
                                 })
                                 .child(
-                                    Icon::new(if toc_loaded {
+                                    Icon::new(if toc_loaded && !snap.toc.is_empty() {
                                         if self.toc_open {
                                             I::ChevronDown
                                         } else {
@@ -366,15 +366,15 @@ impl BookDetailsWindow {
                                         .child(header_caption),
                                 ),
                         )
-                        .when(!toc_loaded, |row| {
+                        .when(!toc_loaded && !toc_loading, |row| {
                             let id_toc = book_id.clone();
                             row.child(
                                 Button::new("book-win-load-toc")
                                     .outline()
                                     .small()
                                     .icon(I::List)
-                                    .label(if toc_loading { "Loading…" } else { "Load TOC" })
-                                    .disabled(toc_loading || !snap.engine_ready)
+                                    .label("Load TOC")
+                                    .disabled(!snap.engine_ready)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toc_open = true;
                                         this.snapshot.toc_loading = true;
@@ -386,7 +386,7 @@ impl BookDetailsWindow {
                                     })),
                             )
                         })
-                        .when(toc_loaded, |row| {
+                        .when(toc_loaded && !snap.toc.is_empty(), |row| {
                             row.child(
                                 Button::new("book-win-toggle-toc")
                                     .ghost()

@@ -23,7 +23,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub(crate) const CURRENT_SETTINGS_VERSION: u32 = 3;
+pub(crate) const CURRENT_SETTINGS_VERSION: u32 = 4;
 
 fn default_max_parallel_downloads() -> usize {
     DEFAULT_MAX_PARALLEL_DOWNLOADS
@@ -65,7 +65,7 @@ pub struct Settings {
     pub local_contrast: bool,
     #[serde(default = "default_true")]
     pub auto_deskew: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_stitch_spreads: bool,
     #[serde(default)]
     pub panel_mode: ComicPanelMode,
@@ -131,11 +131,11 @@ impl Default for Settings {
             smart_bw_compression: true,
             smart_compression_profile: SmartCompressionProfile::Default,
             ink_weight: InkWeight::Subtle,
-            comic_upscale: ComicUpscale::Fast,
+            comic_upscale: ComicUpscale::Auto,
             color_profile: ColorProfile::Auto,
             local_contrast: true,
             auto_deskew: true,
-            auto_stitch_spreads: false,
+            auto_stitch_spreads: true,
             panel_mode: ComicPanelMode::VirtualPanels,
             facing_pages: true,
             webtoon_scroll: true,
@@ -297,6 +297,12 @@ impl Settings {
             settings.webtoon_scroll = true;
             settings.hdv_tiles = true;
             settings.auto_contrast = true;
+        }
+        if settings.settings_version < 4 {
+            settings.auto_stitch_spreads = true;
+            if settings.comic_upscale == ComicUpscale::Fast {
+                settings.comic_upscale = ComicUpscale::Auto;
+            }
         }
         if settings.settings_version < CURRENT_SETTINGS_VERSION {
             settings.settings_version = CURRENT_SETTINGS_VERSION;

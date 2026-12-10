@@ -284,10 +284,10 @@ impl ComicPreviewWindow {
                     ))
                     .child(shared::toolbar_switch(
                         "preview-win-one-bit-bw",
-                        "1-bit B&W",
+                        "Force 1-bit",
                         one_bit_bw,
                         !editable,
-                        "1-bit B&W compression for grayscale manga pages",
+                        "Force 1-bit B&W PNG on grayscale manga pages (overrides Smart compression)",
                         colors,
                         |this: &mut Self, cx| {
                             let next = !this.one_bit_bw;
@@ -297,10 +297,10 @@ impl ComicPreviewWindow {
                     ))
                     .child(shared::toolbar_switch(
                         "preview-win-four-bit-png",
-                        "4-bit PNG",
+                        "Force 4-bit",
                         four_bit_png,
                         !editable,
-                        "Lossless 4-bit 16-level E-Ink manga PNG with blue-noise dithering",
+                        "Force lossless 4-bit 16-level E-Ink PNG on grayscale manga pages (overrides Smart compression)",
                         colors,
                         |this: &mut Self, cx| {
                             let next = !this.four_bit_png;

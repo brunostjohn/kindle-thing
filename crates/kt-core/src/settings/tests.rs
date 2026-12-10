@@ -14,6 +14,8 @@ fn defaults_and_round_trip_persistence() {
     assert!(defaults.slice_webtoons);
     assert!(defaults.rainbow_eraser);
     assert!(defaults.clean_scans);
+    assert!(defaults.auto_stitch_spreads);
+    assert_eq!(defaults.comic_upscale, ComicUpscale::Auto);
     assert!(defaults.auto_detect_pdf_comics);
 
     assert_eq!(PdfMode::PrintReplica.as_str(), "print_replica");
@@ -121,6 +123,8 @@ fn defaults_and_round_trip_persistence() {
     assert!(legacy.thumbnails);
     assert!(legacy.auto_contrast);
     assert!(legacy.clean_scans);
+    assert!(legacy.auto_stitch_spreads);
+    assert_eq!(legacy.comic_upscale, ComicUpscale::Auto);
     assert!(legacy.auto_detect_pdf_comics);
     assert!(legacy.typography.is_noop());
 
@@ -128,6 +132,8 @@ fn defaults_and_round_trip_persistence() {
         webtoon_scroll: false,
         hdv_tiles: false,
         auto_contrast: false,
+        auto_stitch_spreads: false,
+        comic_upscale: ComicUpscale::Fast,
         ..Settings::default()
     };
     explicit_off.save(&root).unwrap();
@@ -135,6 +141,8 @@ fn defaults_and_round_trip_persistence() {
     assert!(!reloaded_off.webtoon_scroll);
     assert!(!reloaded_off.hdv_tiles);
     assert!(!reloaded_off.auto_contrast);
+    assert!(!reloaded_off.auto_stitch_spreads);
+    assert_eq!(reloaded_off.comic_upscale, ComicUpscale::Fast);
 
     assert_eq!(
         KindleModel::detect_from_device_info("Kindle Scribe Colorsoft", None, None),

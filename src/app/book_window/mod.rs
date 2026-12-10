@@ -197,7 +197,7 @@ impl BookDetailsWindow {
         let initial_title = resolved_book_title(&book.title);
         let more_meta_open = has_extra_metadata(book);
         let overrides_open = !book.overrides.is_empty();
-        let toc_open = snapshot.toc_loaded && !snapshot.toc.is_empty();
+        let toc_open = !snapshot.toc_loaded || !snapshot.toc.is_empty();
 
         let weak_close_bar = cx.entity().downgrade();
         let title_bar_view = cx.new(|_| {

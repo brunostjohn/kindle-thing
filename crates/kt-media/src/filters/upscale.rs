@@ -1,4 +1,6 @@
-//! Unified low-resolution comic & manga upscaling orchestrator (`ComicUpscale::Off` / `Fast` / `Ai`):
+//! Unified low-resolution comic & manga upscaling orchestrator (`ComicUpscale::Auto` / `Off` / `Fast` / `Ai`):
+//! - `Auto`: Uses `Ai` when hardware GPU/ANE neural acceleration is available (Apple Silicon CoreML
+//!   or Windows DirectML with a hardware GPU), and `Fast` otherwise.
 //! - `Off`: GPU/CPU linear-light Lanczos3/CatmullRom only.
 //! - `Fast`: GPU WGSL 8×8 JPEG deblocking -> linear-light Lanczos3 -> GPU gradient-guided
 //!   anti-ringing stroke tightening (~2 ms/page on Metal/Vulkan/DX12, works offline).
@@ -9,6 +11,35 @@ use super::linear_resize::{resize_gray_linear_fast, resize_rgb_linear_fast};
 use image::{GrayImage, RgbImage};
 use kt_core::settings::ComicUpscale;
 use pic_scale::ResamplingFunction;
+
+/// Returns `true` when this machine has hardware GPU/ANE acceleration for ONNX AI 2× upscaling
+/// (Apple Silicon CoreML or Windows DirectML with a non-CPU GPU adapter).
+#[inline]
+pub fn has_gpu_accelerated_ai() -> bool {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        target_os = "windows"
+    ))]
+    {
+        crate::gpu::is_gpu_compute_available()
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        target_os = "windows"
+    )))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn should_use_ai(mode: ComicUpscale) -> bool {
+    match mode {
+        ComicUpscale::Ai => true,
+        ComicUpscale::Auto => has_gpu_accelerated_ai(),
+        ComicUpscale::Off | ComicUpscale::Fast => false,
+    }
+}
 
 /// Returns `true` when the page is genuinely low-resolution relative to the target Kindle screen
 /// (needs >= ~18% upscaling on both axes — avoids running SR on native/oversized scans!).
@@ -27,7 +58,7 @@ pub fn upscale_comic_rgb(src: &RgbImage, dst_w: u32, dst_h: u32, mode: ComicUpsc
         return resize_rgb_linear_fast(src, dst_w, dst_h, ResamplingFunction::Lanczos3);
     }
 
-    if mode == ComicUpscale::Ai
+    if should_use_ai(mode)
         && let Some(ai_2x) = crate::neural::try_upscale_rgb_2x_onnx(src)
     {
         if ai_2x.dimensions() == (dst_w, dst_h) {
@@ -58,7 +89,7 @@ pub fn upscale_comic_gray(
         return resize_gray_linear_fast(src, dst_w, dst_h, ResamplingFunction::Lanczos3);
     }
 
-    if mode == ComicUpscale::Ai
+    if should_use_ai(mode)
         && let Some(ai_2x) = crate::neural::try_upscale_gray_2x_onnx(src)
     {
         if ai_2x.dimensions() == (dst_w, dst_h) {

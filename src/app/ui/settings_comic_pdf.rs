@@ -313,8 +313,8 @@ impl KindleThing {
                 ))
                 .child(self.setting_toggle_row(
                     "setting-one-bit-bw",
-                    "1-bit B&W manga compression",
-                    "Force Atkinson-dithered 1-bit PNG on B&W manga (~60–70% smaller); preserves covers, color pages, and continuous-tone shading",
+                    "Force 1-bit B&W PNG",
+                    "Smart compression already uses 1-bit on pure B&W pages; turn on to force Atkinson-dithered 1-bit PNG across all B&W manga (~60–70% smaller, keeps covers & color)",
                     self.settings.one_bit_bw,
                     false,
                     KindleThing::toggle_one_bit_bw,
@@ -322,8 +322,8 @@ impl KindleThing {
                 ))
                 .child(self.setting_toggle_row(
                     "setting-four-bit-png",
-                    "4-bit lossless E-Ink manga PNG",
-                    "Force 16-level E-Ink-native PNG with gradient-smart blue-noise dithering — eliminates JPEG mosquito noise around speech-bubble text",
+                    "Force 4-bit E-Ink PNG",
+                    "Smart compression already chooses 4-bit PNG when it beats JPEG; turn on to force 16-level E-Ink PNG on all B&W manga to eliminate speech-bubble ringing",
                     self.settings.four_bit_png,
                     false,
                     KindleThing::toggle_four_bit_png,
@@ -336,7 +336,7 @@ impl KindleThing {
                 ))
                 .child(SettingRow::new(
                     "Low-res upscaling",
-                    "Enhance low-res scans (< 85% screen size) with GPU deblock + stroke tightening or pre-trained ONNX AI 2× super-resolution",
+                    "Enhance low-res scans (< 85% screen size). Auto uses ONNX AI 2× when hardware GPU/ANE acceleration is available, else GPU Fast",
                     SegmentedGroup::new(upscale_pills),
                 ))
                 .child(SettingRow::new(

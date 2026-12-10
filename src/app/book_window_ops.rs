@@ -25,10 +25,26 @@ impl KindleThing {
         })
     }
 
+    fn maybe_autoload_book_toc(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.engine_ready()
+            || self.book_toc_cache.contains_key(id)
+            || self.book_toc_loading.contains(id)
+        {
+            return;
+        }
+        let should_load = self.books.iter().find(|b| b.id == id).is_some_and(|book| {
+            book.kind != "comic" && book_source_ext(book).eq_ignore_ascii_case("epub")
+        });
+        if should_load {
+            self.inspect_book_toc(id, cx);
+        }
+    }
+
     pub(super) fn open_book_details_window(&mut self, id: String, cx: &mut Context<Self>) {
         if self.book_window_opening {
             return;
         }
+        self.maybe_autoload_book_toc(&id, cx);
         self.book_window_opening = true;
         cx.spawn(async move |this, cx| {
             let Ok((existing_win, snapshot)) = this.read_with(cx, |app, _| {
