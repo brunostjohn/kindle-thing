@@ -2,6 +2,34 @@
 
 All notable changes to Kindle Thing are documented in this file.
 
+## v0.5.5
+
+### New Features
+
+- **Ultra-Fast AI Comic Upscaling (`Hybrid` / `ArtCNN` / `Waifu2x`) & Pure-Rust ONNX Graph Optimizer:**
+  - Added a pure-Rust, zero-dependency in-memory ONNX graph optimizer (`onnx_opt`) that collapses Waifu2x SEBlock `Expand` chains, replaces dynamic negative-pad skip chains with native `Slice` ops, eliminates ~180 dead shape nodes, and converts graphs to FP16 so Apple Silicon CoreML MLProgram (Metal GPU + ANE) and Windows DirectML execute as a single fused graph with zero CPU fallbacks.
+  - Added a heterogeneous ONNX Runtime session pool (`2×GPU + 2×ANE` FP16 on Apple Silicon with background ANE warm-up for ~35–100 ms cold starts, reaching ~11.9 pages/s on Waifu2x CUNet and ~138 pages/s on ArtCNN C4F32_DS).
+  - Bundled **ArtCNN C4F32_DS** (`artcnn_c4f32_ds_2x.onnx`) alongside **Waifu2x CUNet** and added a selectable **AI Upscaler Model** (`Hybrid` default, `ArtCNN` for maximum speed, or `Waifu2x` for maximum quality) in **Settings → Comics & PDFs** and the `kt` CLI (`--ai-model`, `config set comic_ai_model=...`).
+- **Live Amazon ASIN Cover Verification, Goodreads Fallback & MTP Cover-Safety Guard:**
+  - Tightened `is_kindle_asin` / `normalize_asin` to require real Amazon `B0…` ASINs and reject synthetic fake ASINs (like `B9…`) that cause blank `EBOK` covers on modern MTP Kindles.
+  - Added live Amazon cover CDN verification (`asin_verify`) that detects Amazon's 43-byte 1×1 `GIF89a` placeholder vs. real covers (`>= 1 KB` JPEG/PNG/WebP).
+  - Added language-aware Open Library edition ranking and automatic **Goodreads `KindleLink`** fallback with summary/workbook/box-set filtering, volume/author verification, and foreign-edition language-mismatch rejection—used in both Queue background lookups and PDOC → EBOK upgrades.
+  - Added device `supports_system_thumbnails` detection so modern MTP Kindles (Scribe Colorsoft, Colorsoft, Paperwhite 12) automatically guard against upgrading unlisted/placeholder-cover titles to `EBOK`: risky candidates are unchecked (`NeedsReview`) with an MTP cover-safety banner, while live-cover matches display a green **Cover verified** pill.
+- **Automatic Reading-Progress Remapping on Reprocessed Books:**
+  - Added an O(1)-RAM KFX `$265`/`$550` position-map and Kindle KRDS `.yjf` token parser/remapper (`kt-kfx::progress`).
+  - Replacing an existing `.kfx` on Kindle (`replace_in_place` / `kt device send --replace`) now automatically snapshots the old KFX position tables and `.sdr/*.yjf` before deletion, remaps progress onto the rebuilt KFX (handling finished books, comic pages, and reflowable locations), and cleans up stale old-ASIN `XRAY.*` / `LanguageLayer.*` sidecars without touching reading progress or bookmarks.
+- **New `kt` CLI Device Commands & Synced Agent Skill:**
+  - Added `kt device pdoc-upgrade` (`--dry-run`, `--apply --yes`, `--offline`, `--fill-metadata`, and `--to-pdoc --targets ...` to downgrade delisted/unreleased `EBOK` titles back to `PDOC` so MTP Kindles render embedded KFX covers).
+  - Added `kt device prune-empty` to clean up empty legacy subfolders under `documents/` while protecting `Downloads/`, `Dictionaries/`, `My Clippings/`, `UserGuides/`, `Kindle Thing/`, and `.sdr/`.
+
+### Improvements & Fixes
+
+- **Faster, Safer MTP Transfers & Folder Hygiene:** Doubled MTP upload chunks to `1 MiB` (`UploadPacing::HeldOpen`), updated `replace_bytes` to account for reclaimed bytes of replaced files and verify post-upload byte sizes, skipped redundant full MTP KFX rewrites when metadata patches are no-ops, and auto-pruned emptied parent subfolders after folder moves.
+- **Faster Comic Spread-Stitch & Image Pipeline:** Streamlined parallel spread-stitching and page encoding across RGB/luma paths.
+- **Better Series Auto-Grouping & CLI Batch Speed:** Auto-Group now recognizes bare volume numbers directly before colon subtitles (e.g. `Sword Art Online 19: Moon Cradle`), `kt device auto-group --apply` uses single-scan batch patching instead of N× device rescans, and `kt device meta --asin` warns on non-`B0…` ASINs.
+
+**Full Changelog:** https://github.com/brunostjohn/kindle-thing/compare/v0.5.0...v0.5.5
+
 ## v0.5.0
 
 ### New Features
