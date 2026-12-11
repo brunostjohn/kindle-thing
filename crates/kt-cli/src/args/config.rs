@@ -2,8 +2,8 @@
 
 use clap::{Args, Subcommand, ValueEnum};
 use kt_core::settings::{
-    ColorProfile, ComicPanelMode, ComicSharpen, ComicUpscale, DeviceFolderLayout, InkWeight,
-    KindleModel, PdfMode, SeriesTitleFormat, SmartCompressionProfile, SpreadMode,
+    ColorProfile, ComicAiModel, ComicPanelMode, ComicSharpen, ComicUpscale, DeviceFolderLayout,
+    InkWeight, KindleModel, PdfMode, SeriesTitleFormat, SmartCompressionProfile, SpreadMode,
 };
 
 const CONFIG_EXAMPLES: &str = "\
@@ -156,6 +156,23 @@ impl From<CliUpscale> for ComicUpscale {
             CliUpscale::Off => Self::Off,
             CliUpscale::Fast => Self::Fast,
             CliUpscale::Ai => Self::Ai,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliAiModel {
+    Hybrid,
+    Artcnn,
+    Waifu2x,
+}
+
+impl From<CliAiModel> for ComicAiModel {
+    fn from(v: CliAiModel) -> Self {
+        match v {
+            CliAiModel::Hybrid => Self::Hybrid,
+            CliAiModel::Artcnn => Self::Artcnn,
+            CliAiModel::Waifu2x => Self::Waifu2x,
         }
     }
 }

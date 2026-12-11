@@ -164,6 +164,14 @@ fn inline_volume_with_subtitle_regex() -> &'static Regex {
     })
 }
 
+fn bare_number_before_colon_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(.+?)\s+0*(\d+(?:\.\d+)?)\s*:\s+.+$")
+            .expect("valid bare number before colon regex")
+    })
+}
+
 fn trailing_volume_number_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -253,7 +261,21 @@ fn extract_series_from_text_extended(text: &str) -> Option<(String, String)> {
         }
     }
 
-    // 5. Bare trailing volume numbers (safe because singletons are discarded after clustering)
+    // 5. Bare number directly before a colon subtitle, e.g. "Sword Art Online 19: Moon Cradle"
+    if let Some(caps) = bare_number_before_colon_regex().captures(trimmed) {
+        let base = clean_series_display(caps.get(1).map_or("", |m| m.as_str()));
+        let idx = normalize_series_index(caps.get(2).map_or("", |m| m.as_str()));
+        let int_ok = idx
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|v| v <= 999);
+        if int_ok && !base.is_empty() && !idx.is_empty() && !is_generic_series_noise(&base) {
+            return Some((base, idx));
+        }
+    }
+
+    // 6. Bare trailing volume numbers (safe because singletons are discarded after clustering)
     extract_trailing_bare_number(trimmed)
 }
 

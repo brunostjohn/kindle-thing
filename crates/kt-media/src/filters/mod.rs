@@ -65,4 +65,7 @@ pub use scan_geom::{
 pub use scan_hist::ScanCleanReport;
 pub use screentone::{prefilter_screentones_gray, prefilter_screentones_rgb};
 pub use tone::{apply_gamma_luma, apply_gamma_rgb, sharpen_luma, sharpen_rgb};
-pub use upscale::{needs_comic_upscale, upscale_comic_gray, upscale_comic_rgb};
+pub use upscale::{
+    needs_comic_upscale, upscale_comic_gray, upscale_comic_gray_with_model, upscale_comic_rgb,
+    upscale_comic_rgb_with_model,
+};

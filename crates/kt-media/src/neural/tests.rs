@@ -19,12 +19,15 @@ fn bundled_manifest_stays_in_sync_with_neural_constants() {
         std::fs::read_to_string(&manifest_path).expect("assets/models/manifest.json must exist");
     let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let models = parsed["models"].as_array().expect("models array");
-    let entry = models
-        .iter()
-        .find(|m| m["filename"].as_str() == Some(MODEL_FILENAME))
-        .expect("manifest must contain MODEL_FILENAME");
-    assert_eq!(entry["url"].as_str(), Some(MODEL_URL));
-    assert_eq!(entry["sha256"].as_str(), Some(MODEL_SHA256));
+    for spec in ALL_MODEL_SPECS {
+        let entry = models
+            .iter()
+            .find(|m| m["filename"].as_str() == Some(spec.filename))
+            .unwrap_or_else(|| panic!("manifest must contain {}", spec.filename));
+        assert_eq!(entry["id"].as_str(), Some(spec.id));
+        assert_eq!(entry["url"].as_str(), Some(spec.url));
+        assert_eq!(entry["sha256"].as_str(), Some(spec.sha256));
+    }
 }
 
 #[test]
@@ -97,24 +100,51 @@ fn compiled_cache_dir_prunes_stale_model_digests() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn tagged_cache_dir_isolates_gpu_and_ane_and_prunes_legacy_v1() {
+    let base = std::env::temp_dir().join(format!("kt-coreml-tagged-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let legacy = base.join("coreml_cache_420_8676098939ed");
+    let old_gpu = base.join("coreml_v2_cunet_gpu_500_old000000000");
+    let keep_ane = base.join("coreml_v2_cunet_ane_500_8676098939ed");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::create_dir_all(&old_gpu).unwrap();
+    std::fs::create_dir_all(&keep_ane).unwrap();
+
+    let active = paths::prepare_tagged_cache_dir(&base, "cunet_gpu", 500, MODEL_SHA256);
+    assert_eq!(
+        active.file_name().and_then(|s| s.to_str()),
+        Some("coreml_v2_cunet_gpu_500_8676098939ed")
+    );
+    assert!(!legacy.exists(), "legacy v1 cache must be pruned");
+    assert!(!old_gpu.exists(), "stale gpu cache must be pruned");
+    assert!(keep_ane.exists(), "sibling ANE cache must stay intact");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 #[test]
-#[ignore = "live ONNX CoreML/DirectML/CPU benchmark using cached waifu2x_cunet_art_n1_2x.onnx"]
-fn bench_onnx_waifu2x_cunet_2x_live() {
+fn onnx_opt_f32_to_f16_edge_cases_match_ieee754() {
+    assert_eq!(onnx_opt::f32_to_f16_bits(0.0), 0x0000);
+    assert_eq!(onnx_opt::f32_to_f16_bits(-0.0), 0x8000);
+    assert_eq!(onnx_opt::f32_to_f16_bits(1.0), 0x3C00);
+    assert_eq!(onnx_opt::f32_to_f16_bits(-2.0), 0xC000);
+    assert_eq!(onnx_opt::f32_to_f16_bits(0.5), 0x3800);
+    assert_eq!(onnx_opt::f32_to_f16_bits(100_000.0), 0x7BFF); // Clamped to max finite f16
+    assert_eq!(onnx_opt::f32_to_f16_bits(f32::INFINITY), 0x7C00);
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+#[test]
+#[ignore = "live ONNX CoreML/DirectML/CPU benchmark comparing Hybrid, ArtCNN, and Waifu2x"]
+fn bench_onnx_neural_models_live() {
     use image::{Luma, Rgb};
     use std::time::Instant;
 
-    let model = PathBuf::from("/tmp/waifu2x_cunet_art_n1_2x.onnx");
-    if !model.exists() {
-        eprintln!("Skipping live ONNX bench (missing {})", model.display());
-        return;
-    }
-    assert_eq!(verify_file_sha256(&model).unwrap(), MODEL_SHA256);
-
-    let gray = GrayImage::from_fn(800, 1150, |x, y| {
-        if x % 120 < 2 || y % 160 < 2 {
+    let gray = GrayImage::from_fn(908, 1300, |x, y| {
+        if x % 110 < 2 || y % 150 < 2 {
             Luma([18])
-        } else if (200..500).contains(&x) && (200..600).contains(&y) {
+        } else if (180..540).contains(&x) && (220..760).contains(&y) {
             Luma([if ((x / 2) ^ (y / 2)) & 1 == 0 {
                 65
             } else {
@@ -124,48 +154,88 @@ fn bench_onnx_waifu2x_cunet_2x_live() {
             Luma([246])
         }
     });
-    let rgb = RgbImage::from_fn(800, 1150, |x, y| {
-        if x % 120 < 2 || y % 160 < 2 {
+    let rgb = RgbImage::from_fn(908, 1300, |x, y| {
+        if x % 110 < 2 || y % 150 < 2 {
             Rgb([16, 16, 18])
         } else {
             Rgb([
-                ((x * 200) / 800 + 30) as u8,
-                ((y * 190) / 1150 + 30) as u8,
+                ((x * 200) / 908 + 30) as u8,
+                ((y * 190) / 1300 + 30) as u8,
                 180,
             ])
         }
     });
 
-    let env = ort::init().with_name("kindle-thing-bench").build().unwrap();
-    let cache_dir = std::env::temp_dir().join(format!("kt-coreml-bench-cache-{TILE_FULL_IN}"));
-    let t_init = Instant::now();
-    let mut sess = build_session(&env, &model, &cache_dir).unwrap();
-    let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+    // Verify optimizer stats on cached Waifu2x CUNet when present.
+    if let Ok(path) = ensure_neural_model_path() {
+        let raw = std::fs::read(&path).unwrap();
+        let (_, stats) = onnx_opt::optimize_waifu2x_cunet_onnx(
+            &raw,
+            onnx_opt::OnnxOptOptions {
+                to_fp16: true,
+                fp16_io: false,
+                static_input_shape: Some([
+                    1,
+                    3,
+                    CUNET_TILE_FULL_IN as i64,
+                    CUNET_TILE_FULL_IN as i64,
+                ]),
+                static_output_shape: Some([1, 3, CUNET_TILE_OUT as i64, CUNET_TILE_OUT as i64]),
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.seblocks_collapsed, 4);
+        assert_eq!(stats.neg_pads_replaced, 4);
+        assert!(stats.fp16_converted);
+        assert!(stats.opt_nodes < stats.orig_nodes / 2);
+    }
 
-    let t_warm = Instant::now();
-    let out_g0 = run_gray_tiled(&mut sess, gray.as_raw(), 800, 1150).unwrap();
-    let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(out_g0.dimensions(), (1600, 2300));
-
-    let t_gray = Instant::now();
-    let out_g = run_gray_tiled(&mut sess, gray.as_raw(), 800, 1150).unwrap();
-    let gray_ms = t_gray.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(out_g.dimensions(), (1600, 2300));
-
-    let t_rgb = Instant::now();
-    let out_r = run_rgb_tiled(&mut sess, rgb.as_raw(), 800, 1150).unwrap();
-    let rgb_ms = t_rgb.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(out_r.dimensions(), (1600, 2300));
-
-    let seam_diff = out_g.get_pixel(TILE_OUT as u32 - 1, 50)[0]
-        .abs_diff(out_g.get_pixel(TILE_OUT as u32, 50)[0]);
+    // Both pools must initialize simultaneously inside the same process (shared ORT Environment).
+    assert!(artcnn_pool().is_some(), "ArtCNN pool must initialize");
     assert!(
-        seam_diff <= 2,
-        "tile seam artifact detected: diff={seam_diff}"
+        cunet_pool().is_some(),
+        "Waifu2x CUNet pool must initialize alongside ArtCNN"
     );
 
-    eprintln!(
-        "\n=== LIVE ONNX WAIFU2X CUNET 2x (800x1150 -> 1600x2300) ===\n\
-         session_init={init_ms:.1} ms | warm_page={warm_ms:.1} ms | gray_2x={gray_ms:.1} ms | rgb_2x={rgb_ms:.1} ms | seam_diff={seam_diff}"
+    let mut outputs_by_model = Vec::new();
+    for model in ComicAiModel::all() {
+        let g0 = try_upscale_gray_2x_onnx_with_model(&gray, *model).unwrap();
+        assert_eq!(g0.dimensions(), (1816, 2600));
+        let r0 = try_upscale_rgb_2x_onnx_with_model(&rgb, *model).unwrap();
+        assert_eq!(r0.dimensions(), (1816, 2600));
+
+        let tg = Instant::now();
+        let out_g = try_upscale_gray_2x_onnx_with_model(&gray, *model).unwrap();
+        let g_ms = tg.elapsed().as_secs_f64() * 1000.0;
+        let tr = Instant::now();
+        let out_r = try_upscale_rgb_2x_onnx_with_model(&rgb, *model).unwrap();
+        let r_ms = tr.elapsed().as_secs_f64() * 1000.0;
+
+        let seam = out_g.get_pixel(ARTCNN_TILE_OUT as u32 - 1, 50)[0]
+            .abs_diff(out_g.get_pixel(ARTCNN_TILE_OUT as u32, 50)[0]);
+        assert!(seam <= 3, "{model:?} tile seam diff={seam}");
+        eprintln!(
+            "[LIVE {:8}] gray_2x={g_ms:5.1}ms ({:5.1} p/s) | rgb_2x={r_ms:5.1}ms ({:5.1} p/s) | seam={seam}",
+            model.as_str(),
+            1000.0 / g_ms,
+            1000.0 / r_ms
+        );
+        outputs_by_model.push((*model, out_g, out_r));
+    }
+    // Verify Hybrid uses ArtCNN for gray and Waifu2x for RGB (no silent fallback!).
+    assert_eq!(
+        outputs_by_model[0].1.as_raw(),
+        outputs_by_model[1].1.as_raw(),
+        "Hybrid gray must match ArtCNN"
+    );
+    assert_eq!(
+        outputs_by_model[0].2.as_raw(),
+        outputs_by_model[2].2.as_raw(),
+        "Hybrid rgb must match Waifu2x"
+    );
+    assert_ne!(
+        outputs_by_model[1].1.as_raw(),
+        outputs_by_model[2].1.as_raw(),
+        "ArtCNN and Waifu2x gray must be distinct models"
     );
 }

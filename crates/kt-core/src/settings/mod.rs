@@ -12,7 +12,8 @@ pub use enums::{
     SavedTypographyPreset, SeriesTitleFormat, SpreadMode,
 };
 pub use image_enums::{
-    ColorProfile, ComicSharpen, ComicUpscale, InkWeight, PreviewSoftProof, SmartCompressionProfile,
+    ColorProfile, ComicAiModel, ComicSharpen, ComicUpscale, InkWeight, PreviewSoftProof,
+    SmartCompressionProfile,
 };
 
 use crate::{
@@ -59,6 +60,8 @@ pub struct Settings {
     pub ink_weight: InkWeight,
     #[serde(default)]
     pub comic_upscale: ComicUpscale,
+    #[serde(default)]
+    pub comic_ai_model: ComicAiModel,
     #[serde(default)]
     pub color_profile: ColorProfile,
     #[serde(default = "default_true")]
@@ -132,6 +135,7 @@ impl Default for Settings {
             smart_compression_profile: SmartCompressionProfile::Default,
             ink_weight: InkWeight::Subtle,
             comic_upscale: ComicUpscale::Auto,
+            comic_ai_model: ComicAiModel::Hybrid,
             color_profile: ColorProfile::Auto,
             local_contrast: true,
             auto_deskew: true,

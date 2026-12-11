@@ -38,6 +38,7 @@ pub enum Event {
         free_bytes: Option<u64>,
         total_bytes: Option<u64>,
         detected_model: Option<KindleModel>,
+        supports_system_thumbnails: Option<bool>,
     },
     Inspected {
         id: String,
@@ -287,6 +288,7 @@ pub(crate) fn emit_connected_device(events: &Sender<Event>, info: device::Device
             free_bytes: info.free_bytes,
             total_bytes: info.total_bytes,
             detected_model: info.detected_model,
+            supports_system_thumbnails: info.supports_system_thumbnails,
         },
     );
 }

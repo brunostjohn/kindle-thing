@@ -41,8 +41,10 @@ fn validates_kindle_asin_and_extracts_from_amazon_urls() {
         normalize_asin("https://www.amazon.co.jp/gp/product/B09ABC1234?tag=foo").as_deref(),
         Some("B09ABC1234")
     );
-    // Print ISBN-10 and synthetic 32-char UUIDs must NOT be accepted as Kindle ASINs
+    // Print ISBN-10, synthetic B9KT fake ASINs, and 32-char PDOC UUIDs must NOT be accepted as Kindle ASINs
     assert_eq!(normalize_asin("0441172717"), None);
+    assert_eq!(normalize_asin("B9KT6F1AAD"), None);
+    assert_eq!(normalize_asin("B1ABC12345"), None);
     assert_eq!(normalize_asin("9F1C3A2B4D5E6F708192A3B4C5D6E7F8"), None);
 }
 

@@ -13,6 +13,7 @@ impl KindleThing {
         free_bytes: Option<u64>,
         total_bytes: Option<u64>,
         detected_model: Option<KindleModel>,
+        supports_system_thumbnails: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EventOutcome {
@@ -26,6 +27,11 @@ impl KindleThing {
         self.device_name = name;
         self.device_serial = incoming_serial.clone();
         self.detected_kindle_model = detected_model;
+        self.device_supports_system_thumbnails = if connected {
+            supports_system_thumbnails
+        } else {
+            None
+        };
         self.device_action = None;
         self.device_free_bytes = free_bytes;
         self.device_total_bytes = total_bytes;

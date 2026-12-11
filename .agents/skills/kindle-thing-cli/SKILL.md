@@ -118,10 +118,22 @@ kt device auto-group --apply --yes --json
 kt device meta "Kindle Thing/Vol1.kfx" "Kindle Thing/Vol2.kfx" \
   --series "Death Note" --auto-number --start-index 1 --organize-layout author-series --json
 
+# Upgrade PDOC / synthetic-ASIN KFX books to EBOK with live Amazon cover verification (preview by default)
+kt device pdoc-upgrade --dry-run --json
+kt device pdoc-upgrade --apply --yes --json
+
+# Downgrade delisted/unreleased EBOKs to PDOC so MTP Kindles render embedded KFX covers
+kt device pdoc-upgrade --to-pdoc --targets "Kindle Thing/Author/Series/Unlisted.kfx" --apply --yes --json
+
+# Prune empty legacy folders under documents/ (leaves Downloads/ & Kindle Thing/ root intact)
+kt device prune-empty --yes --json
+
 # Delete books from Kindle (ALWAYS preview with --dry-run first, then require --yes)
 kt device delete "Kindle Thing/OldBook.kfx" --dry-run --json
 kt device delete "Kindle Thing/OldBook.kfx" --yes --json
 ```
+- **MTP Kindle cover rule (`supports_system_thumbnails: false`)**: Modern MTP Kindles (Scribe Colorsoft, Colorsoft, PW12) hide `system/thumbnails/` and ignore embedded KFX covers for `EBOK` files. Always verify real `B0…` Amazon ASINs (never synthetic `B9…` IDs) before sending as `EBOK`, and keep delisted/unreleased/non-Amazon-US books as `PDOC` so the Kindle displays their embedded KFX covers.
+- **Replacing reprocessed books (`--replace`)**: `kt device send --replace <documents_path>` automatically remaps `.sdr/*.yjf` KRDS reading-progress tokens onto the rebuilt KFX's `$265`/`$550` tables and removes stale old-ASIN `XRAY.*`/`LanguageLayer.*` sidecars.
 
 ### F. Export Highlights, Vocabulary, Backups & Web Articles
 ```sh

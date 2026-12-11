@@ -1,7 +1,7 @@
 use super::discovery::extract_chapter_markers;
 use super::page_decode::prepare_single_page_bytes;
 use super::spool::{DecodeBudget, DecodePermit, MediaSpool};
-use super::stitch::AutoStitchPipeline;
+use super::stitch::run_parallel_auto_stitch;
 use super::types::{
     ImageOptions, MAX_INFLIGHT_DECODE_BYTES, PrepareStats, PreparedPage, check_cancelled,
     is_cancelled,
@@ -46,38 +46,41 @@ where
 
     let budget = DecodeBudget::new(MAX_INFLIGHT_DECODE_BYTES);
     if options.auto_stitch_spreads {
-        let mut progress = progress;
-        let mut pipe = AutoStitchPipeline::new(total);
-        let (_, comic_info_xml) =
-            stream.stream_pages_cancellable(cancel, None, |page_idx, rel_path, bytes| {
-                check_cancelled(cancel)?;
-                let chapter = chapters.get(page_idx).cloned().flatten();
-                let is_chapter_boundary = chapter.is_some()
-                    || options
-                        .chapter_starts
-                        .contains(&page_idx.saturating_add(options.trim_leading_pages));
-                pipe.push_raw(
-                    page_idx,
-                    PathBuf::from(rel_path),
-                    bytes,
-                    None,
-                    chapter,
-                    is_chapter_boundary,
-                    options,
-                    &budget,
-                    spool,
-                    &mut progress,
-                )
-            })?;
-        check_cancelled(cancel)?;
-        pipe.finish(options, spool, &mut progress)?;
-        if let Some(spool_lock) = spool {
-            spool_lock
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Media spool lock poisoned."))?
-                .flush()?;
-        }
-        return Ok((pipe.pages, pipe.precomputed, comic_info_xml));
+        return run_parallel_auto_stitch(
+            total,
+            options,
+            &budget,
+            spool,
+            cancel,
+            progress,
+            |emitter, failed_flag| {
+                let (_, comic_info_xml) = stream.stream_pages_cancellable(
+                    cancel,
+                    Some(failed_flag),
+                    |page_idx, rel_path, bytes| {
+                        check_cancelled(cancel)?;
+                        if emitter.is_stopped() {
+                            return Ok(());
+                        }
+                        let chapter = chapters.get(page_idx).cloned().flatten();
+                        let is_chapter_boundary = chapter.is_some()
+                            || options
+                                .chapter_starts
+                                .contains(&page_idx.saturating_add(options.trim_leading_pages));
+                        emitter.push_raw(
+                            page_idx,
+                            PathBuf::from(rel_path),
+                            bytes,
+                            None,
+                            chapter,
+                            is_chapter_boundary,
+                            options,
+                        )
+                    },
+                )?;
+                Ok(comic_info_xml)
+            },
+        );
     }
 
     let workers = std::thread::available_parallelism()

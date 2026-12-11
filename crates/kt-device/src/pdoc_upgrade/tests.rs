@@ -283,3 +283,166 @@ fn online_match_detects_collisions_active_progress_and_manual_overrides() {
         "must preserve existing author by default"
     );
 }
+
+#[test]
+fn mtp_cover_guard_blocks_placeholder_asin_and_falls_back_to_goodreads_live_cover() {
+    use kt_metadata::AsinLookupEndpoints;
+
+    // 1. Open Library returns a dead/placeholder ASIN for Vol. 1 and nothing for Vol. 34
+    let (ol_base, ol_h) = spawn_mock_ol_server(vec![
+        (
+            "title=Blue+Exorcist".into(),
+            r#"{"docs":[{"key":"/works/OL34W","title":"Blue Exorcist, Vol. 34","author_name":["Kazue Kato"],"id_amazon":["B0HNMDFFGN"]}]}"#.into(),
+        ),
+        (
+            "/works/OL34W/editions.json".into(),
+            r#"{"entries":[{"physical_format":"Kindle Edition","publishers":["Shueisha"],"identifiers":{"amazon":["B0HNMDFFGN"]}}]}"#.into(),
+        ),
+    ]);
+
+    // 2. Goodreads returns a live English ASIN for "How to Win Friends" and nothing for Vol. 34
+    let gr_payload = r#"[{"__typename":"Book","titleComplete":"How to Win Friends and Influence People","primaryContributorEdge":{"node":{"name":"Dale Carnegie"}},"links":{"primaryAffiliateLink":{"url":"https://www.amazon.com/gp/product/B003WEAI4E"}},"stats":{"ratingsCount":500000}}]"#;
+    let gr_html = format!(
+        "<html><script>self.__next_f.push([1,{}])</script></html>",
+        serde_json::to_string(gr_payload).unwrap()
+    );
+    let gr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gr_addr = gr_listener.local_addr().unwrap();
+    let gr_h = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut s, _)) = gr_listener.accept() else {
+                break;
+            };
+            let mut req = [0u8; 2048];
+            let n = s.read(&mut req).unwrap_or(0);
+            let line = String::from_utf8_lossy(&req[..n]);
+            if line.contains("/__shutdown") {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                break;
+            }
+            let body = if line.contains("Win") {
+                gr_html.as_str()
+            } else {
+                "<html></html>"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    // 3. Amazon cover CDN mock: B003WEAI4E returns real 2 KB JPEG, B0HNMDFFGN returns 43B GIF!
+    let mut live_jpg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    live_jpg.resize(2048, 0x42);
+    let mut gif43 = b"GIF89a".to_vec();
+    gif43.resize(43, 0);
+    let cov_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cov_addr = cov_listener.local_addr().unwrap();
+    let cov_h = std::thread::spawn(move || {
+        for _ in 0..12 {
+            let Ok((mut s, _)) = cov_listener.accept() else {
+                break;
+            };
+            let mut req = [0u8; 2048];
+            let n = s.read(&mut req).unwrap_or(0);
+            let line = String::from_utf8_lossy(&req[..n]);
+            if line.contains("/__shutdown") {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                break;
+            }
+            let (ct, body) = if line.contains("B003WEAI4E") {
+                ("image/jpeg", live_jpg.as_slice())
+            } else {
+                ("image/gif", gif43.as_slice())
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(hdr.as_bytes());
+            let _ = s.write_all(body);
+        }
+    });
+
+    // Synthetic B9KT EBOK must be caught by is_pdoc_kfx_entry!
+    let mut fake_ebok = make_remote(
+        "HowToWinFriends.kfx",
+        "How to Win Friends and Influence People",
+        "Dale Carnegie",
+        Some("B9KT6F1AAD"),
+        "EBOK",
+    );
+    fake_ebok.language = "en".into();
+    assert!(is_pdoc_kfx_entry(&fake_ebok));
+
+    // Unreleased Vol. 34 (JP-only ASIN -> 43B placeholder GIF)
+    let mut be34 = make_remote(
+        "Blue-Exorcist-34.kfx",
+        "Blue Exorcist, Vol. 34",
+        "Kazue Kato",
+        None,
+        "PDOC",
+    );
+    be34.series = "Blue Exorcist".into();
+    be34.series_index = "34".into();
+
+    let gr_base = format!("http://{gr_addr}");
+    let cov_base = format!("http://{cov_addr}");
+    let endpoints = AsinLookupEndpoints {
+        open_library_base: &ol_base,
+        goodreads_base: Some(&gr_base),
+        amazon_cover_base: Some(&cov_base),
+    };
+
+    let plan = build_pdoc_upgrade_plan_with_options(
+        &[fake_ebok, be34],
+        None,
+        &[],
+        Some(&endpoints),
+        Some(false), // MTP Kindle without system/thumbnails/
+        None,
+        |_, _, _| {},
+    );
+    let _ = ureq::get(&format!("{ol_base}/__shutdown")).call();
+    let _ = ureq::get(&format!("{gr_base}/__shutdown")).call();
+    let _ = ureq::get(&format!("{cov_base}/__shutdown")).call();
+    let _ = ol_h.join();
+    let _ = gr_h.join();
+    let _ = cov_h.join();
+
+    // 1. Synthetic B9KT EBOK resolved via Goodreads with verified live Amazon cover -> auto-enabled!
+    let htwf = plan
+        .items
+        .iter()
+        .find(|i| i.filename == "HowToWinFriends.kfx")
+        .unwrap();
+    assert_eq!(htwf.proposed_asin.as_deref(), Some("B003WEAI4E"));
+    assert_eq!(htwf.source, "Goodreads");
+    assert_eq!(htwf.cover_verified, Some(true));
+    assert_eq!(htwf.confidence, PdocMatchConfidence::High);
+    assert!(htwf.enabled);
+
+    // 2. Blue Exorcist Vol. 34 returned 43B placeholder GIF -> MUST NOT auto-select on MTP Kindle!
+    let be = plan
+        .items
+        .iter()
+        .find(|i| i.filename == "Blue-Exorcist-34.kfx")
+        .unwrap();
+    assert_eq!(be.proposed_asin.as_deref(), Some("B0HNMDFFGN"));
+    assert_eq!(be.cover_verified, Some(false));
+    assert_eq!(be.confidence, PdocMatchConfidence::NeedsReview);
+    assert!(
+        !be.enabled,
+        "placeholder-cover ASIN must NOT be auto-selected on MTP Kindles"
+    );
+    assert!(
+        be.warning
+            .as_deref()
+            .is_some_and(|w| w.contains("PDOC") && w.contains("blank")),
+        "expected MTP blank-cover PDOC recommendation, got {:?}",
+        be.warning
+    );
+}

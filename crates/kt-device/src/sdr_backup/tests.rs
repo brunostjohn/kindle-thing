@@ -194,8 +194,14 @@ fn backup_skips_oversized_files_and_restore_deletes_existing_before_mtp_reupload
             st.blobs.insert(h, bytes.to_vec());
             Ok(h)
         }
-        fn get_file_size(&mut self, _handle: u64) -> Result<u64> {
-            Ok(0)
+        fn get_file_size(&mut self, handle: u64) -> Result<u64> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .blobs
+                .get(&handle)
+                .map_or(0, |b| b.len() as u64))
         }
         fn close(&mut self) -> Result<()> {
             Ok(())

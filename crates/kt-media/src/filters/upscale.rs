@@ -9,7 +9,7 @@
 
 use super::linear_resize::{resize_gray_linear_fast, resize_rgb_linear_fast};
 use image::{GrayImage, RgbImage};
-use kt_core::settings::ComicUpscale;
+use kt_core::settings::{ComicAiModel, ComicUpscale};
 use pic_scale::ResamplingFunction;
 
 /// Returns `true` when this machine has hardware GPU/ANE acceleration for ONNX AI 2× upscaling
@@ -51,15 +51,22 @@ pub fn needs_comic_upscale(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bo
         && u64::from(src_h) * 100 < u64::from(dst_h) * 85
 }
 
-/// Upscale a low-resolution RGB comic/manga page to `(dst_w, dst_h)` using the selected strategy.
-pub fn upscale_comic_rgb(src: &RgbImage, dst_w: u32, dst_h: u32, mode: ComicUpscale) -> RgbImage {
+/// Upscale a low-resolution RGB comic/manga page to `(dst_w, dst_h)` using the selected strategy
+/// and AI model (`Hybrid`, `Artcnn`, or `Waifu2x`).
+pub fn upscale_comic_rgb_with_model(
+    src: &RgbImage,
+    dst_w: u32,
+    dst_h: u32,
+    mode: ComicUpscale,
+    ai_model: ComicAiModel,
+) -> RgbImage {
     let (sw, sh) = src.dimensions();
     if mode == ComicUpscale::Off || !needs_comic_upscale(sw, sh, dst_w, dst_h) {
         return resize_rgb_linear_fast(src, dst_w, dst_h, ResamplingFunction::Lanczos3);
     }
 
     if should_use_ai(mode)
-        && let Some(ai_2x) = crate::neural::try_upscale_rgb_2x_onnx(src)
+        && let Some(ai_2x) = crate::neural::try_upscale_rgb_2x_onnx_with_model(src, ai_model)
     {
         if ai_2x.dimensions() == (dst_w, dst_h) {
             return ai_2x;
@@ -77,12 +84,19 @@ pub fn upscale_comic_rgb(src: &RgbImage, dst_w: u32, dst_h: u32, mode: ComicUpsc
     up
 }
 
-/// Upscale a low-resolution B&W/grayscale manga or comic page to `(dst_w, dst_h)`.
-pub fn upscale_comic_gray(
+/// Upscale a low-resolution RGB comic/manga page to `(dst_w, dst_h)` using the default AI model.
+pub fn upscale_comic_rgb(src: &RgbImage, dst_w: u32, dst_h: u32, mode: ComicUpscale) -> RgbImage {
+    upscale_comic_rgb_with_model(src, dst_w, dst_h, mode, ComicAiModel::default())
+}
+
+/// Upscale a low-resolution B&W/grayscale manga or comic page to `(dst_w, dst_h)` using the
+/// selected strategy and AI model (`Hybrid`, `Artcnn`, or `Waifu2x`).
+pub fn upscale_comic_gray_with_model(
     src: &GrayImage,
     dst_w: u32,
     dst_h: u32,
     mode: ComicUpscale,
+    ai_model: ComicAiModel,
 ) -> GrayImage {
     let (sw, sh) = src.dimensions();
     if mode == ComicUpscale::Off || !needs_comic_upscale(sw, sh, dst_w, dst_h) {
@@ -90,7 +104,7 @@ pub fn upscale_comic_gray(
     }
 
     if should_use_ai(mode)
-        && let Some(ai_2x) = crate::neural::try_upscale_gray_2x_onnx(src)
+        && let Some(ai_2x) = crate::neural::try_upscale_gray_2x_onnx_with_model(src, ai_model)
     {
         if ai_2x.dimensions() == (dst_w, dst_h) {
             return ai_2x;
@@ -105,4 +119,14 @@ pub fn upscale_comic_gray(
     let strength = ((scale - 1.0) * 0.34).clamp(0.18, 0.44);
     let _ = crate::gpu::try_edi_tighten_gray_gpu(up.as_mut(), dst_w, dst_h, strength);
     up
+}
+
+/// Upscale a low-resolution B&W/grayscale manga or comic page to `(dst_w, dst_h)`.
+pub fn upscale_comic_gray(
+    src: &GrayImage,
+    dst_w: u32,
+    dst_h: u32,
+    mode: ComicUpscale,
+) -> GrayImage {
+    upscale_comic_gray_with_model(src, dst_w, dst_h, mode, ComicAiModel::default())
 }

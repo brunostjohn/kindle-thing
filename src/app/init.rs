@@ -76,6 +76,7 @@ impl KindleThing {
             device_serial: None,
             active_profile_name: None,
             detected_kindle_model: None,
+            device_supports_system_thumbnails: None,
             device_free_bytes: None,
             device_total_bytes: None,
             device_books: Vec::new(),

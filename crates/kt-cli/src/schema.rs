@@ -148,10 +148,12 @@ pub const AGENT_GUIDE_TEXT: &str = r#"# Kindle Thing CLI (`kt`) — AI Agent Qui
    `kt online search "Death Note" --json --limit 8`
    `kt online comic-info --query "Death Note" --pick 1 --json`
    `kt online download --query "Death Note" --kind comic --pick 1 --volumes 1-3 --convert --send --json`
-5. Manage Kindle library, series metadata, highlights, and vocabulary:
+5. Manage Kindle library, ASIN/EBOK upgrades, series metadata, highlights, and vocabulary:
    `kt device books --json --fields documents_path,title,series,reading_progress_pct`
    `kt device auto-group --dry-run --json`
+   `kt device pdoc-upgrade --dry-run --json`
    `kt device meta "Kindle Thing/Vol1.kfx" --series "Death Note" --series-index 1 --json`
+   `kt device prune-empty --dry-run --json`
    `kt device delete "Kindle Thing/Old.kfx" --yes --json`
    `kt device clippings --export markdown --output ./highlights.md --json`
    `kt device vocab --export anki-tsv --output ./vocab.tsv --json`

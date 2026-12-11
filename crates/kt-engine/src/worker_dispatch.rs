@@ -337,6 +337,7 @@ impl WorkerDispatch<'_> {
                 books,
                 target_paths,
                 local_hints,
+                supports_system_thumbnails,
             } => {
                 spawn_prepare_pdoc_to_ebok_upgrade(
                     self.events,
@@ -344,6 +345,7 @@ impl WorkerDispatch<'_> {
                     books,
                     target_paths,
                     local_hints,
+                    supports_system_thumbnails,
                     None,
                 );
                 Ok(())

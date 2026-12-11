@@ -2,8 +2,10 @@
 //! and sidecar writing for Kindle Thing.
 
 pub mod apple_books;
+pub mod asin_verify;
 pub mod covers;
 pub mod filename_parser;
+pub mod goodreads;
 pub mod google_books;
 pub mod http;
 pub mod identifiers;
@@ -30,10 +32,15 @@ pub struct LookupResult {
     pub author: Option<String>,
 }
 
+pub use asin_verify::{
+    AMAZON_COVER_CDN_BASE, AsinCoverStatus, verify_amazon_cover_asin,
+    verify_amazon_cover_asin_with_base,
+};
 pub use covers::{CoverCandidate, download_cover_image, fetch_cover_candidates};
 pub use filename_parser::{
     ParsedFilenameMetadata, extract_series_from_text, parse_filename_metadata,
 };
+pub use goodreads::{GOODREADS_BASE, lookup_goodreads_kindle_asin_with_base};
 pub use http::{is_forbidden_ip, is_safe_public_http_url, validate_public_https_url};
 pub use identifiers::{
     amazon_search_url, clean_search_title, extract_asin_from_url, extract_isbn_from_text,
@@ -43,7 +50,10 @@ pub use matching::{
     normalize_author_for_search, normalize_tokens, normalize_volume_lookup_query,
     text_matches_exact_volume, token_overlap_score,
 };
-pub use open_library::{AsinLookupMatch, lookup_kindle_asin_match_with_base, lookup_open_library};
+pub use open_library::{
+    AsinLookupEndpoints, AsinLookupMatch, lookup_kindle_asin_match_with_base,
+    lookup_kindle_asin_match_with_endpoints, lookup_open_library,
+};
 pub use search::{
     MetadataCandidate, MetadataSearchQuery, MetadataSource, search_metadata_candidates,
 };

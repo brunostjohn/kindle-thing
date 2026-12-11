@@ -1,7 +1,7 @@
 use super::page_decode::prepare_single_page_bytes;
 use super::page_rgb::prepare_single_page_rgb;
 use super::spool::{DecodeBudget, MediaSpool};
-use super::stitch::AutoStitchPipeline;
+use super::stitch::run_parallel_auto_stitch;
 use super::types::{
     ComicPageInputs, CustomPageSession, ImageOptions, PassthroughSourceRef, PrepareStats,
     PreparedPage, RenderedPageSource, check_cancelled,
@@ -313,71 +313,70 @@ pub(super) fn run_auto_stitch_comic<'a, F>(
     budget: &DecodeBudget,
     spool: Option<&Mutex<MediaSpool>>,
     cancel: Option<&AtomicBool>,
-    mut progress: F,
+    progress: F,
 ) -> Result<(Vec<PreparedPage>, Vec<PrecomputedPageAssets>)>
 where
-    F: FnMut(PrepareStats),
+    F: FnMut(PrepareStats) + Send,
 {
     let mut worker_reader = init_worker_reader(
         open_worker_seed(inputs, cbz_index_ref, preopened_cbz)?,
         inputs,
     );
-    let mut pipe = AutoStitchPipeline::new(total);
-    for (idx, chapter) in chapters.iter().enumerate().take(total) {
-        check_cancelled(cancel)?;
-        let page_input = read_worker_entry(
-            inputs,
-            &mut worker_reader,
-            idx,
-            trim_start,
-            cbz_index_ref,
-            cbt_index_ref,
-            budget,
-        )?;
-        check_cancelled(cancel)?;
-        let is_chapter_boundary = chapter.is_some()
-            || options
-                .chapter_starts
-                .contains(&idx.saturating_add(trim_start));
-        match page_input {
-            WorkerPageInput::RawBytes {
-                label,
-                bytes,
-                passthrough_ref,
-            } => pipe.push_raw(
-                idx,
-                label,
-                bytes,
-                passthrough_ref,
-                chapter.clone(),
-                is_chapter_boundary,
-                options,
-                budget,
-                spool,
-                &mut progress,
-            )?,
-            WorkerPageInput::DecodedRgb { label, rgb } => pipe.push_rgb(
-                idx,
-                label,
-                rgb,
-                chapter.clone(),
-                is_chapter_boundary,
-                options,
-                budget,
-                spool,
-                &mut progress,
-            )?,
-        }
-    }
-    check_cancelled(cancel)?;
-    pipe.finish(options, spool, &mut progress)?;
-    if let Some(spool_lock) = spool {
-        spool_lock
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Media spool lock poisoned."))?
-            .flush()?;
-    }
-    Ok((pipe.pages, pipe.precomputed))
+    let (pages, precomputed, ()) = run_parallel_auto_stitch(
+        total,
+        options,
+        budget,
+        spool,
+        cancel,
+        progress,
+        |emitter, _| {
+            for (idx, chapter) in chapters.iter().enumerate().take(total) {
+                check_cancelled(cancel)?;
+                if emitter.is_stopped() {
+                    break;
+                }
+                let page_input = read_worker_entry(
+                    inputs,
+                    &mut worker_reader,
+                    idx,
+                    trim_start,
+                    cbz_index_ref,
+                    cbt_index_ref,
+                    budget,
+                )?;
+                check_cancelled(cancel)?;
+                let is_chapter_boundary = chapter.is_some()
+                    || options
+                        .chapter_starts
+                        .contains(&idx.saturating_add(trim_start));
+                match page_input {
+                    WorkerPageInput::RawBytes {
+                        label,
+                        bytes,
+                        passthrough_ref,
+                    } => emitter.push_raw(
+                        idx,
+                        label,
+                        bytes,
+                        passthrough_ref,
+                        chapter.clone(),
+                        is_chapter_boundary,
+                        options,
+                    )?,
+                    WorkerPageInput::DecodedRgb { label, rgb } => emitter.push_rgb(
+                        idx,
+                        label,
+                        rgb,
+                        chapter.clone(),
+                        is_chapter_boundary,
+                        options,
+                    ),
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok((pages, precomputed))
 }
 
 #[allow(clippy::too_many_arguments)]

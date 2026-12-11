@@ -169,6 +169,7 @@ pub enum Request {
         books: Vec<device::RemoteBookEntry>,
         target_paths: Option<Vec<String>>,
         local_hints: Vec<pdoc_upgrade::PdocLocalHint>,
+        supports_system_thumbnails: Option<bool>,
     },
     SwapDeviceBookCover {
         documents_path: String,

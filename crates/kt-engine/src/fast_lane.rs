@@ -130,6 +130,7 @@ impl FastLane {
                 books,
                 target_paths,
                 local_hints,
+                supports_system_thumbnails,
             } => {
                 let cancel = Arc::new(AtomicBool::new(false));
                 {
@@ -147,6 +148,7 @@ impl FastLane {
                     books,
                     target_paths,
                     local_hints,
+                    supports_system_thumbnails,
                     Some(cancel),
                 );
                 Ok(None)

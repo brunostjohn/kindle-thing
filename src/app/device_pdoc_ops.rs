@@ -125,11 +125,13 @@ impl KindleThing {
         self.pdoc_upgrade_req_gen = self.pdoc_upgrade_req_gen.wrapping_add(1);
         let request_id = self.pdoc_upgrade_req_gen;
         self.pdoc_upgrade_scanning = true;
+        let supports_system_thumbnails = self.device_supports_system_thumbnails;
         if self.send(Request::PreparePdocToEbokUpgrade {
             request_id,
             books: books_light,
             target_paths,
             local_hints,
+            supports_system_thumbnails,
         }) {
             self.notice = Some(format!(
                 "Matching Kindle ASINs for {eligible_count} PDOC {}…",

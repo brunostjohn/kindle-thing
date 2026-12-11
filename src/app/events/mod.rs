@@ -80,6 +80,7 @@ impl KindleThing {
                 free_bytes,
                 total_bytes,
                 detected_model,
+                supports_system_thumbnails,
             } => self.on_device_event(
                 detected,
                 connected,
@@ -89,6 +90,7 @@ impl KindleThing {
                 free_bytes,
                 total_bytes,
                 detected_model,
+                supports_system_thumbnails,
                 window,
                 cx,
             ),

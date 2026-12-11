@@ -152,6 +152,7 @@ where
         smart_compression_profile: job.smart_compression_profile,
         ink_weight: job.ink_weight,
         comic_upscale: job.comic_upscale,
+        comic_ai_model: job.comic_ai_model,
         color_profile: job.color_profile.resolve(job.kindle_model),
         local_contrast: job.local_contrast,
         auto_deskew: job.auto_deskew,

@@ -46,7 +46,7 @@ pub(super) const MAX_REMOTE_COVER_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_REMOTE_COVER_WIDTH: u32 = 280;
 pub(super) const MAX_REMOTE_COVER_HEIGHT: u32 = 400;
 pub(super) const MAX_REMOTE_COVER_PIXELS: u64 = 64_000_000;
-pub(super) const MTP_UPLOAD_CHUNK_BYTES: usize = 512 * 1024;
+pub(super) const MTP_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
 pub(super) const MTP_UPLOAD_POOL_BUFFERS: usize = 3;
 pub(super) const UMS_COPY_BUFFER_BYTES: usize = 1024 * 1024;
 
@@ -56,6 +56,7 @@ pub struct KindleDevice {
     serial: Option<String>,
     pub(super) storage: Option<KindleStorageSummary>,
     detected_model: Option<KindleModel>,
+    supports_system_thumbnails: Option<bool>,
     defer_sync: bool,
 }
 
@@ -73,19 +74,22 @@ impl KindleDevice {
             serial: None,
             storage: None,
             detected_model: None,
+            supports_system_thumbnails: None,
             defer_sync: false,
         }
     }
 
-    pub fn with_session(session: Box<dyn DeviceSession>, name: impl Into<String>) -> Self {
+    pub fn with_session(mut session: Box<dyn DeviceSession>, name: impl Into<String>) -> Self {
         let detected_model = session.detected_model();
         let serial = session.device_serial().map(str::to_owned);
+        let supports_system_thumbnails = session.supports_system_thumbnails();
         Self {
             session: Some(session),
             name: name.into(),
             serial,
             storage: None,
             detected_model,
+            supports_system_thumbnails,
             defer_sync: false,
         }
     }
@@ -128,6 +132,7 @@ impl KindleDevice {
             free_bytes: self.storage.map(|s| s.free_bytes),
             total_bytes: self.storage.map(|s| s.total_bytes),
             detected_model: self.detected_model,
+            supports_system_thumbnails: self.supports_system_thumbnails,
         }
     }
 
@@ -147,6 +152,9 @@ impl KindleDevice {
                 }
                 if self.serial.is_none() {
                     self.serial = session.device_serial().map(str::to_owned);
+                }
+                if self.supports_system_thumbnails.is_none() {
+                    self.supports_system_thumbnails = session.supports_system_thumbnails();
                 }
                 return Ok(self.info());
             }
@@ -179,6 +187,7 @@ impl KindleDevice {
         self.storage = session.storage_info().ok().flatten();
         self.detected_model = session.detected_model();
         self.serial = session.device_serial().map(str::to_owned);
+        self.supports_system_thumbnails = session.supports_system_thumbnails();
         self.session = Some(session);
         self.name = name;
         Ok(self.info())
@@ -188,6 +197,7 @@ impl KindleDevice {
         self.storage = None;
         self.detected_model = None;
         self.serial = None;
+        self.supports_system_thumbnails = None;
         if let Some(mut session) = self.session.take() {
             session.close()?;
         }
@@ -198,6 +208,7 @@ impl KindleDevice {
         self.storage = None;
         self.detected_model = None;
         self.serial = None;
+        self.supports_system_thumbnails = None;
         if let Some(mut session) = self.session.take() {
             session.eject()?;
         } else {

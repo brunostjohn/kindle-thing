@@ -10,7 +10,9 @@ use super::{
 use crate::device::RemoteBookEntry;
 use kt_core::text::clean_filename_stem;
 use kt_metadata::{
-    AsinLookupMatch, lookup_kindle_asin_match_with_base, normalize_asin, normalize_isbn,
+    AMAZON_COVER_CDN_BASE, AsinCoverStatus, AsinLookupEndpoints, AsinLookupMatch, GOODREADS_BASE,
+    lookup_kindle_asin_match_with_endpoints, normalize_asin, normalize_isbn,
+    verify_amazon_cover_asin_with_base,
 };
 use std::{
     collections::HashSet,
@@ -21,7 +23,8 @@ use std::{
 };
 
 /// Build a full `PDOC → EBOK` upgrade plan for all (or selected) DRM-free KFX `PDOC` books on the
-/// Kindle, using offline local hints first and bounded-parallel Open Library lookup for the rest.
+/// Kindle, using offline local hints first and bounded-parallel Open Library + Goodreads + Amazon
+/// cover CDN verification for the rest.
 pub fn build_pdoc_upgrade_plan<F>(
     books: &[RemoteBookEntry],
     target_paths: Option<&[String]>,
@@ -32,11 +35,12 @@ pub fn build_pdoc_upgrade_plan<F>(
 where
     F: FnMut(usize, usize, &str) + Send,
 {
-    build_pdoc_upgrade_plan_with_base(
+    build_pdoc_upgrade_plan_with_options(
         books,
         target_paths,
         local_hints,
-        Some("https://openlibrary.org"),
+        Some(&AsinLookupEndpoints::PROD),
+        None,
         cancel,
         on_progress,
     )
@@ -48,6 +52,39 @@ pub fn build_pdoc_upgrade_plan_with_base<F>(
     target_paths: Option<&[String]>,
     local_hints: &[PdocLocalHint],
     online_base_url: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> PdocUpgradePlan
+where
+    F: FnMut(usize, usize, &str) + Send,
+{
+    let custom_endpoints = online_base_url.map(|base| {
+        let is_prod = base.to_ascii_lowercase().contains("openlibrary.org");
+        AsinLookupEndpoints {
+            open_library_base: base,
+            goodreads_base: is_prod.then_some(GOODREADS_BASE),
+            amazon_cover_base: is_prod.then_some(AMAZON_COVER_CDN_BASE),
+        }
+    });
+    build_pdoc_upgrade_plan_with_options(
+        books,
+        target_paths,
+        local_hints,
+        custom_endpoints.as_ref(),
+        None,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Full-featured plan builder with explicit lookup endpoints and MTP `supports_system_thumbnails`
+/// device awareness so placeholder/unlisted ASINs are never auto-upgraded into blank-cover `EBOK`s.
+pub fn build_pdoc_upgrade_plan_with_options<F>(
+    books: &[RemoteBookEntry],
+    target_paths: Option<&[String]>,
+    local_hints: &[PdocLocalHint],
+    endpoints: Option<&AsinLookupEndpoints<'_>>,
+    supports_system_thumbnails: Option<bool>,
     cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> PdocUpgradePlan
@@ -186,8 +223,43 @@ where
         online_indices.push(idx);
     }
 
-    // Tier 2: Bounded-parallel online lookup (up to 4 concurrent workers) for remaining PDOCs
-    if let Some(base_url) = online_base_url
+    // Tier 2: Bounded-parallel online lookup (up to 4 concurrent workers) for remaining PDOCs,
+    // plus live Amazon cover verification for local/embedded ASINs when online cover check is enabled.
+    let amazon_cover_base = endpoints.and_then(|ep| ep.amazon_cover_base);
+    if let Some(cover_base) = amazon_cover_base {
+        let local_to_verify: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(idx, it)| !online_indices.contains(idx) && it.proposed_asin.is_some())
+            .map(|(idx, _)| idx)
+            .collect();
+        if !local_to_verify.is_empty() {
+            let agent = ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(5)))
+                .timeout_connect(Some(std::time::Duration::from_secs(3)))
+                .user_agent(kt_metadata::USER_AGENT)
+                .build()
+                .into();
+            for idx in local_to_verify {
+                if cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+                    break;
+                }
+                if let Some(ref asin) = items[idx].proposed_asin {
+                    match verify_amazon_cover_asin_with_base(&agent, cover_base, asin) {
+                        AsinCoverStatus::LiveCover { .. } => {
+                            items[idx].cover_verified = Some(true);
+                        }
+                        AsinCoverStatus::NoCoverPlaceholder => {
+                            items[idx].cover_verified = Some(false);
+                        }
+                        AsinCoverStatus::Unavailable => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ep) = endpoints
         && !online_indices.is_empty()
     {
         let worker_count = online_indices.len().min(4);
@@ -220,13 +292,14 @@ where
                         let entry = targets_ref[item_idx];
                         let title = &items_ref[item_idx].title;
                         let existing_isbn = normalize_isbn(&entry.description).unwrap_or_default();
-                        let lookup = lookup_kindle_asin_match_with_base(
-                            base_url,
+                        let lookup = lookup_kindle_asin_match_with_endpoints(
+                            ep,
                             title,
                             &entry.author,
                             &entry.series,
                             &entry.series_index,
                             &existing_isbn,
+                            &entry.language,
                         );
                         results_ref.lock().unwrap().push((item_idx, lookup));
                         let done = completed_ref.fetch_add(1, AtomicOrdering::Relaxed) + 1;
@@ -253,6 +326,8 @@ where
                 item.matched_title = lookup.matched_title;
                 item.matched_author = lookup.matched_author;
                 item.matched_publisher = lookup.matched_publisher;
+                item.cover_verified = lookup.cover_verified;
+                item.language_mismatch = lookup.language_mismatch;
             }
         }
     } else {
@@ -260,7 +335,7 @@ where
             if items[idx].proposed_asin.is_none() {
                 items[idx].confidence = PdocMatchConfidence::NoMatch;
                 items[idx].reason =
-                    "Offline — paste a 10-character B… Kindle ASIN or Amazon URL below".to_owned();
+                    "Offline — paste a 10-character B0… Kindle ASIN or Amazon URL below".to_owned();
             }
         }
     }
@@ -275,6 +350,7 @@ where
         skipped_drm,
         existing_device_eboks,
         fill_missing_metadata: false,
+        supports_system_thumbnails,
     };
 
     finalize_pdoc_upgrade_plan(&mut plan, true);

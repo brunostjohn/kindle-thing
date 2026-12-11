@@ -31,6 +31,8 @@ pub fn run(args: &DeviceArgs, global: &GlobalArgs) -> CliResult<CommandOutput> {
         DeviceCommand::Delete(a) => device_manage::run_delete(a, global),
         DeviceCommand::Meta(a) => device_manage::run_meta(a, global),
         DeviceCommand::AutoGroup(a) => device_manage::run_auto_group(a, global),
+        DeviceCommand::PdocUpgrade(a) => device_manage::run_pdoc_upgrade(a, global),
+        DeviceCommand::PruneEmpty => device_manage::run_prune_empty(global),
         DeviceCommand::Pull(a) => device_manage::run_pull(a, global),
         DeviceCommand::Clippings(a) => device_extra::run_clippings(a, global),
         DeviceCommand::Vocab(a) => device_extra::run_vocab(a, global),

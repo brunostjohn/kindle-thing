@@ -173,6 +173,20 @@ pub(super) fn render_pdoc_upgrade_row(
                                                     .child(asin),
                                             )
                                         })
+                                        .when(item.cover_verified == Some(true), |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(colors.success.opacity(0.12))
+                                                    .border_1()
+                                                    .border_color(colors.success.opacity(0.32))
+                                                    .text_xs()
+                                                    .text_color(colors.success)
+                                                    .child("Cover verified"),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .px_2()

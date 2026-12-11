@@ -320,6 +320,17 @@ impl KindleThing {
         }
     }
 
+    pub(crate) fn set_comic_ai_model(&mut self, model: ComicAiModel, cx: &mut Context<Self>) {
+        if self.settings.comic_ai_model != model {
+            self.settings.comic_ai_model = model;
+            self.persist_settings();
+            self.invalidate_ready_comics();
+            self.sync_book_window(false, cx);
+            self.sync_preview_window(cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_color_profile(&mut self, profile: ColorProfile, cx: &mut Context<Self>) {
         if self.settings.color_profile != profile {
             self.settings.color_profile = profile;

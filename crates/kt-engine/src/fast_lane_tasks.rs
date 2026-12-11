@@ -91,6 +91,7 @@ pub(crate) fn spawn_prepare_pdoc_to_ebok_upgrade(
     books: Vec<RemoteBookEntry>,
     target_paths: Option<Vec<String>>,
     local_hints: Vec<pdoc_upgrade::PdocLocalHint>,
+    supports_system_thumbnails: Option<bool>,
     cancel: Option<Arc<AtomicBool>>,
 ) {
     let events_bg = events.clone();
@@ -99,10 +100,12 @@ pub(crate) fn spawn_prepare_pdoc_to_ebok_upgrade(
         .spawn(move || {
             let events_prog = events_bg.clone();
             let cancel_ref = cancel.as_deref();
-            let plan = pdoc_upgrade::build_pdoc_upgrade_plan(
+            let plan = pdoc_upgrade::build_pdoc_upgrade_plan_with_options(
                 &books,
                 target_paths.as_deref(),
                 &local_hints,
+                Some(&kt_metadata::AsinLookupEndpoints::PROD),
+                supports_system_thumbnails,
                 cancel_ref,
                 move |done, total, title| {
                     let progress = if total == 0 {

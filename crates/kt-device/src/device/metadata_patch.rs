@@ -119,6 +119,13 @@ impl KindleDevice {
                     }
                 }
 
+                // Skip redundant USB MTP rewrite when the patched KFX is byte-identical and
+                // didn't move folders (saves 25-45s per unchanged 300 MB manga over USB 2.0!).
+                if !moved_folder && patched.bytes == raw_bytes {
+                    report.skipped += 1;
+                    continue;
+                }
+
                 if moved_folder {
                     // Check free space before writing into the new folder, then remove old copy
                     // and safely copy+remove any unshared sibling `.sdr` folder!
@@ -161,6 +168,24 @@ impl KindleDevice {
                     {
                         delete_folder_recursive(session, *sdr_handle, 0);
                     }
+
+                    // Best-effort cleanup if the old parent subfolder is now completely empty
+                    // (never touches `documents/`, `Kindle Thing/`, or `Downloads/`).
+                    let docs_root = session.documents_folder().ok().flatten();
+                    let kt_root = session.ensure_kindle_thing_folder().ok();
+                    let is_protected = Some(matched.parent_folder) == docs_root
+                        || Some(matched.parent_folder) == kt_root
+                        || matched
+                            .documents_path
+                            .to_ascii_lowercase()
+                            .starts_with("downloads/");
+                    if !is_protected
+                        && session
+                            .list_folder_entries(matched.parent_folder)
+                            .is_ok_and(|entries| entries.is_empty())
+                    {
+                        let _ = session.delete_object(matched.parent_folder);
+                    }
                 } else if let Err(err) =
                     session.replace_bytes(matched.parent_folder, &matched.filename, &patched.bytes)
                 {
@@ -185,20 +210,20 @@ impl KindleDevice {
                         },
                     )
                     && let Some((_, cov_bytes)) = inspected.cover
-                    && let Some(norm_jpg) = normalize_cover_jpeg(cov_bytes)
                     && let Ok(Some(thumbs_folder)) = session.ensure_system_thumbnails_folder()
                 {
-                    let cde = if patched.meta.cde_content_type.eq_ignore_ascii_case("EBOK") {
-                        "EBOK"
-                    } else {
-                        "PDOC"
-                    };
-                    let thumb_name = format!(
-                        "thumbnail_{}_{}_portrait.jpg",
-                        patched.meta.asin.trim(),
-                        cde
-                    );
-                    let _ = session.replace_bytes(thumbs_folder, &thumb_name, &norm_jpg);
+                    let thumb_jpg = generate_kindle_cover_thumbnail(&cov_bytes)
+                        .ok()
+                        .or_else(|| normalize_cover_jpeg(cov_bytes));
+                    if let Some(thumb_jpg) = thumb_jpg {
+                        let cde = if patched.meta.cde_content_type.eq_ignore_ascii_case("EBOK") {
+                            "EBOK"
+                        } else {
+                            "PDOC"
+                        };
+                        let thumb_name = kindle_thumbnail_filename(patched.meta.asin.trim(), cde);
+                        let _ = session.replace_bytes(thumbs_folder, &thumb_name, &thumb_jpg);
+                    }
                 }
 
                 report.updated += 1;
@@ -279,6 +304,10 @@ impl KindleDevice {
                         continue;
                     }
                 };
+                if patched.bytes == raw_bytes {
+                    report.skipped += 1;
+                    continue;
+                }
                 if let Err(err) =
                     session.replace_bytes(matched.parent_folder, &matched.filename, &patched.bytes)
                 {
@@ -328,4 +357,80 @@ impl KindleDevice {
         }
         res
     }
+
+    /// Recursively remove empty non-system subfolders under `documents/` (never touching
+    /// `documents/Downloads/`, `documents/Dictionaries/`, `documents/My Clippings/`,
+    /// `documents/UserGuides/`, or `documents/Kindle Thing/` root).
+    pub fn prune_empty_folders(&mut self) -> Result<Vec<String>> {
+        self.connect()?;
+        let res = (|| -> Result<Vec<String>> {
+            let session = self
+                .session
+                .as_deref_mut()
+                .ok_or_else(|| anyhow::anyhow!("Kindle session is not connected."))?;
+            let Some(docs_root) = session.documents_folder()? else {
+                return Ok(Vec::new());
+            };
+            let mut pruned = Vec::new();
+            prune_empty_recursive(session, docs_root, "documents", 0, &mut pruned)?;
+            Ok(pruned)
+        })();
+        if res.is_err() {
+            let _ = self.disconnect();
+        }
+        res
+    }
+}
+
+fn prune_empty_recursive(
+    session: &mut dyn super::DeviceSession,
+    folder: u64,
+    rel: &str,
+    depth: usize,
+    pruned: &mut Vec<String>,
+) -> Result<bool> {
+    if depth > 6 {
+        return Ok(false);
+    }
+    let lower = rel.to_ascii_lowercase();
+    if lower == "documents/downloads"
+        || lower.starts_with("documents/downloads/")
+        || lower == "documents/dictionaries"
+        || lower == "documents/my clippings"
+        || lower == "documents/userguides"
+    {
+        return Ok(false);
+    }
+    let entries = session.list_folder_entries(folder)?;
+    let mut non_empty = false;
+    for (handle, name, _, is_dir) in entries {
+        if name.is_empty() || name == "." || name == ".." || name.starts_with('.') {
+            non_empty = true;
+            continue;
+        }
+        if is_dir {
+            let child_rel = format!("{rel}/{name}");
+            let child_lower = child_rel.to_ascii_lowercase();
+            let protected = child_lower == "documents/kindle thing"
+                || child_lower == "documents/downloads"
+                || child_lower == "documents/dictionaries"
+                || child_lower == "documents/my clippings"
+                || child_lower == "documents/userguides"
+                || name.to_ascii_lowercase().ends_with(".sdr");
+            let child_empty =
+                prune_empty_recursive(session, handle, &child_rel, depth + 1, pruned)?;
+            if child_empty && !protected {
+                if session.delete_object(handle).is_ok() {
+                    pruned.push(child_rel);
+                } else {
+                    non_empty = true;
+                }
+            } else {
+                non_empty = true;
+            }
+        } else {
+            non_empty = true;
+        }
+    }
+    Ok(!non_empty)
 }

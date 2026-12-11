@@ -13,8 +13,8 @@ use kt_core::{
     fs_util::human_bytes,
 };
 use kt_media::neural::{
-    MODEL_FILENAME, MODEL_SHA256, MODEL_URL, ensure_neural_model_path, is_neural_model_cached,
-    neural_model_cache_path,
+    ALL_MODEL_SPECS, MODEL_FILENAME, MODEL_SHA256, MODEL_URL, ensure_model_path, is_model_cached,
+    model_cache_path, neural_model_cache_path,
 };
 use serde_json::json;
 use std::fs;
@@ -107,26 +107,45 @@ pub fn run_models(args: &ModelsArgs, global: &GlobalArgs) -> CliResult<CommandOu
 }
 
 fn run_models_status() -> CliResult<CommandOutput> {
-    let cached = is_neural_model_cached();
+    let mut models_json = Vec::with_capacity(ALL_MODEL_SPECS.len());
+    let mut lines = Vec::with_capacity(ALL_MODEL_SPECS.len());
+    let mut all_ready = true;
+    for spec in ALL_MODEL_SPECS {
+        let ready = is_model_cached(spec);
+        all_ready &= ready;
+        let path = model_cache_path(spec);
+        let bytes = fs::metadata(&path).ok().map(|m| m.len());
+        models_json.push(json!({
+            "id": spec.id,
+            "filename": spec.filename,
+            "sha256": spec.sha256,
+            "url": spec.url,
+            "ready": ready,
+            "cache_path": path.display().to_string(),
+            "bytes": bytes,
+        }));
+        lines.push(format!(
+            "Model {}: {} ({}{})",
+            spec.filename,
+            if ready { "ready" } else { "not installed" },
+            path.display(),
+            bytes
+                .map(|b| format!(", {}", human_bytes(b)))
+                .unwrap_or_default()
+        ));
+    }
     let cache_path = neural_model_cache_path();
     let bytes = fs::metadata(&cache_path).ok().map(|m| m.len());
     let data = json!({
         "filename": MODEL_FILENAME,
         "sha256": MODEL_SHA256,
         "url": MODEL_URL,
-        "ready": cached,
+        "ready": all_ready,
         "cache_path": cache_path.display().to_string(),
         "bytes": bytes,
+        "models": models_json,
     });
-    let text = format!(
-        "Model {MODEL_FILENAME}: {} ({}{})",
-        if cached { "ready" } else { "not installed" },
-        cache_path.display(),
-        bytes
-            .map(|b| format!(", {}", human_bytes(b)))
-            .unwrap_or_default()
-    );
-    Ok(CommandOutput::new(data, text))
+    Ok(CommandOutput::new(data, lines.join("\n")))
 }
 
 fn run_models_ensure(global: &GlobalArgs) -> CliResult<CommandOutput> {
@@ -135,34 +154,55 @@ fn run_models_ensure(global: &GlobalArgs) -> CliResult<CommandOutput> {
             json!({
                 "dry_run": true,
                 "cache_path": neural_model_cache_path().display().to_string(),
-                "already_ready": is_neural_model_cached()
+                "already_ready": ALL_MODEL_SPECS.iter().all(|&s| is_model_cached(s)),
             }),
-            "Dry run: would verify or download Waifu2x 2x ONNX model.",
+            "Dry run: would verify or download Waifu2x & ArtCNN 2x ONNX models.",
         ));
     }
-    let prog = ProgressReporter::new(global, "models.ensure", 1);
+    let prog = ProgressReporter::new(global, "models.ensure", ALL_MODEL_SPECS.len());
     prog.start(None);
-    prog.update(
-        "ensure",
-        "Checking / downloading SHA-256-verified Waifu2x ONNX model…",
-        0.3,
-        ProgressMetrics::default(),
-    );
-    let path = ensure_neural_model_path()
-        .map_err(|e| CliError::from_anyhow(e, "ensuring ONNX neural model"))?;
-    let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    prog.finish(true, 1, 0);
-    Ok(CommandOutput::new(
-        json!({
+    let mut models_json = Vec::with_capacity(ALL_MODEL_SPECS.len());
+    let mut lines = Vec::with_capacity(ALL_MODEL_SPECS.len());
+    for (idx, spec) in ALL_MODEL_SPECS.iter().enumerate() {
+        prog.update(
+            "ensure",
+            &format!("Checking / downloading {} ONNX model…", spec.display_name),
+            (idx as f32 + 0.3) / ALL_MODEL_SPECS.len() as f32,
+            ProgressMetrics {
+                current: Some(idx as u64),
+                total: Some(ALL_MODEL_SPECS.len() as u64),
+                ..Default::default()
+            },
+        );
+        let path = ensure_model_path(*spec)
+            .map_err(|e| CliError::from_anyhow(e, "ensuring ONNX neural model"))?;
+        let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        models_json.push(json!({
+            "id": spec.id,
+            "filename": spec.filename,
             "ready": true,
             "path": path.display().to_string(),
             "bytes": bytes,
-            "sha256": MODEL_SHA256
-        }),
-        format!(
-            "Neural upscaler model ready: {} ({})",
+            "sha256": spec.sha256,
+        }));
+        lines.push(format!(
+            "{} ready: {} ({})",
+            spec.display_name,
             path.display(),
             human_bytes(bytes)
-        ),
+        ));
+    }
+    prog.finish(true, ALL_MODEL_SPECS.len(), 0);
+    let primary = neural_model_cache_path();
+    let primary_bytes = fs::metadata(&primary).map(|m| m.len()).unwrap_or(0);
+    Ok(CommandOutput::new(
+        json!({
+            "ready": true,
+            "path": primary.display().to_string(),
+            "bytes": primary_bytes,
+            "sha256": MODEL_SHA256,
+            "models": models_json,
+        }),
+        lines.join("\n"),
     ))
 }

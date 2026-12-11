@@ -283,9 +283,9 @@ fn overlapped_reader_stream_coalesces_short_reads_recycles_buffers_and_honors_ca
         }
     }
 
-    // 1. Multi-chunk payload (> 3 * 512 KiB) with 17 KiB short reads coalesces into full
-    //    512 KiB chunks and recycles at most MTP_UPLOAD_POOL_BUFFERS backing allocations.
-    let total_len = 2 * 1024 * 1024 + 123_456;
+    // 1. Multi-chunk payload (> MTP_UPLOAD_POOL_BUFFERS) with 17 KiB short reads coalesces into
+    //    full MTP_UPLOAD_CHUNK_BYTES chunks and recycles at most MTP_UPLOAD_POOL_BUFFERS buffers.
+    let total_len = 4 * MTP_UPLOAD_CHUNK_BYTES + 123_456;
     let expected: Vec<u8> = (0..total_len)
         .map(|i| ((i * 31 + 7) & 0xFF) as u8)
         .collect();
@@ -347,4 +347,94 @@ fn overlapped_reader_stream_coalesces_short_reads_recycles_buffers_and_honors_ca
             Ok(())
         });
     assert!(cancel_res.is_ok());
+}
+
+#[test]
+fn replace_in_place_cleans_stale_old_asin_sidecars_and_keeps_yjf_progress() {
+    let vol = make_mock_kindle_vol("stale-sidecars", "Kindle 5.19.2\n");
+    let root = vol.parent().unwrap().to_path_buf();
+
+    let book_dir = vol.join("documents/Kindle Thing/Dale Carnegie");
+    let sdr_dir = book_dir.join("HowToWin.sdr");
+    fs::create_dir_all(&sdr_dir).unwrap();
+    fs::write(book_dir.join("HowToWin.kfx"), b"old-kfx").unwrap();
+    // Stale old-ASIN sidecars + existing reading progress files
+    fs::write(sdr_dir.join("XRAY.entities.B00EAXXNGG.asc"), b"old-xray").unwrap();
+    fs::write(
+        sdr_dir.join("LanguageLayer.en.B00EAXXNGG.kll"),
+        b"old-wordwise",
+    )
+    .unwrap();
+    fs::write(sdr_dir.join("HowToWin1234.yjf"), b"krds-progress").unwrap();
+    fs::write(sdr_dir.join("HowToWin1234.yjr"), b"krds-backup").unwrap();
+
+    // New local conversion + fresh B003WEAI4E sidecars
+    let work = root.join("work");
+    let sidecars = work.join("sidecars");
+    fs::create_dir_all(&sidecars).unwrap();
+    let new_kfx = work.join("book.kfx");
+    let new_payload = b"new-kfx-payload";
+    fs::write(&new_kfx, new_payload).unwrap();
+    fs::write(sidecars.join("XRAY.entities.B003WEAI4E.asc"), b"new-xray").unwrap();
+    fs::write(
+        sidecars.join("LanguageLayer.en.B003WEAI4E.kll"),
+        b"new-wordwise",
+    )
+    .unwrap();
+
+    let session = UsbMassStorageSession::open(vol.clone()).unwrap();
+    let mut dev = KindleDevice::with_session(Box::new(session), "Kindle");
+    dev.copy_with_options(
+        &new_kfx,
+        "abcdef1234567890",
+        new_payload.len() as u64,
+        "HowToWin",
+        CopyOptions {
+            replace_documents_path: Some("Kindle Thing/Dale Carnegie/HowToWin.kfx"),
+            sidecars_dir: Some(&sidecars),
+            ..CopyOptions::default()
+        },
+        |_, _, _| {},
+    )
+    .unwrap();
+
+    // Old Spanish-ASIN sidecars removed; new English-ASIN sidecars present; progress preserved!
+    assert!(!sdr_dir.join("XRAY.entities.B00EAXXNGG.asc").exists());
+    assert!(!sdr_dir.join("LanguageLayer.en.B00EAXXNGG.kll").exists());
+    assert!(sdr_dir.join("XRAY.entities.B003WEAI4E.asc").is_file());
+    assert!(sdr_dir.join("LanguageLayer.en.B003WEAI4E.kll").is_file());
+    assert_eq!(
+        fs::read(sdr_dir.join("HowToWin1234.yjf")).unwrap(),
+        b"krds-progress"
+    );
+    assert_eq!(
+        fs::read(sdr_dir.join("HowToWin1234.yjr")).unwrap(),
+        b"krds-backup"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn prune_empty_folders_removes_empty_legacy_dirs_and_preserves_protected_roots() {
+    let vol = make_mock_kindle_vol("prune-empty", "Kindle 5.19.2\n");
+    let root = vol.parent().unwrap().to_path_buf();
+
+    fs::create_dir_all(vol.join("documents/Legacy Empty/Nested")).unwrap();
+    fs::create_dir_all(vol.join("documents/Downloads/Items01")).unwrap();
+    fs::create_dir_all(vol.join("documents/Kindle Thing")).unwrap();
+    fs::create_dir_all(vol.join("documents/KeepMe")).unwrap();
+    fs::write(vol.join("documents/KeepMe/Book.kfx"), b"keep").unwrap();
+
+    let session = UsbMassStorageSession::open(vol.clone()).unwrap();
+    let mut dev = KindleDevice::with_session(Box::new(session), "Kindle");
+    let pruned = dev.prune_empty_folders().unwrap();
+
+    assert!(pruned.iter().any(|p| p.contains("Legacy Empty")));
+    assert!(!vol.join("documents/Legacy Empty").exists());
+    assert!(vol.join("documents/Downloads/Items01").is_dir());
+    assert!(vol.join("documents/Kindle Thing").is_dir());
+    assert!(vol.join("documents/KeepMe/Book.kfx").is_file());
+
+    let _ = fs::remove_dir_all(root);
 }

@@ -163,6 +163,11 @@ pub(crate) fn emit_usb_state_with_volumes(
             free_bytes,
             total_bytes,
             detected_model,
+            supports_system_thumbnails: if info.connected {
+                info.supports_system_thumbnails
+            } else {
+                None
+            },
         },
     );
 }

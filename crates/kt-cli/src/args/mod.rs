@@ -11,9 +11,9 @@ use std::path::PathBuf;
 
 pub use book::{BookArgs, BookCommand, ConvertFlags};
 pub use config::{
-    CliColorProfile, CliCompressionProfile, CliFolderLayout, CliInkWeight, CliKindleModel,
-    CliPanelMode, CliPdfMode, CliSeriesFormat, CliSharpen, CliSpreadMode, CliUpscale, ConfigArgs,
-    ConfigCommand, ModelsArgs, ModelsCommand,
+    CliAiModel, CliColorProfile, CliCompressionProfile, CliFolderLayout, CliInkWeight,
+    CliKindleModel, CliPanelMode, CliPdfMode, CliSeriesFormat, CliSharpen, CliSpreadMode,
+    CliUpscale, ConfigArgs, ConfigCommand, ModelsArgs, ModelsCommand,
 };
 pub use device::{DeviceArgs, DeviceCommand};
 pub use online::{
@@ -170,6 +170,8 @@ impl Commands {
                 DeviceCommand::Delete(_) => "device delete",
                 DeviceCommand::Meta(_) => "device meta",
                 DeviceCommand::AutoGroup(_) => "device auto-group",
+                DeviceCommand::PdocUpgrade(_) => "device pdoc-upgrade",
+                DeviceCommand::PruneEmpty => "device prune-empty",
                 DeviceCommand::Pull(_) => "device pull",
                 DeviceCommand::Clippings(_) => "device clippings",
                 DeviceCommand::Vocab(_) => "device vocab",

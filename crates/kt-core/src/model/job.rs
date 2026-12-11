@@ -3,8 +3,8 @@
 use crate::{
     serde_util::{default_gamma_pct, default_true, default_wordwise_difficulty},
     settings::{
-        ColorProfile, ComicPanelMode, ComicSharpen, ComicUpscale, InkWeight, KindleModel,
-        SeriesTitleFormat, SmartCompressionProfile, SpreadMode,
+        ColorProfile, ComicAiModel, ComicPanelMode, ComicSharpen, ComicUpscale, InkWeight,
+        KindleModel, SeriesTitleFormat, SmartCompressionProfile, SpreadMode,
     },
     typography_config::TypographyConfig,
 };
@@ -93,6 +93,8 @@ pub struct ConvertJob {
     #[serde(default)]
     pub comic_upscale: ComicUpscale,
     #[serde(default)]
+    pub comic_ai_model: ComicAiModel,
+    #[serde(default)]
     pub color_profile: ColorProfile,
     #[serde(default)]
     pub local_contrast: bool,
@@ -177,6 +179,7 @@ impl Default for ConvertJob {
             smart_compression_profile: SmartCompressionProfile::Default,
             ink_weight: InkWeight::Off,
             comic_upscale: ComicUpscale::Off,
+            comic_ai_model: ComicAiModel::default(),
             color_profile: ColorProfile::Standard,
             local_contrast: false,
             auto_deskew: false,

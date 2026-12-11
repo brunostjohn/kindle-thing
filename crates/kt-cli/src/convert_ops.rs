@@ -104,6 +104,9 @@ pub fn apply_convert_flags(
     if let Some(u) = flags.upscale {
         book.overrides.comic_upscale = Some(u.into());
     }
+    if let Some(am) = flags.ai_model {
+        book.overrides.comic_ai_model = Some(am.into());
+    }
     if let Some(s) = flags.spread {
         book.overrides.spread_mode = Some(s.into());
     }
@@ -155,6 +158,15 @@ pub fn apply_convert_flags(
     }
     if let Some(lang) = &flags.language {
         book.language = lang.clone();
+    }
+    if let Some(pub_name) = &flags.publisher {
+        book.publisher = pub_name.clone();
+    }
+    if let Some(desc) = &flags.description {
+        book.description = desc.clone();
+    }
+    if let Some(pd) = &flags.pub_date {
+        book.pub_date = pd.clone();
     }
     if let Some(tags) = &flags.tags {
         book.tags = tags

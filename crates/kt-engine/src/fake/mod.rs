@@ -71,6 +71,7 @@ impl FakeWorkerState {
                 free_bytes: self.connected.then_some(11_400_000_000),
                 total_bytes: self.connected.then_some(14_500_000_000),
                 detected_model: self.detected.then_some(KindleModel::Paperwhite12),
+                supports_system_thumbnails: self.connected.then_some(true),
             },
         );
     }
@@ -215,6 +216,7 @@ pub fn run_fake_worker(root: PathBuf, requests: mpsc::Receiver<Request>, events:
                 books,
                 target_paths,
                 local_hints,
+                ..
             } => handle_prepare_pdoc_upgrade(&events, request_id, books, target_paths, local_hints),
             Request::SwapDeviceBookCover {
                 documents_path,

@@ -10,8 +10,8 @@ use crate::{
 use kt_core::{
     agent_skill::inspect_agent_skills,
     settings::{
-        ColorProfile, ComicPanelMode, ComicSharpen, ComicUpscale, DeviceFolderLayout, InkWeight,
-        KindleModel, SeriesTitleFormat, Settings, SmartCompressionProfile, SpreadMode,
+        ColorProfile, ComicAiModel, ComicPanelMode, ComicSharpen, ComicUpscale, DeviceFolderLayout,
+        InkWeight, KindleModel, SeriesTitleFormat, Settings, SmartCompressionProfile, SpreadMode,
     },
 };
 use kt_device::device::{KindleDevice, scan_connected_kindles, scan_mounted_kindle_volumes};
@@ -61,11 +61,12 @@ fn run_show(global: &GlobalArgs) -> CliResult<CommandOutput> {
     let val = serde_json::to_value(&settings)
         .map_err(|e| CliError::from_anyhow(e.into(), "serializing settings"))?;
     let text = format!(
-        "Kindle model:         {}\nCompression profile:  {}\nColor profile:        {}\nComic upscale:        {}\nFolder layout:        {}\nSeries format:        {}\nCalibre library:      {}\nZ-Library domain:     {}\nMax parallel DL:      {}",
+        "Kindle model:         {}\nCompression profile:  {}\nColor profile:        {}\nComic upscale:        {}\nComic AI model:       {}\nFolder layout:        {}\nSeries format:        {}\nCalibre library:      {}\nZ-Library domain:     {}\nMax parallel DL:      {}",
         settings.kindle_model.as_str(),
         settings.smart_compression_profile.as_str(),
         settings.color_profile.as_str(),
         settings.comic_upscale.as_str(),
+        settings.comic_ai_model.as_str(),
         crate::args::config::folder_layout_key(settings.device_folder_layout),
         settings.series_title_format.as_str(),
         settings
@@ -160,6 +161,19 @@ fn apply_setting_pair(settings: &mut Settings, key: &str, val: &str) -> CliResul
                     return Err(CliError::config(
                         format!("Invalid comic_upscale '{v}'."),
                         "Valid: auto, off, fast, ai.",
+                    ));
+                }
+            };
+        }
+        "comic_ai_model" | "ai_model" => {
+            settings.comic_ai_model = match vl.as_str() {
+                "hybrid" => ComicAiModel::Hybrid,
+                "artcnn" | "fast" => ComicAiModel::Artcnn,
+                "waifu2x" | "cunet" | "quality" => ComicAiModel::Waifu2x,
+                _ => {
+                    return Err(CliError::config(
+                        format!("Invalid comic_ai_model '{v}'."),
+                        "Valid: hybrid, artcnn, waifu2x.",
                     ));
                 }
             };

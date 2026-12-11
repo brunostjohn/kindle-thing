@@ -1,21 +1,25 @@
-use super::analyze::{has_highlights_for_scan_cleanup, is_bw_page_for_model, rgb_to_luma};
+use super::analyze::{
+    has_highlights_for_scan_cleanup, has_highlights_for_scan_cleanup_luma, is_bw_page_for_model,
+    rgb_to_luma,
+};
 use super::cover_enhance::trim_cover_borders;
 use super::encode::encode_jpeg_with_guard_into;
 use super::jpeg_inspect::is_baseline_jpeg;
 use super::page_decode::compute_derived_from_rgb;
 use super::page_luma::{LumaSubpageCtx, finish_luma_subpage};
+use super::smart_bw::resize_or_upscale_gray;
 use super::smart_color::{SmartColorEncodeArgs, finish_smart_color_encode, resize_or_upscale_rgb};
 use super::spool::{DecodeBudget, MediaBlob, MediaSpool, store_or_passthrough_blob};
 use super::types::{ImageOptions, PassthroughSourceRef, PreparedPage};
 use crate::filters::{
     RgbEnhanceParams, VintagePaperCast, apply_gamma_rgb, apply_spread_mode, auto_deskew_rgb,
-    clean_comic_scan_rgb_extract_luma, compute_adaptive_vibrance_scale, crop_page_margins,
-    detect_vintage_newsprint_cast, enhance_rgb_fast, erase_rainbow_rgb, sharpen_rgb,
-    slice_webtoon_strip,
+    clean_comic_scan_luma, clean_comic_scan_rgb_extract_luma, compute_adaptive_vibrance_scale,
+    crop_page_margins, detect_vintage_newsprint_cast, enhance_rgb_fast, erase_rainbow_rgb,
+    sharpen_rgb, slice_webtoon_strip,
 };
 use crate::tiles::PrecomputedPageAssets;
 use anyhow::{Result, bail};
-use image::{ColorType as ImgColorType, ImageFormat, RgbImage};
+use image::{ColorType as ImgColorType, GrayImage, ImageFormat, RgbImage};
 use kt_core::settings::{ColorProfile, ComicSharpen, PreviewSoftProof};
 use std::{path::Path, sync::Mutex};
 
@@ -114,6 +118,76 @@ pub(super) fn prepare_decoded_rgb_pages(
                 cover_trimmed = true;
                 original_opt = None;
             }
+        }
+
+        // Fast monochrome pre-upscale handoff: many B&W manga pages are stored as 3-channel RGB
+        // JPEGs (`R≈G≈B`). Detect true neutral B&W pages BEFORE resizing/upscaling so Hybrid AI
+        // routes them to fast 1-channel ArtCNN instead of 3-channel Waifu2x, and every upscale/
+        // downscale & scan-cleanup pass avoids 3× RGB bandwidth.
+        if !is_cover
+            && options.compress
+            && is_bw_page_for_model(&sub_rgb, options.kindle_model.is_color())
+        {
+            let (orig_w, orig_h) = sub_rgb.dimensions();
+            let luma_raw = rgb_to_luma(&sub_rgb);
+            let raw = sub_rgb.into_raw();
+            if raw.capacity() > decode_buf.capacity() && raw.capacity() <= 64 * 1024 * 1024 {
+                *decode_buf = raw;
+            }
+            let gray = GrayImage::from_raw(orig_w, orig_h, luma_raw)
+                .expect("luma buffer matches image dimensions");
+            let (mut sub_gray, resized) = resize_or_upscale_gray(gray, options);
+            if resized {
+                original_opt = None;
+            }
+            let (width, height) = sub_gray.dimensions();
+            if width > u16::MAX as u32 || height > u16::MAX as u32 {
+                let name = label.file_name().unwrap_or_default().to_string_lossy();
+                bail!("Page dimensions ({width}×{height}) exceed JPEG's 65,535 px limit: {name}");
+            }
+            let cleaned_scan =
+                if options.clean_scans && has_highlights_for_scan_cleanup_luma(sub_gray.as_raw()) {
+                    clean_comic_scan_luma(sub_gray.as_mut(), width, height).modified
+                } else {
+                    false
+                };
+            if cleaned_scan {
+                original_opt = None;
+            }
+            let apply_rainbow = options.rainbow_eraser;
+            if apply_rainbow {
+                original_opt = None;
+            }
+            let sub_source_bytes = source_bytes.map(|b| if sub_idx == 0 { b } else { 0 });
+            let (page, pre) = finish_luma_subpage(
+                sub_gray.into_raw(),
+                LumaSubpageCtx {
+                    index,
+                    sub_idx,
+                    width,
+                    height,
+                    source_bytes: sub_source_bytes,
+                    chapter: chapter_slot.take(),
+                    source_page_index,
+                    was_split,
+                    was_webtoon_sliced,
+                    options,
+                    cleaned_scan,
+                    resized,
+                    apply_rainbow,
+                    needs_gamma,
+                    needs_sharpen,
+                    orig_is_l8: orig_color == ImgColorType::L8,
+                    passthrough_ref,
+                    label,
+                    spool,
+                },
+                &mut original_opt,
+                decode_buf,
+            )?;
+            out_pages.push(page);
+            out_pre.push(pre);
+            continue;
         }
 
         // 4. Target Kindle screen downscaling or low-res upscaling (GPU Fast / ONNX AI 2×)

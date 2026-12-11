@@ -5,6 +5,7 @@ mod metadata;
 mod patch_cover;
 mod patch_cover_helpers;
 mod patch_meta;
+mod progress;
 mod simple_comic;
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,9 @@ pub use cbz_export::{ExtractedKfxComic, extract_kfx_comic_to_cbz};
 pub use metadata::build_kindle_thing_metadata_category;
 pub use patch_cover::{PatchedKfxCover, patch_kfx_cover};
 pub use patch_meta::{KfxMetadataPatch, PatchedKfxResult, patch_kfx_metadata};
+pub use progress::{
+    KfxPidRow, KfxPositionMap, RemappedYjf, encode_yjf_token, parse_yjf_token, remap_yjf_bytes,
+};
 pub use simple_comic::write_comic_with_progress;
 pub use validate::validate_comic;
 

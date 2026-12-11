@@ -6,6 +6,10 @@ use super::editions::{
 };
 use crate::{
     LookupResult,
+    asin_verify::{AMAZON_COVER_CDN_BASE, AsinCoverStatus, verify_amazon_cover_asin_with_base},
+    goodreads::{
+        GOODREADS_BASE, lookup_goodreads_kindle_asin_with_base, title_has_language_mismatch,
+    },
     http::{build_agent, fetch_json},
     identifiers::{clean_search_title, normalize_asin, normalize_isbn},
     matching::{
@@ -15,9 +19,25 @@ use crate::{
     series::normalize_series_index,
 };
 
-/// Structured evidence returned by [`lookup_kindle_asin_match_with_base`] so callers
+/// Endpoints used for tiered Kindle ASIN lookup + live Amazon cover CDN verification.
+#[derive(Clone, Copy, Debug)]
+pub struct AsinLookupEndpoints<'a> {
+    pub open_library_base: &'a str,
+    pub goodreads_base: Option<&'a str>,
+    pub amazon_cover_base: Option<&'a str>,
+}
+
+impl<'a> AsinLookupEndpoints<'a> {
+    pub const PROD: AsinLookupEndpoints<'static> = AsinLookupEndpoints {
+        open_library_base: "https://openlibrary.org",
+        goodreads_base: Some(GOODREADS_BASE),
+        amazon_cover_base: Some(AMAZON_COVER_CDN_BASE),
+    };
+}
+
+/// Structured evidence returned by [`lookup_kindle_asin_match_with_endpoints`] so callers
 /// (like the PDOC -> EBOK upgrader) can classify matches into high-confidence,
-/// needs-review, or no-match gracefully.
+/// needs-review, or no-match gracefully — including live Amazon cover verification.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AsinLookupMatch {
     pub asin: Option<String>,
@@ -32,11 +52,106 @@ pub struct AsinLookupMatch {
     pub edition_verified: bool,
     pub is_kindle_edition: bool,
     pub used_broad_search: bool,
+    /// `Some(true)` = Amazon cover CDN returned a real JPEG/PNG (`>= 1 KB`).
+    /// `Some(false)` = Amazon returned a 43B placeholder GIF / 404 (blank cover on MTP Kindles!).
+    /// `None` = cover check skipped or offline.
+    pub cover_verified: Option<bool>,
+    /// `true` when the matched edition's language/title conflicts with the book's language.
+    pub language_mismatch: bool,
     pub source: String,
 }
 
-/// Search Open Library for a verified Kindle `B…` ASIN and return detailed match evidence for
-/// graceful confidence scoring. Never panics; returns an empty match on network failure.
+fn verify_match_cover(
+    agent: &ureq::Agent,
+    amazon_cover_base: Option<&str>,
+    m: &mut AsinLookupMatch,
+) {
+    let (Some(base), Some(asin)) = (amazon_cover_base, m.asin.as_deref()) else {
+        return;
+    };
+    match verify_amazon_cover_asin_with_base(agent, base, asin) {
+        AsinCoverStatus::LiveCover { .. } => m.cover_verified = Some(true),
+        AsinCoverStatus::NoCoverPlaceholder => m.cover_verified = Some(false),
+        AsinCoverStatus::Unavailable => m.cover_verified = None,
+    }
+}
+
+/// Search Open Library (and fall back to Goodreads KindleLink when Open Library misses or returns
+/// a dead/placeholder-GIF ASIN), verifying candidate ASINs against Amazon's cover CDN.
+/// Never panics; returns an empty match on network failure.
+pub fn lookup_kindle_asin_match_with_endpoints(
+    endpoints: &AsinLookupEndpoints<'_>,
+    title: &str,
+    author: &str,
+    series: &str,
+    series_index: &str,
+    existing_isbn: &str,
+    language: &str,
+) -> AsinLookupMatch {
+    let agent = build_agent();
+    let mut ol = lookup_open_library_asin_only(
+        &agent,
+        endpoints.open_library_base,
+        title,
+        author,
+        series,
+        series_index,
+        existing_isbn,
+        language,
+    );
+    verify_match_cover(&agent, endpoints.amazon_cover_base, &mut ol);
+
+    let ol_is_strong_live = ol.asin.is_some()
+        && ol.volume_matched
+        && !ol.language_mismatch
+        && ol.cover_verified != Some(false)
+        && ol.title_score >= 0.75
+        && (ol.edition_verified || ol.title_score >= 0.90);
+
+    if !ol_is_strong_live && let Some(gr_base) = endpoints.goodreads_base {
+        let mut gr = lookup_goodreads_kindle_asin_with_base(
+            &agent,
+            gr_base,
+            title,
+            author,
+            series,
+            series_index,
+            language,
+        );
+        verify_match_cover(&agent, endpoints.amazon_cover_base, &mut gr);
+
+        if gr.asin.is_some() {
+            let gr_live = gr.cover_verified == Some(true);
+            let ol_live = ol.cover_verified == Some(true);
+            let gr_dead = gr.cover_verified == Some(false);
+            let ol_dead = ol.cover_verified == Some(false);
+
+            let prefer_gr = ol.asin.is_none()
+                || (ol_dead && !gr_dead)
+                || (ol.language_mismatch && !gr.language_mismatch && !gr_dead)
+                || (gr_live && !ol_live && !gr.language_mismatch)
+                || (!gr_dead
+                    && !gr.language_mismatch
+                    && gr.volume_matched
+                    && (!ol.volume_matched || !ol.edition_verified));
+
+            if prefer_gr {
+                if gr.isbn.is_none() {
+                    gr.isbn = ol.isbn;
+                }
+                if gr.matched_publisher.is_empty() {
+                    gr.matched_publisher = ol.matched_publisher;
+                }
+                return gr;
+            }
+        }
+    }
+
+    ol
+}
+
+/// Search Open Library (and Goodreads + Amazon cover CDN when using production `openlibrary.org`)
+/// for a verified Kindle `B0…` ASIN. Keeps local mock `base_url` calls strictly single-endpoint.
 pub fn lookup_kindle_asin_match_with_base(
     base_url: &str,
     title: &str,
@@ -44,6 +159,34 @@ pub fn lookup_kindle_asin_match_with_base(
     series: &str,
     series_index: &str,
     existing_isbn: &str,
+) -> AsinLookupMatch {
+    let is_prod = base_url.to_ascii_lowercase().contains("openlibrary.org");
+    let endpoints = AsinLookupEndpoints {
+        open_library_base: base_url,
+        goodreads_base: is_prod.then_some(GOODREADS_BASE),
+        amazon_cover_base: is_prod.then_some(AMAZON_COVER_CDN_BASE),
+    };
+    lookup_kindle_asin_match_with_endpoints(
+        &endpoints,
+        title,
+        author,
+        series,
+        series_index,
+        existing_isbn,
+        "",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_open_library_asin_only(
+    agent: &ureq::Agent,
+    base_url: &str,
+    title: &str,
+    author: &str,
+    series: &str,
+    series_index: &str,
+    existing_isbn: &str,
+    language: &str,
 ) -> AsinLookupMatch {
     let mut out = AsinLookupMatch {
         source: "Open Library".to_owned(),
@@ -91,7 +234,6 @@ pub fn lookup_kindle_asin_match_with_base(
         }
     }
 
-    let agent = build_agent();
     let base = base_url.trim_end_matches('/');
     let mut matched_doc: Option<OlSearchDoc> = None;
     let mut matched_by_isbn = false;
@@ -108,7 +250,7 @@ pub fn lookup_kindle_asin_match_with_base(
                 "key,title,alternative_title,author_name,isbn,id_amazon",
             )
             .append_pair("limit", "3");
-        if let Some(resp) = fetch_json::<OlSearchResponse>(&agent, url.as_str())
+        if let Some(resp) = fetch_json::<OlSearchResponse>(agent, url.as_str())
             && !resp.docs.is_empty()
         {
             let idx = resp
@@ -140,7 +282,7 @@ pub fn lookup_kindle_asin_match_with_base(
                     )
                     .append_pair("limit", "6");
             }
-            if let Some(resp) = fetch_json::<OlSearchResponse>(&agent, url.as_str()) {
+            if let Some(resp) = fetch_json::<OlSearchResponse>(agent, url.as_str()) {
                 let filtered: Vec<OlSearchDoc> = if let Some(ref vol) = expected_vol {
                     resp.docs
                         .into_iter()
@@ -188,7 +330,7 @@ pub fn lookup_kindle_asin_match_with_base(
                     "key,title,alternative_title,author_name,isbn,id_amazon,editions,editions.title,editions.isbn,editions.id_amazon",
                 )
                 .append_pair("limit", "8");
-            if let Some(resp) = fetch_json::<OlSearchResponse>(&agent, url.as_str())
+            if let Some(resp) = fetch_json::<OlSearchResponse>(agent, url.as_str())
                 && let Some(best) = pick_best_broad_doc(&resp.docs, bq, expected_vol.as_deref())
             {
                 matched_doc = Some(best);
@@ -263,7 +405,7 @@ pub fn lookup_kindle_asin_match_with_base(
             .any(|dt| text_matches_exact_volume(dt, vol)),
     };
 
-    let resolved = resolve_work_editions_detailed(&agent, base, &doc.key, &doc.id_amazon);
+    let resolved = resolve_work_editions_detailed(agent, base, &doc.key, &doc.id_amazon, language);
     out.asin = resolved.asin;
     out.isbn = have_isbn
         .or_else(|| pick_best_isbn(&doc.isbn))
@@ -271,11 +413,14 @@ pub fn lookup_kindle_asin_match_with_base(
     out.matched_publisher = resolved.publisher.unwrap_or_default();
     out.edition_verified = resolved.edition_verified;
     out.is_kindle_edition = resolved.is_kindle_edition;
+    out.language_mismatch = resolved.language_mismatch
+        || title_has_language_mismatch(&out.matched_title, language, &clean_title);
 
     out
 }
 
-/// Best-effort Open Library lookup for missing ISBN / Kindle ASIN / Author.
+/// Best-effort online lookup for missing ISBN / live-cover Kindle `B0…` ASIN / Author
+/// (Open Library + Goodreads KindleLink + Amazon cover CDN verification).
 /// Always non-panicking and bounded by short network timeouts.
 pub fn lookup_open_library(
     title: &str,
@@ -283,13 +428,45 @@ pub fn lookup_open_library(
     existing_isbn: &str,
     existing_asin: &str,
 ) -> LookupResult {
-    lookup_open_library_with_base(
+    let mut out = lookup_open_library_with_base(
         "https://openlibrary.org",
         title,
         author,
         existing_isbn,
         existing_asin,
-    )
+    );
+    // Verify Open Library ASIN against Amazon's cover CDN; if missing or a 43B placeholder GIF,
+    // try Goodreads KindleLink so comics/books get real live-cover `B0…` ASINs BEFORE initial send!
+    let agent = build_agent();
+    if let Some(ref asin) = out.asin
+        && verify_amazon_cover_asin_with_base(&agent, AMAZON_COVER_CDN_BASE, asin).is_placeholder()
+    {
+        out.asin = None;
+    }
+    if out.asin.is_none() && normalize_asin(existing_asin).is_none() {
+        let gr = lookup_goodreads_kindle_asin_with_base(
+            &agent,
+            GOODREADS_BASE,
+            title,
+            author,
+            "",
+            "",
+            "",
+        );
+        if let Some(asin) = gr.asin
+            && gr.volume_matched
+            && !gr.language_mismatch
+            && gr.title_score >= 0.72
+            && !verify_amazon_cover_asin_with_base(&agent, AMAZON_COVER_CDN_BASE, &asin)
+                .is_placeholder()
+        {
+            out.asin = Some(asin);
+            if out.author.is_none() && author.trim().is_empty() && !gr.matched_author.is_empty() {
+                out.author = Some(gr.matched_author);
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn lookup_open_library_with_base(

@@ -1,12 +1,81 @@
 //! Book and sidecar transfer (`copy`, `copy_with_options`) onto a connected Kindle.
 
 use super::{
-    CopyOptions, KindleDevice, REMOTE_SUBFOLDER, TransferReceipt,
+    CopyOptions, DeviceSession, KindleDevice, REMOTE_SUBFOLDER, TransferReceipt,
     session::{format_transfer_progress, is_cancelled, sanitize_slug},
 };
 use anyhow::{Context, Result, bail};
+use kt_kfx::kfx::{KfxContainer, KfxPositionMap, remap_yjf_bytes};
 use kt_sidecars::build_wordwise_dictionary_klld;
 use std::{fs, path::Path, time::Instant};
+
+/// Snapshot of an existing on-device KFX's `$265`/`$550` position map and `.sdr/*.yjf` progress
+/// files taken *before* `replace_in_place` overwrites the `.kfx`, so reading progress can be
+/// remapped cleanly onto the new KFX's EIDs/PIDs after upload.
+struct PendingYjfRemap {
+    old_map: KfxPositionMap,
+    sdr_folder: u64,
+    yjf_files: Vec<(String, Vec<u8>)>,
+}
+
+fn snapshot_kfx_progress_for_remap(
+    session: &mut dyn DeviceSession,
+    parent_folder: u64,
+    old_kfx_handle: u64,
+    old_kfx_size: u64,
+    target_filename: &str,
+) -> Option<PendingYjfRemap> {
+    let target_stem = Path::new(target_filename)
+        .file_stem()
+        .and_then(|s| s.to_str())?;
+    let sdr_name = format!("{target_stem}.sdr");
+    let siblings = session.list_folder_entries(parent_folder).ok()?;
+    let (sdr_folder, _, _, _) = siblings
+        .into_iter()
+        .find(|(_, name, _, is_dir)| *is_dir && name.eq_ignore_ascii_case(&sdr_name))?;
+    let sdr_entries = session.list_folder_entries(sdr_folder).ok()?;
+    let mut yjf_files = Vec::new();
+    for (h, name, size, is_dir) in sdr_entries {
+        if !is_dir
+            && size > 0
+            && size <= 512 * 1024
+            && name.to_ascii_lowercase().ends_with(".yjf")
+            && let Ok(bytes) = session.download_object(h)
+        {
+            yjf_files.push((name, bytes));
+        }
+    }
+    if yjf_files.is_empty() {
+        return None;
+    }
+    let old_map = KfxPositionMap::from_range(old_kfx_size, &mut |offset, len| {
+        session.read_object_range(old_kfx_handle, offset, len)
+    })
+    .ok()?;
+    Some(PendingYjfRemap {
+        old_map,
+        sdr_folder,
+        yjf_files,
+    })
+}
+
+fn apply_yjf_remap_after_replace(
+    session: &mut dyn DeviceSession,
+    pending: PendingYjfRemap,
+    new_kfx_path: &Path,
+) {
+    let Ok(new_map) = KfxPositionMap::from_file(new_kfx_path) else {
+        return;
+    };
+    let is_comic = KfxContainer::inspect_file(new_kfx_path)
+        .map(|(meta, _)| meta.is_comic)
+        .unwrap_or(false);
+    for (name, old_bytes) in pending.yjf_files {
+        if let Ok(remapped) = remap_yjf_bytes(&old_bytes, &pending.old_map, &new_map, is_comic) {
+            let _ = session.replace_bytes(pending.sdr_folder, &name, &remapped.bytes);
+        }
+    }
+}
 
 impl KindleDevice {
     pub fn copy<F>(
@@ -206,6 +275,7 @@ impl KindleDevice {
         };
 
         let existing_handle = session.find_file(folder, &filename)?;
+        let mut pending_yjf_remap: Option<PendingYjfRemap> = None;
         let need_upload = if replace_in_place {
             if let Some(old_same) = existing_handle {
                 let reclaimed = session.get_file_size(old_same).unwrap_or(0);
@@ -214,6 +284,15 @@ impl KindleDevice {
                         < expected_size.saturating_add(64 * 1024)
                 {
                     bail!("Not enough free space on your Kindle to replace '{filename}'.");
+                }
+                if is_kfx && reclaimed > 0 {
+                    pending_yjf_remap = snapshot_kfx_progress_for_remap(
+                        session.as_mut(),
+                        folder,
+                        old_same,
+                        reclaimed,
+                        &filename,
+                    );
                 }
                 session.delete_object(old_same)?;
                 if replace_old_handle == Some(old_same) {
@@ -260,6 +339,12 @@ impl KindleDevice {
                 bail!(
                     "The Kindle file size did not match ({remote_size} vs {expected_size} bytes). The book has not been marked complete."
                 );
+            }
+            // Remap existing `.sdr/*.yjf` KRDS reading progress tokens onto the newly uploaded
+            // KFX's `$265`/`$550` EIDs/PIDs so reading progress survives comic/EPUB reprocessing!
+            if let Some(pending) = pending_yjf_remap.take() {
+                progress("copying", "Preserving Kindle reading progress…", 0.93);
+                apply_yjf_remap_after_replace(session.as_mut(), pending, output);
             }
             // If we reprocessed e.g. `.azw3` / `.epub` -> `.kfx`, remove the old source file now
             // that the new `.kfx` is verified on the Kindle (leaving its `.sdr` intact!).
@@ -334,6 +419,30 @@ impl KindleDevice {
                 let sdr_name = format!("{target_stem}.sdr");
                 if let Ok(Some(sdr_folder)) = session.ensure_subfolder(folder, &sdr_name) {
                     progress("copying", "Copying X-Ray & Word Wise sidecars…", 0.97);
+                    // Clean up stale old-ASIN `XRAY.*` / `LanguageLayer.*` sidecars inside `.sdr/`
+                    // (e.g. after updating a book's ASIN) while never touching `.yjf`/`.yjr`/`.mbp*`/bookmarks.
+                    let has_new_xray = sdr_files.iter().any(|(f, _)| f.starts_with("XRAY."));
+                    let has_new_ww = sdr_files
+                        .iter()
+                        .any(|(f, _)| f.starts_with("LanguageLayer."));
+                    if (has_new_xray || has_new_ww)
+                        && let Ok(existing_sdr) = session.list_folder_entries(sdr_folder)
+                    {
+                        for (old_h, old_name, _, is_dir) in existing_sdr {
+                            if is_dir {
+                                continue;
+                            }
+                            let is_stale_xray = has_new_xray && old_name.starts_with("XRAY.");
+                            let is_stale_ww = has_new_ww && old_name.starts_with("LanguageLayer.");
+                            if (is_stale_xray || is_stale_ww)
+                                && !sdr_files
+                                    .iter()
+                                    .any(|(f, _)| f.eq_ignore_ascii_case(&old_name))
+                            {
+                                let _ = session.delete_object(old_h);
+                            }
+                        }
+                    }
                     for (fname, path) in sdr_files {
                         if is_cancelled(options.cancel) {
                             break;

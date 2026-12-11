@@ -2,17 +2,19 @@
 
 use crate::text::clean_search_title;
 
-/// Returns true if `s` is a canonical 10-character Kindle/Amazon `B...` ASIN
-/// (e.g. `B00B7NPRY8`). Print ISBN-10 values are intentionally rejected because
-/// Kindles require a real Kindle `B...` ASIN for `EBOK` covers and Goodreads.
+/// Returns true if `s` is a canonical 10-character Amazon Kindle `B0...` ASIN
+/// (e.g. `B00B7NPRY8`). Print ISBN-10 values and synthetic non-`B0` identifiers
+/// (such as `B9KT...`) are intentionally rejected because modern MTP Kindles
+/// ignore embedded covers for `EBOK` books and show blank covers unless the ASIN
+/// is a real Amazon `B0...` Kindle Store identifier.
 pub fn is_kindle_asin(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 10
         && bytes[0] == b'B'
+        && bytes[1] == b'0'
         && bytes
             .iter()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        && bytes.iter().any(u8::is_ascii_digit)
 }
 
 /// Normalize a user-provided or file-embedded Kindle ASIN (or full Amazon URL).

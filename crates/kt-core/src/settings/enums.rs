@@ -390,9 +390,13 @@ impl DeviceFolderLayout {
     }
 
     pub fn subfolders(self, author: &str, series: &str) -> Vec<String> {
-        let clean = |raw: &str| -> Option<String> {
-            let primary = raw.split(';').next().unwrap_or("").trim();
-            let filtered: String = primary
+        let clean = |raw: &str, primary_only: bool| -> Option<String> {
+            let text = if primary_only {
+                raw.split(';').next().unwrap_or("").trim()
+            } else {
+                raw.trim()
+            };
+            let filtered: String = text
                 .chars()
                 .filter(|c| c.is_alphanumeric() || matches!(c, '_' | ' ' | '.' | '-'))
                 .collect();
@@ -411,20 +415,20 @@ impl DeviceFolderLayout {
         match self {
             Self::Flat => {}
             Self::ByAuthor => {
-                if let Some(a) = clean(author) {
+                if let Some(a) = clean(author, true) {
                     parts.push(a);
                 }
             }
             Self::BySeries => {
-                if let Some(s) = clean(series) {
+                if let Some(s) = clean(series, false) {
                     parts.push(s);
                 }
             }
             Self::ByAuthorSeries => {
-                if let Some(a) = clean(author) {
+                if let Some(a) = clean(author, true) {
                     parts.push(a);
                 }
-                if let Some(s) = clean(series) {
+                if let Some(s) = clean(series, false) {
                     parts.push(s);
                 }
             }

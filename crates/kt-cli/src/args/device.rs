@@ -12,7 +12,11 @@ EXAMPLES:
   kt device delete \"Kindle Thing/OldBook.kfx\" --dry-run
   kt device delete \"Kindle Thing/OldBook.kfx\" --yes
   kt device meta \"Kindle Thing/Vol1.kfx\" --series \"Death Note\" --series-index 1
+  kt device pdoc-upgrade --dry-run
+  kt device pdoc-upgrade --apply --yes
+  kt device pdoc-upgrade --to-pdoc --targets \"Kindle Thing/Unlisted.kfx\" --apply --yes
   kt device auto-group --dry-run
+  kt device prune-empty --yes
   kt device clippings --export markdown --output ./highlights.md
   kt device vocab --export anki-tsv --output ./vocab.tsv";
 
@@ -30,13 +34,17 @@ pub enum DeviceCommand {
     /// List books on the connected Kindle with reading progress, series, format, and size.
     Books(DeviceBooksArgs),
     /// Convert (if needed) and send books + thumbnails + X-Ray/Word Wise sidecars to Kindle.
-    Send(DeviceSendArgs),
+    Send(Box<DeviceSendArgs>),
     /// Delete books and unshared `.sdr` sidecars from the connected Kindle (requires `--yes`).
     Delete(DeviceDeleteArgs),
     /// Patch metadata in-place on DRM-free `.kfx` books on Kindle while preserving `.sdr` progress.
     Meta(DeviceMetaArgs),
     /// Analyze on-device `.kfx` books and auto-group detected series clusters.
     AutoGroup(DeviceAutoGroupArgs),
+    /// Match real live-cover Amazon `B0…` ASINs for `PDOC` (or fake-ASIN) `.kfx` books and upgrade to `EBOK` (or downgrade unlisted books to `PDOC`).
+    PdocUpgrade(DevicePdocUpgradeArgs),
+    /// Remove empty legacy subfolders under `documents/` (never touches `Downloads/` or `Kindle Thing/` root).
+    PruneEmpty,
     /// Pull books from Kindle to a local folder (losslessly extracts comic `.kfx` to `.cbz`).
     Pull(DevicePullArgs),
     /// Read, filter, and export Kindle `My Clippings.txt` highlights & notes.
@@ -152,6 +160,18 @@ pub struct DeviceMetaArgs {
     #[arg(long)]
     pub publisher: Option<String>,
 
+    /// Book description / synopsis.
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Publication date (e.g. `2021-05-04`).
+    #[arg(long)]
+    pub pub_date: Option<String>,
+
+    /// Series title formatting mode (`sort-only`, `prefix-series`, `suffix-series`, `off`).
+    #[arg(long, value_enum)]
+    pub series_format: Option<CliSeriesFormat>,
+
     /// Language code (e.g. `en`, `ja`).
     #[arg(long)]
     pub language: Option<String>,
@@ -178,6 +198,29 @@ pub struct DeviceAutoGroupArgs {
     /// Optionally reorganize grouped books into folders (`flat`, `author`, `author-series`, `series`).
     #[arg(long, value_enum)]
     pub organize_layout: Option<CliFolderLayout>,
+}
+
+#[derive(Debug, Args)]
+pub struct DevicePdocUpgradeArgs {
+    /// Limit to specific on-device targets (`documents_path`, `relative_path`, or `filename`).
+    #[arg(long)]
+    pub targets: Vec<String>,
+
+    /// Apply changes in-place on Kindle (omit to preview matched ASINs and cover checks only).
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Skip online Open Library / Goodreads / Amazon cover CDN lookups (use embedded ASINs only).
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Also fill missing author/publisher metadata from matched online records.
+    #[arg(long)]
+    pub fill_metadata: bool,
+
+    /// Downgrade `--targets` from `EBOK` to `PDOC` (generates a 32-char PDOC ID so MTP Kindles render embedded KFX covers for delisted/unreleased books).
+    #[arg(long)]
+    pub to_pdoc: bool,
 }
 
 #[derive(Debug, Args)]

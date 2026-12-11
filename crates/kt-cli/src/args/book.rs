@@ -1,8 +1,9 @@
 //! Argument definitions for `kt book` subcommands and shared conversion flags.
 
 use super::{
-    CliColorProfile, CliCompressionProfile, CliFolderLayout, CliInkWeight, CliKindleModel,
-    CliPanelMode, CliPdfMode, CliSeriesFormat, CliSharpen, CliSpreadMode, CliUpscale,
+    CliAiModel, CliColorProfile, CliCompressionProfile, CliFolderLayout, CliInkWeight,
+    CliKindleModel, CliPanelMode, CliPdfMode, CliSeriesFormat, CliSharpen, CliSpreadMode,
+    CliUpscale,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -28,13 +29,13 @@ pub enum BookCommand {
     /// Inspect local books, comics, archives, folders, or Calibre book directories.
     Inspect(BookInspectArgs),
     /// Convert one or more books/comics to Kindle KFX with GPU/SIMD processing & live progress.
-    Convert(BookConvertArgs),
+    Convert(Box<BookConvertArgs>),
     /// Merge comic chapters into one CBZ volume or rich documents into an EPUB 3 anthology.
     Merge(BookMergeArgs),
     /// Split a large comic archive/folder/PDF into multiple CBZ volumes by size, pages, or parts.
     Split(BookSplitArgs),
     /// Fetch a public web article (Readability extraction) into an EPUB, optionally converting/sending.
-    FetchUrl(BookFetchUrlArgs),
+    FetchUrl(Box<BookFetchUrlArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -63,9 +64,13 @@ pub struct ConvertFlags {
     #[arg(long, value_enum)]
     pub color_profile: Option<CliColorProfile>,
 
-    /// Low-res comic upscaling mode (`off`, `fast` GPU, `ai` Waifu2x ONNX).
+    /// Low-res comic upscaling mode (`auto`, `off`, `fast` GPU, `ai` ONNX).
     #[arg(long, value_enum)]
     pub upscale: Option<CliUpscale>,
+
+    /// AI 2× upscaler model (`hybrid` default: ArtCNN B&W + Waifu2x color, `artcnn` fast, `waifu2x` quality).
+    #[arg(long, value_enum)]
+    pub ai_model: Option<CliAiModel>,
 
     /// Double-page comic spread handling (`keep`, `split`, `rotate`, `both`).
     #[arg(long, value_enum)]
@@ -126,6 +131,18 @@ pub struct ConvertFlags {
     /// Override language code (e.g. `en`, `ja`).
     #[arg(long)]
     pub language: Option<String>,
+
+    /// Override publisher name.
+    #[arg(long)]
+    pub publisher: Option<String>,
+
+    /// Override book description / synopsis.
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Override publication date (e.g. `2021-05-04`).
+    #[arg(long)]
+    pub pub_date: Option<String>,
 
     /// Comma-separated metadata tags.
     #[arg(long)]

@@ -21,6 +21,11 @@ pub struct DeviceInfoState {
     pub total_bytes: Option<u64>,
     #[serde(default)]
     pub detected_model: Option<KindleModel>,
+    /// `Some(true)` on USB Mass Storage Kindles that expose `system/thumbnails/`;
+    /// `Some(false)` on modern MTP Kindles (Scribe Colorsoft, Colorsoft, PW12) where
+    /// `system/thumbnails/` is hidden and `EBOK` books rely solely on Amazon's cover CDN.
+    #[serde(default)]
+    pub supports_system_thumbnails: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

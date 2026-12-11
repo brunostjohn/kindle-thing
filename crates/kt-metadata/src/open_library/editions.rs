@@ -58,6 +58,12 @@ pub(crate) struct OlEditionsResponse {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct OlLangRef {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(crate) key: String,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct OlEditionEntry {
     #[serde(default)]
     pub(crate) physical_format: Option<String>,
@@ -69,6 +75,46 @@ pub(crate) struct OlEditionEntry {
     pub(crate) isbn_13: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(crate) isbn_10: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(crate) languages: Vec<OlLangRef>,
+}
+
+fn canonical_iso639_3(lang: &str) -> Option<&'static str> {
+    let raw = lang.trim().to_ascii_lowercase();
+    let code = raw.rsplit('/').next().unwrap_or(&raw);
+    let primary = code.split(['-', '_']).next().unwrap_or(code);
+    match primary {
+        "en" | "eng" => Some("eng"),
+        "es" | "spa" => Some("spa"),
+        "fr" | "fre" | "fra" => Some("fre"),
+        "de" | "ger" | "deu" => Some("ger"),
+        "pl" | "pol" => Some("pol"),
+        "ja" | "jpn" => Some("jpn"),
+        "it" | "ita" => Some("ita"),
+        "pt" | "por" => Some("por"),
+        "zh" | "chi" | "zho" => Some("chi"),
+        "ko" | "kor" => Some("kor"),
+        _ => None,
+    }
+}
+
+/// Returns `Some(true)` if the edition explicitly matches `expected_lang`, `Some(false)` if it
+/// explicitly declares a different language, or `None` if either side lacks language metadata.
+fn edition_language_match(ed_langs: &[OlLangRef], expected_lang: &str) -> Option<bool> {
+    let want = canonical_iso639_3(expected_lang)?;
+    if ed_langs.is_empty() {
+        return None;
+    }
+    let mut saw_known = false;
+    for l in ed_langs {
+        if let Some(code) = canonical_iso639_3(&l.key) {
+            saw_known = true;
+            if code == want {
+                return Some(true);
+            }
+        }
+    }
+    saw_known.then_some(false)
 }
 
 #[derive(Deserialize)]
@@ -290,6 +336,7 @@ pub(crate) struct ResolvedWorkEditions {
     pub(crate) publisher: Option<String>,
     pub(crate) edition_verified: bool,
     pub(crate) is_kindle_edition: bool,
+    pub(crate) language_mismatch: bool,
 }
 
 pub(crate) fn resolve_work_editions_detailed(
@@ -297,6 +344,7 @@ pub(crate) fn resolve_work_editions_detailed(
     base_url: &str,
     work_key: &str,
     search_amazon_ids: &[String],
+    expected_language: &str,
 ) -> ResolvedWorkEditions {
     if !work_key.starts_with("/works/") {
         return ResolvedWorkEditions::default();
@@ -305,7 +353,8 @@ pub(crate) fn resolve_work_editions_detailed(
         .iter()
         .any(|id| normalize_asin(id).is_some());
     let mut all_disqualified = Vec::new();
-    let mut best_overall: Option<(EditionTier, String, Option<String>)> = None;
+    // Rank tuple: (lang_rank: 2=matches, 1=unknown, 0=mismatch, tier, asin, publisher, lang_mismatch)
+    let mut best_overall: Option<(u8, EditionTier, String, Option<String>, bool)> = None;
     let mut fallback_isbn = None;
     let mut fallback_publisher = None;
 
@@ -342,6 +391,13 @@ pub(crate) fn resolve_work_editions_detailed(
                 continue;
             };
             let tier = classify_edition(e.physical_format.as_deref(), &e.publishers);
+            let lang_m = edition_language_match(&e.languages, expected_language);
+            let lang_rank: u8 = match lang_m {
+                Some(true) => 2,
+                None => 1,
+                Some(false) => 0,
+            };
+            let is_lang_mismatch = lang_m == Some(false);
             for raw in &ids.amazon {
                 let Some(asin) = normalize_asin(raw) else {
                     continue;
@@ -352,7 +408,7 @@ pub(crate) fn resolve_work_editions_detailed(
                 }
                 if best_overall
                     .as_ref()
-                    .is_none_or(|(b_tier, _, _)| tier > *b_tier)
+                    .is_none_or(|(b_lang, b_tier, _, _, _)| (lang_rank, tier) > (*b_lang, *b_tier))
                 {
                     let pub_name = e
                         .publishers
@@ -360,13 +416,13 @@ pub(crate) fn resolve_work_editions_detailed(
                         .map(|p| p.trim())
                         .filter(|p| !p.is_empty())
                         .map(str::to_owned);
-                    best_overall = Some((tier, asin, pub_name));
+                    best_overall = Some((lang_rank, tier, asin, pub_name, is_lang_mismatch));
                 }
             }
         }
         if best_overall
             .as_ref()
-            .is_some_and(|(tier, _, _)| *tier >= EditionTier::Ebook)
+            .is_some_and(|(lr, tier, _, _, _)| *lr >= 1 && *tier >= EditionTier::Ebook)
         {
             break;
         }
@@ -375,13 +431,14 @@ pub(crate) fn resolve_work_editions_detailed(
         }
     }
 
-    if let Some((tier, asin, pub_name)) = best_overall {
+    if let Some((_, tier, asin, pub_name, lang_mismatch)) = best_overall {
         return ResolvedWorkEditions {
             asin: Some(asin),
             isbn: fallback_isbn,
             publisher: pub_name.or(fallback_publisher),
             edition_verified: true,
             is_kindle_edition: tier >= EditionTier::Ebook,
+            language_mismatch: lang_mismatch,
         };
     }
 
@@ -398,6 +455,7 @@ pub(crate) fn resolve_work_editions_detailed(
         publisher: fallback_publisher,
         edition_verified: false,
         is_kindle_edition: false,
+        language_mismatch: false,
     }
 }
 
@@ -407,6 +465,6 @@ pub(crate) fn resolve_work_editions(
     work_key: &str,
     search_amazon_ids: &[String],
 ) -> (Option<String>, Option<String>) {
-    let resolved = resolve_work_editions_detailed(agent, base_url, work_key, search_amazon_ids);
+    let resolved = resolve_work_editions_detailed(agent, base_url, work_key, search_amazon_ids, "");
     (resolved.asin, resolved.isbn)
 }

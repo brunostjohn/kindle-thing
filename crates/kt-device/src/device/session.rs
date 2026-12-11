@@ -27,6 +27,14 @@ pub trait DeviceSession: Send {
     fn ensure_system_thumbnails_folder(&mut self) -> Result<Option<u64>> {
         Ok(None)
     }
+    /// Returns `Some(true)` if the Kindle exposes `system/thumbnails/` for local cover thumbnails
+    /// (USB Mass Storage Kindles), or `Some(false)` if `system/thumbnails/` is hidden (MTP Kindles
+    /// like Scribe Colorsoft / Colorsoft / PW12 where `EBOK` covers come exclusively from Amazon).
+    fn supports_system_thumbnails(&mut self) -> Option<bool> {
+        self.ensure_system_thumbnails_folder()
+            .ok()
+            .map(|opt| opt.is_some())
+    }
     fn ensure_system_kll_folder(&mut self) -> Result<Option<u64>> {
         Ok(None)
     }
@@ -102,17 +110,30 @@ pub trait DeviceSession: Send {
         bail!("Upload not supported.")
     }
     /// Atomically replace or upload a file in `folder` (on UMS writes temp + rename; on MTP checks
-    /// free space before deleting an existing handle so failed writes don't wipe existing data).
+    /// free space including the replaced file's reclaimed bytes before deleting, and verifies the
+    /// uploaded byte length afterward).
     fn replace_bytes(&mut self, folder: u64, filename: &str, bytes: &[u8]) -> Result<u64> {
+        let existing = self.find_file(folder, filename)?;
+        let reclaimed = existing
+            .and_then(|h| self.get_file_size(h).ok())
+            .unwrap_or(0);
         if let Ok(Some(st)) = self.storage_info()
-            && st.free_bytes < (bytes.len() as u64).saturating_add(64 * 1024)
+            && st.free_bytes.saturating_add(reclaimed)
+                < (bytes.len() as u64).saturating_add(64 * 1024)
         {
             bail!("Not enough free space on your Kindle to restore '{filename}'.");
         }
-        if let Some(existing) = self.find_file(folder, filename)? {
-            self.delete_object(existing)?;
+        if let Some(existing_handle) = existing {
+            self.delete_object(existing_handle)?;
         }
-        self.put_bytes(folder, filename, bytes)
+        let handle = self.put_bytes(folder, filename, bytes)?;
+        let expected = bytes.len() as u64;
+        if let Ok(actual) = self.get_file_size(handle)
+            && actual != expected
+        {
+            bail!("Kindle upload size mismatch for '{filename}' ({actual} vs {expected} bytes).");
+        }
+        Ok(handle)
     }
     /// Batch-friendly variant of [`replace_bytes`](Self::replace_bytes) that skips per-file
     /// `fsync()` on USB Mass Storage volumes; follow a batch with [`flush_writes`](Self::flush_writes).

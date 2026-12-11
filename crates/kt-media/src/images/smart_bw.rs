@@ -22,7 +22,7 @@ use crate::{
         LumaPolishParams, apply_clarity_luma, apply_eink_ink_curve_luma,
         denoise_speech_bubbles_luma, erase_rainbow_luma, has_screentone_activity,
         is_light_paper_bw_page, polish_luma_cpu, prefilter_screentones_gray,
-        remove_bleed_through_luma, resize_gray_linear_fast, upscale_comic_gray,
+        remove_bleed_through_luma, resize_gray_linear_fast, upscale_comic_gray_with_model,
     },
     tiles::PrecomputedPageAssets,
 };
@@ -256,7 +256,13 @@ pub(super) fn resize_or_upscale_gray(
         && let Some((uw, uh)) = target_upscale_dimensions_for_model(w, h, options.kindle_model)
     {
         return (
-            upscale_comic_gray(&img, uw, uh, options.comic_upscale),
+            upscale_comic_gray_with_model(
+                &img,
+                uw,
+                uh,
+                options.comic_upscale,
+                options.comic_ai_model,
+            ),
             true,
         );
     }

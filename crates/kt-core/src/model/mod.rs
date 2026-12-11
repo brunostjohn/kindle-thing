@@ -10,9 +10,9 @@ pub use job::{ConvertJob, InspectedSource};
 use crate::{
     ids::normalize_asin,
     settings::{
-        ColorProfile, ComicPanelMode, ComicSharpen, ComicUpscale, InkWeight, KindleModel,
-        MAX_COMIC_GAMMA_PCT, MAX_WORDWISE_DIFFICULTY, MIN_COMIC_GAMMA_PCT, MIN_WORDWISE_DIFFICULTY,
-        PdfMode, Settings, SmartCompressionProfile, SpreadMode,
+        ColorProfile, ComicAiModel, ComicPanelMode, ComicSharpen, ComicUpscale, InkWeight,
+        KindleModel, MAX_COMIC_GAMMA_PCT, MAX_WORDWISE_DIFFICULTY, MIN_COMIC_GAMMA_PCT,
+        MIN_WORDWISE_DIFFICULTY, PdfMode, Settings, SmartCompressionProfile, SpreadMode,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,8 @@ pub struct BookOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comic_upscale: Option<ComicUpscale>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comic_ai_model: Option<ComicAiModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_profile: Option<ColorProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_contrast: Option<bool>,
@@ -123,6 +125,7 @@ impl BookOverrides {
             && self.smart_compression_profile.is_none()
             && self.ink_weight.is_none()
             && self.comic_upscale.is_none()
+            && self.comic_ai_model.is_none()
             && self.color_profile.is_none()
             && self.local_contrast.is_none()
             && self.auto_deskew.is_none()
@@ -154,6 +157,7 @@ impl BookOverrides {
             + usize::from(self.smart_compression_profile.is_some())
             + usize::from(self.ink_weight.is_some())
             + usize::from(self.comic_upscale.is_some())
+            + usize::from(self.comic_ai_model.is_some())
             + usize::from(self.color_profile.is_some())
             + usize::from(self.local_contrast.is_some())
             + usize::from(self.auto_deskew.is_some())
@@ -404,6 +408,10 @@ impl Book {
                 .overrides
                 .comic_upscale
                 .unwrap_or(settings.comic_upscale),
+            comic_ai_model: self
+                .overrides
+                .comic_ai_model
+                .unwrap_or(settings.comic_ai_model),
             color_profile: self
                 .overrides
                 .color_profile

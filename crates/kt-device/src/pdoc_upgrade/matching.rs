@@ -296,12 +296,19 @@ pub(super) fn classify_online_match(
     }
 
     if review_reasons.is_empty() {
-        let reason = if m.is_kindle_edition {
-            "Kindle/eBook edition verified on Open Library".to_owned()
-        } else if m.edition_verified {
-            "Edition ASIN matched on Open Library".to_owned()
+        let src = if m.source.trim().is_empty() {
+            "Open Library"
         } else {
-            "Exact title & author match on Open Library".to_owned()
+            m.source.trim()
+        };
+        let reason = match (m.cover_verified, m.is_kindle_edition, m.edition_verified) {
+            (Some(true), true, _) => {
+                format!("Kindle edition + live Amazon cover verified via {src}")
+            }
+            (Some(true), false, _) => format!("Live Amazon cover verified via {src}"),
+            (_, true, _) => format!("Kindle/eBook edition verified on {src}"),
+            (_, false, true) => format!("Edition ASIN matched on {src}"),
+            (_, false, false) => format!("Exact title & author match on {src}"),
         };
         (Some(asin), PdocMatchConfidence::High, reason)
     } else {

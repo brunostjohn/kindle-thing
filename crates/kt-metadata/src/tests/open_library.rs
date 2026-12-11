@@ -21,6 +21,7 @@ fn prefers_ebook_over_audible_and_print_editions() {
             }),
             isbn_13: vec![],
             isbn_10: vec![],
+            languages: vec![],
         },
         OlEditionEntry {
             physical_format: Some("Audible eAudiobook".into()),
@@ -30,6 +31,7 @@ fn prefers_ebook_over_audible_and_print_editions() {
             }),
             isbn_13: vec![],
             isbn_10: vec![],
+            languages: vec![],
         },
         OlEditionEntry {
             physical_format: Some("eBook".into()),
@@ -39,6 +41,7 @@ fn prefers_ebook_over_audible_and_print_editions() {
             }),
             isbn_13: vec![],
             isbn_10: vec![],
+            languages: vec![],
         },
     ];
 
@@ -56,6 +59,7 @@ fn prefers_ebook_over_audible_and_print_editions() {
             }),
             isbn_13: vec![],
             isbn_10: vec![],
+            languages: vec![],
         },
         OlEditionEntry {
             physical_format: None,
@@ -65,6 +69,7 @@ fn prefers_ebook_over_audible_and_print_editions() {
             }),
             isbn_13: vec![],
             isbn_10: vec![],
+            languages: vec![],
         },
     ];
     let (best_pub, _) = pick_edition_kindle_asin(&publisher_entries);

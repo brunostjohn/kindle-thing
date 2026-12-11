@@ -16,7 +16,7 @@ use super::{
     },
 };
 use crate::{
-    filters::{prefilter_screentones_rgb, resize_rgb_linear_fast, upscale_comic_rgb},
+    filters::{prefilter_screentones_rgb, resize_rgb_linear_fast, upscale_comic_rgb_with_model},
     tiles::PrecomputedPageAssets,
 };
 use anyhow::Result;
@@ -57,7 +57,13 @@ pub(super) fn resize_or_upscale_rgb(
     if options.comic_upscale != ComicUpscale::Off
         && let Some((uw, uh)) = target_upscale_dimensions_for_model(w, h, options.kindle_model)
     {
-        let up = upscale_comic_rgb(&img, uw, uh, options.comic_upscale);
+        let up = upscale_comic_rgb_with_model(
+            &img,
+            uw,
+            uh,
+            options.comic_upscale,
+            options.comic_ai_model,
+        );
         let raw = img.into_raw();
         if raw.capacity() > decode_buf.capacity() && raw.capacity() <= 64 * 1024 * 1024 {
             *decode_buf = raw;

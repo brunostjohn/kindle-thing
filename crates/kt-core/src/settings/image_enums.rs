@@ -212,6 +212,50 @@ impl ComicUpscale {
     }
 }
 
+/// Which pre-trained MIT ONNX neural super-resolution model(s) power `ComicUpscale::Auto` / `Ai`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ComicAiModel {
+    /// Default: fast 1×-space ArtCNN C4F32_DS on B&W manga pages (~138 p/s) + Waifu2x CUNet on
+    /// color covers and color pages for maximum JPEG denoising.
+    #[default]
+    Hybrid,
+    /// Fastest AI (~138 p/s): 1×-space ArtCNN C4F32_DS (MIT, 189 KB) for all pages (AI luma +
+    /// linear-light Lanczos3 chroma on color pages).
+    Artcnn,
+    /// Maximum quality (~12 p/s): Optimized single-subgraph FP16 Waifu2x CUNet (MIT, 4.9 MB) for
+    /// all B&W and color pages.
+    Waifu2x,
+}
+
+const ALL_COMIC_AI_MODELS: [ComicAiModel; 3] = [
+    ComicAiModel::Hybrid,
+    ComicAiModel::Artcnn,
+    ComicAiModel::Waifu2x,
+];
+
+impl ComicAiModel {
+    pub const fn all() -> &'static [Self] {
+        &ALL_COMIC_AI_MODELS
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::Artcnn => "artcnn",
+            Self::Waifu2x => "waifu2x",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hybrid => "Hybrid",
+            Self::Artcnn => "ArtCNN (Fast)",
+            Self::Waifu2x => "Waifu2x (Quality)",
+        }
+    }
+}
+
 /// Live optical E-Ink display simulation mode for the desktop Comic Preview window.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]

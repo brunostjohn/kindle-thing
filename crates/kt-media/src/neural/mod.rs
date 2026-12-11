@@ -1,191 +1,108 @@
 //! Pre-trained ONNX 2× comic, manga, and illustration super-resolution & JPEG artifact removal
-//! powered by `ort` (CoreML ANE/Metal on macOS arm64, DirectML DX12 on Windows, SIMD CPU on Linux).
+//! powered by `ort` (CoreML 2×GPU + 2×ANE FP16 on macOS arm64, DirectML FP16 on Windows, SIMD CPU
+//! FP32 on Linux).
 //!
-//! Uses MIT-licensed `waifu2x` (`nagadomi/nunif` `cunet/art/noise1_scale2x.onnx`, 4.9 MiB),
-//! bundled inside release packages (`.app`, `.msi`, `.AppImage`) so it works offline and updates
-//! atomically alongside the app, with an automatic SHA-256-verified dev-cache fallback.
+//! Supports three user-selectable modes via `ComicAiModel`:
+//! - `Hybrid` *(default)*: MIT `ArtCNN C4F32_DS` (189 KiB, ~138 pages/s on M4 Max) for B&W manga
+//!   pages + optimized single-subgraph MIT `Waifu2x CUNet` (4.9 MiB, ~11.9 pages/s) for color
+//!   covers and color pages.
+//! - `Artcnn`: Fastest AI (~138 pages/s) on both B&W and color pages (AI luma + linear-light
+//!   Lanczos3 chroma recombination).
+//! - `Waifu2x`: Maximum quality (~11.9 pages/s) using optimized single-subgraph FP16 Waifu2x CUNet
+//!   on all B&W and color pages.
 
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+mod onnx_opt;
 mod paths;
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+mod pool;
 #[cfg(test)]
 mod tests;
 
 pub use paths::{
-    MODEL_FILENAME, MODEL_SHA256, MODEL_URL, ensure_neural_model_path, is_neural_model_cached,
-    neural_model_cache_path,
+    ALL_MODEL_SPECS, ARTCNN_MODEL_FILENAME, ARTCNN_MODEL_SHA256, ARTCNN_MODEL_URL, ARTCNN_SPEC,
+    MODEL_FILENAME, MODEL_SHA256, MODEL_URL, ModelSpec, WAIFU2X_SPEC, artcnn_model_cache_path,
+    ensure_artcnn_model_path, ensure_model_path, ensure_neural_model_path, is_artcnn_model_cached,
+    is_model_cached, is_neural_model_cached, model_cache_path, neural_model_cache_path,
 };
 
 use image::{GrayImage, RgbImage};
+use kt_core::settings::ComicAiModel;
 
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+use crate::filters::resize_rgb_linear_fast;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 use anyhow::{Context, Result, bail};
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-use ort::{
-    environment::Environment,
-    session::{Session, builder::GraphOptimizationLevel},
-    value::TensorRef,
-};
+use ort::{session::Session, value::TensorRef};
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::{
-        Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering as AtomicOrdering},
-    },
+use pic_scale::ResamplingFunction;
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+use pool::{NeuralPool, PoolConfig};
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering as AtomicOrdering},
 };
 
-/// `UpCUNet` (`scale = 2, offset = 36` output px = `18` input px border per side).
-/// Using `TILE_IN = 384` (`TILE_FULL_IN = 420`, divisible by 4 -> `TILE_OUT = 768`) cuts border
-/// padding waste >2x and keeps CoreML MLProgram ANE/Metal saturation high (~200-350 ms/page).
+/// Waifu2x `UpCUNet` (`scale = 2, offset = 36` output px = `18` input px border per side).
+/// `464 + 36 = 500` (divisible by 4 -> `TILE_OUT = 928`) covers a 908×1300 manga page in 6 tiles
+/// instead of 12, lifting single-subgraph CoreML FP16 throughput to ~11.9 pages/s (2×GPU + 2×ANE).
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-const TILE_IN: usize = 384;
+const CUNET_TILE_IN: usize = 464;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-const TILE_PAD_IN: usize = 18;
+const CUNET_PAD_IN: usize = 18;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-const TILE_FULL_IN: usize = TILE_IN + 2 * TILE_PAD_IN; // 420 (divisible by 4!)
+const CUNET_TILE_FULL_IN: usize = CUNET_TILE_IN + 2 * CUNET_PAD_IN; // 500 (divisible by 4!)
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-const TILE_OUT: usize = TILE_IN * 2; // 768
+const CUNET_TILE_OUT: usize = CUNET_TILE_IN * 2; // 928
+
+/// `ArtCNN_C4F32_DS` (1×-space 4×32ch luma doubler + denoise/sharpen).
+/// `480 + 32 = 512` input -> `1024` output, cropped by `32` px per side (`960` valid interior)
+/// for zero tile-boundary seams at ~138 pages/s on M4 Max.
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-const MAX_NEURAL_SESSIONS: usize = 4;
+const ARTCNN_TILE_IN: usize = 480;
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+const ARTCNN_PAD_IN: usize = 16;
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+const ARTCNN_TILE_FULL_IN: usize = ARTCNN_TILE_IN + 2 * ARTCNN_PAD_IN; // 512
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+const ARTCNN_TILE_OUT: usize = ARTCNN_TILE_IN * 2; // 960
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+const ARTCNN_OUT_CROP: usize = ARTCNN_PAD_IN * 2; // 32
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-struct NeuralEngine {
-    env: Environment,
-    model_path: PathBuf,
-    coreml_cache_dir: PathBuf,
-    pool_state: Mutex<(Vec<Session>, usize)>,
-    pool_cv: Condvar,
-}
+static CUNET_POOL: OnceLock<Option<NeuralPool>> = OnceLock::new();
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+static ARTCNN_POOL: OnceLock<Option<NeuralPool>> = OnceLock::new();
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-static NEURAL_ENGINE: OnceLock<Option<NeuralEngine>> = OnceLock::new();
-
-#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-fn ort_err<R>(ctx: &str, e: ort::Error<R>) -> anyhow::Error {
-    anyhow::anyhow!("{ctx}: {e}")
-}
-
-#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-fn build_session(env: &Environment, model_path: &Path, cache_dir: &Path) -> Result<Session> {
-    let _ = fs::create_dir_all(cache_dir);
-    let mut builder = Session::builder(env)
-        .map_err(|e| ort_err("Failed to create ONNX Runtime session builder", e))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| ort_err("Failed to configure ONNX graph optimization", e))?
-        .with_intra_threads(4)
-        .map_err(|e| ort_err("Failed to configure ONNX intra-op threads", e))?
-        .with_dimension_override("batch_size", 1)
-        .map_err(|e| ort_err("Failed to override batch_size", e))?
-        .with_dimension_override("input_height", TILE_FULL_IN as i64)
-        .map_err(|e| ort_err("Failed to override input_height", e))?
-        .with_dimension_override("input_width", TILE_FULL_IN as i64)
-        .map_err(|e| ort_err("Failed to override input_width", e))?;
-
-    #[cfg(target_os = "macos")]
-    {
-        use ort::ep::coreml::{ComputeUnits, CoreML, ModelFormat, SpecializationStrategy};
-        let ep = CoreML::default()
-            .with_model_format(ModelFormat::MLProgram)
-            .with_compute_units(ComputeUnits::All)
-            .with_specialization_strategy(SpecializationStrategy::FastPrediction)
-            .with_low_precision_accumulation_on_gpu(true)
-            .with_model_cache_dir(cache_dir.to_string_lossy())
-            .build()
-            .fail_silently();
-        builder = builder
-            .with_execution_providers([ep])
-            .map_err(|e| ort_err("Failed to register CoreML EP", e))?;
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = cache_dir;
-        let ep = ort::ep::DirectML::default().build().fail_silently();
-        builder = builder
-            .with_execution_providers([ep])
-            .map_err(|e| ort_err("Failed to register DirectML EP", e))?;
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = cache_dir;
-    }
-
-    builder
-        .commit_from_file(model_path)
-        .map_err(|e| ort_err("Failed to load ONNX super-resolution model", e))
-}
-
-#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-impl NeuralEngine {
-    fn get() -> Option<&'static Self> {
-        if std::env::var_os("KINDLE_THING_DISABLE_AI").is_some() {
-            return None;
-        }
-        NEURAL_ENGINE
-            .get_or_init(|| {
-                let model_path = ensure_neural_model_path().ok()?;
-                let model_digest = if std::env::var_os("KINDLE_THING_ONNX_MODEL_PATH").is_some() {
-                    paths::sha256_file(&model_path).unwrap_or_else(|_| MODEL_SHA256.to_string())
-                } else {
-                    MODEL_SHA256.to_string()
-                };
-                let env = ort::init().with_name("kindle-thing-sr").build().ok()?;
-                let coreml_cache_dir = paths::prepare_compiled_cache_dir(
-                    &paths::cache_base_dir(),
-                    TILE_FULL_IN,
-                    &model_digest,
-                );
-                let first = build_session(&env, &model_path, &coreml_cache_dir).ok()?;
-                Some(Self {
-                    env,
-                    model_path,
-                    coreml_cache_dir,
-                    pool_state: Mutex::new((vec![first], 0)),
-                    pool_cv: Condvar::new(),
-                })
+fn cunet_pool() -> Option<&'static NeuralPool> {
+    CUNET_POOL
+        .get_or_init(|| {
+            NeuralPool::init(PoolConfig {
+                spec: WAIFU2X_SPEC,
+                cache_tag: "cunet",
+                static_input_shape: [1, 3, CUNET_TILE_FULL_IN as i64, CUNET_TILE_FULL_IN as i64],
+                static_output_shape: [1, 3, CUNET_TILE_OUT as i64, CUNET_TILE_OUT as i64],
             })
-            .as_ref()
-    }
+        })
+        .as_ref()
+}
 
-    fn acquire_session(&self) -> Result<Session> {
-        let mut st = self
-            .pool_state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Neural session pool poisoned"))?;
-        loop {
-            if let Some(s) = st.0.pop() {
-                st.1 += 1;
-                return Ok(s);
-            }
-            if st.1 < MAX_NEURAL_SESSIONS {
-                st.1 += 1;
-                drop(st);
-                match build_session(&self.env, &self.model_path, &self.coreml_cache_dir) {
-                    Ok(s) => return Ok(s),
-                    Err(e) => {
-                        if let Ok(mut st2) = self.pool_state.lock() {
-                            st2.1 = st2.1.saturating_sub(1);
-                            self.pool_cv.notify_one();
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-            st = self
-                .pool_cv
-                .wait(st)
-                .map_err(|_| anyhow::anyhow!("Neural session pool wait failed"))?;
-        }
-    }
-
-    fn release_session(&self, session: Session) {
-        if let Ok(mut st) = self.pool_state.lock() {
-            st.0.push(session);
-            st.1 = st.1.saturating_sub(1);
-            self.pool_cv.notify_one();
-        }
-    }
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn artcnn_pool() -> Option<&'static NeuralPool> {
+    ARTCNN_POOL
+        .get_or_init(|| {
+            let full = ARTCNN_TILE_FULL_IN as i64;
+            NeuralPool::init(PoolConfig {
+                spec: ARTCNN_SPEC,
+                cache_tag: "artcnn",
+                static_input_shape: [1, 1, full, full],
+                static_output_shape: [1, 1, full * 2, full * 2],
+            })
+        })
+        .as_ref()
 }
 
 #[cfg(any(not(all(target_os = "macos", target_arch = "x86_64")), test))]
@@ -209,7 +126,7 @@ fn mirror_coord(v: isize, len: usize) -> usize {
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-fn fill_rgb_tile_nchw(
+fn fill_cunet_rgb_tile(
     src: &[u8],
     src_w: usize,
     src_h: usize,
@@ -218,16 +135,16 @@ fn fill_rgb_tile_nchw(
     dst: &mut [f32],
 ) {
     const INV255: f32 = 1.0 / 255.0;
-    let plane = TILE_FULL_IN * TILE_FULL_IN;
+    let plane = CUNET_TILE_FULL_IN * CUNET_TILE_FULL_IN;
     let (r_plane, gb) = dst.split_at_mut(plane);
     let (g_plane, b_plane) = gb.split_at_mut(plane);
     let stride = src_w * 3;
-    let pad = TILE_PAD_IN as isize;
-    for dy in 0..TILE_FULL_IN {
+    let pad = CUNET_PAD_IN as isize;
+    for dy in 0..CUNET_TILE_FULL_IN {
         let sy = mirror_coord(ty0 as isize + dy as isize - pad, src_h);
         let row = &src[sy * stride..(sy + 1) * stride];
-        let out_row = dy * TILE_FULL_IN;
-        for dx in 0..TILE_FULL_IN {
+        let out_row = dy * CUNET_TILE_FULL_IN;
+        for dx in 0..CUNET_TILE_FULL_IN {
             let sx = mirror_coord(tx0 as isize + dx as isize - pad, src_w);
             let o = sx * 3;
             let idx = out_row + dx;
@@ -239,7 +156,7 @@ fn fill_rgb_tile_nchw(
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-fn fill_gray_tile_nchw(
+fn fill_cunet_gray_tile(
     src: &[u8],
     src_w: usize,
     src_h: usize,
@@ -248,13 +165,13 @@ fn fill_gray_tile_nchw(
     dst: &mut [f32],
 ) {
     const INV255: f32 = 1.0 / 255.0;
-    let plane = TILE_FULL_IN * TILE_FULL_IN;
-    let pad = TILE_PAD_IN as isize;
-    for dy in 0..TILE_FULL_IN {
+    let plane = CUNET_TILE_FULL_IN * CUNET_TILE_FULL_IN;
+    let pad = CUNET_PAD_IN as isize;
+    for dy in 0..CUNET_TILE_FULL_IN {
         let sy = mirror_coord(ty0 as isize + dy as isize - pad, src_h);
         let row = &src[sy * src_w..(sy + 1) * src_w];
-        let out_row = dy * TILE_FULL_IN;
-        for dx in 0..TILE_FULL_IN {
+        let out_row = dy * CUNET_TILE_FULL_IN;
+        for dx in 0..CUNET_TILE_FULL_IN {
             let sx = mirror_coord(tx0 as isize + dx as isize - pad, src_w);
             let v = f32::from(row[sx]) * INV255;
             let idx = out_row + dx;
@@ -265,47 +182,25 @@ fn fill_gray_tile_nchw(
     }
 }
 
-/// Upscale an RGB comic/illustration page 2× using pre-trained ONNX Waifu2x CUNet on
-/// CoreML / DirectML / SIMD CPU with zero-seam reflection-padded tiling.
-pub fn try_upscale_rgb_2x_onnx(rgb: &RgbImage) -> Option<RgbImage> {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        let _ = rgb;
-        None
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-    {
-        let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-        if w < 32 || h < 32 {
-            return None;
-        }
-        let engine = NeuralEngine::get()?;
-        let mut session = engine.acquire_session().ok()?;
-        let res = run_rgb_tiled(&mut session, rgb.as_raw(), w, h);
-        engine.release_session(session);
-        res.ok()
-    }
-}
-
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-fn run_rgb_tiled(session: &mut Session, src: &[u8], w: usize, h: usize) -> Result<RgbImage> {
+fn run_cunet_rgb_tiled(session: &mut Session, src: &[u8], w: usize, h: usize) -> Result<RgbImage> {
     let (out_w, out_h) = (w * 2, h * 2);
     let mut out = vec![0u8; out_w * out_h * 3];
-    let mut tile_in = vec![0.0f32; 3 * TILE_FULL_IN * TILE_FULL_IN];
+    let mut tile_in = vec![0.0f32; 3 * CUNET_TILE_FULL_IN * CUNET_TILE_FULL_IN];
 
-    for ty0 in (0..h).step_by(TILE_IN) {
-        let valid_h = ((h - ty0) * 2).min(TILE_OUT);
-        for tx0 in (0..w).step_by(TILE_IN) {
-            let valid_w = ((w - tx0) * 2).min(TILE_OUT);
-            fill_rgb_tile_nchw(src, w, h, tx0, ty0, &mut tile_in);
+    for ty0 in (0..h).step_by(CUNET_TILE_IN) {
+        let valid_h = ((h - ty0) * 2).min(CUNET_TILE_OUT);
+        for tx0 in (0..w).step_by(CUNET_TILE_IN) {
+            let valid_w = ((w - tx0) * 2).min(CUNET_TILE_OUT);
+            fill_cunet_rgb_tile(src, w, h, tx0, ty0, &mut tile_in);
             let input = TensorRef::from_array_view((
-                [1usize, 3, TILE_FULL_IN, TILE_FULL_IN],
+                [1usize, 3, CUNET_TILE_FULL_IN, CUNET_TILE_FULL_IN],
                 tile_in.as_slice(),
             ))?;
             let outputs = session.run(ort::inputs![input])?;
             let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
             if shape.len() != 4 || shape[1] != 3 {
-                bail!("Unexpected ONNX output tensor shape: {shape:?}");
+                bail!("Unexpected Waifu2x ONNX output tensor shape: {shape:?}");
             }
             let (oh, ow) = (shape[2] as usize, shape[3] as usize);
             let plane = oh * ow;
@@ -331,47 +226,30 @@ fn run_rgb_tiled(session: &mut Session, src: &[u8], w: usize, h: usize) -> Resul
         .context("ONNX RGB output buffer size mismatch")
 }
 
-/// Upscale a B&W/grayscale manga or comic page 2× using pre-trained ONNX Waifu2x CUNet on
-/// CoreML / DirectML / SIMD CPU with zero-seam reflection-padded tiling.
-pub fn try_upscale_gray_2x_onnx(gray: &GrayImage) -> Option<GrayImage> {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        let _ = gray;
-        None
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-    {
-        let (w, h) = (gray.width() as usize, gray.height() as usize);
-        if w < 32 || h < 32 {
-            return None;
-        }
-        let engine = NeuralEngine::get()?;
-        let mut session = engine.acquire_session().ok()?;
-        let res = run_gray_tiled(&mut session, gray.as_raw(), w, h);
-        engine.release_session(session);
-        res.ok()
-    }
-}
-
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-fn run_gray_tiled(session: &mut Session, src: &[u8], w: usize, h: usize) -> Result<GrayImage> {
+fn run_cunet_gray_tiled(
+    session: &mut Session,
+    src: &[u8],
+    w: usize,
+    h: usize,
+) -> Result<GrayImage> {
     let (out_w, out_h) = (w * 2, h * 2);
     let mut out = vec![0u8; out_w * out_h];
-    let mut tile_in = vec![0.0f32; 3 * TILE_FULL_IN * TILE_FULL_IN];
+    let mut tile_in = vec![0.0f32; 3 * CUNET_TILE_FULL_IN * CUNET_TILE_FULL_IN];
 
-    for ty0 in (0..h).step_by(TILE_IN) {
-        let valid_h = ((h - ty0) * 2).min(TILE_OUT);
-        for tx0 in (0..w).step_by(TILE_IN) {
-            let valid_w = ((w - tx0) * 2).min(TILE_OUT);
-            fill_gray_tile_nchw(src, w, h, tx0, ty0, &mut tile_in);
+    for ty0 in (0..h).step_by(CUNET_TILE_IN) {
+        let valid_h = ((h - ty0) * 2).min(CUNET_TILE_OUT);
+        for tx0 in (0..w).step_by(CUNET_TILE_IN) {
+            let valid_w = ((w - tx0) * 2).min(CUNET_TILE_OUT);
+            fill_cunet_gray_tile(src, w, h, tx0, ty0, &mut tile_in);
             let input = TensorRef::from_array_view((
-                [1usize, 3, TILE_FULL_IN, TILE_FULL_IN],
+                [1usize, 3, CUNET_TILE_FULL_IN, CUNET_TILE_FULL_IN],
                 tile_in.as_slice(),
             ))?;
             let outputs = session.run(ort::inputs![input])?;
             let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
             if shape.len() != 4 || shape[1] != 3 {
-                bail!("Unexpected ONNX output tensor shape: {shape:?}");
+                bail!("Unexpected Waifu2x ONNX output tensor shape: {shape:?}");
             }
             let (oh, ow) = (shape[2] as usize, shape[3] as usize);
             let plane = oh * ow;
@@ -395,12 +273,225 @@ fn run_gray_tiled(session: &mut Session, src: &[u8], w: usize, h: usize) -> Resu
         .context("ONNX gray output buffer size mismatch")
 }
 
-/// Optional background pre-warm when the user has `ComicUpscale::Ai` enabled and the model is
-/// bundled or cached on disk.
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn run_artcnn_luma_plane(
+    session: &mut Session,
+    y_src: &[f32],
+    w: usize,
+    h: usize,
+) -> Result<Vec<f32>> {
+    let (out_w, out_h) = (w * 2, h * 2);
+    let mut y_out = vec![0.0f32; out_w * out_h];
+    let mut tile_in = vec![0.0f32; ARTCNN_TILE_FULL_IN * ARTCNN_TILE_FULL_IN];
+    let pad = ARTCNN_PAD_IN as isize;
+
+    for ty0 in (0..h).step_by(ARTCNN_TILE_IN) {
+        let valid_h = ((h - ty0) * 2).min(ARTCNN_TILE_OUT);
+        for tx0 in (0..w).step_by(ARTCNN_TILE_IN) {
+            let valid_w = ((w - tx0) * 2).min(ARTCNN_TILE_OUT);
+            for dy in 0..ARTCNN_TILE_FULL_IN {
+                let sy = mirror_coord(ty0 as isize + dy as isize - pad, h);
+                let row = &y_src[sy * w..(sy + 1) * w];
+                let out_row = dy * ARTCNN_TILE_FULL_IN;
+                for dx in 0..ARTCNN_TILE_FULL_IN {
+                    let sx = mirror_coord(tx0 as isize + dx as isize - pad, w);
+                    tile_in[out_row + dx] = row[sx];
+                }
+            }
+            let input = TensorRef::from_array_view((
+                [1usize, 1, ARTCNN_TILE_FULL_IN, ARTCNN_TILE_FULL_IN],
+                tile_in.as_slice(),
+            ))?;
+            let outputs = session.run(ort::inputs![input])?;
+            let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
+            if shape.len() != 4 || shape[1] != 1 {
+                bail!("Unexpected ArtCNN ONNX output tensor shape: {shape:?}");
+            }
+            let (oh, ow) = (shape[2] as usize, shape[3] as usize);
+            let oy0 = ty0 * 2;
+            let ox0 = tx0 * 2;
+            for dy in 0..valid_h.min(oh.saturating_sub(ARTCNN_OUT_CROP)) {
+                let dst_row = &mut y_out[(oy0 + dy) * out_w + ox0..];
+                let src_off = (dy + ARTCNN_OUT_CROP) * ow + ARTCNN_OUT_CROP;
+                for (dx, slot) in dst_row
+                    .iter_mut()
+                    .enumerate()
+                    .take(valid_w.min(ow.saturating_sub(ARTCNN_OUT_CROP)))
+                {
+                    *slot = data[src_off + dx].clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+    Ok(y_out)
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn run_artcnn_gray(session: &mut Session, src: &[u8], w: usize, h: usize) -> Result<GrayImage> {
+    const INV255: f32 = 1.0 / 255.0;
+    let y_src: Vec<f32> = src.iter().map(|&p| f32::from(p) * INV255).collect();
+    let y_out = run_artcnn_luma_plane(session, &y_src, w, h)?;
+    let out: Vec<u8> = y_out
+        .iter()
+        .map(|&v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+        .collect();
+    GrayImage::from_raw((w * 2) as u32, (h * 2) as u32, out)
+        .context("ArtCNN gray output buffer size mismatch")
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn run_artcnn_rgb(session: &mut Session, rgb: &RgbImage) -> Result<RgbImage> {
+    const INV255: f32 = 1.0 / 255.0;
+    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let src = rgb.as_raw();
+    let mut y_src = Vec::with_capacity(w * h);
+    for px in src.chunks_exact(3) {
+        let r = f32::from(px[0]) * INV255;
+        let g = f32::from(px[1]) * INV255;
+        let b = f32::from(px[2]) * INV255;
+        y_src.push((0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0));
+    }
+    let y_out = run_artcnn_luma_plane(session, &y_src, w, h)?;
+
+    let (out_w, out_h) = (w * 2, h * 2);
+    let base = resize_rgb_linear_fast(
+        rgb,
+        out_w as u32,
+        out_h as u32,
+        ResamplingFunction::Lanczos3,
+    );
+    let b_raw = base.as_raw();
+    let mut out = vec![0u8; out_w * out_h * 3];
+    for (i, &y_new) in y_out.iter().enumerate() {
+        let o = i * 3;
+        let r = f32::from(b_raw[o]) * INV255;
+        let g = f32::from(b_raw[o + 1]) * INV255;
+        let b = f32::from(b_raw[o + 2]) * INV255;
+        let dy = y_new - (0.2126 * r + 0.7152 * g + 0.0722 * b);
+        out[o] = ((r + dy).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        out[o + 1] = ((g + dy).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        out[o + 2] = ((b + dy).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    }
+    RgbImage::from_raw(out_w as u32, out_h as u32, out)
+        .context("ArtCNN RGB output buffer size mismatch")
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn try_cunet_rgb(rgb: &RgbImage) -> Option<RgbImage> {
+    let pool = cunet_pool()?;
+    let mut session = pool.acquire().ok()?;
+    let res = run_cunet_rgb_tiled(
+        &mut session,
+        rgb.as_raw(),
+        rgb.width() as usize,
+        rgb.height() as usize,
+    );
+    pool.release(session);
+    res.ok()
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn try_cunet_gray(gray: &GrayImage) -> Option<GrayImage> {
+    let pool = cunet_pool()?;
+    let mut session = pool.acquire().ok()?;
+    let res = run_cunet_gray_tiled(
+        &mut session,
+        gray.as_raw(),
+        gray.width() as usize,
+        gray.height() as usize,
+    );
+    pool.release(session);
+    res.ok()
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn try_artcnn_rgb(rgb: &RgbImage) -> Option<RgbImage> {
+    let pool = artcnn_pool()?;
+    let mut session = pool.acquire().ok()?;
+    let res = run_artcnn_rgb(&mut session, rgb);
+    pool.release(session);
+    res.ok()
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn try_artcnn_gray(gray: &GrayImage) -> Option<GrayImage> {
+    let pool = artcnn_pool()?;
+    let mut session = pool.acquire().ok()?;
+    let res = run_artcnn_gray(
+        &mut session,
+        gray.as_raw(),
+        gray.width() as usize,
+        gray.height() as usize,
+    );
+    pool.release(session);
+    res.ok()
+}
+
+/// Upscale an RGB comic/illustration page 2× using the selected `ComicAiModel`.
+pub fn try_upscale_rgb_2x_onnx_with_model(
+    rgb: &RgbImage,
+    ai_model: ComicAiModel,
+) -> Option<RgbImage> {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        let _ = (rgb, ai_model);
+        None
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    {
+        if rgb.width() < 32 || rgb.height() < 32 {
+            return None;
+        }
+        match ai_model {
+            ComicAiModel::Artcnn => try_artcnn_rgb(rgb).or_else(|| try_cunet_rgb(rgb)),
+            ComicAiModel::Hybrid | ComicAiModel::Waifu2x => {
+                try_cunet_rgb(rgb).or_else(|| try_artcnn_rgb(rgb))
+            }
+        }
+    }
+}
+
+/// Upscale a B&W/grayscale manga or comic page 2× using the selected `ComicAiModel`.
+pub fn try_upscale_gray_2x_onnx_with_model(
+    gray: &GrayImage,
+    ai_model: ComicAiModel,
+) -> Option<GrayImage> {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        let _ = (gray, ai_model);
+        None
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    {
+        if gray.width() < 32 || gray.height() < 32 {
+            return None;
+        }
+        match ai_model {
+            ComicAiModel::Hybrid | ComicAiModel::Artcnn => {
+                try_artcnn_gray(gray).or_else(|| try_cunet_gray(gray))
+            }
+            ComicAiModel::Waifu2x => try_cunet_gray(gray).or_else(|| try_artcnn_gray(gray)),
+        }
+    }
+}
+
+/// Upscale an RGB comic/illustration page 2× using the default `ComicAiModel::Hybrid`.
+pub fn try_upscale_rgb_2x_onnx(rgb: &RgbImage) -> Option<RgbImage> {
+    try_upscale_rgb_2x_onnx_with_model(rgb, ComicAiModel::default())
+}
+
+/// Upscale a B&W/grayscale manga or comic page 2× using the default `ComicAiModel::Hybrid`.
+pub fn try_upscale_gray_2x_onnx(gray: &GrayImage) -> Option<GrayImage> {
+    try_upscale_gray_2x_onnx_with_model(gray, ComicAiModel::default())
+}
+
+/// Optional background pre-warm when the user has AI upscaling enabled and model(s) are cached.
 pub fn prewarm_neural_if_cached() {
     #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
     {
-        if !is_neural_model_cached() {
+        let have_cunet = is_neural_model_cached();
+        let have_artcnn = is_artcnn_model_cached();
+        if !have_cunet && !have_artcnn {
             return;
         }
         static STARTED: AtomicBool = AtomicBool::new(false);
@@ -409,13 +500,13 @@ pub fn prewarm_neural_if_cached() {
         }
         let _ = std::thread::Builder::new()
             .name("kindle-thing-onnx-warm".into())
-            .spawn(|| {
-                let _ = NeuralEngine::get();
+            .spawn(move || {
+                if have_artcnn {
+                    let _ = artcnn_pool();
+                }
+                if have_cunet {
+                    let _ = cunet_pool();
+                }
             });
     }
-}
-
-#[cfg(all(test, not(all(target_os = "macos", target_arch = "x86_64"))))]
-pub(crate) fn verify_file_sha256(path: &std::path::Path) -> anyhow::Result<String> {
-    paths::sha256_file(path)
 }

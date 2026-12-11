@@ -50,6 +50,7 @@ fn defaults_and_round_trip_persistence() {
         smart_compression_profile: SmartCompressionProfile::Compact,
         ink_weight: InkWeight::Bold,
         comic_upscale: ComicUpscale::Ai,
+        comic_ai_model: ComicAiModel::Waifu2x,
         color_profile: ColorProfile::Hyper,
         local_contrast: false,
         auto_deskew: false,
@@ -221,6 +222,11 @@ fn defaults_and_round_trip_persistence() {
     assert_eq!(folders.len(), 2);
     assert!(!folders[0].eq_ignore_ascii_case("CON"));
     assert!(!folders[1].eq_ignore_ascii_case("AUX"));
+
+    // Semicolons split co-authors (primary author folder), never series titles like "Steins;Gate".
+    let sg = DeviceFolderLayout::ByAuthorSeries
+        .subfolders("Yomi Sarachi; 5pb.; Nitroplus", "Steins;Gate");
+    assert_eq!(sg, vec!["Yomi Sarachi", "SteinsGate"]);
 
     let _ = std::fs::remove_dir_all(root);
 }

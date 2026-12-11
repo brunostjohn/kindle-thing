@@ -189,6 +189,33 @@ pub fn render_pdoc_upgrade_modal(
                         )
                     }),
             )
+            .when(state.plan.supports_system_thumbnails == Some(false), |col| {
+                col.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .bg(colors.secondary.opacity(0.4))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(I::Info)
+                                .size_3p5()
+                                .flex_shrink_0()
+                                .text_color(colors.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child("MTP Kindle: only real B0… ASINs with verified Amazon covers are auto-selected for EBOK. Unlisted or delisted books keep their embedded covers as PDOC."),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()

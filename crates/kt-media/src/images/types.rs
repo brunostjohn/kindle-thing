@@ -2,8 +2,8 @@ use crate::archives::CbtArchiveIndex;
 use anyhow::{Result, bail};
 use image::RgbImage;
 use kt_core::settings::{
-    ColorProfile, ComicSharpen, ComicUpscale, InkWeight, KindleModel, SmartCompressionProfile,
-    SpreadMode,
+    ColorProfile, ComicAiModel, ComicSharpen, ComicUpscale, InkWeight, KindleModel,
+    SmartCompressionProfile, SpreadMode,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -106,6 +106,7 @@ pub struct ImageOptions {
     pub smart_compression_profile: SmartCompressionProfile,
     pub ink_weight: InkWeight,
     pub comic_upscale: ComicUpscale,
+    pub comic_ai_model: ComicAiModel,
     pub color_profile: ColorProfile,
     pub local_contrast: bool,
     pub auto_deskew: bool,
@@ -135,6 +136,7 @@ impl Default for ImageOptions {
             smart_compression_profile: SmartCompressionProfile::Default,
             ink_weight: InkWeight::Off,
             comic_upscale: ComicUpscale::Off,
+            comic_ai_model: ComicAiModel::default(),
             color_profile: ColorProfile::Standard,
             local_contrast: false,
             auto_deskew: false,

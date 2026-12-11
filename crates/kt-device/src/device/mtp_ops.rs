@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures::stream;
 use kt_core::{fs_util::usb_busy_hint, settings::KindleModel};
-use mtp_rs::mtp::{MtpDevice, NewObjectInfo, ObjectHandle};
+use mtp_rs::mtp::{MtpDevice, NewObjectInfo, ObjectHandle, UploadPacing};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     fs::File,
@@ -345,10 +345,11 @@ impl UsbMtpSession {
             smol::block_on(async {
                 let res = self
                     .storage
-                    .upload_with_progress(
+                    .upload_with_pacing(
                         Some(ObjectHandle(folder)),
                         info,
                         Box::pin(chunk_stream),
+                        UploadPacing::HeldOpen,
                         |p| {
                             if is_cancelled(cancel) {
                                 return ControlFlow::Break(());
@@ -412,7 +413,13 @@ impl UsbMtpSession {
         let res = smol::block_on(async {
             let handle = self
                 .storage
-                .upload(Some(ObjectHandle(folder)), info, chunk_stream)
+                .upload_with_pacing(
+                    Some(ObjectHandle(folder)),
+                    info,
+                    chunk_stream,
+                    UploadPacing::HeldOpen,
+                    |_| ControlFlow::Continue(()),
+                )
                 .await
                 .map_err(|e| anyhow::anyhow!("Kindle upload failed: {e}"))?;
             Ok(handle.0)

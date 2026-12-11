@@ -11,7 +11,10 @@ mod planner;
 #[cfg(test)]
 mod tests;
 
-pub use planner::{build_pdoc_upgrade_plan, build_pdoc_upgrade_plan_with_base};
+pub use planner::{
+    build_pdoc_upgrade_plan, build_pdoc_upgrade_plan_with_base,
+    build_pdoc_upgrade_plan_with_options,
+};
 
 use crate::device::RemoteBookEntry;
 use kt_kfx::kfx::KfxMetadataPatch;
@@ -100,6 +103,13 @@ pub struct PdocUpgradeCandidate {
     pub confidence: PdocMatchConfidence,
     pub reason: String,
     pub warning: Option<String>,
+    /// `Some(true)` when Amazon's cover CDN returned a real JPEG/PNG (`>= 1 KB`);
+    /// `Some(false)` when Amazon returned a 43-byte placeholder GIF / 404 (blank cover on MTP Kindles).
+    #[serde(default)]
+    pub cover_verified: Option<bool>,
+    /// `true` when the matched ASIN appears to belong to a different language edition.
+    #[serde(default)]
+    pub language_mismatch: bool,
     pub enabled: bool,
 }
 
@@ -124,6 +134,10 @@ pub struct PdocUpgradePlan {
     pub existing_device_eboks: Vec<String>,
     /// When true, also fills missing `author` / `publisher` on Kindle from the matched record.
     pub fill_missing_metadata: bool,
+    /// `Some(false)` on modern MTP Kindles (Scribe Colorsoft / Colorsoft / PW12) where
+    /// `system/thumbnails/` is hidden and `EBOK` books rely solely on Amazon's cover servers.
+    #[serde(default)]
+    pub supports_system_thumbnails: Option<bool>,
 }
 
 impl PdocUpgradePlan {
@@ -199,9 +213,12 @@ pub fn finalize_pdoc_upgrade_plan(plan: &mut PdocUpgradePlan, set_initial_select
         }
     }
 
+    let is_mtp_no_thumbs = plan.supports_system_thumbnails == Some(false);
+
     for item in &mut plan.items {
         let mut warnings: Vec<String> = Vec::new();
         let mut has_collision = false;
+        let mut has_cover_blocker = false;
 
         if let Some(ref asin) = item.proposed_asin {
             let upper = asin.to_ascii_uppercase();
@@ -223,13 +240,32 @@ pub fn finalize_pdoc_upgrade_plan(plan: &mut PdocUpgradePlan, set_initial_select
                     item.confidence = PdocMatchConfidence::NeedsReview;
                 }
             }
+            if item.cover_verified == Some(false) {
+                has_cover_blocker = true;
+                warnings.push(if is_mtp_no_thumbs {
+                    "Amazon returned no cover for this ASIN — on MTP Kindles, EBOK ignores embedded covers and shows blank; keep as PDOC instead".to_owned()
+                } else {
+                    "Amazon returned no cover image (43B placeholder) for this ASIN — verify before switching to EBOK".to_owned()
+                });
+                if item.confidence != PdocMatchConfidence::Manual {
+                    item.confidence = PdocMatchConfidence::NeedsReview;
+                }
+            }
+            if item.language_mismatch {
+                warnings.push(
+                    "Matched ASIN appears to be a different language edition — verify cover language".to_owned(),
+                );
+                if item.confidence != PdocMatchConfidence::Manual {
+                    item.confidence = PdocMatchConfidence::NeedsReview;
+                }
+            }
         }
 
         let mid_read = item.has_active_reading_progress();
         if mid_read {
             let pct = item.reading_progress_pct.unwrap_or(0);
             warnings.push(format!(
-                "Currently reading ({pct}%) — switching PDOC → EBOK resets Kindle progress"
+                "Currently reading ({pct}%) — verify position after upgrading (in-place KFX patch keeps .sdr files)"
             ));
         }
 
@@ -239,6 +275,8 @@ pub fn finalize_pdoc_upgrade_plan(plan: &mut PdocUpgradePlan, set_initial_select
             item.enabled = item.proposed_asin.is_some()
                 && item.confidence.is_auto_selectable()
                 && !has_collision
+                && !has_cover_blocker
+                && !item.language_mismatch
                 && !mid_read;
         } else if item.proposed_asin.is_none() || has_collision {
             item.enabled = false;
@@ -271,19 +309,25 @@ pub fn apply_manual_asin_override(plan: &mut PdocUpgradePlan, idx: usize, raw_in
         item.proposed_asin = None;
         item.confidence = PdocMatchConfidence::NoMatch;
         item.source = String::new();
-        item.reason = "Paste a 10-character B… Kindle ASIN or Amazon product URL".to_owned();
+        item.reason = "Paste a 10-character B0… Kindle ASIN or Amazon product URL".to_owned();
+        item.cover_verified = None;
+        item.language_mismatch = false;
         item.enabled = false;
     } else if let Some(asin) = normalize_asin(trimmed) {
         item.proposed_asin = Some(asin);
         item.confidence = PdocMatchConfidence::Manual;
         item.source = "Manual".to_owned();
         item.reason = "Valid Kindle ASIN entered manually".to_owned();
+        item.cover_verified = None;
+        item.language_mismatch = false;
         item.enabled = true;
     } else {
         item.proposed_asin = None;
         item.confidence = PdocMatchConfidence::NoMatch;
         item.source = "Manual".to_owned();
-        item.reason = "Not a valid Kindle ASIN — must be 10 characters starting with B (e.g. B00B7NPRY8) or an Amazon URL".to_owned();
+        item.reason = "Not a valid Kindle ASIN — must be 10 characters starting with B0 (e.g. B00B7NPRY8) or an Amazon URL".to_owned();
+        item.cover_verified = None;
+        item.language_mismatch = false;
         item.enabled = false;
     }
     finalize_pdoc_upgrade_plan(plan, false);

@@ -139,6 +139,19 @@ impl KindleThing {
                 )
             })
             .collect();
+        let ai_model_pills: Vec<_> = ComicAiModel::all()
+            .iter()
+            .copied()
+            .map(|model| {
+                self.setting_seg_pill(
+                    SharedString::from(format!("setting-ai-model-{}", model.as_str())),
+                    model.label(),
+                    self.settings.comic_ai_model == model,
+                    move |t, cx| t.set_comic_ai_model(model, cx),
+                    cx,
+                )
+            })
+            .collect();
         let color_profile_pills: Vec<_> = ColorProfile::all()
             .iter()
             .copied()
@@ -338,6 +351,11 @@ impl KindleThing {
                     "Low-res upscaling",
                     "Enhance low-res scans (< 85% screen size). Auto uses ONNX AI 2× when hardware GPU/ANE acceleration is available, else GPU Fast",
                     SegmentedGroup::new(upscale_pills),
+                ))
+                .child(SettingRow::new(
+                    "AI upscale model",
+                    "Hybrid = fast ArtCNN on B&W manga + Waifu2x on color · ArtCNN = fastest (~138 p/s) · Waifu2x = maximum quality & JPEG denoising",
+                    SegmentedGroup::new(ai_model_pills),
                 ))
                 .child(SettingRow::new(
                     "Page sharpening",
